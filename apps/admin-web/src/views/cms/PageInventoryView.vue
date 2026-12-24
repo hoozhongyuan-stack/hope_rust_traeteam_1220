@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PageHeader from '@/components/PageHeader.vue'
-import { MODULE1_PAGES, MODULE2_PAGES, MODULE13_PAGES, CONTRACT_GAPS } from '@/lib/b2Catalog'
+import { MODULE1_PAGES, MODULE2_PAGES, MODULE13_PAGES, CONTRACT_GAPS, DEFERRED_SCOPE_ITEMS, RESOLVED_GAPS } from '@/lib/b2Catalog'
 import { useSessionStore } from '@/stores/session'
 
 const router = useRouter()
@@ -53,7 +53,7 @@ function enter(path: string) {
       <div class="stat-card"><div class="num">27</div><div>模块 01 正式页（员工 11 + 访客核对 12 + 客户 4）</div></div>
       <div class="stat-card"><div class="num">13</div><div>模块 02 正式页（员工 12 + 报价只读客户视图 1）</div></div>
       <div class="stat-card"><div class="num">2</div><div>模块 13 纳入页面（UI-13-01 卡片子集 + UI-13-03）</div></div>
-      <div class="stat-card"><div class="num">{{ CONTRACT_GAPS.length }}</div><div>已核实契约缺口 / 文档差异 / 顺延项（透明禁用）</div></div>
+      <div class="stat-card"><div class="num">{{ CONTRACT_GAPS.length }}</div><div>当前剩余顺延/差异/未开放子项（已解除项不再计入）</div></div>
     </div>
 
     <div class="panel">
@@ -63,7 +63,7 @@ function enter(path: string) {
           <el-radio-button value="m1">模块 01（27）</el-radio-button>
           <el-radio-button value="m2">CRM（13）</el-radio-button>
           <el-radio-button value="m13">待办子集（2）</el-radio-button>
-          <el-radio-button value="gaps">契约缺口台账（{{ CONTRACT_GAPS.length }}）</el-radio-button>
+          <el-radio-button value="gaps">边界与顺延台账（{{ CONTRACT_GAPS.length }}）</el-radio-button>
         </el-radio-group>
         <template v-if="domainTab !== 'gaps'">
           <el-select v-model="realmFilter" clearable placeholder="全部页面端属性" class="small" style="width: 180px">
@@ -102,15 +102,38 @@ function enter(path: string) {
         </el-table-column>
       </el-table>
 
-      <el-table v-else :data="CONTRACT_GAPS" row-key="code" border>
-        <el-table-column prop="code" label="编号" width="120" fixed="left">
-          <template #default="{ row }"><strong class="mono">{{ row.code }}</strong></template>
-        </el-table-column>
-        <el-table-column label="性质" width="110"><template #default="{ row }"><el-tag size="small" :type="row.level === '契约缺口' ? 'warning' : row.level === '顺延项' ? 'info' : 'primary'">{{ row.level }}</el-tag></template></el-table-column>
-        <el-table-column prop="title" label="缺口 / 差异主题" min-width="220" />
-        <el-table-column prop="evidence" label="后端代码核对证据" min-width="360" show-overflow-tooltip />
-        <el-table-column prop="handling" label="前端处理口径（禁用 / 代理权限 + 403 锁）" min-width="380" show-overflow-tooltip />
-      </el-table>
+      <template v-else>
+        <div class="panel-title">当前有效边界、顺延项与文档差异（活动 {{ CONTRACT_GAPS.length }} 项，P2 已挂载接口均已放开）</div>
+        <el-table :data="CONTRACT_GAPS" row-key="code" border>
+          <el-table-column prop="code" label="编号" width="120" fixed="left">
+            <template #default="{ row }"><strong class="mono">{{ row.code }}</strong></template>
+          </el-table-column>
+          <el-table-column label="性质" width="110"><template #default="{ row }"><el-tag size="small" :type="row.level === '契约缺口' ? 'warning' : row.level === '顺延项' ? 'info' : 'primary'">{{ row.level }}</el-tag></template></el-table-column>
+          <el-table-column prop="title" label="主题" min-width="220" />
+          <el-table-column prop="evidence" label="后端代码核对证据" min-width="360" show-overflow-tooltip />
+          <el-table-column prop="handling" label="前端处理口径" min-width="380" show-overflow-tooltip />
+        </el-table>
+
+        <el-divider content-position="left">明确顺延禁用清单（前端保持禁用不伪造，TECH §14.5）</el-divider>
+        <el-table :data="DEFERRED_SCOPE_ITEMS" size="small" row-key="key" border data-test="deferred-scope-table">
+          <el-table-column prop="title" label="顺延项目" min-width="210" />
+          <el-table-column prop="batch" label="顺延批次" width="180" />
+          <el-table-column prop="uiHint" label="前端禁用与展示口径" min-width="320" />
+          <el-table-column prop="reason" label="顺延原因" min-width="280" />
+        </el-table>
+
+        <el-divider content-position="left">已随后端 fe33f80 解除的历史缺口记录（{{ RESOLVED_GAPS.length }} 项，仅追溯展示、不计入活动阻断）</el-divider>
+        <el-collapse data-test="resolved-gaps-collapse">
+          <el-collapse-item title="展开查看已解除缺口与后端修复版本（均已在前端放开或改走真实契约）" name="resolved">
+            <el-table :data="RESOLVED_GAPS" size="small" row-key="code" border>
+              <el-table-column prop="code" label="原编号" width="120"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
+              <el-table-column prop="resolvedIn" label="解除版本/依据" width="210" />
+              <el-table-column prop="title" label="原问题" min-width="220" />
+              <el-table-column prop="handling" label="当前处理" min-width="340" />
+            </el-table>
+          </el-collapse-item>
+        </el-collapse>
+      </template>
     </div>
   </div>
 </template>

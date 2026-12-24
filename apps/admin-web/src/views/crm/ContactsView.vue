@@ -8,11 +8,14 @@ import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import RecordField from '@/components/b2/RecordField.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
 import { CONTACT_METHOD_KINDS, CONTACT_ROLES } from '@/lib/b2Catalog'
-import { enumLabel, str, type Row } from '@/lib/b2Types'
+import { buildPatchContactBody, contactEmploymentActions } from '@/lib/b2Logic'
+import type { TransitionOption } from '@/lib/b2Logic'
+import { asRow, enumLabel, str, type Row } from '@/lib/b2Types'
 
 const route = useRoute()
 const router = useRouter()
@@ -154,11 +157,135 @@ async function submitAdd() {
     addSaving.value = false
   }
 }
+
+// ---------------- PATCH 联系人资料/联系渠道（API-02-032） ----------------
+
+const editOpen = ref(false)
+const editRow = ref<Row | null>(null)
+const editSaving = ref(false)
+const editError = ref('')
+const editForm = reactive({
+  name: '',
+  preferred: '',
+  replaceMethods: false,
+  methods: [{ kind: 'mobile', value: '' }] as Array<{ kind: string; value: string }>,
+})
+
+function openEditContact(row: Row) {
+  editRow.value = row
+  editForm.name = str(asRow(row.contact), 'name')
+  editForm.preferred = str(asRow(row.contact), 'preferred')
+  editForm.replaceMethods = false
+  // 绝不把掩码 value 预填进替换表单，勾选后由用户录入全新明文渠道
+  editForm.methods = [{ kind: 'mobile', value: '' }]
+  editError.value = ''
+  editOpen.value = true
+}
+
+async function submitEditContact() {
+  editError.value = ''
+  const row = editRow.value
+  if (!row) return
+  const contact = row.contact as Row
+  const built = buildPatchContactBody(
+    {
+      name: editForm.name,
+      preferred: editForm.preferred,
+      replaceMethods: editForm.replaceMethods,
+      methods: editForm.methods,
+    },
+    contact,
+  )
+  if (!built.ok) {
+    editError.value = built.error || '无变更'
+    return
+  }
+  const cid = str(contact, 'id')
+  editSaving.value = true
+  try {
+    await ctx.runAction('contact.update', async () => {
+      const freshContacts = await listRecords('crm-contact')
+      const fresh = freshContacts.find((c) => str(c, 'id') === cid)
+      return crmB2Api.patchContact(cid, built.body as { name?: string; preferred?: string; methods?: Array<{ kind: string; value: string }> }, Number(fresh?.row_version || contact.row_version || 1))
+    }, {
+      throwOnError: true,
+      localBody: built.body,
+      latestLoader: () => listRecords('crm-contact').then((rs) => rs.find((c) => str(c, 'id') === cid) || {}),
+      retryTask: (nv) => crmB2Api.patchContact(cid, built.body as { name?: string; preferred?: string; methods?: Array<{ kind: string; value: string }> }, nv),
+      fieldLabels: { name: '联系人姓名', preferred: '首选联系方式', methods: '联系渠道' },
+      onSuccess: async () => {
+        editOpen.value = false
+        ElMessage.success('联系人资料已更新' + (editForm.replaceMethods ? '（联系渠道已按全量明文替换）' : '（未触碰原联系渠道）'))
+        await loadAll()
+      },
+    })
+  } catch (err) {
+    editError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    editSaving.value = false
+  }
+}
+
+// ---------------- SM0205-1 企业联系人关系核实/离职 ----------------
+
+const empOpen = ref(false)
+const empTarget = ref<{ row: Row; opt: TransitionOption } | null>(null)
+const empReason = ref('')
+const empLeftOn = ref('')
+const empSaving = ref(false)
+const empError = ref('')
+
+function startEmpAction(row: Row, opt: TransitionOption) {
+  empTarget.value = { row, opt }
+  empReason.value = opt.reasonDefault
+  empLeftOn.value = ''
+  empError.value = ''
+  empOpen.value = true
+}
+
+async function submitEmpAction() {
+  empError.value = ''
+  if (!empTarget.value) return
+  const { row, opt } = empTarget.value
+  if (!empReason.value.trim()) {
+    empError.value = '请填写核实/离职原因（1~500 字）'
+    return
+  }
+  const relId = str(row, 'id')
+  empSaving.value = true
+  try {
+    await ctx.runAction(opt.ruleId, async () => {
+      const freshList = await listRecords('crm-customer-contact')
+      const fresh = freshList.find((x) => str(x, 'id') === relId)
+      return crmB2Api.contactEmploymentAction(
+        relId,
+        opt.act,
+        {
+          reason: empReason.value.trim(),
+          ...(empLeftOn.value ? { left_on: empLeftOn.value } : {}),
+        },
+        Number(fresh?.row_version || row.row_version || 1),
+      )
+    }, {
+      throwOnError: true,
+      onSuccess: async (res) => {
+        empOpen.value = false
+        const extra = res.revoke_hint ? '（revoke_hint=true：该离职关系已取消主联系人标记，门户成员撤权请在企业成员/账号管理中另行停用）' : ''
+        ElMessage.success(`SM0205-1 关系状态已更新为 ${str(res, 'employment')}${extra}`)
+        await loadAll()
+      },
+    })
+  } catch (err) {
+    empError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    empSaving.value = false
+  }
+}
 </script>
 
 <template>
   <div class="page-wrap">
-    <PageHeader title="联系人与企业关系" ui-code="UI-02-06" description="登记联系人不等于创建登录账号（G28）；主联系人同事务切换；已有渠道/离职状态/提前撤权无接口项禁用说明（不拿 PATCH 200 冒充已改电话）">
+    <PageHeader title="联系人与企业关系" ui-code="UI-02-06" description="登记联系人不等于创建登录账号（G28）；支持 PATCH 修改姓名/首选方式与全量替换联系渠道（禁写掩码），SM0205-1 核实在职/登记离职已放开">
       <template #breadcrumb>员工 PC 后台 / CRM 客户管理 / 联系人与企业关系</template>
       <template #actions>
         <el-button :loading="loading" @click="loadAll">刷新</el-button>
@@ -166,7 +293,7 @@ async function submitAdd() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G13', 'B2-FE-G17']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10', 'B2-FE-G25']" />
 
     <div class="panel">
       <div class="query-bar">
@@ -174,11 +301,7 @@ async function submitAdd() {
           <el-option v-for="c in customers" :key="str(c, 'id')" :value="str(c, 'id')" :label="`${str(c, 'code')} · ${str(c, 'name')}`" />
         </el-select>
         <el-input v-model="keyword" clearable placeholder="搜索联系人姓名 / 部门 / 职务" style="width: 240px" />
-        <el-tooltip content="后端未挂载 PATCH /records/crm-contact/{id}，且电话不在 crm_contact 主表" placement="top">
-          <span><el-button disabled>修改电话 / 邮箱 / 微信</el-button></span>
-        </el-tooltip>
-        <el-tooltip content="非新建状态换主联系人接口未提供（TBD-22）" placement="top"><span><el-button disabled>更换主联系人</el-button></span></el-tooltip>
-        <el-tooltip content="离职状态机 SM0205-1 写接口未挂载（TBD-22；且 left 终态与复职 U1 冲突见 TBD-26）" placement="top"><span><el-button type="warning" plain disabled>标记离职 / 复职</el-button></span></el-tooltip>
+        <span class="muted" style="font-size: 12px">编辑渠道与离职请在每行「操作」列执行；left 离职为终态（后端无复职边）；换主联系人可通过「复用已有联系人 + 设为主要联系人」同事务切换。</span>
       </div>
 
       <ErrorBanner :error="error" @close="error = null" @retry="loadAll" />
@@ -214,6 +337,16 @@ async function submitAdd() {
           </template>
         </el-table-column>
         <el-table-column label="其他备注" min-width="130"><template #default="{ row }">{{ str(row.contact, 'note') || '—' }}</template></el-table-column>
+        <el-table-column label="操作" min-width="300" fixed="right">
+          <template #default="{ row }">
+            <div class="actions-row" style="gap: 4px" :data-test="`contact-row-ops-${row.id}`">
+              <ActionButton rule-id="contact.update" label="编辑资料/渠道" size="small" link :test-id="`contact-edit-${row.id}`" @click="openEditContact(row)" />
+              <template v-for="opt in contactEmploymentActions(row)" :key="opt.act">
+                <ActionButton :rule-id="opt.ruleId" :label="opt.label" size="small" link :danger="opt.danger" :type="opt.danger ? 'danger' : 'primary'" :test-id="`contact-emp-${opt.act}-${row.id}`" @click="startEmpAction(row, opt)" />
+              </template>
+            </div>
+          </template>
+        </el-table-column>
       </el-table>
       <EmptyBlock v-if="!rows.length && !loading" description="当前客户暂无联系人关系；点击「登记 / 关联联系人」添加（仅在有客户负责人/维护权限时显示）" :can-create="ctx.canDo('customer.addContact')" create-label="添加联系人" @create="openAdd" />
     </div>
@@ -266,6 +399,57 @@ async function submitAdd() {
       <template #footer>
         <el-button :disabled="addSaving" @click="addOpen = false">取消</el-button>
         <ActionButton rule-id="customer.addContact" label="提交登记" :loading="addSaving" test-id="submit-contact-btn" @click="submitAdd" />
+      </template>
+    </el-dialog>
+
+    <!-- PATCH 联系人资料与联系渠道 -->
+    <el-dialog v-model="editOpen" :title="`修改联系人资料与渠道 · ${str(asRow(editRow?.contact), 'name')}`" width="680px" style="max-width: calc(100vw - 32px)" data-test="contact-edit-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+      <div v-if="editError" class="field-error-msg" role="alert" data-test="contact-edit-error">{{ editError }}</div>
+      <el-alert type="warning" :closable="false" show-icon title="联系渠道全量替换安全保护（防掩码覆盖）" description="服务端 PATCH methods 会先删除该联系人全部旧渠道再插入新渠道。因此默认「不替换渠道」（不发送 methods 字段），仅改姓名/首选方式；如需改电话/邮箱请勾选下方复选框并完整录入所有新渠道明文，严禁提交掩码值。" style="margin-bottom: 12px" />
+      <el-form label-position="top" @submit.prevent="submitEditContact">
+        <el-form-item label="姓名 name（1~100 字）"><el-input v-model="editForm.name" maxlength="100" data-test="edit-contact-name" /></el-form-item>
+        <el-form-item label="首选联系方式说明 preferred（≤20 字，可清空）"><el-input v-model="editForm.preferred" maxlength="20" placeholder="如 mobile / email / wechat" data-test="edit-contact-preferred" /></el-form-item>
+        <el-form-item label="联系渠道替换">
+          <el-checkbox v-model="editForm.replaceMethods" data-test="edit-contact-replace-methods">重新录入并全量替换联系渠道（会删除旧渠道）</el-checkbox>
+          <div class="muted" style="font-size: 12px">当前服务端列表中的旧渠道为默认掩码展示，不会自动写入替换表单。</div>
+        </el-form-item>
+        <template v-if="editForm.replaceMethods">
+          <div style="width: 100%; display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px">
+            <div v-for="(m, i) in editForm.methods" :key="i" class="actions-row">
+              <el-select v-model="m.kind" style="width: 150px" :data-test="`edit-method-kind-${i}`">
+                <el-option v-for="k in CONTACT_METHOD_KINDS" :key="k.value" :label="k.label" :value="k.value" />
+              </el-select>
+              <el-input v-model="m.value" :data-test="`edit-method-value-${i}`" placeholder="输入完整明文手机号 / 邮箱 / 微信号" style="flex: 1" />
+              <el-button size="small" :disabled="editForm.methods.length <= 1" @click="editForm.methods.splice(i, 1)">移除</el-button>
+            </div>
+            <div>
+              <el-button size="small" plain :disabled="editForm.methods.length >= 10" data-test="edit-add-method-btn" @click="editForm.methods.push({ kind: 'email', value: '' })">+ 增加渠道（≤10）</el-button>
+            </div>
+          </div>
+        </template>
+      </el-form>
+      <template #footer>
+        <el-button @click="editOpen = false">取消</el-button>
+        <ActionButton rule-id="contact.update" label="保存修改（PATCH）" :loading="editSaving" test-id="submit-contact-edit" @click="submitEditContact" />
+      </template>
+    </el-dialog>
+
+    <!-- SM0205-1 在职核实 / 离职 -->
+    <el-dialog v-model="empOpen" :title="`企业联系人关系 · ${empTarget?.opt.label || ''}`" width="520px" data-test="contact-emp-dialog">
+      <div v-if="empError" class="field-error-msg" role="alert">{{ empError }}</div>
+      <el-alert type="warning" :closable="false" show-icon title="离职状态不可逆（SM0205-1）" description="登记离职后 employment=left 终态、left_on 写入、main_flag 自动置为 false（取消主联系人标记）。left 终态后端不提供复职动作；门户账号撤权请按 revoke_hint 另行停用成员。" style="margin-bottom: 12px" />
+      <el-form label-position="top" @submit.prevent="submitEmpAction">
+        <el-form-item v-if="empTarget?.opt.needsLeftOn" label="离职日期 left_on（可选，默认当前业务时区日期）">
+          <el-date-picker v-model="empLeftOn" type="date" value-format="YYYY-MM-DD" style="width: 100%" data-test="contact-left-on" />
+        </el-form-item>
+        <el-form-item label="原因 reason（1~500 字）" required>
+          <el-input v-model="empReason" type="textarea" :rows="3" maxlength="500" data-test="contact-emp-reason" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="empOpen = false">取消</el-button>
+        <el-button type="primary" :loading="empSaving" :disabled="!empReason.trim()" data-test="submit-contact-emp" @click="submitEmpAction">确认提交</el-button>
       </template>
     </el-dialog>
   </div>

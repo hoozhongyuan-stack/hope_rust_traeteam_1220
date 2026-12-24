@@ -1,5 +1,5 @@
 import { apiRequest, ApiClientError } from '@/lib/http'
-import { asRow, asRows, type Row } from '@/lib/b2Types'
+import { asRow, asRows, str, type Row } from '@/lib/b2Types'
 
 const BASE = '/api/v1'
 
@@ -22,6 +22,20 @@ export async function listRecords(resource: string, limit?: number): Promise<Row
 export async function getRecord(resource: string, id: string): Promise<Row> {
   const res = await apiRequest<Row>('GET', `${BASE}/staff/records/${encodeURIComponent(resource)}/${encodeURIComponent(id)}`)
   return asRow(res.data)
+}
+
+/**
+ * 后端 routes.rs 对 cms-domain/cms-directory/crm-contact/{id} 仅绑定了 PATCH（静态路由优先于 {resource} 通用 GET），
+ * 直接 GET 单条会返回 405；这三类对象回读统一走逐对象鉴权的列表接口后按 id 匹配。
+ */
+const LIST_ONLY_SINGLE_RESOURCES = new Set(['cms-domain', 'cms-directory', 'crm-contact'])
+
+export async function getRecordOrList(resource: string, id: string): Promise<Row> {
+  if (LIST_ONLY_SINGLE_RESOURCES.has(resource)) {
+    const items = await listRecords(resource)
+    return items.find((r) => str(r, 'id') === id) || {}
+  }
+  return getRecord(resource, id)
 }
 
 export async function patchRecord(resource: string, id: string, body: Row, version: number, scope?: string): Promise<Row> {
@@ -98,13 +112,89 @@ export const cmsB2Api = {
     return asRow(res.data)
   },
 
-  publicForm: async (id: string): Promise<Row> => {
-    const res = await apiRequest<Row>('GET', `${BASE}/public/forms/${id}`)
+  publicForm: async (id: string, publicHost?: string): Promise<Row> => {
+    const h = publicHost?.trim()
+    const res = await apiRequest<Row>('GET', `${BASE}/public/forms/${id}`, h ? { headers: { 'X-Public-Site-Host': h } } : {})
     return asRow(res.data)
   },
 
-  publicSubmit: (formId: string, body: { revision: number; payload: Row; attribution?: Row; consent: boolean; challenge?: string }, revision: number, scope: string) =>
-    postJson(`${BASE}/public/forms/${formId}/submissions`, body as unknown as Row, revision, scope),
+  publicSubmit: (
+    formId: string,
+    body: { revision: number; payload: Row; attribution?: Row; consent: boolean; challenge?: string },
+    revision: number,
+    scope: string,
+    publicHost?: string,
+  ) =>
+    apiRequest<Row>('POST', `${BASE}/public/forms/${formId}/submissions`, {
+      body: cleanBody(body as unknown as Row),
+      version: revision,
+      idempotencyScope: scope,
+      ...(publicHost?.trim() ? { headers: { 'X-Public-Site-Host': publicHost.trim() } } : {}),
+    }).then((r) => asRow(r.data)),
+
+  // ---- P2 放开：域名、栏目、页面主档、素材登记、活动/费用、SEO 规则与扫描、坐席台（TECH §14.3） ----
+  patchDomain: (id: string, body: { primary_flag?: boolean; redirect_main?: boolean; certificate_ref?: string }, version: number) =>
+    patchRecord('cms-domain', id, body as Row, version, `cms.domain.update:${id}`),
+  domainAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-domain/${id}/${act}`, { reason }, version, `cms.domain.act:${id}:${act}`),
+
+  createDirectory: (
+    siteId: string,
+    body: { title: string; parent_id?: string; position: number; terminal: string; page_id?: string },
+  ) => postJson(`${BASE}/staff/sites/${siteId}/directories`, body as unknown as Row, 1, `cms.directory.create:${siteId}:${body.title}`),
+  patchDirectory: (
+    id: string,
+    body: { title?: string; parent_id?: string; position?: number; terminal?: string; page_id?: string },
+    version: number,
+  ) => patchRecord('cms-directory', id, body as Row, version, `cms.directory.update:${id}`),
+  directoryAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-directory/${id}/${act}`, { reason }, version, `cms.directory.act:${id}:${act}`),
+  pageAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-page/${id}/${act}`, { reason }, version, `cms.page.act:${id}:${act}`),
+
+  createMedia: (body: { file_id: string; folder: string; name: string; alt_text?: string }) =>
+    postJson(`${BASE}/staff/media`, body as unknown as Row, 1, `cms.media.create:${body.file_id}`),
+
+  createCampaign: (
+    siteId: string,
+    body: { channel: string; plan: string; page_id: string; starts_at: string; ends_at?: string },
+  ) => postJson(`${BASE}/staff/sites/${siteId}/campaigns`, body as unknown as Row, 1, `cms.campaign.create:${siteId}:${body.channel}:${body.starts_at}`),
+  createCampaignCost: (campaignId: string, body: { cost_no: string; start_on: string; end_on: string; amount: string }) =>
+    postJson(`${BASE}/staff/campaigns/${campaignId}/costs`, body as unknown as Row, 1, `cms.cost.create:${body.cost_no}`),
+
+  createSeoRule: (body: { site_id: string; kind: string; rule_key: string; target?: string; http_code?: number; settings?: Row }) =>
+    postJson(`${BASE}/staff/definitions/cms-seo-rule`, body as unknown as Row, 1, `cms.seoRule.create:${body.site_id}:${body.kind}:${body.rule_key}`),
+  seoRuleAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-seo-rule/${id}/${act}`, { reason }, version, `cms.seoRule.act:${id}:${act}`),
+  seoIssueAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-seo-issue/${id}/${act}`, { reason }, version, `cms.seoIssue.act:${id}:${act}`),
+  promptAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-prompt/${id}/${act}`, { reason }, version, `cms.prompt.act:${id}:${act}`),
+
+  createSeoScan: (siteId: string, paths: string[]) =>
+    postJson(`${BASE}/staff/sites/${siteId}/seo-scans`, { paths }, 1, `cms.seoScan:${siteId}:${paths.join(',')}`),
+  jobProgress: async (jobId: string): Promise<Row> => {
+    const r = await apiRequest<Row>('GET', `${BASE}/staff/jobs/${encodeURIComponent(jobId)}/progress`)
+    return asRow(r.data)
+  },
+
+  chatAction: (id: string, act: string, body: { reason: string; receiver_id?: string }, version: number) =>
+    postJson(`${BASE}/staff/actions/cms-chat/${id}/${act}`, body as unknown as Row, version, `cms.chat.act:${id}:${act}`),
+  chatReply: (chatId: string, body: { body: string; file_id?: string }, version: number) =>
+    postJson(`${BASE}/staff/chats/${chatId}/replies`, body as unknown as Row, version, `cms.chat.reply:${chatId}:${body.body.slice(0, 24)}`),
+  chatTranscript: async (chatId: string, pageLimit = 100, maxPages = 10): Promise<{ items: Row[]; truncated: boolean }> => {
+    const items: Row[] = []
+    let cursor: string | undefined
+    for (let p = 0; p < maxPages; p += 1) {
+      const r = await apiRequest<{ items?: unknown[] }>('GET', `${BASE}/staff/chats/${encodeURIComponent(chatId)}/transcript`, {
+        query: { limit: pageLimit, cursor },
+      })
+      items.push(...asRows(r.data?.items))
+      if (!r.page?.has_more || !r.page.next_cursor) return { items, truncated: false }
+      cursor = r.page.next_cursor
+    }
+    return { items, truncated: true }
+  },
 }
 
 // ---------------- 文件与导出（P0-3 A） ----------------
@@ -260,4 +350,61 @@ export const crmB2Api = {
     const r = await apiRequest<Row>('GET', `${BASE}/staff/desk/todos/${encodeURIComponent(id)}/target`)
     return asRow(r.data)
   },
+
+  // ---- P2 放开：客户五维流转/合并申请/联系人与协作/分配规则与流程配置/产品演示/门户成员（TECH §14.3） ----
+  customerAction: (id: string, act: string, body: { reason: string; evidence_ids?: string[]; receiver_id?: string; until?: string }, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-customer/${id}/${act}`, body as unknown as Row, version, `crm.customer.act:${id}:${act}`),
+  customerMergeRequest: (masterId: string, body: { duplicate_id: string; field_choices: Row; evidence_ids?: string[] }) =>
+    postJson(`${BASE}/staff/customers/${masterId}/merge-requests`, body as unknown as Row, 1, `crm.merge.req:${masterId}:${body.duplicate_id}`),
+  patchContact: (
+    id: string,
+    body: { name?: string; preferred?: string; methods?: Array<{ kind: string; value: string }> },
+    version: number,
+  ) => patchRecord('crm-contact', id, body as unknown as Row, version, `crm.contact.update:${id}`),
+  contactEmploymentAction: (id: string, act: string, body: { reason: string; left_on?: string }, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-customer-contact/${id}/${act}`, body as unknown as Row, version, `crm.contact.emp:${id}:${act}`),
+  collaboratorAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-collaborator/${id}/${act}`, { reason }, version, `crm.collab.revoke:${id}`),
+
+  createRoutingRule: (body: { code: string; priority: number; method: string; criteria: Row; members: Array<{ employee_id: string; weight?: number }> }) =>
+    postJson(`${BASE}/staff/routing-rules`, body as unknown as Row, 1, `crm.routeRule.create:${body.code}:${body.priority}`),
+  createRouteMember: (body: { rule_id: string; employee_id: string; weight?: number; daily_cap?: number; holding_cap?: number }) =>
+    postJson(`${BASE}/staff/definitions/crm-route-member`, body as unknown as Row, 1, `crm.routeMember.create:${body.rule_id}:${body.employee_id}`),
+  createPipeline: (body: { code: string; name: string; criteria: Row }) =>
+    postJson(`${BASE}/staff/definitions/crm-pipeline`, body as unknown as Row, 1, `crm.pipeline.create:${body.code}`),
+  createStage: (body: { pipeline_id: string; name: string; sort: number; probability: string; required_data: Row; skip_allowed?: boolean; outcome?: string }) =>
+    postJson(`${BASE}/staff/definitions/crm-stage`, body as unknown as Row, 1, `crm.stage.create:${body.pipeline_id}:${body.sort}:${body.name}`),
+  routeRuleAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-route-rule/${id}/${act}`, { reason }, version, `crm.routeRule.act:${id}:${act}`),
+  routeMemberAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-route-member/${id}/${act}`, { reason }, version, `crm.routeMember.act:${id}:${act}`),
+  pipelineAction: (id: string, act: string, reason: string, version: number) =>
+    postJson(`${BASE}/staff/actions/crm-pipeline/${id}/${act}`, { reason }, version, `crm.pipeline.act:${id}:${act}`),
+
+  createDemo: (body: { opportunity_id: string; product_id: string; presenter_id: string; begin_at: string; end_at: string; attendees: string[] }) =>
+    postJson(`${BASE}/staff/demos`, body as unknown as Row, 1, `crm.demo.create:${body.opportunity_id}:${body.begin_at}`),
+  rescheduleDemo: (id: string, body: { begins_at: string; ends_at: string; reason: string }, version: number) =>
+    postJson(`${BASE}/staff/demos/${id}/reschedule`, body as unknown as Row, version, `crm.demo.reschedule:${id}:${body.begins_at}`),
+  demoAction: (id: string, act: string, reason: string, version: number, conclusion?: string) =>
+    postJson(`${BASE}/staff/actions/crm-demo/${id}/${act}`, conclusion ? { reason, conclusion } : { reason }, version, `crm.demo.act:${id}:${act}`),
+
+  portalMembers: async (maxPages = 10): Promise<Row[]> => {
+    const items: Row[] = []
+    let cursor: string | undefined
+    for (let p = 0; p < maxPages; p += 1) {
+      const r = await apiRequest<{ items?: unknown[] }>('GET', `${BASE}/portal/members`, { query: { limit: 100, cursor } })
+      items.push(...asRows(r.data?.items))
+      if (!r.page?.has_more || !r.page.next_cursor) break
+      cursor = r.page.next_cursor
+    }
+    return items
+  },
+  patchPortalMember: (id: string, body: { department?: string; job_title?: string }, version: number) =>
+    apiRequest<Row>('PATCH', `${BASE}/portal/members/${encodeURIComponent(id)}`, {
+      body: cleanBody(body as Row),
+      version,
+      idempotencyScope: `portal.member.update:${id}`,
+    }).then((r) => asRow(r.data)),
+  disablePortalMember: (id: string, reason: string, version: number) =>
+    postJson(`${BASE}/portal/members/${id}/disable`, { reason }, version, `portal.member.disable:${id}`),
 }

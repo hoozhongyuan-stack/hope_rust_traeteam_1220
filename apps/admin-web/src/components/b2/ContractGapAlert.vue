@@ -31,9 +31,9 @@ function tagType(level: string): 'danger' | 'warning' | 'info' | 'primary' {
       <el-collapse-item name="gaps">
         <template #title>
           <div class="actions-row">
-            <el-tag size="small" type="warning" effect="plain">契约缺口 / 顺延透明说明</el-tag>
+            <el-tag size="small" type="info" effect="plain">顺延 / 差异 / 未开放子项说明</el-tag>
             <span style="font-size: 13px">
-              本页已按后端实际挂载接口开放功能，其余 {{ items.length }} 类未挂载或顺延项已禁用并注明原因（不造假保存）· 点击查看明细
+              本页已挂载接口均已放开并走真实鉴权写入；剩余 {{ items.length }} 项顺延批次、未开放子项或文档差异如实说明（不伪造成功）· 点击查看明细
             </span>
           </div>
         </template>

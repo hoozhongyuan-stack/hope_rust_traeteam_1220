@@ -62,7 +62,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/domains',
     perm: 'API-01-084',
-    summary: '域名申请绑定、主域/验证状态/证书/跳转展示；未挂载的主域切换、解绑与复验禁用说明。',
+    summary: '域名申请绑定、跳主域/证书引用修改（PATCH）、复验 sm0102-1-a04、解绑 a05~a07 与设/切主域 a08（仅 verified 可切主域）均已放开。',
   },
   {
     uiCode: 'UI-01-16',
@@ -71,7 +71,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/pages',
     perm: 'API-01-085',
-    summary: '栏目只读树（PC/H5、顶/底位置与启停展示）与页面列表、新建建档、基础资料修改、版本与装修入口。',
+    summary: '栏目树建档、资料与 position 排序 PATCH、启停（sm0107-1）与页面建档/资料修改/SM0103-1 手工上下架/回收/恢复、装修版本入口。',
   },
   {
     uiCode: 'UI-01-17',
@@ -98,7 +98,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/media',
     perm: 'API-01-083',
-    summary: 'cms_media 与引用明细只读台账、真实受控上传（SHA-256 摘要核验）与逐次鉴权下载；素材登记/版权/替换缺口说明。',
+    summary: 'cms_media 台账与引用明细、真实受控上传（SHA-256）+ POST /staff/media 登记入素材库、逐次鉴权下载；标签/替换/回收顺延说明。',
   },
   {
     uiCode: 'UI-01-20',
@@ -116,7 +116,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/campaigns',
     perm: 'API-01-083',
-    summary: '推广活动、渠道费用、营销弹窗真实台账只读展示与窗口派生状态；活动/费用写接口未挂载禁用说明，报表区不伪造数据。',
+    summary: '推广活动创建（返回服务端跟踪 url）与窗口派生、渠道费用十进制登记（cost_no 去重）、弹窗启停放开；弹窗新建与 B6 报表顺延说明。',
   },
   {
     uiCode: 'UI-01-22',
@@ -125,7 +125,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/seo',
     perm: 'API-01-083',
-    summary: 'SEO 三级优先级与模板变量预览、跳转/收录规则与问题真实只读列表；写接口未挂载禁用说明，无手工假修复按钮。',
+    summary: 'SEO/跳转规则新建与启停、202 巡检受理并轮询 jobs/{id}/progress、问题忽略/重开；A01 系统复检边不开放人工假修复。',
   },
   {
     uiCode: 'UI-01-23',
@@ -134,7 +134,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'staff',
     path: '/cms/chat-desk',
     perm: 'API-01-083',
-    summary: '本站会话队列、真实聊天记录（失权 403 立即清空）、访客意向面板；未挂载接管/回复按钮禁用，AI 未启用提示与真实留资通道。',
+    summary: '坐席转接/接入/结束（SM0123-1）、本人承接人工回复（If-Match 校验）与 transcript 正文接口；AI 未启用顺延 B5 与真实留资通道。',
   },
   {
     uiCode: 'UI-01-24',
@@ -152,7 +152,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
     realmKind: 'customer',
     path: '/portal/company',
     perm: 'API-09-087',
-    summary: '当前客户企业关系与成员只读核对；G07 成员邀请/编辑/停用接口未挂载禁用说明，屏蔽他企信息。',
+    summary: '客户会话真实读取本企业成员（API-01-132）、编辑部门/职务（133）与停用（134，禁自停/最后一名保护）；邀请注册顺延模块 09。',
   },
   {
     uiCode: 'UI-01-26',
@@ -201,7 +201,7 @@ export const MODULE2_PAGES: FormalPageEntry[] = [
     path: '/crm/pools',
     perm: 'API-02-078',
     anyPerms: ['API-02-078', 'API-02-005'],
-    summary: '公海池新建/启停、默认规则参数展示、行锁防抢领取与并发 409 即时移除、冷却/名额提示；分配规则/成员配置未挂载只读展示。',
+    summary: '公海池新建/启停与行锁领取（含并发 409 移除）；分配规则与成员新建、权重/上限配置与启停（all_authorized 主管/管理员）已放开。',
   },
   {
     uiCode: 'UI-02-04',
@@ -229,7 +229,7 @@ export const MODULE2_PAGES: FormalPageEntry[] = [
     path: '/crm/contacts',
     perm: 'API-02-079',
     anyPerms: ['API-02-079', 'API-02-110'],
-    summary: '多联系渠道掩码展示、角色与主联系人同事务切换提示、联系人不等于登录账号（G28）；渠道/离职/撤权无接口项禁用说明。',
+    summary: '多联系渠道服务端掩码、PATCH 姓名/首选方式与安全全量替换渠道（禁传掩码）、SM0205-1 在职核实/离职（取消主联系人，left 终态）；G28 联系人不等于账号。',
   },
   {
     uiCode: 'UI-02-07',
@@ -239,7 +239,7 @@ export const MODULE2_PAGES: FormalPageEntry[] = [
     path: '/crm/ownership',
     perm: 'API-02-079',
     anyPerms: ['API-02-079', 'API-02-060'],
-    summary: '归属流水、主管直授协作与员工协作申请分开、归属申诉、保护期派生状态、转交客户、SM0216-1 裁定/拒绝/撤回及客户合并双栏预览。',
+    summary: '归属流水、主管直授与员工申请分开、保护期/转交、SM0216-1（禁自批/仅本人撤回）、SM0217-1 撤销协作及客户合并 merge-requests 真实提交与合并迁移。',
   },
   {
     uiCode: 'UI-02-08',
@@ -259,7 +259,7 @@ export const MODULE2_PAGES: FormalPageEntry[] = [
     path: '/crm/pipelines',
     perm: 'API-02-100',
     anyPerms: ['API-02-100', 'API-02-015'],
-    summary: '真实流程版本与阶段树（概率 0..1 换算、outcome 结局与中间阶段区分）、标准参考阶段表；新建/启停接口未挂载禁用说明。',
+    summary: '流程新建/启停（sm0221-1）与阶段新建（概率 0..1 精确十进制、won=1/lost=0）已放开（all_authorized）；标准阶段参考表。',
   },
   {
     uiCode: 'UI-02-10',
@@ -278,7 +278,7 @@ export const MODULE2_PAGES: FormalPageEntry[] = [
     path: '/crm/demos',
     perm: 'API-02-100',
     anyPerms: ['API-02-100', 'API-02-078'],
-    summary: '真实 crm_demo 日程（日/周/月与 7 态、改期 prior_id 新旧场次链、参与人只读）；预约/确认/改期等写接口按 TECH §12.7 顺延说明禁用。',
+    summary: '真实 crm_demo 日程（日/周/月与 7 态）、预约演示（API-02-017）、改期生成 prior_id 新场次（API-02-024）与 SM0227-1 六动作已放开。',
   },
   {
     uiCode: 'UI-02-12',
@@ -337,7 +337,63 @@ export interface ContractGapItem {
   formalRef: string
   evidence: string
   handling: string
+  /** 若已随后端版本修复解除，记录解除版本（此类记录不进入活动 CONTRACT_GAPS，不显示为阻断）。 */
+  resolvedIn?: string
 }
+
+/** 负责人/TECH §14.5 明确的顺延范围（前端保持禁用说明，绝不伪造成功）。 */
+export interface DeferredScopeItem {
+  key: string
+  title: string
+  uiHint: string
+  reason: string
+  batch: string
+}
+
+export const DEFERRED_SCOPE_ITEMS: DeferredScopeItem[] = [
+  {
+    key: 'scheduled-release',
+    title: '定时发布（定时发布调度与 Worker）',
+    uiHint: '发布页定时发布时间选择禁用并注明「仅即时发布」，服务端不读 scheduled_at 生效调度',
+    reason: '需独立调度 Worker、发布队列与失败重试/取消语义；cms.rs publish_scheduled 仍为空实现，create_release 立即生效',
+    batch: 'B3/B4 独立调度批次',
+  },
+  {
+    key: 'pdf-excel-export',
+    title: 'PDF / Excel 导出',
+    uiHint: '导出对话框仅开放 CSV（4 类支持对象），PDF/Excel 按钮禁用说明',
+    reason: '需服务端文档渲染、模板字体与导出队列；当前仅 P0-3 CSV 受控导出',
+    batch: 'B6（模块 15 完整导出批次）',
+  },
+  {
+    key: 'oss-direct-upload',
+    title: '对象存储真实直传（预签名/分片）',
+    uiHint: '文件上传沿用受控 base64 + SHA-256 核验最小链路并注明非 OSS 直传',
+    reason: '依赖 OpenDAL OSS/内网对象存储适配与部署凭据；当前落 sys_file_blob 受控存储',
+    batch: '部署准备批次（B6/上线前）',
+  },
+  {
+    key: 'team-todo-sse',
+    title: '团队待办 SSE / 实时推送',
+    uiHint: '待办页团队 Tab 禁用（不冒充团队），更新靠手动/返回刷新与 REST 查询；访客 WS 走 426 REST 轮询降级',
+    reason: '需团队待办范围与推送通道基础设施；当前为个人待办与 REST 轮询降级',
+    batch: 'B6（模块 13 完整待办）',
+  },
+  {
+    key: 'approval-center',
+    title: '自定义审批中心（模块 10）',
+    uiHint: '报价 pending→active（sm0228-1-a03）保持禁用不绕过审批（后端 a03 未校验 approval_id）；送审草稿可编制但提示审批中心未开放',
+    reason: '审批创建/决定/模板属模块 10 B5 全量；报价 a03 在 ops/crm 中仍未验审批凭据',
+    batch: 'B5',
+  },
+  {
+    key: 'ai-service',
+    title: 'AI 客服 / AI 销售助手 / 知识检索（模块 12）',
+    uiHint: '坐席台与客服页常显「AI 未启用（B5）· 人工/留言降级」，不显示伪造机器人回复，不外发资料',
+    reason: '模型接入、知识权限检索与降级策略属模块 12 B5 全量；本轮不接外部模型',
+    batch: 'B5',
+  },
+]
 
 export const EXTRA_FORM_GAP: ContractGapItem = {
   code: 'B2-FE-G16',
@@ -345,18 +401,8 @@ export const EXTRA_FORM_GAP: ContractGapItem = {
   title: '表单专属产品/分配规则/通知人/起止时间未在 CreateForm DTO 中',
   uiCodes: ['UI-01-20', 'UI-01-10'],
   formalRef: 'PRODUCT DIFF-D-07 / TBD-17；API-01-018',
-  evidence: 'models.rs CreateForm 仅收 code/title/kind/fields/guard/success_action（deny_unknown_fields）；服务端 cms.rs:1250 已从 success_action.to_crm 映射写入 cms_form.route_crm（基础转交 CRM 开关可用！）。',
-  handling: '基础表单字段定义、mapping 白名单校验、guard 频率/窗口/验证码、success_action.message/to_crm/redirect 全部正常提交并验证 route_crm 映射；关联产品、专属分配规则 rule_id、通知目标 notify_targets、生效起止时间控件禁用并标明 TBD-17（启用动作仍走 sm0116-1-a01 状态机）。',
-}
-
-export const CONTACT_VALUE_MASK_GAP: ContractGapItem = {
-  code: 'B2-FE-G17',
-  level: '契约缺口',
-  title: '通用记录接口对 crm_contact_method.value 与 crm_lead.landline 未默认掩码（字段脱敏缺口）',
-  uiCodes: ['UI-02-06', 'UI-02-02', 'UI-02-05', '全部列表页'],
-  formalRef: 'AGENTS §6 / 团队隔离要求、PRODUCT §4.4 字段权限与 DIFF-B1-06、B2-D-08',
-  evidence: 'crates/core/src/authz.rs apply_field_modes_recursive 仅按 FIELD_SENSITIVE_EXACT/SUFFIX 键名或 methods[] 数组键触发掩码；crm_contact_method 平铺查询返回 {kind, value}，键名 value 不在敏感键集合，crm_lead.landline 固话列也不在名单内（后缀无 _landline），因此未配置 full 字段策略时仍原样输出明文。',
-  handling: '前端 RecordField/maskSensitiveByDefault 对所有手机号/电话/固话/微信/邮箱字段及敏感渠道 value 强制本地默认掩码（已含 * 的服务端掩码原样保留；undefined 显示「无查看权限」）。建议 03 后续将 landline 加入敏感键并支持按行 kind 对 contact_method.value 应用 methods.value 策略；在 03 修复前前端不会把非掩码原值展示给用户。',
+  evidence: 'models.rs CreateForm 仅收 code/title/kind/fields/guard/success_action（deny_unknown_fields）；服务端 cms.rs 从 success_action.to_crm 映射写入 cms_form.route_crm（基础转交 CRM 开关可用）。',
+  handling: '基础表单字段定义、mapping 白名单校验、guard 频率/窗口/验证码、success_action.message/to_crm/redirect 全部正常提交并验证 route_crm 映射；关联产品、专属分配规则 rule_id、通知目标 notify_targets、生效起止时间控件禁用并标明 TBD-17（启用动作走 sm0116-1-a01 状态机）。',
 }
 
 export const PORTAL_QUOTE_FIELDS_GAP: ContractGapItem = {
@@ -366,101 +412,126 @@ export const PORTAL_QUOTE_FIELDS_GAP: ContractGapItem = {
   uiCodes: ['UI-02-13', 'UI-01-13'],
   formalRef: 'PRODUCT API-02-020 字段与 UI-02-13 页面说明',
   evidence: 'crates/crm/src/crm.rs portal_quote_view 返回 json!({code, revision, lines, total, valid_until, delivery_id})，未返回 status、confirmed_at、terms（且查询条件限定 current_flag=true 且 status 为 active/confirmed 且未过期）。',
-  handling: '客户会话视图展示 code/revision/total/valid_until/lines 与投递凭据 presence，并明示当前可访问代表服务端判定为有效投递版本；客户点击重新读取用于确认前核验（若已确认仍返回 200 时视图无 confirmed_at 字段可回显），客户确认后的 confirmed_at 回执与员工侧 crm-quote 详情的 status=confirmed/confirmed_at 真实展示；旧版本被替代后访问返回 409 时隐藏报价单并显示失效提示。',
+  handling: '客户会话视图展示 code/revision/total/valid_until/lines 与投递凭据 presence，并明示当前可访问代表服务端判定为有效投递版本；confirmed_at 不在 API-02-020 响应中回显（报价单仅在服务端返回 confirmed_at 且 status 为 confirmed 时展示确认时间）；员工侧 UI-02-13 详情真实回读 status=confirmed/confirmed_at；旧版本被替代后访问返回 409 时隐藏报价单并显示失效提示。',
 }
 
-export const POOL_LIST_SCOPE_GAP: ContractGapItem = {
-  code: 'B2-FE-G20',
-  level: '契约缺口',
-  title: '公海可领记录列表对 self_and_collab 销售返回空（pool_id 已落库但 owner_id=NULL）',
-  uiCodes: ['UI-02-03'],
-  formalRef: 'PRODUCT UI-02-03 公海领取列表与 §2.10 规则',
-  evidence: '公海线索 assignment=pool、owner_id=NULL；iam_rule 对 sales 的 crm_lead:list 规则 scope_kind=self_and_collab，而 load_target 仅按 owner_employee_id 判定 is_self（owner_id=NULL 非本人），导致 GET /records/crm-lead 不把公海记录返回给销售。与此同时 POST /staff/pools/{id}/claims 校验 crm_pool:claim（all_authorized）后按 object_id 行锁领取可正常成功。',
-  handling: '主管（all_authorized）在公海列表正常看到可领行并一键领取；对销售前端不伪造公海池内行数据，明示该数据范围缺口，并在公海领取区提供「按原单编号与版本号领取」兜底表单（同样走真实 pool.claim 权限守卫与 POST /pools/{id}/claims 行锁接口，绝不绕过权限或伪造列表）。建议 03 后续提供专用公海可领只读接口。',
-}
-
-export const STAGE_DICT_SCOPE_GAP: ContractGapItem = {
-  code: 'B2-FE-G21',
-  level: '契约缺口',
-  title: '流程/阶段字典 crm_pipeline、crm_stage 在 self_and_collab 下对销售返回空列表',
-  uiCodes: ['UI-02-09', 'UI-02-10', 'UI-02-04', 'UI-02-12'],
-  formalRef: 'PRODUCT UI-02-09/10 销售流程与看板列、UI-02-04 转化建商机初始阶段选择',
-  evidence: 'iam_rule 给 sales 的 crm_stage:*/crm_pipeline:* 规则 scope_kind=self_and_collab；而 service.rs load_target 的通用分支对 crm_pipeline/crm_stage 仅 SELECT EXISTS(id) 不设置 owner_employee_id/dept_id，scope_matches(SelfAndCollab) 恒 false，导致 GET /records/crm-stage 对销售返回 {items:[]}（主管 all_authorized 正常）。',
-  handling: '前端如实提示该缺口，不伪造阶段名称；当阶段字典列表为空时看板用当前可见商机 stage_id 合成泳道列避免卡片被隐藏，并在新建商机/转化向导/阶段推进中提供输入 stage_id UUID 的兜底输入（仍由服务端校验阶段启用状态、outcome 与权限）。同时 crm_quote_line 归属取 seller_id，前端明细空时如实提示权限裁剪而不编造行。',
-}
-
-export const CONFIRM_BACKEND_DEFECT_GAPS: ContractGapItem[] = [
+/**
+ * 已随后端 fe33f80（3f041a5/47dfb8c 及 P2 补齐）修复或挂载解除的历史缺口记录。
+ * 仅用于追溯核对与页面「已解除记录」展示，绝不进入活动阻断列表或禁用守卫。
+ */
+export const RESOLVED_GAPS: ContractGapItem[] = [
+  {
+    code: 'B2-FE-G02',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.3）',
+    title: '域名改主域、跳主域修改、证书变更、复验与解绑接口未挂载',
+    uiCodes: ['UI-01-15'],
+    formalRef: 'TECH §14.3；SM0102-1',
+    evidence: '已挂载 PATCH /staff/records/cms-domain/{id}（primary_flag 仅 verified 可切并原子清旧主域、redirect_main、certificate_ref）与 /actions/cms-domain/{id}/sm0102-1-a04/a05~a07/a08；create_domain 新建不再抢占主域。',
+    handling: '已在 UI-01-15 放开：资料修改弹窗、复验（failed→pending a04）、设/切主域（verified a08）、解绑（a05/a06/a07 含主域顺位递补确认）全部走真实接口。',
+  },
+  {
+    code: 'B2-FE-G03',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.3）',
+    title: '栏目新增、启停、修改、排序接口未挂载',
+    uiCodes: ['UI-01-16'],
+    formalRef: 'API-01-015/056/057；SM0107-1',
+    evidence: '已挂载 POST /staff/sites/{id}/directories、PATCH /staff/records/cms-directory/{id}（title/parent_id/position/terminal/page_id + If-Match）与 /actions/cms-directory/{id}/sm0107-1-a01/a02。',
+    handling: '已在 UI-01-16 放开栏目建档、资料与排序编辑、上移/下移真实 position PATCH 与启停；栏目物理删除接口未定义，仅支持启停（如实说明）。',
+  },
+  {
+    code: 'B2-FE-G04',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.3）',
+    title: '页面主档 SM0103 手工上下架/回收路由未挂载',
+    uiCodes: ['UI-01-16'],
+    formalRef: 'API-01-043~046；SM0103-1',
+    evidence: '已挂载 POST /staff/actions/cms-page/{id}/{action}（a01 draft→live、a02 offline→live 校验站点已发布、a03 live→offline 首页替代校验、a04/a05 →recycled、a06 recycled→draft 路径查重）。',
+    handling: '已在 UI-01-16 按状态与前置条件放开上线/下架/回收/恢复按钮，失败由服务端拒绝并展示业务错误码。',
+  },
+  {
+    code: 'B2-FE-G08',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.3）',
+    title: '坐席会话接管/回复/结束写接口未挂载（AI 客服顺延 B5 部分另列顺延清单）',
+    uiCodes: ['UI-01-23', 'UI-01-11'],
+    formalRef: 'API-01-080~082/131/140；SM0123-1',
+    evidence: '已挂载 /actions/cms-chat/{id}/sm0123-1-a01~a05、POST /staff/chats/{id}/replies（校验本人承接 human 会话 + If-Match + 递增 seq）、GET /staff/chats/{id}/transcript（过滤 internal，游标分页）；公开会话接口 API-01-006~008 亦已挂载。',
+    handling: '坐席台已放开转接/接入/结束与回复（回复前重读会话最新 row_version），正文优先走 transcript 授权接口（失权 403 清空缓存并锁定）。AI 客服仍顺延 B5。',
+  },
+  {
+    code: 'B2-FE-G17',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.2 P1-4）',
+    title: 'crm_contact_method.value 与 crm_lead.landline 未默认掩码',
+    uiCodes: ['UI-02-06', 'UI-02-02', 'UI-02-05'],
+    formalRef: 'AGENTS §6、TECH §14.2 P1-4',
+    evidence: '后端 authz.rs FIELD_SENSITIVE_EXACT 已增 landline/_landline，新增 apply_contact_method_modes 对 crm_contact_method.value 按 kind 掩码（hidden 移除，显式 full 明文）。',
+    handling: '前端 maskSensitiveByDefault 保留为纵深防御（防止异常路径漏掩），并对 PATCH 联系渠道全量替换做「禁提交含 * 掩码值」拦截。',
+  },
+  {
+    code: 'B2-FE-G20',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.2 G20）',
+    title: '公海可领记录列表对 self_and_collab 销售返回空',
+    uiCodes: ['UI-02-03'],
+    formalRef: 'TECH §14.2 G20',
+    evidence: 'service.rs load_target 对 crm_lead（owner_id IS NULL 且 assignment IN pending/pool）与 crm_customer（owner_id IS NULL 且 ownership=pool）标记 shared=true，self_and_collab 对 read/list 命中；crm_pool 等共享配置亦标记 shared。',
+    handling: '公海列表与池列表对销售正常返回；保留「按原单编号领取」作为手输对象编号的便捷入口（仍走真实行锁 claim 接口）。',
+  },
+  {
+    code: 'B2-FE-G21',
+    level: '契约缺口',
+    resolvedIn: 'fe33f80（TECH §14.2 G21）',
+    title: 'crm_pipeline、crm_stage 在 self_and_collab 下对销售返回空列表',
+    uiCodes: ['UI-02-09', 'UI-02-10', 'UI-02-04', 'UI-02-12'],
+    formalRef: 'TECH §14.2 G21',
+    evidence: 'load_target 对 crm_pipeline/crm_stage/crm_route_rule/crm_route_member/crm_tag 标记 shared=true，self_and_collab 对 read/list 放行；配置写仍要求 all_authorized。',
+    handling: '销售可看流程与阶段字典列表（看板阶段名称与下拉正常回显）；流程/阶段写按钮用 all_authorized 代理点裁剪，仅主管/管理员可见。',
+  },
   {
     code: 'B2-FE-G22',
+    resolvedIn: 'fe33f80（TECH §14.1，迁移 0007）',
     level: '部分阻断',
-    title: '后端缺陷 BE-B2-IDEM-REPLAY-01：幂等重放返回整表行快照而非首响应 DTO（绕过对客字段裁剪）',
+    title: '【已修复待 05 复验】BE-B2-IDEM-REPLAY-01：幂等重放返回整表行而非首响应 DTO',
     uiCodes: ['UI-02-13'],
-    formalRef: 'AGENTS 幂等回放返回原结果与字段隔离要求；实测 b2/admin 联调 E2E-16',
-    evidence: 'handlers/mod.rs finish_write 调 idempotency::complete 仅存 (object_type, object_id)，回放时重新拉取整行 to_jsonb 并加 replayed:true。b2.rs 共 46 处 finish_write 同模式。实测 POST /portal/quotes/{id}/confirm 首响应为 {confirmed_at, delivery_id, row_version}，同幂等键重放却返回整行 crm_quote（含 discount:0.0、seller_id、customer_id、terms 等且 confirmed_at 格式不同）。',
-    handling: '不改后端。前端对确认视图采用严格白名单投影 projectCustomerQuote，重放或原响应中即使混入额外字段也不进入对客视图；已作为高优先级后端缺陷记录返回 03 修复（影响 b2.rs 内所有自定义 DTO 接口的重放一致性）。',
+    formalRef: 'AGENTS §4；TECH §14.1；复测 E2E-16',
+    evidence: '后端迁移 0007 增 sys_request.response_snapshot，finish_write_snapshot 同事务落首响应 data 快照，load_replay 优先返回快照且不再附加 replayed:true（b2.rs/b2_ops.rs 全面接入）。',
+    handling: '后端已修复，前端不再以「规避回放差异」为由做兜底；E2E-16 直接断言幂等重放与首响应 DTO 完全一致。projectCustomerQuote 保留作字段隔离纵深防御（非规避回放）。',
   },
   {
     code: 'B2-FE-G23',
+    resolvedIn: 'fe33f80（TECH §14.1）',
     level: '部分阻断',
-    title: '后端缺陷 BE-B2-CONFIRM-AUTHZ-01：报价已确认后非投递接收人调用 confirm 返回 200',
+    title: '【已修复待 05 复验】BE-B2-CONFIRM-AUTHZ-01：报价已确认后非接收人 confirm 返回 200',
     uiCodes: ['UI-02-13'],
-    formalRef: 'PRODUCT S16-02 仅投递接收人可确认；实测 b2/admin 联调 E2E-16',
-    evidence: 'crates/crm/src/crm.rs confirm_quote 中 if quote.1 == "confirmed" 早退分支位于 delivery/member_id 校验之前，仅判断 quote.customer_id == principal.customer_id。实测非接收人 GET /portal/quotes/{id} 返回 409，未确认 active 报价调 confirm 也返回 409，但在报价已被确认后由非接收人调 confirm 返回 HTTP 200。',
-    handling: '不改后端。本任务 UI-02-13 按派工仅交付只读视图，不在员工/客户只读界面提供代客确认按钮（前端零风险触发该越权分支）；该服务端鉴权分支缺陷已作为高风险阻塞项返回 03 修复，需后端补 member_id/投递凭据校验后复测确认接口方可放行。',
+    formalRef: 'S16-02；TECH §14.1；复测 E2E-16',
+    evidence: 'crm.rs confirm_quote 先校验 customer_id 归属与 delivery（quote_id + member_id + revoked_at IS NULL），无有效投递返回 409 02_021_STALE_QUOTE，再判断 confirmed 早退分支。非接收人确认返回 409 且响应 data=null、不含 confirmed_at。',
+    handling: '后端已修复，E2E-16 正向断言非接收人对已确认报价 confirm 返回 409 02_021_STALE_QUOTE 且不含 confirmed_at；前端 UI-02-13 对 02_021_STALE_QUOTE 展示明确拒绝说明且不渲染确认时间。',
   },
 ]
 
 export const CONTRACT_GAPS: ContractGapItem[] = [
   EXTRA_FORM_GAP,
-  CONTACT_VALUE_MASK_GAP,
   PORTAL_QUOTE_FIELDS_GAP,
-  POOL_LIST_SCOPE_GAP,
-  STAGE_DICT_SCOPE_GAP,
-  ...CONFIRM_BACKEND_DEFECT_GAPS,
   {
     code: 'B2-FE-G01',
     level: '文档差异',
-    title: '27 页含访客 12 与客户 4 页，跨三端边界拆分',
+    title: '正式页跨三端归属拆分与客户邀请/续费/下载/对客报价列表接口未开放',
     uiCodes: ['UI-01-01', 'UI-01-02', 'UI-01-03', 'UI-01-04', 'UI-01-05', 'UI-01-06', 'UI-01-07', 'UI-01-08', 'UI-01-09', 'UI-01-10', 'UI-01-11', 'UI-01-12', 'UI-01-13', 'UI-01-25', 'UI-01-26', 'UI-01-27', 'UI-02-13'],
-    formalRef: 'PRODUCT.md §1.1/§3.1；派工说明「PC 后台线，不动前台工作区，报价含客户确认只读视图」',
-    evidence: '正式 27 页含访客 12（UI-01-01~12，SSR 属 Nuxt 前台任务）与客户中心 4（UI-01-13/25/26/27）；CRM 13 页含 UI-02-13 客户页。客户门户接口 API-01-009/141、G07(132~134)、G09(135/136)、API-15-028 均未挂载于 apps/api/src/routes.rs。',
-    handling: '员工后台 11 页全功能实现；访客 12 页在 admin-web 提供逐编号规格/真实快照与草稿核对视图（UI-01-10 附真实公开表单提交沙盒），公开 SSR 交付归 Nuxt 任务；客户页支持客户会话（realm=customer）真实上下文与员工只读预览，未挂载接口按钮禁用；UI-02-13 交付「客户确认只读视图」，客户确认写接口以真实客户会话在联调中实测验证，不在员工侧代点确认。',
-  },
-  {
-    code: 'B2-FE-G02',
-    level: '契约缺口',
-    title: '域名改主域、跳主域修改、证书变更、复验与解绑接口未挂载',
-    uiCodes: ['UI-01-15'],
-    formalRef: 'PRODUCT DIFF-D-03 / TBD-13；页面清单 UI-01-15',
-    evidence: 'routes.rs 仅有 POST /staff/sites/{id}/domains（API-01-012）与通用 records 读；无 cms-domain PATCH、无 /actions/cms-domain/...（API-01-041 复验、API-01-042 解绑）。后端 CreateDomain 新建 primary_flag=true 会直接取消同站旧主域 flag（未强制 verified 前置，与文档「验证完成后切换主域」不一致）。',
-    handling: '仅开放新建绑定（host、primary_flag，对设主域给出影响确认）；已有域名改主域、自动跳主域开关、证书引用修改、复验、解绑全部禁用并显示契约缺口编号，不发请求。',
-  },
-  {
-    code: 'B2-FE-G03',
-    level: '契约缺口',
-    title: '栏目新增、启停、修改、排序与删除接口均未挂载',
-    uiCodes: ['UI-01-16'],
-    formalRef: 'PRODUCT DIFF-D-04 / TBD-14；UI-01-16',
-    evidence: 'routes.rs 无 /actions/cms-directory、无 cms-directory POST/PATCH（API-01-015/056/057 未实现）；仅通用 GET /records/cms-directory 可用。',
-    handling: '栏目树真实读取展示（层级、position、terminal、enabled 状态与 PC/H5 切换过滤）；新增/启停/改名/拖拽排序/删除禁用说明，绝不本地拖拽后冒充已保存。',
-  },
-  {
-    code: 'B2-FE-G04',
-    level: '契约缺口',
-    title: '页面主档 SM0103 手工上下架/回收路由未挂载',
-    uiCodes: ['UI-01-16'],
-    formalRef: 'PRODUCT UI-01-16、SM0103-1',
-    evidence: 'routes.rs 无 /actions/cms-page/{id}/{action}；cms_page.status 由 create_release 发布批次在事务内原子更新为 live（cms.rs:968），draft→live 走发布快照而非手改状态。',
-    handling: '展示真实 status 徽标并引导「去装修→审核通过→发布批次上线」；手工上线/下架/回收/恢复按钮禁用并说明原因。',
+    formalRef: 'PRODUCT.md §1.1/§3.1；TECH §13/§14.5',
+    evidence: '正式 27 页含访客 12（SSR 归 Nuxt 前台任务）与客户中心 4，CRM 13 含 UI-02-13 客户页。成员列表/编辑/停用（API-01-132~134）已在 routes.rs 挂载（仅 realm=customer 可调）；客户注册/邀请/审核、API-01-135/136 续费、API-01-141 对客报价列表、API-15-028 原单资料列表仍未挂载或顺延。',
+    handling: '员工后台 11 页全功能；访客 12 页在 admin-web 提供逐编号规格/真实快照与草稿核对（公开 SSR 归 Nuxt 前台）；UI-01-25 客户会话接真实 /portal/members 与编辑/停用，员工预览保持只读；续费/邀请/下载分组/报价列表未开放项保持禁用说明。UI-02-13 保持只读视图不代客确认。',
   },
   {
     code: 'B2-FE-G05',
     level: '契约缺口',
-    title: '预览凭据签发、素材登记与素材元数据/替换/回收、自定义模型写接口未挂载',
+    title: '预览凭据签发、素材标签/版权/替换/回收与组件/模板/模型写接口未挂载',
     uiCodes: ['UI-01-17', 'UI-01-18', 'UI-01-19'],
-    formalRef: 'PRODUCT DIFF-D-05 / TBD-15、UI-01-17 G24、UI-01-19',
-    evidence: 'routes.rs 无 API-01-014（预览凭据）、无 cms-component/cms-template/cms-model 写路由（API-01-032 等）、无 POST /media（API-01-017）与素材回收/恢复（068/069）。已挂载 API-01-013 草稿、G24 读取等价于读 page-version 列表/详情、P0-3 上传下载接口。',
-    handling: '装修页用本地安全画布 + 已保存草稿/历史版本回填（读取不改状态）+ /internal/site/render 已发布快照预览；外部预览凭据链接按钮禁用说明。素材页开放真实文件上传（SHA-256 核验）/受控下载与 cms_media 及引用明细只读查询，上传所得 file_id 可复制用于 logo_id/media_ids；素材登记入 cms_media、标签/版权/替换禁用并标缺口。',
+    formalRef: 'PRODUCT DIFF-D-05 / TBD-15、TECH §14.5',
+    evidence: 'POST /staff/media（API-01-017）已挂载；仍未挂载 API-01-014 预览凭据、cms-component/cms-template/cms-model 写路由、素材标签/版权/替换与回收恢复（API-01-068/069）。',
+    handling: '素材页支持真实文件上传（SHA-256）→ 一键/直接登记到 cms_media（API-01-017）与受控下载、引用明细查询；标签/版权/替换/回收按钮保持禁用并注明 TBD-15。装修页外部预览凭据链接按钮禁用说明，保留本地安全画布与已发布快照预览。',
   },
   {
     code: 'B2-FE-G06',
@@ -468,44 +539,35 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '内容版本扩展字段未落独立列，发布批次不生成内容路由项',
     uiCodes: ['UI-01-18', 'UI-01-24'],
     formalRef: 'PRODUCT DIFF-D-06 / TBD-16；API-01-016 / API-01-022',
-    evidence: 'cms.rs create_content_version INSERT 仅写 (content_id, revision, title, body, author_id, status, ...)，不写 site_id、price_mode、public_price、case_permission、anonymized、seo（虽表中有列）；body 为自由 JSON 且禁 script。create_release 中 content_ids 查询的是 cms_content_version.id，但只为 pages 写 cms_release_item（ cms.rs:949-982 ），内容仅更新 status/state。',
-    handling: '前端将价格模式、公开价（十进制文本）、匿名脱敏确认等放入 body.fields 与 body 内保存并在详情回读 body，同时明示「独立列未落库（B2-FE-G06）」；公开价非十进制或非两位小数客户端拦截；内部成本/底价无输入框。发布页将 content_ids 传所选内容版本 ID 并在确认弹窗提示「服务端仅切内容版本状态，不生成 cms_release_item 路由」。',
+    evidence: 'cms.rs create_content_version INSERT 仅写 (content_id, revision, title, body, author_id, status, ...)，不写 site_id、price_mode、public_price、case_permission、anonymized、seo 独立列；create_release 中 content_ids 查询 cms_content_version.id 更新状态但不写 cms_release_item。',
+    handling: '前端将价格模式、公开价（十进制文本）、匿名脱敏确认放入 body.fields 保存并回读 body；公开价非十进制客户端拦截；内部成本/底价无输入框。发布确认弹窗明示「服务端仅切内容版本状态，不生成 cms_release_item 路由」。',
   },
   {
     code: 'B2-FE-G07',
-    level: '契约缺口',
-    title: '推广活动/费用/弹窗与 SEO 规则/巡检写接口未挂载，经营统计属 B6',
-    uiCodes: ['UI-01-21', 'UI-01-22'],
-    formalRef: 'PRODUCT DIFF-D-01 / TBD-12、UI-01-21/22',
-    evidence: 'routes.rs 未挂载 API-01-019/020/072/073、021/033/076~079 与任务进度查询；模块 14 报表 API-14-003 属 B6。',
-    handling: '提供真实只读台账（活动、费用、弹窗、SEO 规则、问题）与 SEO 优先级/变量本地预览；写按钮禁用说明。趋势与 PV/UV 区显示「统计服务未开放」，不把 0 画成获客成本 0 元；SEO 问题不提供手工标已修复按钮。',
-  },
-  {
-    code: 'B2-FE-G08',
-    level: '契约缺口',
-    title: '坐席会话接管/回复/结束写接口未挂载，AI 客服顺延 B5',
-    uiCodes: ['UI-01-23', 'UI-01-11'],
-    formalRef: 'PRODUCT UI-01-11/23、TBD-04、TECH §12.7',
-    evidence: 'routes.rs 未挂载 API-01-080/081/082/131 与访客会话消息接口，仅有通用 GET /records/cms-chat、/records/cms-chat-line。',
-    handling: '坐席台只读会话队列与消息正文（列表按服务端逐对象裁剪，失权 403 清空消息缓存），接管/回复/结束按钮禁用；AI 面板明示「AI 服务未启用（B5）· 人工/留言降级」；留资提供跳已落地线索建档或表单沙盒的真实通道。',
+    level: '顺延项',
+    title: '营销弹窗新建接口未挂载（仅启停可用）与获客统计报表属 B6',
+    uiCodes: ['UI-01-21'],
+    formalRef: 'TECH §14.3/§14.5；模块 14 B6',
+    evidence: '推广活动创建（API-01-019）、渠道费用登记（API-01-020）、弹窗启停（sm0118-1-a01/a02）与 SEO 写/巡检已挂载；routes.rs 无 cms_prompt 新建 POST；模块 14 获客成本报表 API-14-003 属 B6。',
+    handling: '活动/费用创建与弹窗启停已放开（弹窗列表仅对已有 cms_prompt 行启停，不伪造新建弹窗按钮）；PV/UV 与获客成本趋势继续显示「统计服务未开放（B6）」，不伪造 0 元获客成本。',
   },
   {
     code: 'B2-FE-G09',
     level: '契约缺口',
     title: '权限目录投影与 handler 鉴权动作不一致（me_view 只遍历 B1_PERMISSIONS）',
     uiCodes: ['全部 B2 页面'],
-    formalRef: 'PRODUCT DIFF-B1-07、TBD-19/20；派工「按 me.permissions 裁剪入口、无权限返回 403 且不发业务请求」',
-    evidence: 'service.rs me_view 仅遍历 B1_PERMISSIONS；目录缺 crm_lead:sm0201-1-a02~a11、crm_quote:sm0228-1-a03/a10、cms_page_version:sm0106-1-a02/a03、cms_content_version:sm0110-1-a02/a03、crm_inquiry:sm0209-1-a01/a02、crm_review:create、crm_opportunity:quote（handler 校验 crm_opportunity:quote，目录写 crm_quote:create）、crm_lead|crm_customer:follow 等；crm_contact:list、crm_pool:list 等多张表无 list 目录点。create_opportunity handler 校验 crm_customer:update。',
-    handling: 'me.permissions 显式匹配优先（exact）；目录盲区动作仅对持有声明的同域目录权限点者开放入口（proxy，b2Permissions.ts 逐一列明），服务端一旦 403 立即写入内存拒绝集合隐藏/锁定该动作并展示原因，绝不重发。路由守卫在进入页面前按目录权限拦截（直输无权限 URL 到 /403 且零业务请求）。',
+    formalRef: 'PRODUCT DIFF-B1-07、TBD-19/20；TECH §14.3 权限说明',
+    evidence: 'service.rs me_view 仅遍历 B1_PERMISSIONS；目录未收录 P2 新增的域名/栏目/页面主档动作码、客户五维尾码、SEO 尾码、坐席尾码及 crm_route_rule 等 config action，亦缺 crm_lead:sm0201-1-a02 等既有动作与 crm_opportunity:quote（目录写 crm_quote:create，handler 校验 crm_opportunity:quote）。',
+    handling: 'me.permissions 显式目录点匹配为 exact（如 crmMerge.submit、demo.create）；目录盲区动作绑定声明的同域目录权限点 proxy（配置 all_authorized 写用 sales 被 deny 的 API-02-003 裁剪），服务端一旦 403 立即写内存拒绝集合隐藏/锁定该动作绝不重发。直输无权限 URL 由路由守卫到 /403 且零业务请求。',
   },
   {
     code: 'B2-FE-G10',
     level: '文档差异',
-    title: '状态机尾码分支与客户五维动作路由差异',
-    uiCodes: ['UI-01-20', 'UI-02-02', 'UI-02-05', 'UI-02-10', 'UI-02-12'],
-    formalRef: 'PRODUCT §5.1 尾码映射表、SM0101-1/SM0119-1/SM0228-1/SM0202；TECH §12.2',
-    evidence: 'cms.rs transition_form 对 draft/disabled 均用 sm0116-1-a01（无 a02 分支）；transition_submission 对 pending/failed 均用 sm0119-1-a04（无 a05，传 a05 会 422）；lead_pool_action 仅 a03 走入池（a04 转 transition_lead 必 422）；transition_opportunity paused 输单也用 sm0223-1-a06（无 a07），lost→open(a03) 未实现；transition_quote 支持 a01/a02/a03/a09(draft)/a10(active)，a11(confirmed) 与 a04 未实现，且 a03(pending→active) 不校验 approval_id；routes.rs 未挂载 /actions/crm-customer/... 与 /actions/cms-domain/...；CMS 版本/表单/咨询流转与报价/复核流转服务函数未比对 If-Match（lead/入池/阶段/发布/投递等强制比对）。',
-    handling: '按后端真实支持的尾码构造按钮（表单启停 a01/a03、判无效 a04、入池统一 a03、商机 open/paused 输单 a06 且激活仅 paused a02、报价出具 a02/作废 a09/a10）；未实现边禁用说明；quote pending→active a03 因后端不验审批凭据而不开放绕过审批按钮。所有写请求仍统一带 If-Match（各接口真实基准版本）与幂等键、CSRF，成功后重读原单。',
+    title: '部分状态机尾码与正式矩阵存在差异（含审批/复检边保护）',
+    uiCodes: ['UI-01-16', 'UI-01-20', 'UI-01-22', 'UI-02-02', 'UI-02-10', 'UI-02-12'],
+    formalRef: '状态机矩阵 SM0103-1/SM0116-1/SM0119-1/SM0122-1/SM0205-1/SM0223-1/SM0228-1',
+    evidence: '表单启停均 a01（draft/disabled→active，无 a02）；咨询判无效 pending/failed 均 a04（无 a05）；商机 paused 输单用 a06（无 a07）且 lost→open(a03) 未实现；报价支持 a01/a02/a03/a09/a10，a11(confirmed 作废)与 a04 未实现，且 a03(pending→active) 未校验 approval_id；seo_issue 重开 a03 同时处理 fixed 与 ignored（正式矩阵 a04 处理 ignored），a01 在 ops.rs 可 open→fixed 但正式矩阵 A01 为系统复检边；SM0205-1 left 终态无复职边。',
+    handling: '按钮严格按后端真实边与正式权限边界构造：未实现边禁用说明；quote pending→active a03 不开放绕过审批按钮（审批中心 B5）；SEO 问题不提供人工「标已修复」（a01 留系统复检），仅放开运营忽略 a02 与重开 a03；所有写请求统一带 If-Match 真实行版本与幂等键、CSRF。',
   },
   {
     code: 'B2-FE-G11',
@@ -513,44 +575,62 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '模块 13 待办接口参数/返回与 PRODUCT 第 8 章差异',
     uiCodes: ['UI-13-01', 'UI-13-03', 'UI-02-01'],
     formalRef: 'PRODUCT §8.2/§8.3 TD-01~10、API-13-001/003/004',
-    evidence: 'handlers/b2.rs TodoQuery 仅有 status、limit（未解析 scope/due/cursor）；crm.rs list_todos SQL 固定 WHERE account_id=principal.account_id（传 scope=team 会返回本人数据而非 13_003_TEAM）；返回 urgency 为整数、无 page/next_cursor；todo_target 仅返回 {object_type, object_id, title}（无 route/node）且不检查 status=open（只校验 account_id 相等，非本人返回 404 而非 409 13_004_STALE）；/staff/desk/overview（API-13-001）未挂载；crm_follow 办结 first_follow 待办的条件是写入 first_response_at（首次有效双向响应，crm.rs:1590），计划完成/取消同步 done/void（crm.rs:1954）。',
-    handling: '只向服务端请求本人 open 待办（status/limit），团队 Tab 禁用说明且绝不把本人数据冒充团队；today/late/week 在已返回集合上按 due_at 本地筛选并注明口径；去办理前校验本地行 status===open，调 API-13-004 后用 object_type 白名单映射站内安全路由（拒绝外部 URL），打开后重读验证仍 open、不提供任何手工办结/已读办结按钮；非本人/失效导致 403/404 时移除行并清空右侧摘要。工作台卡片由 /desk/todos 与获准原单接口聚合，403/未开放显示「—」而非 0。',
+    evidence: 'handlers/b2.rs TodoQuery 仅有 status、limit（未解析 scope/due/cursor）；list_todos SQL 固定 account_id=本人（scope=team 会返回本人数据）；todo_target 仅返回 {object_type, object_id, title} 且不检查 status=open；/staff/desk/overview（API-13-001）未挂载。计划完成/取消同步待办 done/void。',
+    handling: '只请求本人 open 待办，团队 Tab 禁用绝不冒充团队；today/late/week 本地按 due_at 筛选；去办理前校验本地 open、调 API-13-004 后按白名单映射站内路由并复核仍 open；403/404 失权立即清空摘要并写内存锁禁止重发；卡片非授权/未开放指标显示「—」。',
   },
   {
     code: 'B2-FE-G12',
     level: '文档差异',
-    title: '通用记录列表无服务端筛选分页参数，部分 DTO 字段窄且严格拒绝未知字段',
+    title: '通用记录列表无服务端筛选分页参数，部分 PATCH DTO 字段窄',
     uiCodes: ['全部列表页'],
     formalRef: 'PRODUCT §3.2/§3.3 公共交互、API-02-030~033',
-    evidence: 'records.rs RecordQuery 仅有 limit（且列表 SQL 未使用 limit，全量后逐对象鉴权返回 {items}，忽略 status/site_id/customer_id 等 query）；PatchLead 仅 company/person/region；PatchCustomer 为 name/short_name/industry/scale/region（无 credit_code）；PatchOpportunity 仅 name；models.rs 所有写 DTO 均 #[serde(deny_unknown_fields)]（ReasonOnly 仅 reason，PlanActionReq 仅 reason/follow_id，PoolActionReq 仅 reason/pool_id）。',
-    handling: '列表从服务端获取已按数据范围裁剪的 items 后在前端做筛选、排序、分页（默认 20 条）并同步 URL query；编辑抽屉只提交 DTO 白名单内变更字段（空变更客户端预拦截）；暂停恢复日期/输单类别/无效原因等并入允许的 reason 文本，绝不发送未知字段触发 422。',
+    evidence: 'records.rs RecordQuery 仅 limit（忽略 status/site_id 等业务 query）；PatchLead 仅 company/person/region；PatchCustomer 无 credit_code；PatchOpportunity 仅 name；所有写 DTO deny_unknown_fields（PatchContact 已支持 name/preferred/methods 全量替换）。',
+    handling: '从服务端逐对象鉴权返回的 items 做前端筛选/排序/分页；编辑只提交 DTO 白名单内变更字段且空变更预拦截；联系渠道替换独立勾选且禁传掩码值，绝不把掩码字符串写回真实字段。',
   },
   {
     code: 'B2-FE-G13',
     level: '契约缺口',
-    title: 'CRM 数据范围、关系维护写接口与客户合并/回收站接口差异',
-    uiCodes: ['UI-02-02', 'UI-02-03', 'UI-02-05', 'UI-02-06', 'UI-02-07', 'UI-02-10'],
-    formalRef: 'PRODUCT DIFF-D-10/11/13/14、TBD-22/23/25/30',
-    evidence: 'create_lead 初态 assignment=pending、owner_id=NULL，sales 规则 self_and_collab 下未分配线索在分配前不出现在该销售列表（主管 all_authorized 可见并分配后销售可见）；load_target 对 crm_pool/crm_review/crm_inquiry/crm_quote_delivery 等未设置 owner_employee_id/dept_id，self_and_collab 下销售拉取 crm_pool 或执行 review action 会空集/403（claim 有专门 all_authorized 规则）。线索合并 POST /leads/{id}/merge、客户删除申请 /delete-requests、协作申请 /collaboration-requests、归属申诉 /ownership-appeals 均已挂载（线索合并将源行 status=invalid 并写 merged_to）；客户合并 merge-requests（API-02-010）未挂载，复核 approved 对 kind 不在 delete/collaboration/ownership 内时不执行合并；/actions/crm-contact 等 PATCH 未挂载、离职 SM0205-1/协作撤销 SM0217-1/意向产品手工写/客户回收站恢复/商机日常 transfer 均未挂载。',
-    handling: '按真实数据范围渲染与提示；跨角色协作/归属申诉按「销售发起→主管在复核列表裁定」闭环；销售公海领取若因池列表空无法选池，提供显式池编号输入兜底（仍走 POST /pools/{id}/claims 真实鉴权）。已挂载的线索合并、删除申请、协作申请/申诉/裁定全部开放；未挂载的客户合并提交、联系方式修改/离职/撤权/回收站恢复/商机转交禁用并显示缺口编号。',
+    title: '客户回收站恢复、意向产品手工写、商机日常转交与标签写接口未挂载',
+    uiCodes: ['UI-02-05', 'UI-02-07', 'UI-02-10'],
+    formalRef: 'PRODUCT TBD-25/30、G30；TECH §14.5',
+    evidence: '客户合并 merge-requests（API-02-010）、crm-contact PATCH（API-02-032）、SM0205-1 离职、SM0217-1 协作撤销均已挂载且 review kind=merge 批准同事务执行 execute_customer_merge；G13/G20/G21 归属与 shared 读列表已在后端修复。另注：fe33f80 load_target 对 crm_lead 的 shared 条件为 owner_id IS NULL 且 assignment IN (pending, pool)，故未分配 pending 线索也对销售 shared 读列表开放（敏感字段仍默认掩码，已提请 03/05 核对口径）。仍未挂载客户回收站恢复（deleted_at 清除）、crm_opp_product 手工写、商机日常 transfer、标签增删（API-02-140）。',
+    handling: '客户合并走真实申请→非申请人主管裁定通过→同事务迁移回读；联系人修改/离职/协作撤销已放开；回收站查看只读并注明恢复接口未挂载，意向产品手工写/商机日常转交/标签写保持禁用说明。',
   },
   {
     code: 'B2-FE-G14',
     level: '顺延项',
-    title: '文件/导出 P0-3 A 版最小能力与配额说明',
+    title: '文件/导出 P0-3 A 版最小能力与配额说明（PDF/Excel 与 OSS 直传顺延）',
     uiCodes: ['UI-01-19', 'UI-02-02', 'UI-02-05', 'UI-02-12'],
-    formalRef: 'TECH §12.2/§12.7、PRODUCT P0-3',
-    evidence: 'files.rs upload_init 允许 MIME：text/plain、text/csv、application/pdf、image/png、image/jpeg、application/json、application/octet-stream；complete 为 base64 + sha256 十六进制摘要核验，落 sys_file(status=ready, private) + sys_file_blob；download_file 每次鉴权并写审计，返回非 JSON 文件流（前端不能用 apiRequest JSON 解析下载内容，需 fetch credentials:include 读取 blob）；export_records 仅支持 crm-lead/crm-customer/crm-opportunity/crm-quote，生成 CSV 返回 202 {file_id, status:done} 并再次下载需鉴权。',
-    handling: '前端自实现 sha256Hex（crypto.subtle）+ base64 编码后调用真实上传/核验接口；下载用 fetch 带 Cookie 获取 Blob 触发保存（不经 apiRequest JSON 包装）；另注意 sys-file/sys-upload 不在 records.rs map_resource 中（通用列表返回 404），素材页只展示本会话真实上传回执与按 file_id 下载核验，不伪造全量文件库列表；导出限定 4 类支持对象并提示按服务端字段权限掩码/裁剪，导出后用返回 file_id 走受控下载，不宣称 OSS 直传或 PDF/Excel 导出。',
+    formalRef: 'TECH §12.2/§14.5',
+    evidence: 'upload_complete 为 base64 + sha256 摘要核验落 sys_file_blob（private）；download_file 每次鉴权返回非 JSON 文件流；export_records 仅支持 crm-lead/crm-customer/crm-opportunity/crm-quote 四类 CSV。sys-file/sys-upload 不在 records.rs map_resource 中。',
+    handling: '上传用 crypto.subtle 计算 SHA-256 + base64 走真实接口，随后可登记 cms_media；下载用原生 fetch credentials:include 读 Blob；导出不提供 PDF/Excel 按钮（顺延 B6），不宣称 OSS 直传。',
   },
   {
     code: 'B2-FE-G15',
     level: '顺延项',
-    title: '定时发布、产品演示写接口、销售流程与分配规则配置接口顺延',
-    uiCodes: ['UI-01-24', 'UI-02-03', 'UI-02-09', 'UI-02-11', 'UI-01-13'],
-    formalRef: 'TECH §12.7、PRODUCT §1.2/§2.2',
-    evidence: 'create_release INSERT 未写 scheduled_at 且立即置 active（cms.rs:932-948），publish_scheduled 为空实现（cms.rs:2092）；crm_demo 业务写路由（预约/确认/开始/完成/缺席/取消/改期）均未挂载；crm_pipeline/crm_stage 新建启停（API-02-028/029/065/066）与 crm_route_rule/crm_route_member 写路由未挂载；客户成员邀请/审核属模块 09 未交付（TBD-05）。',
-    handling: '定时发布时间选择器禁用并说明服务端当前固定即时生效；UI-02-11、UI-02-09 与分配规则/成员区提供真实只读数据与禁用原因；不在后台伪造客户成员邀请或自动生效时间。',
+    title: '定时发布调度与客户自助注册/邀请审核顺延',
+    uiCodes: ['UI-01-24', 'UI-01-13', 'UI-01-25'],
+    formalRef: 'TECH §14.5、§13.5',
+    evidence: 'create_release INSERT 未写 scheduled_at 且立即置 active，publish_scheduled 为空实现；客户注册/邀请/审核属模块 09（TECH §14.5），routes.rs 未提供邀请 POST（仅 /portal/members 查询/编辑/停用）。',
+    handling: '发布页定时发布时间选择器禁用并说明服务端当前仅即时生效；UI-01-25 保持「邀请企业成员」禁用说明（邀请链路顺延模块 09），不伪造邀请成功。',
+  },
+  {
+    code: 'B2-FE-G24',
+    level: '文档差异',
+    title: '演示完成（sm0227-1-a03）仅写 state/feedback，未自动生成 crm_follow',
+    uiCodes: ['UI-02-11'],
+    formalRef: 'PRODUCT UI-02-11 完成自动有效跟进描述 vs ops.rs transition_demo',
+    evidence: 'crates/crm/src/ops.rs transition_demo 仅 UPDATE crm_demo SET state=$2, feedback=COALESCE(conclusion, feedback)，未像 advance_stage 那样写入 crm_follow 记录。',
+    handling: '如实登记差异（上报 02/03 核对口径）：完成演示弹窗提供 conclusion 反馈录入并说明「当前服务端仅写入演示反馈 feedback，不自动生成跟进记录，需要跟进请另在跟进页登记」，UI 不宣称已自动建跟进。',
+  },
+  {
+    code: 'B2-FE-G25',
+    level: '文档差异',
+    title: 'cms-domain / cms-directory / crm-contact 静态 PATCH 路由遮蔽单条 GET（返回 405）',
+    uiCodes: ['UI-01-15', 'UI-01-16', 'UI-02-06'],
+    formalRef: 'routes.rs L358/370/432 vs 通用 GET /staff/records/{resource}/{id}',
+    evidence: 'routes.rs 对 /staff/records/cms-domain/{id}、/staff/records/cms-directory/{id}、/staff/records/crm-contact/{id} 仅绑定 patch(...)；Axum 静态段优先于 {resource} 参数段，导致这三个资源的 GET 单条匹配到仅含 PATCH 的路由返回 405（列表 GET /staff/records/{resource} 正常）。',
+    handling: '前端与 E2E 对这三类资源统一通过逐对象鉴权的 GET /staff/records/{resource} 列表按 id 回读（getRecordOrList），不请求会 405 的单条 GET；建议后端后续在对应路由补 .get(records::...) 消除差异。',
   },
 ]
 
@@ -741,7 +821,7 @@ export const VISITOR_PAGE_SPECS: Record<string, VisitorPageSpec> = {
       { heading: '归因与适配', items: ['首次来源 attribution 只记录合法推广参数', 'H5 底部固定行动按钮避开安全区', '活动结束历史咨询归因保留不删改'] },
     ],
     checks: ['非投放期不渲染可提交表单', '截止时间按业务时区展示', 'H5 底部按钮不遮挡内容'],
-    apis: [{ code: 'API-01-001/003/004', label: '快照 + 表单读取/提交', state: 'backend-ready', note: '窗口派生状态由 starts_at/ends_at 计算；cms_campaign 写接口未挂载' }],
+    apis: [{ code: 'API-01-001/003/004/019', label: '快照 + 表单读取/提交 + 活动配置', state: 'backend-ready', note: '窗口派生由 starts_at/ends_at 计算；cms_campaign 创建已挂载（API-01-019）' }],
     staffLinks: [{ label: '渠道推广台账', path: '/cms/campaigns' }, { label: '落地页装修', path: '/cms/decorations' }],
     feature: 'campaign',
   },
@@ -761,7 +841,7 @@ export const VISITOR_PAGE_SPECS: Record<string, VisitorPageSpec> = {
     ],
     checks: ['私密内容零命中', 'XSS 关键词仅作文本显示', '检索接口缺口如实提示而非伪造全站索引'],
     apis: [
-      { code: 'API-01-002', label: '公开站内搜索 API', state: 'deferred', note: '后端 routes.rs 未挂载 API-01-002；本核对视图在已读取的当前生效快照 blocks 上做本地文本匹配演示并明确标注范围' },
+      { code: 'API-01-002', label: '公开站内搜索 API（前台链路）', state: 'nuxt-task', note: '公开搜索已在后端挂载并过滤受限 audience（B2-D-14），按派工搜索展示由 Nuxt 前台任务负责、本后台不改前台检索；此处仅做本地快照文本核对' },
     ],
     staffLinks: [{ label: 'SEO 与收录检查', path: '/cms/seo' }],
     feature: 'search',
@@ -782,9 +862,9 @@ export const VISITOR_PAGE_SPECS: Record<string, VisitorPageSpec> = {
     ],
     checks: ['停用/非 active 站点表单拒绝提交', '手机号/邮箱格式按 rules 校验并聚焦首错', '原始提交落库与 CRM 交接状态可在 UI-01-20 回查'],
     apis: [
-      { code: 'API-01-003', label: 'GET /public/forms/{id}', state: 'backend-ready', note: '已挂载，返回 revision 与公开字段子集' },
-      { code: 'API-01-004', label: 'POST /public/forms/{id}/submissions', state: 'backend-ready', note: '已挂载，原始记录独立保存后交接 CRM' },
-      { code: 'API-01-026~028', label: '访客附件上传核验', state: 'deferred', note: '未在 routes.rs 挂载；沙盒不收附件文件，不伪造附件 URL' },
+      { code: 'API-01-003', label: 'GET /public/forms/{id}', state: 'backend-ready', note: '已挂载并校验 Host 命中本站 verified 域名（TECH §13.1）；沙盒经本地 Vite 代理按本站 verified 域名转发 Host/Origin' },
+      { code: 'API-01-004', label: 'POST /public/forms/{id}/submissions', state: 'backend-ready', note: '已挂载，要求同源 Origin 且站点 active 且已发布；缺联系方式按 B2-D-15 留存 failed 并返回 200 回执' },
+      { code: 'API-01-026~028', label: '访客附件上传核验（前台链路）', state: 'nuxt-task', note: '接口已在后端挂载（A 版 base64 受控附件）；访客附件上传组件归 Nuxt 前台任务，后台沙盒不收附件、不伪造附件 URL' },
     ],
     staffLinks: [{ label: '表单设计与启停', path: '/cms/forms' }, { label: '原始咨询记录', path: '/cms/forms?tab=submissions' }],
     feature: 'form',
@@ -805,7 +885,7 @@ export const VISITOR_PAGE_SPECS: Record<string, VisitorPageSpec> = {
     ],
     checks: ['页面不出现假 AI 回复气泡', '人工未接管时不冒充人工坐席', '匿名不直建工单'],
     apis: [
-      { code: 'API-01-006~008/080~082/131', label: '会话创建/消息/坐席接管', state: 'deferred', note: '后端 routes.rs 未挂载；仅通用 GET /records/cms-chat、cms-chat-line 可读真实会话台账' },
+      { code: 'API-01-006~008/080~082/131/140', label: '会话创建/消息/坐席接管回复', state: 'nuxt-task', note: '公开会话与后台坐席接管/回复/正文接口均已挂载；公开访客聊天组件交互归 Nuxt 前台任务核验，后台坐席台已可用' },
       { code: 'API-12-013~027', label: 'AI 自动应答', state: 'deferred', note: '模块 12 B5 顺延，不接入外部模型' },
     ],
     staffLinks: [{ label: '客服坐席台（只读核对）', path: '/cms/chat-desk' }, { label: '留资表单', path: '/cms/forms' }],
@@ -1020,7 +1100,8 @@ export interface RowBlock {
 export function normalizeBlock(raw: unknown): RowBlock | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
-  const component = typeof r.component === 'string' ? r.component : ''
+  // G02 正式契约对齐（TECH §13.3）：render_page 公开快照输出 code/revision/props；后台草稿 layout 使用 component 键，二者均兼容
+  const component = typeof r.component === 'string' ? r.component : typeof r.code === 'string' ? r.code : ''
   if (!component) return null
   const propsRaw = r.props && typeof r.props === 'object' && !Array.isArray(r.props) ? (r.props as Record<string, unknown>) : {}
   const props: Record<string, string> = {}

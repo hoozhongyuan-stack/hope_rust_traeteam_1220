@@ -1,9 +1,9 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import { api, apiOrThrow, fillByTest, clickByTest, selectOption, shot, sql, escapeSql, uiLogin, ENV, OUT_DIR } from './e2e-b2-helpers.mjs'
+import { api, apiOrThrow, fillByTest, clickByTest, selectOption, shot, sql, escapeSql, uiLogin, getRecordAny, listRecordsAny, ENV, OUT_DIR } from './e2e-b2-helpers.mjs'
 
 async function getRow(context, resource, id) {
-  return apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}/${id}`)
+  return getRecordAny(context, resource, id)
 }
 
 async function listRows(context, resource) {
@@ -64,20 +64,18 @@ export async function runVerifyScenarios({ runScenario, adminContext, adminPage,
     const confirmedRow = await getRow(adminContext, 'crm-quote', S.quoteV2Id)
     c.check('客户接收人本人持真实 delivery_id 确认返回 200 并写入 confirmed_at 与 status=confirmed', okConfirm.status === 200 && Boolean(confirmedRow.confirmed_at) && confirmedRow.status === 'confirmed', `confirmHTTP=${okConfirm.status}, confirmed_at=${confirmedRow.confirmed_at}`)
 
-    if (!(replayConfirm.status === 200 && replayConfirm.data?.confirmed_at === okConfirm.data?.confirmed_at && replayConfirm.data?.delivery_id === okConfirm.data?.delivery_id)) {
-      c.backendDefect({
-        code: 'BE-B2-IDEM-REPLAY-01',
-        severity: '高',
-        owner: '03 后端与契约',
-        title: 'B2 自定义 DTO 接口幂等重放返回整表行快照而非首响应 DTO，且未经对客字段策略裁剪',
-        location: 'apps/api/src/handlers/b2.rs:2272-2283 portal_quote_confirm 调 finish_write 后返回自定义 data；apps/api/src/handlers/mod.rs:65 finish_write -> idempotency::complete 仅存 (object_type, object_id)，回放时重新拉取整行 JSON 并加 replayed:true。b2.rs 共 46 处 finish_write 同模式。',
-        expected: '同一 Idempotency-Key 相同请求体重放应返回与首次完全一致的 DTO 结构（仅增加幂等标记或不增加），且经过与首次一致的字段权限过滤',
-        actual: { firstResponseData: okConfirm.data, replayHttpStatus: replayConfirm.status, replayData: replayConfirm.data },
-        impact: '重放响应多出 discount/seller_id/customer_id/terms 等内部字段且金额变浮点数字、confirmed_at 时间格式不同；前端已采用白名单投影与回读详情规避展示泄露，但契约需后端修复',
-      })
-    } else {
-      c.check('幂等重放响应与首响应 DTO 完全一致', true, '')
-    }
+    const canonicalJson = (v) => Array.isArray(v) ? `[${v.map(canonicalJson).join(',')}]` : (v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',')}}` : JSON.stringify(v))
+    const firstKeys = Object.keys(okConfirm.data || {}).sort()
+    const replayKeys = Object.keys(replayConfirm.data || {}).sort()
+    const noWholeRowFields = !['discount', 'seller_id', 'customer_id', 'terms', 'subtotal', 'total'].some((k) => k in (replayConfirm.data || {}))
+    const sameSnapshot = replayConfirm.status === 200
+      && canonicalJson(okConfirm.data) === canonicalJson(replayConfirm.data)
+      && okConfirm.data?.confirmed_at === replayConfirm.data?.confirmed_at
+      && firstKeys.join(',') === 'confirmed_at,delivery_id,row_version'
+      && replayKeys.join(',') === firstKeys.join(',')
+      && !('replayed' in (replayConfirm.data || {}))
+      && noWholeRowFields
+    c.check('BE-B2-IDEM-REPLAY-01 已修复：同键重放返回首响应 DTO 快照（字段/值完全相等、无整行字段、无 replayed 标记）', sameSnapshot, `first=${JSON.stringify(okConfirm.data)}, replay=${JSON.stringify(replayConfirm.data)}`)
 
     // 非接收人客户成员读取应被拒（已验证）；在「未确认 active 报价」上确认也应被拒（验证 active 分支 member_id 校验正常）
     const otherUI = await uiLogin(globalThis.__b2Browser, { realm: 'customer', login: S.custOther.login, password: S.custOther.password })
@@ -107,27 +105,34 @@ export async function runVerifyScenarios({ runScenario, adminContext, adminPage,
       body: { delivery_id: S.deliveryId },
       idemKey: `other-active-confirm-${crypto.randomUUID()}`,
     })
-    c.check('非投递接收人读取报价被拒（409），在未确认 active 报价上尝试确认亦被投递归属校验拒绝', viewOther.status >= 400 && viewOther.status < 500 && confOtherOnActive.status >= 400 && confOtherOnActive.status < 500, `viewHTTP=${viewOther.status}(${viewOther.json?.code}), confirmOnActiveHTTP=${confOtherOnActive.status}(${confOtherOnActive.json?.code})`)
+    c.check('非投递接收人读取报价被拒（409），在未确认 active 报价上尝试确认亦返回 409 02_021_STALE_QUOTE', viewOther.status === 409 && confOtherOnActive.status === 409 && confOtherOnActive.json?.code === '02_021_STALE_QUOTE', `viewHTTP=${viewOther.status}(${viewOther.json?.code}), confirmOnActiveHTTP=${confOtherOnActive.status}(${confOtherOnActive.json?.code})`)
 
-    // 再测非接收人对「已被接收人确认后的报价」调用确认 -> 触发 confirm_quote 已确认早退分支缺陷
+    // BE-B2-CONFIRM-AUTHZ-01 已修复：非接收人对已确认报价 confirm 返回 409 02_021_STALE_QUOTE 且不含 confirmed_at
     const confOtherAfterConfirmed = await api(otherUI.context, 'POST', `/api/v1/portal/quotes/${S.quoteV2Id}/confirm`, {
       body: { delivery_id: S.deliveryId },
       idemKey: `other-after-confirmed-${crypto.randomUUID()}`,
     })
-    if (confOtherAfterConfirmed.status === 200) {
-      c.backendDefect({
-        code: 'BE-B2-CONFIRM-AUTHZ-01',
-        severity: '高（越权成功）',
-        owner: '03 后端与契约',
-        title: '报价已确认后的 confirm 幂等早退分支未核验接收人 member_id，同企业非接收人调用返回 200 成功',
-        location: 'crates/crm/src/crm.rs confirm_quote 中 if quote.1 == "confirmed" { return Ok(json!({confirmed_at, row_version})) } 分支位于 delivery/member_id 校验之前，仅判断 customer_id 相同',
-        expected: '仅投递接收人本人可确认，非接收人即使对同一企业已确认报价调用也应返回 403 或 409 02_020/02_021',
-        actual: { nonRecipientViewStatus: viewOther.status, nonRecipientConfirmAfterConfirmedStatus: confOtherAfterConfirmed.status, nonRecipientResponseData: confOtherAfterConfirmed.data, activeNonRecipientRejectedStatus: confOtherOnActive.status },
-        impact: '同企业其他成员可探测报价 confirmed_at 且调用成功返回 200（虽然不会改第二次 confirmed_at 时间，但越权成功且未走统一鉴权拒绝），违反 S16-02 仅接收人可确认要求',
-      })
-    } else {
-      c.check('非接收人对已确认报价重复确认同样被服务端拒绝', confOtherAfterConfirmed.status >= 400, `status=${confOtherAfterConfirmed.status}`)
-    }
+    const noConfirmedAtField = !confOtherAfterConfirmed.text.includes('confirmed_at')
+    c.check(
+      'BE-B2-CONFIRM-AUTHZ-01 已修复：非接收人对已确认报价 confirm 返回 409 02_021_STALE_QUOTE 且整个响应不含 confirmed_at',
+      confOtherAfterConfirmed.status === 409 && confOtherAfterConfirmed.json?.code === '02_021_STALE_QUOTE' && noConfirmedAtField && (confOtherAfterConfirmed.data === null || confOtherAfterConfirmed.data === undefined),
+      `status=${confOtherAfterConfirmed.status}, code=${confOtherAfterConfirmed.json?.code}, body=${confOtherAfterConfirmed.text.slice(0, 260)}`,
+    )
+    // 非接收人省略 delivery_id 调用同样 409 02_021_STALE_QUOTE 且不含 confirmed_at
+    const confOtherNoDid = await api(otherUI.context, 'POST', `/api/v1/portal/quotes/${S.quoteV2Id}/confirm`, {
+      body: {},
+      idemKey: `other-after-confirmed-nodid-${crypto.randomUUID()}`,
+    })
+    c.check('非接收人省略 delivery_id 对已确认报价 confirm 同样 409 02_021_STALE_QUOTE 且无 confirmed_at', confOtherNoDid.status === 409 && confOtherNoDid.json?.code === '02_021_STALE_QUOTE' && !confOtherNoDid.text.includes('confirmed_at'), `status=${confOtherNoDid.status}, code=${confOtherNoDid.json?.code}`)
+
+    // 前端按此展示：非接收人客户登录 UI-02-13 输入该报价 -> 409 告警明确展示且隐藏报价单与确认时间
+    await otherUI.page.goto(`/crm/quotes/view?quote=${S.quoteV2Id}`, { waitUntil: 'networkidle' })
+    await clickByTest(otherUI.page, 'reload-quote-btn')
+    await otherUI.page.locator('[data-test="quote-access-error-alert"]').waitFor({ state: 'visible', timeout: 10000 })
+    const otherBodyText = await otherUI.page.locator('body').innerText()
+    const otherSheetCount = await otherUI.page.locator('[data-test="customer-quote-sheet"]').count()
+    c.check('前端 UI-02-13 按非接收人 409 口径展示：显示拒绝说明告警、报价单数=0 且不展示「客户确认时间」', otherSheetCount === 0 && otherBodyText.includes('409') && !otherBodyText.includes('客户确认时间：'), `sheetCount=${otherSheetCount}`)
+    await shot(otherUI.page, '33b-non-recipient-quote-409-hidden.png')
 
     // 员工侧 UI-02-13 回读客户已确认状态
     await adminPage.goto(`/crm/quotes/view?quote=${S.quoteV2Id}`, { waitUntil: 'networkidle' })

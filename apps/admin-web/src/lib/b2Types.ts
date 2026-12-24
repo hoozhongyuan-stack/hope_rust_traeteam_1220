@@ -284,6 +284,9 @@ export const ENUM_LABELS: Record<string, string> = {
   not_found: '404 页面',
   portal_page: '客户中心业务页',
   public: '公开',
+  ignored: '已忽略',
+  fixed: '已修复',
+  succeeded: '已完成',
 }
 
 export function enumLabel(value: unknown): string {
@@ -293,11 +296,11 @@ export function enumLabel(value: unknown): string {
 }
 
 /**
- * 前端默认掩码二次保护（B2-FE-G17）：
- * 后端 apply_field_modes 按键名匹配，`crm_contact_method` 平铺 `value` 与 `crm_lead.landline` 不在敏感键名单，
- * 非 full 规则下也可能返回明文。前端在显示渠道值/固话时对非掩码原文做本地默认脱敏：
- * 注意：phone/mobile/email/wechat 已由后端敏感键策略管控（返回明文即代表规则为 full，不重复掩码）；
- * 本函数只兜底 landline 与未纳入敏感键名单的平铺渠道 value。
+ * 前端默认掩码纵深防御（原缺口 B2-FE-G17 已在后端 fe33f80 P1-4 修复，本函数保留作纵深防御）：
+ * 后端已将 `landline` 纳入 `FIELD_SENSITIVE_EXACT`/`_landline` 后缀，并对 `crm_contact_method` 行 `value`
+ * 应用 `apply_contact_method_modes`（默认按 kind 掩码，hidden 移除，显式 full 才明文）。
+ * 保留原因：纵深防御——若历史回放数据或自定义响应绕过统一字段策略，前端仍不展示未掩码固话/平铺敏感渠道值。
+ * 边界：已含 `*` 的服务端掩码原样保留；phone/mobile/email/wechat 由后端敏感键策略管控（返回明文即规则为 full，不重复掩码）。
  */
 export function maskSensitiveByDefault(field: string, value: unknown, sensitiveChannel = false): unknown {
   if (value === undefined || value === null || value === '') return value

@@ -22,11 +22,21 @@ import { ENV, uiLogin, createReportRunner, OUT_DIR, SHOT_DIR } from './e2e-b2-he
 import { runCmsScenarios } from './e2e-b2-cms.mjs'
 import { setupCrmActors, runCrmScenarios } from './e2e-b2-crm.mjs'
 import { runVerifyScenarios } from './e2e-b2-verify.mjs'
+import { runP2Scenarios } from './e2e-b2-p2.mjs'
 
 const outJson = path.join(OUT_DIR, 'e2e-results.json')
 fs.mkdirSync(SHOT_DIR, { recursive: true })
 
+const { execFileSync } = await import('node:child_process')
+let gitHead = ''
+try {
+  gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+} catch {
+  gitHead = ''
+}
+
 const report = {
+  gitCommit: gitHead,
   batch: 'B2 PC 后台真实后端隔离库联调',
   branch: process.env.GIT_BRANCH || 'b2/admin',
   startedAt: new Date().toISOString(),
@@ -60,8 +70,9 @@ try {
   const actors = await setupCrmActors(browser, admin.context, state, fixtures)
   await runCrmScenarios({ runScenario, state, actors, adminContext: admin.context, browser, fixtures })
   await runVerifyScenarios({ runScenario, adminContext: admin.context, adminPage: admin.page, state, fixtures })
+  await runP2Scenarios({ runScenario, adminContext: admin.context, adminPage: admin.page, browser, state, fixtures })
   report.fixtures = fixtures
-  report.summaryNote = 'SQL 夹具仅用于后端未提供 HTTP 写入口的测试身份凭据/静态流程外键/客户成员绑定/失权待办指针，均已逐项注明；业务对象与业务流转均走真实后端 API 与真实 Chrome UI。'
+  report.summaryNote = '合并后端 fe33f80 后重跑：原流程/阶段 SQL 夹具已改为真实 HTTP 创建并启用；剩余 SQL 夹具仅用于未挂载 HTTP 写入口的测试身份凭据、模块09顺延的客户成员绑定、域名 DNS 核验状态 Worker 顺延、cms_prompt 新建未挂载行、cms_seo_issue 确定性行与跨归属失权待办指针，均已逐项登记于 fixtures；所有放开业务写接口均经真实 HTTP/Chrome UI 执行。'
   report.finishedAt = new Date().toISOString()
   fs.writeFileSync(outJson, JSON.stringify(report, null, 2))
   console.log(`\nFINAL SUMMARY: scenarios=${report.summary.total} passed=${report.summary.passed} failed=${report.summary.failed}; backendDefectsFound=${report.backendDefects.length}`)

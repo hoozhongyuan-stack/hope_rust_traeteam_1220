@@ -22,15 +22,60 @@ function makeMe(perms: Array<Record<string, string>>): MeInfo {
 }
 
 describe('B2 权限守卫 b2Permissions.ts（fail-closed + 403 锁定 + 契约禁用）', () => {
-  it('decideAction 拒绝未登记动作、契约未挂载动作、内存已锁定动作与未登录', () => {
+  it('decideAction 拒绝未登记动作、内存已锁定动作与未登录；P2 放开项不再 contract-gap', () => {
     const admin = makeMe([{ resource: '*', action: '*' }])
     expect(decideAction(admin, 'not.existed.rule').allowed).toBe(false)
-    expect(decideAction(admin, 'domain.unbind').mode).toBe('contract-gap')
-    expect(decideAction(admin, 'crmMerge.submit').allowed).toBe(false)
-    expect(decideAction(admin, 'domain.unbind').gapCode).toBe('B2-FE-G02')
+    expect(decideAction(admin, 'not.existed.rule').mode).toBe('denied')
+
+    // 此前 6 个 contractGap 规则全部放开为真实可执行规则（真实 me.permissions 投影目录点，不投 * 通配）
+    const fullCatalog = makeMe([
+      { api_id: 'API-01-012', resource: 'cms_domain', action: 'create' },
+      { api_id: 'API-01-084', resource: 'cms_domain', action: 'list' },
+      { api_id: 'API-01-085', resource: 'cms_page', action: 'list' },
+      { api_id: 'API-01-030', resource: 'cms_page', action: 'create' },
+      { api_id: 'API-02-031', resource: 'crm_customer', action: 'update' },
+      { api_id: 'API-02-033', resource: 'crm_opportunity', action: 'update' },
+      { api_id: 'API-02-003', resource: 'crm_lead', action: 'assign' },
+    ])
+    for (const rid of ['domain.unbind', 'cmsDir.create', 'cmsDir.sort', 'crmMerge.submit', 'demo.create', 'pipeline.create']) {
+      const d = decideAction(fullCatalog, rid)
+      expect(d.allowed).toBe(true)
+      expect(d.mode).not.toBe('contract-gap')
+    }
+    expect(decideAction(admin, 'pipeline.create').allowed).toBe(false)
 
     expect(decideAction(admin, 'lead.create', new Set(['lead.create'])).mode).toBe('denied')
     expect(decideAction(null, 'lead.create').mode).toBe('no-permission')
+  })
+
+  it('P2 权限裁剪口径：crmMerge/demo 走 exact 目录对，配置写用 API-02-003 隔离普通销售', () => {
+    // crmMerge.submit 需 crm_customer:update
+    expect(decideAction(makeMe([{ resource: 'crm_customer', action: 'update', api_id: 'API-02-031' }]), 'crmMerge.submit').mode).toBe('exact')
+    expect(decideAction(makeMe([{ api_id: 'API-02-079', resource: 'crm_customer', action: 'list' }]), 'crmMerge.submit').allowed).toBe(false)
+
+    // demo.create 需 crm_opportunity:update
+    expect(decideAction(makeMe([{ resource: 'crm_opportunity', action: 'update' }]), 'demo.create').allowed).toBe(true)
+    expect(decideAction(makeMe([{ resource: 'crm_demo', action: 'read' }]), 'demo.create').allowed).toBe(false)
+
+    // 配置写：sales（无 API-02-003）拒绝，主管（有 API-02-003）proxy 放行
+    const salesLike = makeMe([
+      { api_id: 'API-02-078', resource: 'crm_lead', action: 'list' },
+      { api_id: 'API-02-031', resource: 'crm_customer', action: 'update' },
+    ])
+    for (const rid of ['routeRule.create', 'routeRule.enable', 'routeMember.create', 'pipeline.create', 'pipeline.disable', 'stage.create']) {
+      expect(decideAction(salesLike, rid).allowed).toBe(false)
+      expect(decideAction(makeMe([{ api_id: 'API-02-003', resource: 'crm_lead', action: 'assign' }]), rid).mode).toBe('proxy')
+    }
+
+    // 坐席回复代理权限：持 cms_chat:read（API-01-008）入口可见
+    expect(decideAction(makeMe([{ api_id: 'API-01-008', resource: 'cms_chat', action: 'read' }]), 'chat.reply').allowed).toBe(true)
+    // 客户成员管理：API-09-087 可读、可代理编辑停用
+    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.read').allowed).toBe(true)
+    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.disable').mode).toBe('proxy')
+    expect(decideAction(makeMe([]), 'portalMember.disable').allowed).toBe(false)
+
+    // 所有 B2_ACTION_RULES 中均不再残留 contractGap（P2 全部挂载）
+    for (const [, rule] of B2_ACTION_RULES) expect(rule.contractGap).toBeUndefined()
   })
 
   it('exact 规则支持命中 (resource, action)、action=*、resource=action=* 通配或 API 编号', () => {
@@ -68,10 +113,19 @@ describe('B2 权限守卫 b2Permissions.ts（fail-closed + 403 锁定 + 契约�
     expect(res.executed).toBe(false)
     expect(task).not.toHaveBeenCalled()
 
-    // 契约缺口同样零调用
-    const resGap = await runGuardedAction(makeMe([{ resource: '*', action: '*' }]), 'demo.create', task)
+    // 无权限动作（如仅有 crm_lead:read 去调 demo.create 或 routeRule.create）同样零调用
+    const resGap = await runGuardedAction(makeMe([{ resource: 'crm_lead', action: 'read' }]), 'demo.create', task)
     expect(resGap.executed).toBe(false)
     expect(task).not.toHaveBeenCalled()
+    const resCfg = await runGuardedAction(me, 'pipeline.create', task)
+    expect(resCfg.executed).toBe(false)
+    expect(task).not.toHaveBeenCalled()
+
+    // 具备 exact 权限的 demo.create 正常执行
+    const taskDemo = vi.fn().mockResolvedValue({ ok: 2 })
+    const demoOk = await runGuardedAction(makeMe([{ resource: 'crm_opportunity', action: 'update' }]), 'demo.create', taskDemo)
+    expect(demoOk.executed).toBe(true)
+    expect(taskDemo).toHaveBeenCalledTimes(1)
 
     // 允许时执行并返回 value
     const okMe = makeMe([{ api_id: 'API-02-002' }])

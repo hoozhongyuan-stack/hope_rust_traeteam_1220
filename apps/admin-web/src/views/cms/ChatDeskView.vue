@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
@@ -8,25 +9,34 @@ import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import SiteSelect from '@/components/b2/SiteSelect.vue'
-import { listRecords } from '@/lib/apiB2'
+import { listRecords, cmsB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
+import { useSessionStore } from '@/stores/session'
+import { chatTransitionActions } from '@/lib/b2Logic'
+import type { TransitionOption } from '@/lib/b2Logic'
 import { enumLabel, str, type Row } from '@/lib/b2Types'
 import { formatDateTime, parseServerTime } from '@/lib/time'
+import { ApiClientError } from '@/lib/http'
 
 const router = useRouter()
+const session = useSessionStore()
 const ctx = provideB2Context()
 const chats = ref<Row[]>([])
-const lines = ref<Row[]>([])
 const sites = ref<Row[]>([])
+const lines = ref<Row[]>([])
 const loading = ref(true)
+const linesLoading = ref(false)
 const chatForbidden = ref(false)
 const lineForbidden = ref(false)
 const linesError = ref<unknown>(null)
+const replyError = ref<unknown>(null)
+const truncated = ref(false)
 
 const siteId = ref('')
 const stateFilter = ref('')
 const selectedChatId = ref('')
 const replyDraft = ref('')
+const sendingReply = ref(false)
 
 const selectedChat = computed(() => chats.value.find((c) => str(c, 'id') === selectedChatId.value) || null)
 const filteredChats = computed(() =>
@@ -37,18 +47,20 @@ const filteredChats = computed(() =>
   }),
 )
 
-const currentLines = computed(() => {
-  if (!selectedChatId.value || lineForbidden.value) return []
-  return lines.value
-    .filter((l) => str(l, 'chat_id') === selectedChatId.value)
-    .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0) || str(a, 'id').localeCompare(str(b, 'id')))
+/** 仅本人承接的 human 会话可回复（服务端 ops.rs chat_reply 双重校验） */
+const replyGate = computed(() => {
+  const c = selectedChat.value
+  if (!c) return { ok: false, reason: '请先选择会话' }
+  if (str(c, 'state') !== 'human') return { ok: false, reason: `当前会话状态为 ${enumLabel(c.state)}（${str(c, 'state')}），须先接入至 human 人工服务态才可回复` }
+  if (str(c, 'owner_id') !== str(session.me, 'employee_id')) return { ok: false, reason: '该会话未由当前登录坐席本人承接（owner_id 非本人），不可代为回复' }
+  if (!ctx.canDo('chat.reply')) return { ok: false, reason: '当前账号缺少坐席回复权限入口或已被 403 锁定' }
+  return { ok: true, reason: '' }
 })
-
-const canTakeOverAction = computed(() => selectedChat.value && selectedChat.value.state === 'human' && str(selectedChat.value, 'owner_id'))
 
 watch(selectedChatId, () => {
   replyDraft.value = ''
-  void loadLinesForSelected()
+  replyError.value = null
+  void loadTranscript()
 })
 watch(siteId, () => {
   selectedChatId.value = ''
@@ -57,7 +69,6 @@ watch(siteId, () => {
 async function loadAll() {
   loading.value = true
   chatForbidden.value = false
-  lineForbidden.value = false
   try {
     const ok = await ctx.guardedLoad('cms-chat', () => listRecords('cms-chat'), (r) => (chats.value = r), () => {
       chatForbidden.value = true
@@ -65,7 +76,7 @@ async function loadAll() {
     })
     chatForbidden.value = !ok
     await ctx.guardedLoad('cms-site', () => listRecords('cms-site'), (r) => (sites.value = r))
-    if (filteredChats.value.length && !selectedChatId.value) {
+    if (filteredChats.value.length && !filteredChats.value.some((c) => str(c, 'id') === selectedChatId.value)) {
       selectedChatId.value = str(filteredChats.value[0], 'id')
     }
   } finally {
@@ -73,22 +84,34 @@ async function loadAll() {
   }
 }
 
-async function loadLinesForSelected() {
+async function loadTranscript() {
   lines.value = []
+  truncated.value = false
   lineForbidden.value = false
   linesError.value = null
-  if (!selectedChatId.value || ctx.forbiddenResources.has('cms-chat-line')) {
+  const cid = selectedChatId.value
+  if (!cid) return
+  if (ctx.forbiddenResources.has(`chat-transcript:${cid}`)) {
     lineForbidden.value = true
     return
   }
-  const ok = await ctx.guardedLoad('cms-chat-line', () => listRecords('cms-chat-line'), (r) => (lines.value = r), (err) => {
+  linesLoading.value = true
+  try {
+    const res = await cmsB2Api.chatTranscript(cid)
+    // 若期间用户切换了会话，丢弃过期响应不写入当前缓存
+    if (selectedChatId.value !== cid) return
+    lines.value = res.items
+    truncated.value = res.truncated
+  } catch (err) {
+    if (selectedChatId.value !== cid) return
     linesError.value = err
-    lineForbidden.value = true
     lines.value = []
-  })
-  if (!ok) {
-    lineForbidden.value = true
-    lines.value = []
+    if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
+      lineForbidden.value = true
+      ctx.forbiddenResources.add(`chat-transcript:${cid}`)
+    }
+  } finally {
+    if (selectedChatId.value === cid) linesLoading.value = false
   }
 }
 
@@ -101,9 +124,90 @@ function waitText(c: Row): string {
 
 function senderLabel(s: unknown): string {
   if (s === 'visitor' || s === 'user') return '访客'
-  if (s === 'agent' || s === 'staff' || s === 'human') return '坐席'
+  if (s === 'employee' || s === 'agent' || s === 'staff' || s === 'human') return '坐席'
+  if (s === 'system') return '系统'
   if (s === 'ai' || s === 'bot') return '系统/自动（历史快照）'
   return String(s || '访客')
+}
+
+// ---------------- 会话动作（SM0123-1）与回复（API-01-131） ----------------
+const chatActOpen = ref(false)
+const chatActTarget = ref<{ row: Row; opt: TransitionOption } | null>(null)
+const chatActReason = ref('')
+const chatActReceiver = ref('')
+const chatActSaving = ref(false)
+
+function startChatAction(opt: TransitionOption) {
+  if (!selectedChat.value) return
+  chatActTarget.value = { row: selectedChat.value, opt }
+  chatActReason.value = opt.reasonDefault
+  chatActReceiver.value = opt.needsReceiver ? str(session.me, 'employee_id') : ''
+  chatActOpen.value = true
+}
+
+async function submitChatAction() {
+  if (!chatActTarget.value || !chatActReason.value.trim()) return
+  const { row, opt } = chatActTarget.value
+  chatActSaving.value = true
+  try {
+    await ctx.runAction(opt.ruleId, () =>
+      cmsB2Api.chatAction(
+        str(row, 'id'),
+        opt.act,
+        {
+          reason: chatActReason.value.trim(),
+          ...(chatActReceiver.value.trim() ? { receiver_id: chatActReceiver.value.trim() } : {}),
+        },
+        Number(row.row_version || 1),
+      ), {
+        successText: `${opt.label}成功（已回写会话状态）`,
+        onSuccess: async () => {
+          chatActOpen.value = false
+          const keepId = selectedChatId.value
+          await loadAll()
+          selectedChatId.value = keepId
+          await loadTranscript()
+        },
+      })
+  } finally {
+    chatActSaving.value = false
+  }
+}
+
+async function sendReply() {
+  replyError.value = null
+  const text = replyDraft.value.trim()
+  if (!replyGate.value.ok || !text) {
+    replyError.value = new Error(!text ? '回复正文不能为空（1~4000 字）' : replyGate.value.reason)
+    return
+  }
+  if (text.length > 4000) {
+    replyError.value = new Error('回复正文不能超过 4000 字')
+    return
+  }
+  const cid = selectedChatId.value
+  sendingReply.value = true
+  try {
+    await ctx.runAction('chat.reply', async () => {
+      // chat_reply 强制校验 If-Match 为 cms_chat 最新 row_version，且每次回复递增 row_version，故提交前实时重读列表取最新版本
+      const freshChats = await listRecords('cms-chat')
+      const fresh = freshChats.find((c) => str(c, 'id') === cid)
+      const rv = fresh ? Number(fresh.row_version || 1) : Number(selectedChat.value?.row_version || 1)
+      return cmsB2Api.chatReply(cid, { body: text }, rv)
+    }, {
+      throwOnError: true,
+      onSuccess: async (res) => {
+        replyDraft.value = ''
+        ElMessage.success(`回复已发送（seq=${Number(res?.seq || 0)}），会话正文已重新拉取`)
+        await loadAll()
+        await loadTranscript()
+      },
+    })
+  } catch (err) {
+    replyError.value = err
+  } finally {
+    sendingReply.value = false
+  }
 }
 
 onMounted(loadAll)
@@ -111,7 +215,7 @@ onMounted(loadAll)
 
 <template>
   <div class="page-wrap">
-    <PageHeader title="客服坐席台" ui-code="UI-01-23" description="当前为人工/留言降级模式（AI 自动应答未启用，模块 12 B5）：展示本站真实会话队列与可读消息；写接口未挂载操作禁用">
+    <PageHeader title="客服坐席台" ui-code="UI-01-23" description="人工坐席模式（AI 自动应答未启用，B5 顺延）：SM0123-1 转接/接入/结束、本人承接人工回复与授权正文 transcript 已接真实接口" >
       <template #breadcrumb>员工 PC 后台 / 官网管理 / 客服坐席台</template>
       <template #actions>
         <el-button :loading="loading" @click="loadAll">刷新队列</el-button>
@@ -125,14 +229,14 @@ onMounted(loadAll)
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G08']" />
+    <ContractGapAlert :codes="['B2-FE-G09']" />
 
     <el-alert
       type="info"
       :closable="false"
       show-icon
       title="AI 自动应答未启用（B5 顺延）· 当前不显示任何伪造机器人回复"
-      description="匿名咨询先独立留原始记录，不直接创建服务工单（CT-02）；坐席留资不直接把匿名手机号写成已核实客户，请通过「留资登记线索」或公开表单入口按统一查重与归属规则交接 CRM。"
+      description="坐席仅可对「本人承接的 human 会话」发送人工回复（API-01-131 校验 If-Match 与行锁 seq）；正文优先走 GET /staff/chats/{id}/transcript（过滤 internal 内部备注，越权 403 立即清空缓存并锁定重发）。"
       style="margin-bottom: 12px"
     />
 
@@ -147,7 +251,7 @@ onMounted(loadAll)
           <SiteSelect v-model="siteId" :sites="sites" placeholder="全部站点" />
         </div>
         <div v-if="chatForbidden" class="field-error-msg">当前账号无官网会话读取权限（403），列表已清空且不再重复请求。</div>
-        <div v-else-if="filteredChats.length" class="queue-list">
+        <div v-else-if="filteredChats.length" class="queue-list" data-test="chat-queue-list">
           <button
             v-for="c in filteredChats"
             :key="str(c, 'id')"
@@ -163,14 +267,17 @@ onMounted(loadAll)
             <div class="muted" style="font-size: 12px; margin-top: 4px">渠道：{{ c.channel || 'web' }} · 等待/时长：{{ waitText(c) }} · 开始：{{ formatDateTime(str(c, 'started_at')) }}</div>
           </button>
         </div>
-        <EmptyBlock v-else description="当前筛选条件下暂无会话记录（cms_chat 通用只读列表为空）" />
+        <EmptyBlock v-else description="当前筛选条件下暂无会话记录（可由访客端 API-01-006 创建真实 open 会话）" />
       </div>
 
-      <!-- 中：聊天记录 -->
+      <!-- 中：聊天记录与坐席操作 -->
       <div class="panel">
         <div class="panel-title" style="font-size: 15px">
-          <span>会话正文（按当前有效权限实时读取）</span>
-          <el-tag size="small" effect="plain">只读模式</el-tag>
+          <span>会话正文（API-01-140 transcript 授权读取）</span>
+          <div class="actions-row">
+            <el-tag size="small" effect="plain">已过滤 internal</el-tag>
+            <el-button size="small" link :disabled="!selectedChat || lineForbidden" @click="loadTranscript">重读正文</el-button>
+          </div>
         </div>
 
         <template v-if="selectedChat">
@@ -181,25 +288,55 @@ onMounted(loadAll)
           </div>
 
           <div v-if="lineForbidden" class="permission-blank" data-test="chat-lines-forbidden">
-            <el-empty description="您当前无权查看该会话正文（403 失权来源不保留预览，本地缓存已立即清空）" :image-size="64" />
+            <el-empty description="您当前无权查看该会话正文（403 失权不保留预览，本地缓存已立即清空并锁定不再重发）" :image-size="64" />
           </div>
-          <div v-else class="msg-scroll" v-loading="loading" data-test="chat-message-list">
-            <div v-for="m in currentLines" :key="str(m, 'id')" class="msg-bubble-row" :class="{ self: ['agent', 'staff', 'human'].includes(str(m, 'sender')) }">
+          <div v-else class="msg-scroll" v-loading="linesLoading" data-test="chat-message-list">
+            <div v-for="(m, idx) in lines" :key="str(m, 'id')" class="msg-bubble-row" :class="{ self: ['employee', 'agent', 'staff', 'human'].includes(str(m, 'sender')) }">
               <div class="msg-bubble">
-                <div class="muted" style="font-size: 11px">#{{ m.seq }} · {{ senderLabel(m.sender) }} · {{ formatDateTime(str(m, 'sent_at') || str(m, 'created_at')) }}</div>
-                <div style="margin-top: 4px; white-space: pre-wrap">{{ m.body || '（附件消息）' }}</div>
+                <div class="muted" style="font-size: 11px">#{{ idx + 1 }} · {{ senderLabel(m.sender) }} · {{ formatDateTime(str(m, 'sent_at')) }}</div>
+                <div style="margin-top: 4px; white-space: pre-wrap">{{ m.body }}</div>
               </div>
             </div>
-            <EmptyBlock v-if="!currentLines.length" description="该会话暂无可读取的消息行" />
+            <p v-if="truncated" class="muted" style="font-size: 12px">消息较多，已展示前若干页（可缩小查询范围）。</p>
+            <EmptyBlock v-if="!lines.length && !linesLoading" description="该会话暂无可展示的公开/员工消息行" />
           </div>
+          <ErrorBanner v-if="linesError && !lineForbidden" :error="linesError" title="会话正文读取失败" @close="linesError = null" />
 
           <div class="reply-area">
-            <el-input v-model="replyDraft" type="textarea" :rows="3" disabled placeholder="发送人工回复接口 API-01-131（G01）未挂载，输入框保持禁用；接管成功且本人持有会话前同样禁用" />
-            <div class="actions-row" style="margin-top: 10px">
-              <el-tooltip content="转接 routing 接口 API-01-080 未挂载（B2-FE-G08）" placement="top"><span><el-button size="small" disabled>转接人工（routing）</el-button></span></el-tooltip>
-              <el-tooltip content="坐席领取接口未挂载 / API-12-010 属 B5（B2-FE-G08）" placement="top"><span><el-button size="small" disabled>接入会话（human）</el-button></span></el-tooltip>
-              <el-button size="small" type="primary" disabled title="G01 回复接口 API-01-131 未挂载（B2-FE-G08）">发送人工回复（接口未开放）</el-button>
-              <el-tooltip content="结束会话 API-01-082 未挂载（B2-FE-G08）" placement="top"><span><el-button size="small" type="danger" plain disabled>结束会话</el-button></span></el-tooltip>
+            <ErrorBanner v-if="replyError" :error="replyError" title="回复或会话动作未完成" @close="replyError = null" />
+            <el-input
+              v-model="replyDraft"
+              type="textarea"
+              :rows="3"
+              :disabled="!replyGate.ok || sendingReply"
+              :placeholder="replyGate.ok ? '输入给访客的人工回复（仅本人承接 human 会话可发送；每次发送前重读最新 row_version）' : replyGate.reason"
+              maxlength="4000"
+              show-word-limit
+              data-test="chat-reply-input"
+            />
+            <div v-if="!replyGate.ok" class="muted" style="font-size: 12px; margin-top: 4px" data-test="chat-reply-disabled-hint">{{ replyGate.reason }}</div>
+            <div class="actions-row" style="margin-top: 10px; flex-wrap: wrap">
+              <ActionButton
+                rule-id="chat.reply"
+                label="发送人工回复"
+                type="primary"
+                :loading="sendingReply"
+                :disabled-reason="!replyGate.ok ? replyGate.reason : !replyDraft.trim() ? '请输入回复正文' : ''"
+                test-id="chat-send-reply-btn"
+                @click="sendReply"
+              />
+              <template v-for="opt in chatTransitionActions(selectedChat)" :key="opt.act">
+                <ActionButton
+                  :rule-id="opt.ruleId"
+                  :label="opt.label"
+                  size="small"
+                  :danger="opt.danger"
+                  :type="opt.danger ? 'danger' : 'info'"
+                  plain
+                  :test-id="`chat-act-${opt.act}`"
+                  @click="startChatAction(opt)"
+                />
+              </template>
             </div>
           </div>
         </template>
@@ -217,7 +354,7 @@ onMounted(loadAll)
             <el-descriptions-item label="满意度">{{ selectedChat.rating ?? '未评价' }}</el-descriptions-item>
           </el-descriptions>
           <p class="muted" style="font-size: 12px; margin-top: 12px">
-            坐席侧留资建议通过已落地的线索创建接口（API-02-002，受服务端查重 02_002_MATCH 与归属规则约束）引导录入；会话内留资自动交接通道未在 API-01-131 单列（TBD-17）。
+            会话内留资不在回复接口自动建客户；如需建销售线索请通过已落地的线索创建接口（API-02-002，受服务端查重与归属规则约束）。
           </p>
           <ActionButton rule-id="lead.create" label="录入留资线索" plain @click="router.push('/crm/leads?create=1&source=chat')" />
           <ActionButton rule-id="form.create" label="引导访客填本站表单" plain style="margin-top: 8px" @click="router.push('/cms/forms')" />
@@ -225,6 +362,23 @@ onMounted(loadAll)
         <p v-else class="muted" style="font-size: 13px">选中会话后展示本站允许的访客上下文信息。</p>
       </div>
     </div>
+
+    <!-- 会话动作确认弹窗 -->
+    <el-dialog v-model="chatActOpen" :title="`坐席操作 · ${chatActTarget?.opt.label || ''}`" width="520px" data-test="chat-action-dialog">
+      <el-alert type="info" :closable="false" show-icon :title="`动作码 ${chatActTarget?.opt.act}`" description="接入会话（a02）为独占承接：若 routing 会话已被其他坐席指定/承接，服务端返回 409 01_081_GUARD。回复与动作完成后自动重读会话队列与正文。" style="margin-bottom: 12px" />
+      <el-form label-position="top" @submit.prevent="submitChatAction">
+        <el-form-item v-if="chatActTarget?.opt.needsReceiver" label="指定承接坐席 employee_id（默认本人，可改派其他在职员工 UUID）">
+          <el-input v-model="chatActReceiver" class="mono" data-test="chat-receiver-input" />
+        </el-form-item>
+        <el-form-item label="操作原因（1~500 字）" required>
+          <el-input v-model="chatActReason" type="textarea" :rows="3" maxlength="500" data-test="chat-act-reason" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="chatActOpen = false">取消</el-button>
+        <el-button type="primary" :loading="chatActSaving" :disabled="!chatActReason.trim()" data-test="submit-chat-act" @click="submitChatAction">确认执行</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -273,8 +427,8 @@ onMounted(loadAll)
   font-size: 12px;
 }
 .msg-scroll {
-  min-height: 320px;
-  max-height: 460px;
+  min-height: 280px;
+  max-height: 440px;
   overflow-y: auto;
   padding: 14px 4px;
 }

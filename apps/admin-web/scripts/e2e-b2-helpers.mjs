@@ -45,20 +45,33 @@ export function escapeSql(s) {
  */
 export async function api(context, method, path, options = {}) {
   const url = `${ENV.uiBase}${path.startsWith('/') ? path : `/${path}`}`
-  const headers = { Accept: 'application/json', ...(options.headers || {}) }
   const isWrite = !['GET', 'HEAD'].includes(method.toUpperCase())
+  const headers = { Accept: 'application/json' }
   if (isWrite) {
-    if (!context.__csrfToken || options.forceCsrfReload) {
-      const cr = await context.request.get(`${ENV.uiBase}/api/v1/auth/csrf`, { headers: { Accept: 'application/json' } })
-      const cj = await cr.json().catch(() => ({}))
-      context.__csrfToken = cj?.data?.csrf || cj?.data?.csrf_token || cj?.csrf || cj?.csrf_token || ''
-      if (!context.__csrfToken) throw new Error(`无法从 /auth/csrf 获取 CSRF 令牌（HTTP ${cr.status()}）`)
+    if (context.__csrfToken === undefined || options.forceCsrfReload) {
+      try {
+        const cr = await context.request.get(`${ENV.uiBase}/api/v1/auth/csrf`, { headers: { Accept: 'application/json' } })
+        if (cr.status() >= 200 && cr.status() < 300) {
+          const cj = await cr.json().catch(() => ({}))
+          context.__csrfToken = cj?.data?.csrf || cj?.data?.csrf_token || cj?.csrf || cj?.csrf_token || ''
+        } else {
+          // 匿名访客上下文无 hope_session Cookie，服务端 CSRF 中间件仅对带会话 Cookie 的请求强制校验
+          context.__csrfToken = ''
+        }
+      } catch {
+        context.__csrfToken = ''
+      }
     }
-    headers['X-CSRF-Token'] = context.__csrfToken
+    if (context.__csrfToken) headers['X-CSRF-Token'] = context.__csrfToken
     headers['Idempotency-Key'] = options.idemKey || `e2e-${crypto.randomUUID()}`
     headers['If-Match'] = `"${options.version ?? 1}"`
     if (options.body !== undefined) headers['Content-Type'] = 'application/json'
   }
+  if (options.publicHost) {
+    headers.Host = options.publicHost
+    if (isWrite) headers.Origin = options.publicOriginUrl || `http://${options.publicHost}`
+  }
+  Object.assign(headers, options.headers || {})
   const res = await context.request.fetch(url, {
     method: options.methodOverride || method,
     headers,
@@ -72,7 +85,25 @@ export async function api(context, method, path, options = {}) {
   } catch {
     // 非 JSON（文件流等）
   }
-  return { status: res.status(), json, text, data: json?.data }
+  return { status: res.status(), json, text, data: json?.data, headers: res.headers() }
+}
+
+const PATCH_ONLY_STATIC_SINGLE = new Set(['cms-domain', 'cms-directory', 'crm-contact'])
+
+/** 通用逐对象鉴权记录读取：避开后端仅绑 PATCH 的静态单条路由（GET 返回 405，台账 B2-FE-G25）。 */
+export async function getRecordAny(context, resource, id) {
+  if (PATCH_ONLY_STATIC_SINGLE.has(resource)) {
+    const r = await apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}`)
+    const found = (r.items || []).find((x) => x.id === id)
+    if (!found) throw new Error(`列表中未找到 ${resource}/${id}`)
+    return found
+  }
+  return apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}/${id}`)
+}
+
+export async function listRecordsAny(context, resource) {
+  const r = await apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}`)
+  return r.items || []
 }
 
 export async function apiOrThrow(context, method, path, options = {}) {

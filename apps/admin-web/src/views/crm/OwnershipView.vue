@@ -90,6 +90,7 @@ onMounted(() => {
     const action = route.query.action
     if (action === 'transfer') openTransfer()
     if (action === 'collab') openDlg('grantCollab')
+    if (action === 'merge') openMergeDialog()
   })
 })
 
@@ -210,8 +211,10 @@ async function submitReviewDlg() {
       throwOnError: true,
       onSuccess: async () => {
         reviewDlg.open = false
-        if (reviewDlg.act === 'approve' && !['delete', 'collaboration', 'ownership'].includes(str(row, 'kind'))) {
-          ElMessage.warning('复核已置 approved；服务端对该 kind 未实现合并迁移执行器（B2-FE-G13），不将 approved 冒充「合并已完成」。')
+        if (reviewDlg.act === 'approve' && !['delete', 'collaboration', 'ownership', 'merge'].includes(str(row, 'kind'))) {
+          ElMessage.warning('复核已置 approved；服务端对该 kind 未实现迁移执行器，不将 approved 冒充业务已完成。')
+        } else if (reviewDlg.act === 'approve' && str(row, 'kind') === 'merge') {
+          ElMessage.success('合并复核已通过：服务端已在同一事务执行关系迁移并将重复档写入 merged_to（主档已保留）')
         } else {
           ElMessage.success(`${label}成功，复核终态不可重复裁定`)
         }
@@ -232,6 +235,96 @@ function reviewRowClass({ row }: { row: Row }): string {
 function canWithdraw(row: Row): boolean {
   // applicant_id 存 employee_id（create_review 写入 principal.employee_id）
   return Boolean(row.applicant_id && row.applicant_id === session.me?.employee_id)
+}
+
+function isSelfApplication(row: Row): boolean {
+  return Boolean(row.applicant_id && row.applicant_id === session.me?.employee_id)
+}
+
+// ---------------- 客户合并申请（API-02-010，POST /customers/{id}/merge-requests） ----------------
+
+const mergeEvidenceIds = ref('')
+const mergeSubmitError = ref('')
+
+function openMergeDialog() {
+  Object.assign(dlg, {
+    type: 'mergePreview',
+    open: true,
+    saving: false,
+    error: '',
+    primaryId: dlg.primaryId || customerFilter.value || '',
+    duplicateId: '',
+  })
+  mergeEvidenceIds.value = ''
+  mergeSubmitError.value = ''
+  tab.value = 'reviews'
+}
+
+async function submitMergeRequest() {
+  mergeSubmitError.value = ''
+  if (!dlg.primaryId || !dlg.duplicateId || dlg.primaryId === dlg.duplicateId) {
+    mergeSubmitError.value = '请选择不同的主档与重复档客户（master_id ≠ duplicate_id）'
+    return
+  }
+  const evList = mergeEvidenceIds.value.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean)
+  for (const e of evList) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(e)) {
+      mergeSubmitError.value = `evidence_id「${e}」不是合法 UUID`
+      return
+    }
+  }
+  const fieldChoices: Row = { ...mergeChoiceSource }
+  dlg.saving = true
+  try {
+    await ctx.runAction('crmMerge.submit', () =>
+      crmB2Api.customerMergeRequest(dlg.primaryId, {
+        duplicate_id: dlg.duplicateId,
+        field_choices: fieldChoices,
+        ...(evList.length ? { evidence_ids: evList } : {}),
+      }), {
+        throwOnError: true,
+        onSuccess: async (res) => {
+          dlg.open = false
+          ElMessage.success(`客户合并申请已登记（review_id=${str(res, 'review_id')}，state=pending）；审批前不迁移任何关系，须由非申请人的主管裁定通过后执行合并`)
+          reviewStateFilter.value = 'pending'
+          await loadAll()
+        },
+      })
+  } catch (err) {
+    mergeSubmitError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    dlg.saving = false
+  }
+}
+
+// ---------------- 撤销业务协作（SM0217-1 A04/A05） ----------------
+
+const revokeDlg = reactive({ open: false, row: null as Row | null, act: '', reason: '', saving: false, error: '' })
+
+function startRevokeCollab(row: Row) {
+  const term = deriveTermState(row.starts_at, row.ends_at, row.revoked_at, Date.now())
+  const act = term === 'future' ? 'sm0217-1-a04' : 'sm0217-1-a05'
+  Object.assign(revokeDlg, { open: true, row, act, reason: '提前终止业务协作授权（撤回协作可见与协作权限）', saving: false, error: '' })
+}
+
+async function submitRevokeCollab() {
+  if (!revokeDlg.row || !revokeDlg.reason.trim()) return
+  const row = revokeDlg.row
+  revokeDlg.saving = true
+  try {
+    await ctx.runAction('collaborator.revoke', () => crmB2Api.collaboratorAction(str(row, 'id'), revokeDlg.act, revokeDlg.reason.trim(), Number(row.row_version || 1)), {
+      throwOnError: true,
+      onSuccess: async () => {
+        revokeDlg.open = false
+        ElMessage.success('协作关系已撤销（revoked_at 已写入，派生状态变为 revoked，立即失去协作访问）')
+        await loadAll()
+      },
+    })
+  } catch (err) {
+    revokeDlg.error = err instanceof Error ? err.message : String(err)
+  } finally {
+    revokeDlg.saving = false
+  }
 }
 </script>
 
@@ -263,7 +356,7 @@ function canWithdraw(row: Row): boolean {
             <el-select v-model="customerFilter" clearable filterable placeholder="按客户筛选" class="small" style="width: 220px" @change="reviewPage = 1">
               <el-option v-for="c in customers" :key="str(c, 'id')" :label="str(c, 'name')" :value="str(c, 'id')" />
             </el-select>
-            <el-button size="small" type="primary" plain @click="openDlg('mergePreview')">客户合并比对预览</el-button>
+            <ActionButton rule-id="crmMerge.submit" label="发起客户合并申请" size="small" type="primary" plain test-id="open-merge-dialog-btn" @click="openMergeDialog" />
             <span class="muted" style="font-size: 12px">超时升级主管但绝不自动通过；三出口（approved/rejected/withdrawn）均终态。</span>
           </div>
 
@@ -275,7 +368,8 @@ function canWithdraw(row: Row): boolean {
             </el-table-column>
             <el-table-column label="申请原因 / 建议归属" min-width="240">
               <template #default="{ row }">
-                <div>{{ row.evidence?.reason || '—' }}</div>
+                <div v-if="row.kind === 'merge'">合并申请：将重复档 <span class="mono">{{ str(row.evidence, 'duplicate_id').slice(0, 8) }}…</span> 合入本客户（字段偏好已存 evidence）</div>
+                <div v-else>{{ row.evidence?.reason || '—' }}</div>
                 <div class="muted" style="font-size: 11px">申请人 employee_id: <span class="mono">{{ row.applicant_id || '—' }}</span></div>
                 <div v-if="row.decision" class="text-danger" style="font-size: 12px">裁定依据：{{ row.decision }}</div>
               </template>
@@ -284,15 +378,15 @@ function canWithdraw(row: Row): boolean {
             <el-table-column label="裁定 / 撤回操作" width="320" fixed="right">
               <template #default="{ row }">
                 <div v-if="str(row, 'state') === 'pending'" class="actions-row" style="gap: 4px">
-                  <ActionButton rule-id="review.approve" label="裁定通过" size="small" @click="reviewAct(row, 'approve')" />
-                  <ActionButton rule-id="review.reject" label="拒绝" size="small" type="danger" plain @click="reviewAct(row, 'reject')" />
+                  <ActionButton rule-id="review.approve" label="裁定通过" size="small" :disabled-reason="isSelfApplication(row) ? '申请人不得裁定本人申请（服务端 403，已按归属预拦截）' : ''" @click="reviewAct(row, 'approve')" />
+                  <ActionButton rule-id="review.reject" label="拒绝" size="small" type="danger" plain :disabled-reason="isSelfApplication(row) ? '申请人不得裁定本人申请（服务端 403，已按归属预拦截）' : ''" @click="reviewAct(row, 'reject')" />
                   <el-button v-if="canWithdraw(row)" size="small" link :disabled="!ctx.canDo('review.withdraw')" :title="ctx.canDo('review.withdraw') ? '仅申请人本人撤回（服务端按角色与归属复核）' : '当前账号无撤回动作权限点（me.permissions 不含）'" @click="reviewAct(row, 'withdraw')">撤回本人申请</el-button>
                 </div>
                 <span v-else class="muted" style="font-size: 12px">已终态（三按钮隐藏，禁止重复裁定） · {{ formatDateTime(str(row, 'handled_at')) }}</span>
               </template>
             </el-table-column>
           </el-table>
-          <EmptyBlock v-if="!reviewPaged.items.length" description="当前筛选下暂无复核单（注意：crm_review 的 load_target 对 self_and_collab 未设归属字段，销售可见集合可能为空，主管可正常裁定）" :filter-empty="Boolean(reviewStateFilter || customerFilter)" @clear="reviewStateFilter = ''; customerFilter = ''" />
+          <EmptyBlock v-if="!reviewPaged.items.length" description="当前筛选下暂无复核单（申请人可查看本人申请，主管按 all_authorized 查看全量）" :filter-empty="Boolean(reviewStateFilter || customerFilter)" @clear="reviewStateFilter = ''; customerFilter = ''" />
           <div v-if="filteredReviews.length" class="pager-bar">
             <el-pagination v-model:current-page="reviewPage" :page-size="20" :total="filteredReviews.length" layout="total, prev, pager, next" />
           </div>
@@ -316,17 +410,30 @@ function canWithdraw(row: Row): boolean {
             <ActionButton rule-id="customer.collaborator" label="主管直授协作（API-02-011）" @click="openDlg('grantCollab')" />
             <el-button type="primary" plain @click="openDlg('applyCollab')">员工协作申请（进复核审批）</el-button>
             <ActionButton rule-id="customer.protect" label="申请保护期" plain @click="openDlg('protect')" />
-            <el-tooltip content="提前撤销协作 SM0217-1 A04/A05 无 HTTP 路由（TBD-22）" placement="top"><span><el-button type="danger" plain disabled>撤销协作（接口未挂载）</el-button></span></el-tooltip>
           </div>
 
-          <h4>协作列表（派生 term：future / active / expired / revoked）</h4>
-          <el-table :data="collaborators" size="small" border>
+          <h4>协作列表（派生 term：future / active / expired / revoked；SM0217-1 撤销协作已挂载）</h4>
+          <el-table :data="collaborators" size="small" border data-test="collaborators-table">
             <el-table-column label="客户" min-width="170"><template #default="{ row }">{{ customerLabel(row.customer_id) }}</template></el-table-column>
             <el-table-column label="协作员工" min-width="150"><template #default="{ row }"><span class="mono">{{ str(row, 'employee_id').slice(0, 12) }}…</span></template></el-table-column>
             <el-table-column prop="role" label="职责" width="120" />
             <el-table-column label="权限项 grants" min-width="150"><template #default="{ row }">{{ Array.isArray(row.grants) ? row.grants.join(',') : '—' }}</template></el-table-column>
             <el-table-column label="有效期至" width="165"><template #default="{ row }">{{ row.ends_at ? formatDateTime(str(row, 'ends_at')) : '长期有效（直至撤销）' }}</template></el-table-column>
             <el-table-column label="派生状态" width="115"><template #default="{ row }"><StatusPill :value="deriveTermState(row.starts_at, row.ends_at, row.revoked_at, Date.now())" :label="enumLabel(deriveTermState(row.starts_at, row.ends_at, row.revoked_at, Date.now()))" /></template></el-table-column>
+            <el-table-column label="操作" width="150" fixed="right">
+              <template #default="{ row }">
+                <ActionButton
+                  rule-id="collaborator.revoke"
+                  label="撤销协作"
+                  type="danger"
+                  plain
+                  size="small"
+                  :disabled-reason="['revoked', 'expired'].includes(deriveTermState(row.starts_at, row.ends_at, row.revoked_at, Date.now())) ? '协作已撤销或已到期，不可撤销' : ''"
+                  :test-id="`revoke-collab-${row.id}`"
+                  @click="startRevokeCollab(row)"
+                />
+              </template>
+            </el-table-column>
           </el-table>
 
           <h4 style="margin-top: 18px">保护期列表（SM0215-1 派生状态）</h4>
@@ -376,7 +483,7 @@ function canWithdraw(row: Row): boolean {
 
     <!-- 复核裁定原因弹窗 -->
     <el-dialog v-model="reviewDlg.open" :title="`复核${reviewDlg.act === 'approve' ? '裁定通过' : reviewDlg.act === 'reject' ? '裁定拒绝' : '撤回申请'}（SM0216-1）`" width="520px" data-test="review-decision-dialog">
-      <el-alert v-if="reviewDlg.act === 'approve'" type="info" :closable="false" show-icon title="裁定生效说明" description="approve 对 kind=delete 写客户 deleted_at；对 collaboration 新增协作关系；对 ownership 变更负责人（需 evidence 含建议员工）。终态后三个按钮全部隐藏，两个主管并发裁定时由行锁与状态条件保证仅一次生效。" style="margin-bottom: 12px" />
+      <el-alert v-if="reviewDlg.act === 'approve'" type="info" :closable="false" show-icon title="裁定生效说明（申请人不可自批）" description="approve 对 kind=delete 写客户 deleted_at；对 collaboration 新增协作关系；对 ownership 变更负责人；对 merge 在同一事务执行客户关系迁移并将重复档写 merged_to。申请人不得裁定本人申请（服务端 403）；终态后按钮隐藏。" style="margin-bottom: 12px" />
       <div v-if="reviewDlg.error" class="field-error-msg" role="alert">{{ reviewDlg.error }}</div>
       <el-input v-model="reviewDlg.reason" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="填写决定依据 / 原因（1~500 字，写入 decision 与审计）" data-test="review-reason-input" />
       <template #footer>
@@ -385,34 +492,49 @@ function canWithdraw(row: Row): boolean {
       </template>
     </el-dialog>
 
-    <!-- 客户合并比对双栏预览 -->
+    <!-- 客户合并比对与真实提交申请（API-02-010） -->
     <el-dialog
       :model-value="dlg.type === 'mergePreview' && dlg.open"
-      title="客户合并比对（API-02-010 未挂载 · 只读对比预览）"
+      title="客户合并比对与申请（API-02-010 POST /customers/{id}/merge-requests）"
       width="880px"
       style="max-width: calc(100vw - 32px)"
+      data-test="merge-request-dialog"
       @update:model-value="(v: boolean) => { if (!v) dlg.open = false }"
     >
       <template v-if="dlg.open">
-        <el-alert type="warning" :closable="false" show-icon title="提交合并接口未挂载且原因/执行契约未定（TBD-23 / B2-FE-G13）" description="以下双栏逐字段取值对比在本地计算，用于主管核对字段差异；「提交客户合并申请」保持禁用不发请求。审批前绝不迁移任何联系人/商机/合同关系。线索级合并可在「线索池及建档」使用已挂载的真实接口。" style="margin-bottom: 12px" />
+        <el-alert type="info" :closable="false" show-icon title="先申请、后复核、同事务迁移" description="提交后创建 crm_review(kind=merge, state=pending)，审批前绝不迁移任何关系。由非申请人主管裁定通过时服务端调用 execute_customer_merge：迁移联系人关系/标签/协作/商机/报价/跟进/演示/保护等并将重复档写 merged_to。注意：field_choices 当前作为偏好存入 evidence，服务端不改写主档 name/industry 等基础列。" style="margin-bottom: 12px" />
+        <div v-if="mergeSubmitError || dlg.error" class="field-error-msg" role="alert" data-test="merge-request-error">{{ mergeSubmitError || dlg.error }}</div>
         <div class="actions-row" style="margin-bottom: 12px">
-          <el-select v-model="dlg.primaryId" filterable placeholder="选择主档客户（合并后保留）" style="width: 320px"><el-option v-for="c in customers" :key="str(c, 'id')" :value="str(c, 'id')" :label="`主档：${str(c, 'name')}`" /></el-select>
-          <el-select v-model="dlg.duplicateId" filterable placeholder="选择重复档客户（不得与主档相同）" style="width: 320px"><el-option v-for="c in customers.filter((x) => str(x, 'id') !== dlg.primaryId)" :key="str(c, 'id')" :value="str(c, 'id')" :label="`重复档：${str(c, 'name')}`" /></el-select>
+          <el-select v-model="dlg.primaryId" filterable placeholder="选择主档客户（合并后保留）" style="width: 320px" data-test="merge-primary-select"><el-option v-for="c in customers.filter((x) => !x.merged_to && !x.deleted_at)" :key="str(c, 'id')" :value="str(c, 'id')" :label="`主档：${str(c, 'name')}`" /></el-select>
+          <el-select v-model="dlg.duplicateId" filterable placeholder="选择重复档客户（不得与主档相同）" style="width: 320px" data-test="merge-duplicate-select"><el-option v-for="c in customers.filter((x) => str(x, 'id') !== dlg.primaryId && !x.merged_to && !x.deleted_at)" :key="str(c, 'id')" :value="str(c, 'id')" :label="`重复档：${str(c, 'name')}`" /></el-select>
         </div>
         <el-table v-if="mergePrimary && mergeDuplicate" :data="['name', 'industry', 'region', 'scale'].map((k) => ({ key: k }))" size="small" border>
           <el-table-column prop="key" label="字段" width="110" />
           <el-table-column label="主档当前值" min-width="180"><template #default="{ row }">{{ str(mergePrimary, row.key) || '—' }}</template></el-table-column>
           <el-table-column label="重复档当前值" min-width="180"><template #default="{ row }">{{ str(mergeDuplicate, row.key) || '—' }}</template></el-table-column>
-          <el-table-column label="建议保留来源（本地选择）" width="220">
+          <el-table-column label="字段偏好记录（写入 field_choices）" width="230">
             <template #default="{ row }">
               <el-radio-group v-model="mergeChoiceSource[row.key]" size="small"><el-radio-button value="primary">主档</el-radio-button><el-radio-button value="duplicate">重复档</el-radio-button></el-radio-group>
             </template>
           </el-table-column>
         </el-table>
+        <el-form label-position="top" style="margin-top: 12px" @submit.prevent="submitMergeRequest">
+          <el-form-item label="证据文件 evidence_ids（可选，UUID 逗号分隔）"><el-input v-model="mergeEvidenceIds" class="mono" data-test="merge-evidence-input" /></el-form-item>
+        </el-form>
       </template>
       <template #footer>
-        <el-button @click="dlg.open = false">关闭预览</el-button>
-        <el-tooltip content="API-02-010 merge-requests 未挂载（B2-FE-G13），禁用不发送请求" placement="top"><span><el-button type="primary" disabled>提交客户合并申请（未开放）</el-button></span></el-tooltip>
+        <el-button @click="dlg.open = false">关闭</el-button>
+        <ActionButton rule-id="crmMerge.submit" label="提交客户合并申请" type="primary" :loading="dlg.saving" test-id="submit-merge-request-btn" @click="submitMergeRequest" />
+      </template>
+    </el-dialog>
+
+    <!-- 撤销协作原因弹窗（SM0217-1） -->
+    <el-dialog v-model="revokeDlg.open" title="撤销业务协作（SM0217-1）" width="500px" data-test="revoke-collab-dialog">
+      <div v-if="revokeDlg.error" class="field-error-msg" role="alert">{{ revokeDlg.error }}</div>
+      <el-input v-model="revokeDlg.reason" type="textarea" :rows="3" maxlength="500" data-test="revoke-collab-reason" />
+      <template #footer>
+        <el-button @click="revokeDlg.open = false">取消</el-button>
+        <el-button type="danger" :loading="revokeDlg.saving" :disabled="!revokeDlg.reason.trim()" data-test="submit-revoke-collab" @click="submitRevokeCollab">确认撤销协作</el-button>
       </template>
     </el-dialog>
 

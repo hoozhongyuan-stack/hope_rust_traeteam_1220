@@ -4,10 +4,14 @@ import ActionButton from './ActionButton.vue'
 import { transitionsForRow, type TransitionOption } from '@/lib/b2Logic'
 import type { Row } from '@/lib/b2Types'
 
-const props = defineProps<{
-  kind: string
-  row: Row
-}>()
+const props = withDefaults(
+  defineProps<{
+    kind: string
+    row: Row
+    testPrefix?: string
+  }>(),
+  { testPrefix: 'trans' },
+)
 
 const emit = defineEmits<{ trigger: [opt: TransitionOption] }>()
 const options = computed(() => transitionsForRow(props.kind, props.row))
@@ -26,7 +30,7 @@ const options = computed(() => transitionsForRow(props.kind, props.row))
         :danger="opt.danger"
         :type="opt.danger ? 'danger' : 'primary'"
         plain
-        :data-test="`trans-${opt.act}`"
+        :test-id="`${props.testPrefix}-${opt.act}`"
         @click="emit('trigger', opt)"
       />
     </template>

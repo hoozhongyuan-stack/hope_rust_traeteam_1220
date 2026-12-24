@@ -331,7 +331,7 @@ function stepTagType(s: StepState['status']) {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G12', 'B2-FE-G13', 'B2-FE-G21']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G12', 'B2-FE-G13']" />
 
     <div class="conv-layout">
       <!-- 左：线索只读摘要 -->
@@ -435,7 +435,7 @@ function stepTagType(s: StepState['status']) {
                 <el-option v-for="s in openStages" :key="str(s, 'id')" :value="str(s, 'id')" :label="`${s.name}（概率 ${s.probability}）`" />
               </el-select>
               <template v-else>
-                <el-input v-model="form.stage_id" class="mono" data-test="convert-stage-id-input" placeholder="阶段字典列表对当前数据范围未返回（B2-FE-G21），输入 stage_id UUID" />
+                <el-input v-model="form.stage_id" class="mono" data-test="convert-stage-id-input" placeholder="阶段字典未返回时的兜底输入：输入 stage_id UUID（服务端校验阶段）" />
                 <div class="muted" style="font-size: 12px">缺口提示：crm_stage 对 self_and_collab 返回空列表；填入的 stage_id 将由服务端校验是否启用且 outcome=open。</div>
               </template>
             </el-form-item>

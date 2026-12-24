@@ -262,8 +262,9 @@ describe('B2 组件与交互守卫测试', () => {
     const { wrapper: w } = await mountWith(PublicFormSandbox, { props: { formId: U_CONC } })
     await flushPromises()
 
-    const firstInput = w.findAll('input').at(0)!
-    await firstInput.setValue('13800138000')
+    const mobileLoc = w.find('[data-test="sandbox-field-mobile"]')
+    const mobileInput = mobileLoc.element.tagName === 'INPUT' ? mobileLoc : mobileLoc.find('input')
+    await mobileInput.setValue('13800138000')
     await w.find('[data-test="sandbox-submit-btn"]').trigger('click')
     await flushPromises()
     expect(cmsB2Api.publicSubmit).not.toHaveBeenCalled() // 未勾选 consent 不发请求
@@ -277,6 +278,32 @@ describe('B2 组件与交互守卫测试', () => {
     // If-Match version 参数应传 revision=4
     expect(vi.mocked(cmsB2Api.publicSubmit).mock.calls[0][2]).toBe(4)
     expect(w.find('[data-test="sandbox-receipt"]').text()).toContain('RCP-TEST-001')
+  })
+
+  it('PublicFormSandbox 按站点自动解析 verified 域名作为公开 Host 传给读取与提交', async () => {
+    vi.mocked(listRecords).mockResolvedValue([
+      { id: 'd1', site_id: U_CUST, host: 'www.verified-b2.example.com', verify_state: 'verified', primary_flag: true },
+      { id: 'd2', site_id: U_CUST, host: 'pending.example.com', verify_state: 'pending', primary_flag: false },
+    ])
+    vi.mocked(cmsB2Api.publicForm).mockResolvedValue({
+      revision: 2,
+      fields: [{ key: 'mobile', type: 'mobile', required: true, options: [] }],
+    })
+    vi.mocked(cmsB2Api.publicSubmit).mockResolvedValue({ receipt: 'RCP-HOST-OK', message: '已受理' })
+
+    const { wrapper: w } = await mountWith(PublicFormSandbox, { props: { formId: U_CONC, siteId: U_CUST } })
+    await flushPromises()
+    await flushPromises()
+
+    expect(cmsB2Api.publicForm).toHaveBeenCalledWith(U_CONC, 'www.verified-b2.example.com')
+    const mobileLoc = w.find('[data-test="sandbox-field-mobile"]')
+    const mobileInput = mobileLoc.element.tagName === 'INPUT' ? mobileLoc : mobileLoc.find('input')
+    await mobileInput.setValue('13912345678')
+    await w.find('input[type="checkbox"]').setValue(true)
+    await w.find('[data-test="sandbox-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(cmsB2Api.publicSubmit).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(cmsB2Api.publicSubmit).mock.calls[0][4]).toBe('www.verified-b2.example.com')
   })
 
   it('LeadConvertView 部分失败只重试未完成步（转化不重跑、补联系人重试、商机仅执行一次）', async () => {

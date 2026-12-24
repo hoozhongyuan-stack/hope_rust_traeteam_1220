@@ -111,6 +111,15 @@ async function downloadNow(fileId: string) {
       </div>
     </div>
 
+    <div class="actions-row" style="margin-top: 10px; gap: 8px">
+      <el-tooltip content="PDF 导出依赖服务端文档渲染与导出队列，顺延 B6（TECH §14.5），按钮禁用且不发请求" placement="top">
+        <span><el-button size="small" disabled data-test="export-pdf-btn">导出 PDF（顺延 B6）</el-button></span>
+      </el-tooltip>
+      <el-tooltip content="Excel 导出依赖服务端文档渲染与导出队列，顺延 B6（TECH §14.5），按钮禁用且不发请求" placement="top">
+        <span><el-button size="small" disabled data-test="export-excel-btn">导出 Excel（顺延 B6）</el-button></span>
+      </el-tooltip>
+    </div>
+
     <template #footer>
       <el-button :disabled="submitting" @click="visible = false">关闭</el-button>
       <ActionButton

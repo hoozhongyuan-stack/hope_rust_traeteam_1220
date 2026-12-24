@@ -192,7 +192,23 @@ export interface TransitionOption {
   reasonDefault: string
   danger?: boolean
   disabledReason?: string
-  bodyKind?: 'reason' | 'leadPool' | 'planComplete' | 'inquiry' | 'followRequired'
+  bodyKind?:
+    | 'reason'
+    | 'leadPool'
+    | 'planComplete'
+    | 'inquiry'
+    | 'followRequired'
+    | 'customerAction'
+    | 'contactEmployment'
+    | 'chatAction'
+    | 'demoAction'
+    | 'cmsAction'
+  dim?: string
+  dimLabel?: string
+  needsEvidence?: boolean
+  needsReceiver?: boolean
+  needsConclusion?: boolean
+  needsLeftOn?: boolean
 }
 
 /** 按当前行状态精确选择后端支持的 URL 动作尾码（差异见 b2Catalog B2-FE-G10）。 */
@@ -512,7 +528,12 @@ const TERM_LABELS: Record<string, string> = {
   terms: '商务条款',
 }
 
-/** 严格白名单投影：员工侧/客户侧原始报价对象 -> 对客安全只读视图（剔除内部成本、底价、折扣审批意见等）。 */
+/**
+ * 对客报价白名单投影（纵深防御，非规避幂等回放差异）：
+ * 后端自 fe33f80 起幂等回放已写入首响应快照（response_snapshot）并保证与首响应 DTO 同形（TECH §14.1），
+ * 本投影保留的理由是字段隔离纵深防御——即便未来 DTO 扩展或调用方误传员工侧 crm_quote 整行，
+ * 也只允许对客字段进入 QuoteSheet，同时非 confirmed 状态绝不回显 confirmed_at。
+ */
 export function projectCustomerQuote(quoteInput: unknown, staffLines?: Row[]): CustomerQuoteView {
   const q = asRow(quoteInput)
   const rawLines = Array.isArray(q.lines) ? q.lines.map(asRow) : asRowArray(staffLines)
@@ -538,7 +559,7 @@ export function projectCustomerQuote(quoteInput: unknown, staffLines?: Row[]): C
     valid_until: str(q, 'valid_until').slice(0, 10),
     total: str(q, 'total') || '0.00',
     status: str(q, 'status'),
-    confirmed_at: typeof q.confirmed_at === 'string' ? q.confirmed_at : null,
+    confirmed_at: (q.status === undefined || q.status === '' || q.status === 'confirmed') && typeof q.confirmed_at === 'string' ? q.confirmed_at : null,
     current_flag: q.current_flag === undefined ? true : Boolean(q.current_flag),
     delivery_id: typeof q.delivery_id === 'string' ? q.delivery_id : undefined,
     lines,
@@ -792,4 +813,360 @@ export function validatePoolInput(input: {
 export function compactUuid(id: unknown): string {
   const s = typeof id === 'string' ? id : ''
   return s.length > 12 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s || '—'
+}
+
+// ---------------------------------------------------------------------------
+// P2 放开动作：精确尾码与纯函数请求构造（对应 TECH §14.3 与 crates/crm/src/ops.rs）
+// ---------------------------------------------------------------------------
+
+/** 域名动作：failed 复验 a04、verified 设/切主域 a08、解绑 a05(verified)/a06(pending)/a07(failed)。 */
+export function domainTransitionActions(row: Row): TransitionOption[] {
+  const state = str(row, 'verify_state')
+  if (state === 'released' || row.released_at) return []
+  const out: TransitionOption[] = []
+  out.push({
+    label: '复验',
+    act: 'sm0102-1-a04',
+    ruleId: 'domain.reverify',
+    reasonDefault: '域名解析或归属凭据已修正，重新发起核验',
+    ...(state === 'failed'
+      ? {}
+      : { disabledReason: `仅 failed 状态可发起复验（sm0102-1-a04 failed→pending）；当前状态为 ${state}` }),
+  })
+  if (state === 'verified' && !row.primary_flag) {
+    out.push({ label: '设为主域', act: 'sm0102-1-a08', ruleId: 'domain.setPrimary', reasonDefault: '切换主域名并原子清除同站旧主域标记' })
+  }
+  const unbindMap: Record<string, string> = {
+    verified: 'sm0102-1-a05',
+    pending: 'sm0102-1-a06',
+    failed: 'sm0102-1-a07',
+  }
+  const unbindAct = unbindMap[state]
+  if (unbindAct) {
+    out.push({
+      label: row.primary_flag ? '解绑（原主域将顺位递补）' : '解绑',
+      act: unbindAct,
+      ruleId: 'domain.unbind',
+      reasonDefault: '业务不再使用该域名，解除绑定并停止公开解析',
+      danger: true,
+    })
+  }
+  return out
+}
+
+export function directoryTransitionActions(row: Row): TransitionOption[] {
+  return row.enabled
+    ? [{ label: '停用栏目', act: 'sm0107-1-a01', ruleId: 'cmsDir.disable', reasonDefault: '栏目暂时停用（保留栏目记录与历史）' }]
+    : [{ label: '启用栏目', act: 'sm0107-1-a02', ruleId: 'cmsDir.enable', reasonDefault: '栏目恢复对外导航展示' }]
+}
+
+export function pageTransitionActions(
+  row: Row,
+  opts: { hasOtherLiveHome?: boolean; sitePublished?: boolean } = {},
+): TransitionOption[] {
+  const status = str(row, 'status')
+  const isHome = str(row, 'kind') === 'home'
+  const out: TransitionOption[] = []
+  if (status === 'draft' || status === 'offline') {
+    out.push({
+      label: status === 'draft' ? '手工上线' : '重新上线',
+      act: status === 'draft' ? 'sm0103-1-a01' : 'sm0103-1-a02',
+      ruleId: 'page.online',
+      reasonDefault: '确认页面具备上线条件，执行 SM0103-1 上线',
+      ...(opts.sitePublished === false
+        ? { disabledReason: '站点尚未发布有效批次（01_043_GUARD），请先通过发布与恢复上线批次' }
+        : {}),
+    })
+  }
+  if (status === 'live') {
+    out.push({
+      label: '手工下架',
+      act: 'sm0103-1-a03',
+      ruleId: 'page.offline',
+      reasonDefault: '页面暂停公开服务并下架（保留历史版本）',
+      danger: true,
+      ...(isHome && opts.hasOtherLiveHome === false
+        ? { disabledReason: '首页下架须已存在其他已上线（live）替代首页（01_044_GUARD）' }
+        : {}),
+    })
+  }
+  if (status === 'offline' || status === 'draft') {
+    out.push({
+      label: '回收页面',
+      act: status === 'offline' ? 'sm0103-1-a04' : 'sm0103-1-a05',
+      ruleId: 'page.recycle',
+      reasonDefault: '页面进入回收状态（可恢复为草稿）',
+      danger: true,
+    })
+  }
+  if (status === 'recycled') {
+    out.push({ label: '恢复为草稿', act: 'sm0103-1-a06', ruleId: 'page.restore', reasonDefault: '回收站页面恢复为草稿（路径占用校验通过后）' })
+  }
+  return out
+}
+
+/** 客户五维流转：SM0202-1 生命周期 / SM0202-2 归属 / SM0202-3 合作 / SM0202-4 风险。 */
+export function customerDimensionActions(row: Row): TransitionOption[] {
+  const lc = str(row, 'lifecycle')
+  const own = str(row, 'ownership')
+  const coop = str(row, 'cooperation') || 'normal'
+  const risk = str(row, 'risk') || 'normal'
+  const out: TransitionOption[] = []
+
+  if (lc === 'won') out.push({ dim: 'lifecycle', dimLabel: '生命周期', label: '流失登记（won→lost）', act: 'sm0202-1-a03', ruleId: 'customer.lifecycle', reasonDefault: '客户成交后流失，登记流失原因', bodyKind: 'customerAction', danger: true })
+  if (['won', 'lost', 'prospect'].includes(lc)) {
+    out.push({ dim: 'lifecycle', dimLabel: '生命周期', label: '停用客户（lifecycle→disabled）', act: 'sm0202-1-a04', ruleId: 'customer.lifecycle', reasonDefault: '停用客户生命周期（保留档案与追溯）', bodyKind: 'customerAction', danger: true })
+  }
+  if (lc === 'disabled') {
+    out.push({ dim: 'lifecycle', dimLabel: '生命周期', label: '恢复为成交（won）', act: 'sm0202-1-a07', ruleId: 'customer.lifecycle', reasonDefault: '凭事实依据恢复成交客户', bodyKind: 'customerAction', needsEvidence: true })
+    out.push({ dim: 'lifecycle', dimLabel: '生命周期', label: '恢复为潜客（prospect）', act: 'sm0202-1-a08', ruleId: 'customer.lifecycle', reasonDefault: '恢复为潜在跟进客户', bodyKind: 'customerAction' })
+    out.push({ dim: 'lifecycle', dimLabel: '生命周期', label: '恢复为流失（lost）', act: 'sm0202-1-a09', ruleId: 'customer.lifecycle', reasonDefault: '核对为已流失状态', bodyKind: 'customerAction' })
+  }
+
+  if (own === 'pool') {
+    out.push({ dim: 'ownership', dimLabel: '归属', label: '转入私海（领取/分配负责人）', act: 'sm0202-2-a01', ruleId: 'customer.ownership', reasonDefault: '公海客户转入私海并指定有效负责人', bodyKind: 'customerAction', needsReceiver: true })
+  }
+  if (own === 'private') {
+    out.push({ dim: 'ownership', dimLabel: '归属', label: '回收到公海', act: 'sm0202-2-a02', ruleId: 'customer.ownership', reasonDefault: '客户释放回公海（服务端校验无有效保护期）', bodyKind: 'customerAction', danger: true })
+  }
+
+  if (coop === 'normal') {
+    out.push({ dim: 'cooperation', dimLabel: '合作', label: '暂停合作', act: 'sm0202-3-a01', ruleId: 'customer.cooperation', reasonDefault: '客户暂停业务合作', bodyKind: 'customerAction' })
+  }
+  if (coop === 'paused') {
+    out.push({ dim: 'cooperation', dimLabel: '合作', label: '恢复正常合作', act: 'sm0202-3-a02', ruleId: 'customer.cooperation', reasonDefault: '客户恢复正常合作', bodyKind: 'customerAction' })
+  }
+  if (coop === 'normal' || coop === 'paused') {
+    out.push({ dim: 'cooperation', dimLabel: '合作', label: '终止合作', act: 'sm0202-3-a03', ruleId: 'customer.cooperation', reasonDefault: '终止客户合作关系（归档历史）', bodyKind: 'customerAction', danger: true })
+  }
+
+  if (risk !== 'watch') {
+    out.push({ dim: 'risk', dimLabel: '风险', label: '列入风险关注（watch）', act: 'sm0202-4-a01', ruleId: 'customer.risk', reasonDefault: '列入风险关注名单', bodyKind: 'customerAction' })
+  }
+  if (risk !== 'limited') {
+    out.push({ dim: 'risk', dimLabel: '风险', label: '限制交易（limited）', act: 'sm0202-4-a04', ruleId: 'customer.risk', reasonDefault: '限制交易并加强审核', bodyKind: 'customerAction' })
+  }
+  if (risk !== 'blocked') {
+    out.push({ dim: 'risk', dimLabel: '风险', label: '列入黑名单（blocked）', act: 'sm0202-4-a07', ruleId: 'customer.risk', reasonDefault: '列入黑名单阻断高风险业务', bodyKind: 'customerAction', danger: true })
+  }
+  if (['watch', 'limited', 'blocked'].includes(risk)) {
+    out.push({ dim: 'risk', dimLabel: '风险', label: '解除风险恢复正常（normal）', act: 'sm0202-4-a10', ruleId: 'customer.risk', reasonDefault: '风险因素消除，恢复正常风险等级', bodyKind: 'customerAction' })
+  }
+  return out
+}
+
+/** SM0205-1 企业联系人关系：unknown→employed(a01)、unknown/employed→left(a02/a03)；left 为终态无复职边。 */
+export function contactEmploymentActions(rel: Row): TransitionOption[] {
+  const emp = str(rel, 'employment') || 'unknown'
+  if (emp === 'unknown') {
+    return [
+      { label: '核实在职', act: 'sm0205-1-a01', ruleId: 'contact.employment', reasonDefault: '已与客户核实该联系人在职', bodyKind: 'contactEmployment' },
+      { label: '登记离职', act: 'sm0205-1-a02', ruleId: 'contact.employment', reasonDefault: '核实该联系人已离职（取消主联系人标记）', bodyKind: 'contactEmployment', danger: true, needsLeftOn: true },
+    ]
+  }
+  if (emp === 'employed') {
+    return [
+      { label: '登记离职', act: 'sm0205-1-a03', ruleId: 'contact.employment', reasonDefault: '该联系人已离职（取消主联系人标记；撤权门户另行处理）', bodyKind: 'contactEmployment', danger: true, needsLeftOn: true },
+    ]
+  }
+  return []
+}
+
+export function routeRuleTransitionActions(row: Row): TransitionOption[] {
+  return row.enabled
+    ? [{ label: '停用规则', act: 'sm0212-1-a02', ruleId: 'routeRule.disable', reasonDefault: '停用自动分配规则（不命中新线索自动分配）' }]
+    : [{ label: '启用规则', act: 'sm0212-1-a01', ruleId: 'routeRule.enable', reasonDefault: '启用自动分配规则（服务端校验至少一名接收中成员）' }]
+}
+
+export function routeMemberTransitionActions(row: Row): TransitionOption[] {
+  return row.accepting
+    ? [{ label: '暂停接单', act: 'sm0213-1-a01', ruleId: 'routeMember.disable', reasonDefault: '暂停该成员自动接单' }]
+    : [{ label: '恢复接单', act: 'sm0213-1-a02', ruleId: 'routeMember.enable', reasonDefault: '恢复该成员自动接单（员工须在职有效）' }]
+}
+
+export function pipelineTransitionActions(row: Row): TransitionOption[] {
+  return row.enabled
+    ? [{ label: '停用流程', act: 'sm0221-1-a02', ruleId: 'pipeline.disable', reasonDefault: '停用流程仅阻止新商机选用，不影响存量商机' }]
+    : [{ label: '启用流程', act: 'sm0221-1-a01', ruleId: 'pipeline.enable', reasonDefault: '启用销售流程（服务端要求至少配置一个阶段）' }]
+}
+
+export function seoRuleTransitionActions(row: Row): TransitionOption[] {
+  return row.enabled
+    ? [{ label: '停用规则', act: 'sm0121-1-a01', ruleId: 'seoRule.disable', reasonDefault: '停用 SEO/跳转规则' }]
+    : [{ label: '启用规则', act: 'sm0121-1-a02', ruleId: 'seoRule.enable', reasonDefault: '启用 SEO/跳转规则' }]
+}
+
+/** 正式 SM0122-1：A02 open→ignored（运营忽略）、A03 重开（后端同时支持 fixed/ignored→open）；A01 为系统复检边不开放人工代点。 */
+export function seoIssueTransitionActions(row: Row): TransitionOption[] {
+  const state = str(row, 'state')
+  if (state === 'open') {
+    return [{ label: '忽略问题', act: 'sm0122-1-a02', ruleId: 'seoIssue.ignore', reasonDefault: '确认当前阶段暂不处理该问题（暂停告警，复检可重开）', bodyKind: 'cmsAction' }]
+  }
+  if (state === 'fixed' || state === 'ignored') {
+    return [{ label: '重开问题', act: 'sm0122-1-a03', ruleId: 'seoIssue.reopen', reasonDefault: '问题复发或撤销忽略，重新打开待处理', bodyKind: 'cmsAction' }]
+  }
+  return []
+}
+
+export function promptTransitionActions(row: Row): TransitionOption[] {
+  return row.enabled
+    ? [{ label: '停用弹窗', act: 'sm0118-1-a02', ruleId: 'prompt.disable', reasonDefault: '停用营销弹窗展示' }]
+    : [{ label: '启用弹窗', act: 'sm0118-1-a01', ruleId: 'prompt.enable', reasonDefault: '启用营销弹窗展示' }]
+}
+
+export function chatTransitionActions(row: Row): TransitionOption[] {
+  const state = str(row, 'state')
+  if (state === 'open') {
+    return [
+      { label: '转接人工', act: 'sm0123-1-a01', ruleId: 'chat.route', reasonDefault: '转接至人工坐席队列（默认转本人）', bodyKind: 'chatAction', needsReceiver: true },
+      { label: '直接结束', act: 'sm0123-1-a03', ruleId: 'chat.close', reasonDefault: '会话无需接入直接关闭', bodyKind: 'chatAction', danger: true },
+    ]
+  }
+  if (state === 'routing') {
+    return [
+      { label: '接入会话', act: 'sm0123-1-a02', ruleId: 'chat.takeover', reasonDefault: '坐席本人接入承接会话（独占 human）', bodyKind: 'chatAction' },
+      { label: '结束转接', act: 'sm0123-1-a04', ruleId: 'chat.close', reasonDefault: '结束转接中的会话', bodyKind: 'chatAction', danger: true },
+    ]
+  }
+  if (state === 'human') {
+    return [{ label: '结束会话', act: 'sm0123-1-a05', ruleId: 'chat.close', reasonDefault: '本次人工咨询已完成，结束会话', bodyKind: 'chatAction', danger: true }]
+  }
+  return []
+}
+
+export function demoTransitionActions(row: Row): TransitionOption[] {
+  const state = str(row, 'state')
+  if (state === 'pending') {
+    return [
+      { label: '确认场次', act: 'sm0227-1-a01', ruleId: 'demo.confirm', reasonDefault: '演示时间、产品与人员已确认，通知客户', bodyKind: 'demoAction' },
+      { label: '取消预约', act: 'sm0227-1-a05', ruleId: 'demo.cancel', reasonDefault: '客户取消本次演示预约', bodyKind: 'demoAction', danger: true },
+    ]
+  }
+  if (state === 'booked') {
+    return [
+      { label: '开始演示', act: 'sm0227-1-a02', ruleId: 'demo.start', reasonDefault: '演示按计划开始', bodyKind: 'demoAction' },
+      { label: '登记缺席', act: 'sm0227-1-a04', ruleId: 'demo.absent', reasonDefault: '客户未到场，登记缺席（不计完成演示）', bodyKind: 'demoAction' },
+      { label: '取消场次', act: 'sm0227-1-a06', ruleId: 'demo.cancel', reasonDefault: '已确认场次取消（不计完成演示）', bodyKind: 'demoAction', danger: true },
+    ]
+  }
+  if (state === 'running') {
+    return [{ label: '完成演示', act: 'sm0227-1-a03', ruleId: 'demo.complete', reasonDefault: '演示完成，记录客户反馈与结论', bodyKind: 'demoAction', needsConclusion: true }]
+  }
+  return []
+}
+
+export function canRescheduleDemo(row: Row): boolean {
+  return ['pending', 'booked'].includes(str(row, 'state'))
+}
+
+/** CustomerActionReq 严格白名单构造（deny_unknown_fields；可选数组/字符串仅在非空时下发）。 */
+export function buildCustomerActionBody(input: {
+  reason: string
+  evidenceIds?: string[]
+  receiverId?: string
+  until?: string
+}): { ok: boolean; body: Row; error?: string } {
+  const reason = input.reason.trim()
+  if (!reason || reason.length > 500) return { ok: false, body: {}, error: '操作原因必填且长度 1~500 字' }
+  const body: Row = { reason }
+  const ev = (input.evidenceIds || []).map((s) => s.trim()).filter(Boolean)
+  if (ev.length) body.evidence_ids = ev
+  if (input.receiverId?.trim()) body.receiver_id = input.receiverId.trim()
+  if (input.until?.trim()) body.until = input.until.trim()
+  return { ok: true, body }
+}
+
+/**
+ * PatchContact 安全构造：
+ * methods 为服务端全量替换（先 DELETE 再 INSERT），所以：
+ * 1) replaceMethods=false 时绝不携带 methods（仅改姓名/首选方式）；
+ * 2) replaceMethods=true 时校验所有渠道均为用户新录入明文（严禁把含 * 的掩码值写回真实字段）。
+ */
+export function buildPatchContactBody(
+  input: {
+    name?: string
+    preferred?: string
+    replaceMethods: boolean
+    methods?: Array<{ kind: string; value: string }>
+  },
+  baseline: Row,
+): { ok: boolean; body: Row; error?: string } {
+  const body: Row = {}
+  const name = input.name?.trim()
+  if (name !== undefined && name !== str(baseline, 'name')) {
+    if (!name || name.length > 100) return { ok: false, body: {}, error: '联系人姓名长度须为 1~100 字' }
+    body.name = name
+  }
+  const preferred = input.preferred?.trim()
+  if (preferred !== undefined && preferred !== str(baseline, 'preferred')) {
+    if (preferred.length > 20) return { ok: false, body: {}, error: '首选联系方式说明 preferred 不超过 20 字' }
+    body.preferred = preferred
+  }
+  if (input.replaceMethods) {
+    const list = (input.methods || []).map((m) => ({ kind: m.kind.trim(), value: m.value.trim() })).filter((m) => m.kind || m.value)
+    if (list.length > 10) return { ok: false, body: {}, error: '联系渠道最多 10 条' }
+    for (const m of list) {
+      if (!m.kind || m.kind.length > 20) return { ok: false, body: {}, error: '联系渠道 kind 必填且不超过 20 字' }
+      if (!m.value || m.value.length > 254) return { ok: false, body: {}, error: '联系渠道 value 必填且不超过 254 字' }
+      if (isMaskedValue(m.value) || m.value.includes('*')) {
+        return { ok: false, body: {}, error: '联系渠道全量替换禁止提交掩码值（含 *）：请重新录入完整明文号码/邮箱，或不勾选替换渠道' }
+      }
+    }
+    body.methods = list
+  }
+  if (Object.keys(body).length === 0) {
+    return { ok: false, body: {}, error: '没有需要提交的变更（未改姓名/首选方式且未勾选替换联系渠道）' }
+  }
+  return { ok: true, body }
+}
+
+/** 渠道费用金额文本校验（对齐 ops.rs create_campaign_cost：非负、整数或最多两位小数，不经浮点）。 */
+export function validateCostAmount(raw: string): { ok: boolean; value: string; error?: string } {
+  const v = raw.trim()
+  if (!v) return { ok: false, value: '', error: '费用金额必填' }
+  if (!/^\d+(\.\d{1,2})?$/.test(v)) {
+    return { ok: false, value: '', error: '金额须为非负数字且最多两位小数（如 3200.00），不接受负数或多余小数位' }
+  }
+  const [ip, fp = ''] = v.split('.')
+  const normIp = ip.replace(/^0+(?=\d)/, '')
+  const normFp = fp.padEnd(2, '0')
+  return { ok: true, value: `${normIp}.${normFp}` }
+}
+
+/** 阶段概率十进制字符串校验与规范化（禁浮点；won 须恰为 1、lost 须恰为 0）。 */
+export function validateStageProbability(probability: string, outcome: string): { ok: boolean; value: string; error?: string } {
+  const raw = probability.trim()
+  if (!/^(0|1)(\.\d+)?$/.test(raw)) {
+    return { ok: false, value: '', error: '成交概率须为 0~1 的十进制字符串（如 0.35），不可超出 0..1' }
+  }
+  const [ip, fp = ''] = raw.split('.')
+  const fracTrim = fp.replace(/0+$/, '')
+  if (ip === '1' && fracTrim !== '') {
+    return { ok: false, value: '', error: '成交概率不能超过 1（仅允许 0~1 之间）' }
+  }
+  const norm = fracTrim ? `${ip}.${fracTrim}` : ip
+  const out = outcome || 'open'
+  if (!['open', 'won', 'lost'].includes(out)) return { ok: false, value: '', error: '阶段结局 outcome 仅允许 open/won/lost' }
+  if (out === 'won' && norm !== '1') return { ok: false, value: '', error: '赢单结局（outcome=won）概率须为 1' }
+  if (out === 'lost' && norm !== '0') return { ok: false, value: '', error: '输单结局（outcome=lost）概率须为 0' }
+  return { ok: true, value: norm }
+}
+
+/** 报价确认/查看 409 码文案分类（前端展示统一口径：非接收人或版本失效返回 409 且不携带 confirmed_at）。 */
+export function quoteAccessErrorCopy(status: number | undefined, code: string): { title: string; detail: string } | null {
+  if (status !== 409 && status !== 403) return null
+  if (code === '02_021_STALE_QUOTE') {
+    return {
+      title: '报价确认/访问被拒绝（409 02_021_STALE_QUOTE）',
+      detail:
+        '服务端先校验报价归属与当前成员投递接收人资格，再判断报价状态：非投递接收人本人、无有效投递或版本已替代/过期时返回 409 02_021_STALE_QUOTE，响应不携带 confirmed_at，视图也不会展示任何确认时间。',
+    }
+  }
+  if (code === '02_020_QUOTE_ACCESS') {
+    return {
+      title: '报价已撤销、过期、被新版本替代或非本成员投递（409 02_020_QUOTE_ACCESS）',
+      detail: '服务端拒绝返回报价单正文，视图已隐藏报价明细且不展示 confirmed_at。请联系报价负责人重新出具并投递有效版本。',
+    }
+  }
+  return null
 }

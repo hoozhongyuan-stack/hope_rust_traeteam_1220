@@ -348,9 +348,10 @@ export async function runCmsScenarios({ runScenario, adminPage, adminContext, br
       await apiOrThrow(adminContext, 'POST', `/api/v1/staff/customers/${cidReal}/contacts`, {
         body: { name: `渠道联系人${idx}`, methods: [{ kind: 'mobile', value: ph }], roles: ['user'], main_flag: true },
       })
-      const fpub = await apiOrThrow(adminContext, 'GET', `/api/v1/public/forms/${S.formId}`)
+      const fpub = await apiOrThrow(adminContext, 'GET', `/api/v1/public/forms/${S.formId}`, { publicHost: S.domainHost })
       const sub = await apiOrThrow(adminContext, 'POST', `/api/v1/public/forms/${S.formId}/submissions`, {
         version: fpub.revision,
+        publicHost: S.domainHost,
         body: { revision: fpub.revision, payload: { person: `核实人${idx}`, mobile: ph, demand: '重复身份人工核实' }, consent: true },
       })
       reviewIds.push(sub.receipt)

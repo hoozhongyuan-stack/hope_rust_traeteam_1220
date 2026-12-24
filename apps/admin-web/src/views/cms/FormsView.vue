@@ -70,6 +70,7 @@ const designError = ref('')
 // 沙盒
 const sandboxOpen = ref(false)
 const sandboxFormId = ref('')
+const sandboxSiteId = ref('')
 const sandboxSourceTitle = ref('')
 
 // 提交详情
@@ -269,6 +270,7 @@ async function submitDesigner() {
 
 function openSandbox(row: Row) {
   sandboxFormId.value = str(row, 'id')
+  sandboxSiteId.value = str(row, 'site_id')
   sandboxSourceTitle.value = `${str(row, 'title')}（${str(row, 'code')} V${row.revision} · ${enumLabel(row.status)}）`
   sandboxOpen.value = true
 }
@@ -517,7 +519,7 @@ async function submitAction() {
     </el-drawer>
 
     <el-dialog v-model="sandboxOpen" :title="`表单公开沙盒 · ${sandboxSourceTitle}`" width="640px" style="max-width: calc(100vw - 32px)">
-      <PublicFormSandbox :form-id="sandboxFormId" />
+      <PublicFormSandbox :form-id="sandboxFormId" :site-id="sandboxSiteId" />
     </el-dialog>
 
     <el-drawer v-model="subDetailOpen" title="原始咨询详情（字段权限保护）" size="640px">

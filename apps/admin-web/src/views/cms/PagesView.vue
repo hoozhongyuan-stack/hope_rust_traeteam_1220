@@ -17,7 +17,7 @@ import { buildTree, paginate } from '@/lib/collection'
 import { PAGE_KIND_OPTIONS } from '@/lib/b2Catalog'
 import { enumLabel, str, type Row } from '@/lib/b2Types'
 import type { TransitionOption } from '@/lib/b2Logic'
-import { buildPatchBody } from '@/lib/b2Logic'
+import { buildPatchBody, directoryTransitionActions, pageTransitionActions } from '@/lib/b2Logic'
 import { formatDateTime } from '@/lib/time'
 
 const route = useRoute()
@@ -82,7 +82,22 @@ const dirTrees = computed(() => {
     position: str(d, 'position'),
     enabled: d.enabled,
   }))
-  return buildTree(mapped)
+  // buildTree 返回 { data, children } 包装节点；转换为 el-tree 与插槽直接可用的扁平字段节点
+  interface RawTreeWrap {
+    data: DirTreeInput
+    children: RawTreeWrap[]
+  }
+  const toNode = (n: RawTreeWrap): Row => ({
+    id: n.data.id,
+    parent_id: n.data.parent_id,
+    name: n.data.name,
+    terminal: n.data.terminal,
+    position: n.data.position,
+    sort: n.data.sort,
+    enabled: n.data.enabled,
+    children: (n.children || []).map(toNode),
+  })
+  return (buildTree(mapped) as unknown as RawTreeWrap[]).map(toNode)
 })
 
 const dirPageIds = computed(() => {
@@ -278,6 +293,177 @@ async function submitTransition() {
 function goDecor(row: Row) {
   router.push({ path: '/cms/decorations', query: { site: str(row, 'site_id'), page: str(row, 'id') } })
 }
+
+// ---------------- 栏目建档 / PATCH 编辑与排序 / sm0107-1 启停 ----------------
+
+const dirFormOpen = ref(false)
+const dirFormMode = ref<'create' | 'edit'>('create')
+const dirFormTarget = ref<Row | null>(null)
+const dirFormSaving = ref(false)
+const dirFormError = ref('')
+const dirForm = reactive({ title: '', parent_id: '', position: 1, terminal: 'pc', page_id: '' })
+
+const dirActOpen = ref(false)
+const dirActTarget = ref<{ row: Row; opt: TransitionOption } | null>(null)
+const dirActReason = ref('')
+
+function dirCandidates(excludeId?: string): Row[] {
+  const sid = dirFormMode.value === 'edit' && dirFormTarget.value ? str(dirFormTarget.value, 'site_id') : siteId.value
+  return directories.value.filter((d) => (!sid || str(d, 'site_id') === sid) && str(d, 'id') !== excludeId)
+}
+
+function openDirCreate() {
+  dirFormMode.value = 'create'
+  dirFormTarget.value = null
+  Object.assign(dirForm, { title: '', parent_id: '', position: directories.value.length + 1, terminal: terminal.value === 'h5' ? 'h5' : 'pc', page_id: '' })
+  dirFormError.value = ''
+  dirFormOpen.value = true
+}
+
+function openDirEdit(row: Row) {
+  dirFormMode.value = 'edit'
+  dirFormTarget.value = row
+  Object.assign(dirForm, {
+    title: str(row, 'title'),
+    parent_id: str(row, 'parent_id'),
+    position: Number(row.sort ?? row.position ?? 0) || 0,
+    terminal: str(row, 'terminal') || 'pc',
+    page_id: str(row, 'page_id'),
+  })
+  dirFormError.value = ''
+  dirFormOpen.value = true
+}
+
+async function submitDirForm() {
+  dirFormError.value = ''
+  if (!dirForm.title.trim()) {
+    dirFormError.value = '栏目名称 title 必填（≤120 字）'
+    return
+  }
+  if (!Number.isInteger(Number(dirForm.position)) || Math.abs(Number(dirForm.position)) > 1_000_000) {
+    dirFormError.value = '排序 position 须为整数且在 -1000000~1000000 范围内'
+    return
+  }
+  dirFormSaving.value = true
+  try {
+    if (dirFormMode.value === 'create') {
+      const sid = siteId.value || str(sites.value[0], 'id')
+      if (!sid) {
+        dirFormError.value = '请先选择目标站点'
+        return
+      }
+      const body: { title: string; parent_id?: string; position: number; terminal: string; page_id?: string } = {
+        title: dirForm.title.trim(),
+        position: Number(dirForm.position),
+        terminal: dirForm.terminal,
+        ...(dirForm.parent_id ? { parent_id: dirForm.parent_id } : {}),
+        ...(dirForm.page_id ? { page_id: dirForm.page_id } : {}),
+      }
+      await ctx.runAction('cmsDir.create', () => cmsB2Api.createDirectory(sid, body), {
+        throwOnError: true,
+        onSuccess: async () => {
+          dirFormOpen.value = false
+          ElMessage.success('栏目已创建并默认启用')
+          await loadAll()
+        },
+      })
+    } else {
+      const row = dirFormTarget.value
+      if (!row) return
+      const body: { title?: string; parent_id?: string; position?: number; terminal?: string; page_id?: string } = {}
+      if (dirForm.title.trim() !== str(row, 'title')) body.title = dirForm.title.trim()
+      if (dirForm.parent_id && dirForm.parent_id !== str(row, 'parent_id')) body.parent_id = dirForm.parent_id
+      if (Number(dirForm.position) !== (Number(row.sort ?? 0) || 0)) body.position = Number(dirForm.position)
+      if (dirForm.terminal !== str(row, 'terminal')) body.terminal = dirForm.terminal
+      if (dirForm.page_id && dirForm.page_id !== str(row, 'page_id')) body.page_id = dirForm.page_id
+      if (Object.keys(body).length === 0) {
+        dirFormError.value = '没有需要修改的栏目字段（上级与目标页仅支持改绑到同站对象，不支持置空）'
+        return
+      }
+      await ctx.runAction('cmsDir.update', () => cmsB2Api.patchDirectory(str(row, 'id'), body, Number(row.row_version || 1)), {
+        throwOnError: true,
+        localBody: body,
+        latestLoader: () => listRecords('cms-directory').then((rs) => rs.find((x) => str(x, 'id') === str(row, 'id')) || {}),
+        retryTask: (nv) => cmsB2Api.patchDirectory(str(row, 'id'), body, nv),
+        onSuccess: async () => {
+          dirFormOpen.value = false
+          ElMessage.success('栏目资料已更新（PATCH If-Match 通过）')
+          await loadAll()
+        },
+      })
+    }
+  } catch (err) {
+    dirFormError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    dirFormSaving.value = false
+  }
+}
+
+async function shiftDirectory(row: Row, delta: number) {
+  const nextPos = (Number(row.sort ?? row.position ?? 0) || 0) + delta
+  await ctx.runAction('cmsDir.sort', () => cmsB2Api.patchDirectory(str(row, 'id'), { position: nextPos }, Number(row.row_version || 1)), {
+    successText: `栏目排序已保存为 position=${nextPos}`,
+    localBody: { position: nextPos },
+    latestLoader: () => listRecords('cms-directory').then((rs) => rs.find((x) => str(x, 'id') === str(row, 'id')) || {}),
+    retryTask: (nv) => cmsB2Api.patchDirectory(str(row, 'id'), { position: nextPos }, nv),
+    onSuccess: loadAll,
+  })
+}
+
+function startDirTransition(row: Row) {
+  const opt = directoryTransitionActions(row)[0]
+  if (!opt) return
+  dirActTarget.value = { row, opt }
+  dirActReason.value = opt.reasonDefault
+  dirActOpen.value = true
+}
+
+async function submitDirTransition() {
+  if (!dirActTarget.value || !dirActReason.value.trim()) return
+  const { row, opt } = dirActTarget.value
+  await ctx.runAction(opt.ruleId, () => cmsB2Api.directoryAction(str(row, 'id'), opt.act, dirActReason.value.trim(), Number(row.row_version || 1)), {
+    successText: `${opt.label}成功`,
+    onSuccess: async () => {
+      dirActOpen.value = false
+      await loadAll()
+    },
+  })
+}
+
+// ---------------- 页面 SM0103-1 手工上下架/回收/恢复 ----------------
+
+const pageActOpen = ref(false)
+const pageActTarget = ref<{ row: Row; opt: TransitionOption } | null>(null)
+const pageActReason = ref('')
+
+function pageActionsFor(row: Row): TransitionOption[] {
+  const sid = str(row, 'site_id')
+  const hasOtherLiveHome = pages.value.some(
+    (p) => str(p, 'site_id') === sid && str(p, 'id') !== str(row, 'id') && str(p, 'kind') === 'home' && str(p, 'status') === 'live' && !p.deleted_at,
+  )
+  const siteRow = sites.value.find((s) => str(s, 'id') === sid)
+  const sitePublished = siteRow ? Boolean(siteRow.published_id) : undefined
+  return pageTransitionActions(row, { hasOtherLiveHome, sitePublished })
+}
+
+function startPageAction(row: Row, opt: TransitionOption) {
+  if (opt.disabledReason) return
+  pageActTarget.value = { row, opt }
+  pageActReason.value = opt.reasonDefault
+  pageActOpen.value = true
+}
+
+async function submitPageAction() {
+  if (!pageActTarget.value || !pageActReason.value.trim()) return
+  const { row, opt } = pageActTarget.value
+  await ctx.runAction(opt.ruleId, () => cmsB2Api.pageAction(str(row, 'id'), opt.act, pageActReason.value.trim(), Number(row.row_version || 1)), {
+    successText: `页面「${opt.label}」已提交成功`,
+    onSuccess: async () => {
+      pageActOpen.value = false
+      await loadAll()
+    },
+  })
+}
 </script>
 
 <template>
@@ -285,7 +471,7 @@ function goDecor(row: Row) {
     <PageHeader
       title="页面及导航管理"
       ui-code="UI-01-16"
-      description="栏目树按 PC/H5 与导航位置只读核对（栏目写接口未挂载，不做假拖拽排序）；页面支持建档、基础资料修改与装修版本流转"
+      description="栏目支持建档、资料与排序 PATCH、启停（SM0107-1）；页面支持建档、资料修改、装修版本与 SM0103-1 手工上线/下架/回收/恢复"
     >
       <template #breadcrumb>员工 PC 后台 / 官网管理 / 页面及导航管理</template>
       <template #actions>
@@ -294,13 +480,13 @@ function goDecor(row: Row) {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G03', 'B2-FE-G04']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10', 'B2-FE-G25']" />
 
     <div class="cms-layout">
       <div class="panel dir-panel">
         <div class="panel-title" style="font-size: 16px">
-          <span>栏目与导航（只读树）</span>
-          <el-tag size="small" type="info">{{ directories.length }} 条</el-tag>
+          <span>栏目与导航（真实台账）</span>
+          <ActionButton rule-id="cmsDir.create" label="+ 新建栏目" size="small" type="primary" test-id="create-dir-btn" @click="openDirCreate" />
         </div>
         <div class="query-bar" style="gap: 8px">
           <el-radio-group v-model="terminal" size="small">
@@ -326,27 +512,34 @@ function goDecor(row: Row) {
           @node-click="(node: Row) => (selectedDirId = selectedDirId === str(node, 'id') ? '' : str(node, 'id'))"
         >
           <template #default="{ data }">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 3px 0">
+            <div class="dir-node-row">
               <span style="font-weight: 500">{{ data.name }}</span>
-              <el-tag size="small" effect="plain">{{ str(data, 'terminal') || '通用' }} / {{ str(data, 'position') || '未指定位' }}</el-tag>
+              <el-tag size="small" effect="plain">sort={{ directories.find((d) => str(d, 'id') === data.id)?.sort ?? 0 }} · {{ str(data, 'terminal') }} / {{ str(data, 'position') }}</el-tag>
               <StatusPill :value="data.enabled ? 'active' : 'disabled'" :label="data.enabled ? '启用' : '停用'" />
+              <span class="dir-node-ops" @click.stop>
+                <ActionButton rule-id="cmsDir.update" label="编辑" link size="small" :test-id="`dir-edit-${data.id}`" @click="openDirEdit(directories.find((d) => str(d, 'id') === data.id)!)" />
+                <ActionButton rule-id="cmsDir.sort" label="上移" link size="small" :test-id="`dir-up-${data.id}`" @click="shiftDirectory(directories.find((d) => str(d, 'id') === data.id)!, -1)" />
+                <ActionButton rule-id="cmsDir.sort" label="下移" link size="small" :test-id="`dir-down-${data.id}`" @click="shiftDirectory(directories.find((d) => str(d, 'id') === data.id)!, 1)" />
+                <ActionButton
+                  :rule-id="data.enabled ? 'cmsDir.disable' : 'cmsDir.enable'"
+                  :label="data.enabled ? '停用' : '启用'"
+                  link
+                  size="small"
+                  :danger="Boolean(data.enabled)"
+                  :test-id="`dir-toggle-${data.id}`"
+                  @click="startDirTransition(directories.find((d) => str(d, 'id') === data.id)!)"
+                />
+              </span>
             </div>
           </template>
         </el-tree>
-        <EmptyBlock v-else description="当前筛选下暂无栏目数据（可在数据库迁移后只读查看）" />
+        <EmptyBlock v-else description="当前筛选下暂无栏目数据，可点击「新建栏目」建档" />
         <div v-if="selectedDirId" style="margin-top: 8px">
           <el-button size="small" link @click="selectedDirId = ''">清除栏目过滤</el-button>
         </div>
-
-        <el-divider content-position="left">栏目维护（接口未挂载）</el-divider>
-        <div class="actions-row">
-          <el-tooltip content="栏目新建 API-01-015 未挂载（B2-FE-G03）" placement="top"><span><el-button size="small" disabled>新增栏目</el-button></span></el-tooltip>
-          <el-tooltip content="栏目启停 API-01-056/057 未挂载（B2-FE-G03）" placement="top"><span><el-button size="small" disabled>启停栏目</el-button></span></el-tooltip>
-          <el-tooltip content="栏目名称/链接/排序 PATCH 接口未定义（TBD-14），禁止拖拽后假保存" placement="top">
-            <span><el-button size="small" disabled>编辑 / 拖拽排序</el-button></span>
-          </el-tooltip>
-          <el-tooltip content="栏目删除接口未定义（TBD-14）" placement="top"><span><el-button size="small" type="danger" plain disabled>删除</el-button></span></el-tooltip>
-        </div>
+        <p class="muted" style="font-size: 12px; margin-top: 10px">
+          栏目通过 PATCH 真实保存 position（position 同时写入 sort 整数列）与启停；后端未提供栏目物理删除接口，仅支持停用。
+        </p>
       </div>
 
       <div class="panel">
@@ -381,15 +574,27 @@ function goDecor(row: Row) {
           <el-table-column label="更新时间" width="170">
             <template #default="{ row }">{{ formatDateTime(str(row, 'updated_at')) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="320" fixed="right">
+          <el-table-column label="操作" min-width="420" fixed="right">
             <template #default="{ row }">
-              <div class="actions-row" style="gap: 4px">
+              <div class="actions-row" style="gap: 4px" :data-test="`page-row-ops-${row.id}`">
                 <ActionButton rule-id="page.update" label="编辑资料" link @click="openEdit(row)" />
                 <el-button size="small" link type="primary" @click="goDecor(row)">去装修</el-button>
-                <el-button size="small" link @click="openVersions(row)">版本({{ pageVersions.filter((v) => str(v, 'page_id') === str(row, 'id')).length }})</el-button>
-                <el-tooltip content="页面上下架由发布批次原子驱动，手工 SM0103 接口未挂载（B2-FE-G04）" placement="top">
-                  <span><el-button size="small" link disabled>手工上下架</el-button></span>
-                </el-tooltip>
+                <el-button size="small" link @click="openVersions(row)">版本</el-button>
+                <template v-for="opt in pageActionsFor(row)" :key="opt.act">
+                  <el-tooltip v-if="opt.disabledReason" :content="opt.disabledReason" placement="top">
+                    <span><el-button size="small" link disabled>{{ opt.label }}</el-button></span>
+                  </el-tooltip>
+                  <ActionButton
+                    v-else
+                    :rule-id="opt.ruleId"
+                    :label="opt.label"
+                    link
+                    :danger="opt.danger"
+                    :type="opt.danger ? 'danger' : 'primary'"
+                    :test-id="`page-act-${opt.act}-${row.id}`"
+                    @click="startPageAction(row, opt)"
+                  />
+                </template>
               </div>
             </template>
           </el-table-column>
@@ -427,7 +632,7 @@ function goDecor(row: Row) {
         </el-form-item>
         <el-form-item label="同站唯一访问路径 path（以 / 开头）" required>
           <el-input v-model="createForm.path" class="mono" maxlength="512" placeholder="如 /products" data-test="page-path-input" />
-          <div v-if="createForm.kind !== 'home'" class="muted" style="font-size: 12px">提示：若将已有页面修改为已发布路径，请确认 301/302 跳转规则（SEO 跳转写接口未挂载）。</div>
+          <div v-if="createForm.kind !== 'home'" class="muted" style="font-size: 12px">提示：若将已有页面修改为已发布路径，请确认已在「SEO规则与巡检」配置 301/302 跳转规则。</div>
         </el-form-item>
         <el-form-item label="栏目分组 group_name（可选）"><el-input v-model="createForm.group_name" maxlength="80" /></el-form-item>
       </el-form>
@@ -483,15 +688,83 @@ function goDecor(row: Row) {
       </template>
     </el-dialog>
 
+    <el-dialog v-model="dirFormOpen" :title="dirFormMode === 'create' ? '新建栏目（API-01-015）' : '编辑栏目资料与排序（PATCH）'" width="560px" data-test="dir-form-dialog">
+      <div v-if="dirFormError" class="field-error-msg" role="alert" data-test="dir-form-error">{{ dirFormError }}</div>
+      <el-form label-position="top" @submit.prevent="submitDirForm">
+        <el-form-item label="栏目名称 title（≤120 字）" required><el-input v-model="dirForm.title" maxlength="120" data-test="dir-title-input" /></el-form-item>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
+          <el-form-item label="终端 terminal">
+            <el-select v-model="dirForm.terminal" style="width: 100%" data-test="dir-terminal-select">
+              <el-option label="PC" value="pc" />
+              <el-option label="H5" value="h5" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="排序 position（整数）"><el-input-number v-model="dirForm.position" :min="-1000000" :max="1000000" style="width: 100%" data-test="dir-position-input" /></el-form-item>
+        </div>
+        <p class="muted" style="font-size: 12px; margin: -4px 0 10px">服务端当前将 position 数值同时写入排序列 sort 与 position 字段（字符串形式）；导航位置筛选按 position 值匹配。</p>
+        <el-form-item label="上级栏目 parent_id（须同站，可选）">
+          <el-select v-model="dirForm.parent_id" clearable style="width: 100%" data-test="dir-parent-select">
+            <el-option v-for="d in dirCandidates(dirFormTarget ? str(dirFormTarget, 'id') : undefined)" :key="str(d, 'id')" :value="str(d, 'id')" :label="str(d, 'title')" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="绑定目标页面 page_id（须同站，可选）">
+          <el-select v-model="dirForm.page_id" clearable filterable style="width: 100%" data-test="dir-page-select">
+            <el-option v-for="p in pages.filter((x) => !siteId || str(x, 'site_id') === siteId)" :key="str(p, 'id')" :value="str(p, 'id')" :label="`${str(p, 'title')}（${str(p, 'path')}）`" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dirFormOpen = false">取消</el-button>
+        <ActionButton :rule-id="dirFormMode === 'create' ? 'cmsDir.create' : 'cmsDir.update'" label="保存栏目" :loading="dirFormSaving" test-id="submit-dir-form" @click="submitDirForm" />
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="dirActOpen" :title="`栏目${dirActTarget?.opt.label || ''}（SM0107-1）`" width="480px" data-test="dir-act-dialog">
+      <el-form label-position="top" @submit.prevent="submitDirTransition">
+        <el-form-item label="操作原因（1~500 字）" required>
+          <el-input v-model="dirActReason" type="textarea" :rows="3" maxlength="500" data-test="dir-act-reason" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dirActOpen = false">取消</el-button>
+        <el-button type="primary" :disabled="!dirActReason.trim()" data-test="submit-dir-act" @click="submitDirTransition">确认提交</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="pageActOpen" :title="`页面${pageActTarget?.opt.label || ''}（SM0103-1）`" width="500px" data-test="page-action-dialog">
+      <el-alert type="info" :closable="false" show-icon :title="`动作码 ${pageActTarget?.opt.act}：${pageActTarget?.opt.label}`" description="上线要求站点已有发布批次（01_043_GUARD）；首页下架要求存在其他 live 替代首页（01_044_GUARD）；恢复草稿校验路径未被占用（01_046_DUPLICATE）。" style="margin-bottom: 12px" />
+      <el-form label-position="top" @submit.prevent="submitPageAction">
+        <el-form-item label="操作原因（1~500 字）" required>
+          <el-input v-model="pageActReason" type="textarea" :rows="3" maxlength="500" data-test="page-act-reason" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="pageActOpen = false">取消</el-button>
+        <el-button type="primary" :disabled="!pageActReason.trim()" data-test="submit-page-act" @click="submitPageAction">确认提交</el-button>
+      </template>
+    </el-dialog>
+
   </div>
 </template>
 
 <style scoped>
 .cms-layout {
   display: grid;
-  grid-template-columns: 340px minmax(0, 1fr);
+  grid-template-columns: 400px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+.dir-node-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 3px 0;
+  width: 100%;
+}
+.dir-node-ops {
+  display: inline-flex;
+  margin-left: auto;
 }
 @media (max-width: 1199px) {
   .cms-layout {

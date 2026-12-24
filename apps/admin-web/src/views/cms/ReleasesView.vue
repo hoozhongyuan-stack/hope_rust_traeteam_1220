@@ -287,7 +287,12 @@ function detailItems(id: string) {
       <div class="query-bar" style="margin-bottom: 8px">
         <span style="font-size: 13px; font-weight: 600">可发布页面版本（state=ready / published）：</span>
         <el-button size="small" link @click="selectedVersionIds = []">清空勾选</el-button>
-        <span class="muted" style="font-size: 12px">定时发布时间选择器已禁用：服务端定时调度 Worker 未启用（TECH §12.7），当前固定即时原子生效。</span>
+      </div>
+      <div class="query-bar" style="margin-bottom: 8px">
+        <span data-test="scheduled-release-input" style="display: inline-flex">
+          <el-date-picker model-value="" type="datetime" disabled placeholder="定时发布时间（顺延未开放）" style="width: 240px" />
+        </span>
+        <span class="muted" style="font-size: 12px">定时发布时间选择器禁用：服务端定时调度 Worker 未启用（TECH §14.5 顺延 B3/B4），当前固定即时原子生效。</span>
       </div>
 
       <el-checkbox-group v-model="selectedVersionIds" data-test="release-version-checkboxes">

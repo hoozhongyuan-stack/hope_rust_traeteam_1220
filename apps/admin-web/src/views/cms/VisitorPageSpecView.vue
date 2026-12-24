@@ -366,7 +366,7 @@ async function fetchSnapshot(quiet = false) {
                     </el-select>
                   </el-form-item>
                 </el-form>
-                <PublicFormSandbox v-if="activeFormId" :key="activeFormId" :form-id="activeFormId" />
+                <PublicFormSandbox v-if="activeFormId" :key="activeFormId" :form-id="activeFormId" :site-id="siteId" :public-host="host" />
                 <EmptyBlock v-else description="暂无可选表单，请先在「获客表单与咨询记录」创建并启用表单" />
               </div>
 

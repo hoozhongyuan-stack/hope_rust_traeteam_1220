@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { api, apiOrThrow, fillByTest, clickByTest, selectOption, shot, sql, escapeSql, uiLogin, ENV } from './e2e-b2-helpers.mjs'
+import { api, apiOrThrow, fillByTest, clickByTest, selectOption, shot, sql, escapeSql, uiLogin, getRecordAny, listRecordsAny, ENV } from './e2e-b2-helpers.mjs'
 
 const ROLE_SALES = '01900000-0000-7000-8000-000000000003'
 const ROLE_SALES_MGR = '01900000-0000-7000-8000-000000000004'
@@ -10,7 +10,7 @@ function genPhone(prefix = '136') {
 }
 
 async function getRecordById(context, resource, id) {
-  return apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}/${id}`)
+  return getRecordAny(context, resource, id)
 }
 
 async function listAll(context, resource) {
@@ -25,10 +25,6 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
   fixtures.push({
     type: 'org_employee + iam_account + iam_binding + iam_rule（测试身份）',
     reason: 'B1 员工入职激活与 MFA 带外投递为独立长流程，为聚焦 B2 业务联调按 PRODUCT §1.3 用 SQL 夹具建立在职销售/主管/窄权限测试账号（密码哈希复用管理员，口令同为测试口令），密码不明文写库外其他位置',
-  })
-  fixtures.push({
-    type: 'crm_pipeline + crm_stage（销售流程阶段种子）',
-    reason: 'TECH §12.7 明确销售流程与阶段写接口顺延未挂载，但 create_opportunity 强制引用启用 outcome=open 的 crm_stage.id，按 §1.3 准备测试流程与阶段静态外键夹具',
   })
 
   function insertStaff(login, name, roleId) {
@@ -55,7 +51,7 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
       body: { dept_id: deptId, position_id: posId, primary_job: true, starts_at: startsAt },
     })
   }
-  fixtures[fixtures.length - 2].type = 'org_employee + iam_account + iam_binding + iam_rule（测试身份；主岗任职走真实 HTTP API-09-006）'
+  fixtures[fixtures.length - 1].type = 'org_employee + iam_account + iam_binding（测试员工身份，主岗任职走真实 HTTP API-09-006）'
 
   // 窄权限角色：拥有 crm_lead list/read/update（触发前端代理权限点显示「核实有效」），但无 sm0201-1-a02 权限
   const narRoleId = crypto.randomUUID()
@@ -69,31 +65,44 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
     body: { dept_id: deptId, position_id: posId, primary_job: true, starts_at: startsAt },
   })
 
-  // 流程与阶段夹具
-  const pipeId = crypto.randomUUID()
-  const s1 = crypto.randomUUID()
-  const s2 = crypto.randomUUID()
-  const sw = crypto.randomUUID()
-  sql(`INSERT INTO crm_pipeline (id, code, revision, name, criteria, enabled) VALUES ('${pipeId}', 'B2_PIPE_${rs}', 1, 'B2联调标准软件销售流程', '{}', true);`)
-  sql(`INSERT INTO crm_stage (id, pipeline_id, name, sort, probability, required_data, skip_allowed, outcome) VALUES
-    ('${s1}', '${pipeId}', '初步沟通', 1, 0.10, '{}', false, 'open'),
-    ('${s2}', '${pipeId}', '方案报价', 2, 0.40, '{}', false, 'open');`)
-  sql(`INSERT INTO crm_stage (id, pipeline_id, name, sort, probability, required_data, skip_allowed, outcome) VALUES ('${sw}', '${pipeId}', '已成交', 90, 1, '{}', false, 'won');`)
-
   state.salesA = salesA
   state.salesB = salesB
   state.mgr = mgr
   state.narrow = narrow
-  state.pipeId = pipeId
-  state.stageS1Id = s1
-  state.stageS2Id = s2
-  state.stageWonId = sw
 
   // 浏览器 UI 真实登录
   const mgrUI = await uiLogin(browser, { login: mgr.login, password: mgr.password })
   const saUI = await uiLogin(browser, { login: salesA.login, password: salesA.password })
   const sbUI = await uiLogin(browser, { login: salesB.login, password: salesB.password })
   Object.assign(state, { mgrUI, saUI, sbUI })
+
+  // 流程与阶段已由后端 fe33f80 提供真实 HTTP 写接口（API-02-028/029/sm0221-1），不再使用 SQL 夹具
+  fixtures.push({
+    type: '已改用真实 HTTP：crm_pipeline / crm_stage 建档与启用（API-02-028/029/sm0221-1）',
+    reason: '原 TECH §12.7 顺延的销售流程/阶段写接口已挂载，本脚本改由销售主管真实 HTTP 创建并启用，不再写 SQL 夹具',
+  })
+  const mgrCtxHttp = mgrUI.context
+  const pipeData = await apiOrThrow(mgrCtxHttp, 'POST', '/api/v1/staff/definitions/crm-pipeline', {
+    body: { code: `B2_PIPE_${rs}`, name: 'B2联调标准软件销售流程', criteria: {} },
+  })
+  const pipeId = pipeData.id
+  const mkStage = (name, sort, probability, outcome) =>
+    apiOrThrow(mgrCtxHttp, 'POST', '/api/v1/staff/definitions/crm-stage', {
+      body: { pipeline_id: pipeId, name, sort, probability, required_data: {}, skip_allowed: false, outcome },
+    })
+  const s1 = (await mkStage('初步沟通', 1, '0.10', 'open')).id
+  const s2 = (await mkStage('方案报价', 2, '0.40', 'open')).id
+  const sw = (await mkStage('已成交', 90, '1', 'won')).id
+  const pipeRow = await getRecordAny(mgrCtxHttp, 'crm-pipeline', pipeId)
+  const enabledPipe = await apiOrThrow(mgrCtxHttp, 'POST', `/api/v1/staff/actions/crm-pipeline/${pipeId}/sm0221-1-a01`, {
+    version: pipeRow.row_version,
+    body: { reason: '联调流程已配置阶段，启用供新建商机选用' },
+  })
+  if (!enabledPipe.enabled) throw new Error('HTTP 启用销售流程失败')
+  state.pipeId = pipeId
+  state.stageS1Id = s1
+  state.stageS2Id = s2
+  state.stageWonId = sw
 
   async function createCustomerMember(loginPrefix, customerId, contactId, name) {
     const login = `${loginPrefix}_${rs}`
@@ -125,7 +134,7 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
   const mgrPage = S.mgrUI.page
   const saPage = S.saUI.page
 
-  await runScenario('E2E-08', '线索建档、数据范围隔离（分配前销售不可见）、批量部分失败回执与 UI 分配、销售按钮裁剪', {
+  await runScenario('E2E-08', '线索建档、私海他人不可见与 shared 掩码隔离、批量部分失败回执与 UI 分配、销售按钮裁剪', {
     uiCodes: ['UI-02-02'],
     mode: 'UI + 跨角色 API 验证',
     fixturesUsed: ['销售/主管测试账号 SQL 夹具（已在 fixtures 登记）'],
@@ -164,8 +173,19 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     S.lnId = ln.id
     S.laCode = la.code
 
+    // fe33f80 口径（TECH §14.2）：owner_id IS NULL 且 assignment IN ('pending','pool') 标记 shared 对销售 read/list 开放，敏感字段仍默认掩码；
+    // 真正的私海隔离以「他人已负责线索（assigned 且 owner 非本人）不可见/直读 403」为准断言。
     const saBefore = await listAll(saCtx, 'crm-lead')
-    c.check('数据范围隔离：分配前 owner_id 为空的线索不出现在销售 self_and_collab 列表中', !saBefore.some((l) => l.id === la.id), `salesListCount=${saBefore.length}`)
+    const laSharedForSales = saBefore.find((l) => l.id === la.id)
+    c.check('fe33f80 G20 shared 口径：未分配 pending 线索对销售列表可见（shared read）且手机号按默认字段策略掩码不含明文', Boolean(laSharedForSales) && JSON.stringify(laSharedForSales).includes('****') && !JSON.stringify(laSharedForSales).includes(laPhone), `laInList=${Boolean(laSharedForSales)}`)
+    const privateForB = await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/leads', { body: { title: `他人私海隔离线索-${S.rs}`, source: '私海隔离测试', phone: genPhone('133') } })
+    const privLeadId = privateForB.lead_id
+    await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/leads/assignments', {
+      body: { items: [{ lead_id: privLeadId, row_version: 1, employee_id: S.salesB.employeeId }], reason: '分配给销售乙验证他人私海隔离' },
+    })
+    const saPrivateList = await listAll(saCtx, 'crm-lead')
+    const saReadPriv = await api(saCtx, 'GET', `/api/v1/staff/records/crm-lead/${privLeadId}`)
+    c.check('私海数据范围隔离仍严格生效：归属销售乙的 assigned 私海线索不出现在销售甲列表且销售甲直读返回 403', !saPrivateList.some((l) => l.id === privLeadId) && saReadPriv.status === 403, `inList=${saPrivateList.some((l) => l.id === privLeadId)}, directHTTP=${saReadPriv.status}`)
 
     // API 部分失败批量分配：La 合法版本给 salesA，Lb 故意给错误版本 9999 给 salesB
     const freshLa = await getRecordById(mgrCtx, 'crm-lead', la.id)
@@ -315,7 +335,7 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
 
     const rightPanel = saPage.locator('.conv-layout .panel').last()
     await rightPanel.locator('.el-form-item').filter({ hasText: '姓名' }).locator('input').first().fill('王联系人')
-    await rightPanel.locator('.el-form-item').filter({ hasText: '手机（明文非掩码）' }).locator('input').first().fill('13987654321')
+    await rightPanel.locator('.el-form-item').filter({ hasText: '手机（明文非掩码）' }).locator('input').first().fill(genPhone('139'))
     await rightPanel.locator('[data-test="convert-expected"]').fill('66000.00')
     const stageInputLoc = rightPanel.locator('input[data-test="convert-stage-id-input"]')
     if ((await stageInputLoc.count()) > 0) await stageInputLoc.fill(S.stageS1Id)
@@ -402,7 +422,9 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     c.check('主管在公海列表 UI 领取成功（owner_id 变为领取人本人）', p1After.owner_id === S.mgr.employeeId && p1After.assignment === 'assigned')
     await shot(mgrPage, '25-manager-pool-claim-success.png')
 
-    // 2) 销售甲 UI 列表为空提示缺口 G20，用按编号领取兜底走真实领取接口
+    // 2) G20 已解除：销售 self_and_collab 已能在公海候选列表读到未领取记录，再验证按编号领取兜底入口仍可用
+    const saPoolLeads = await listAll(saCtx, 'crm-lead')
+    c.check('G20 已解除：销售甲通过真实列表接口可看到公海候选记录 p1b（owner_id=NULL shared 读）', saPoolLeads.some((l) => l.id === p1b.id), `salesPoolVisible=${saPoolLeads.some((l) => l.id === p1b.id)}`)
     await saPage.goto('/crm/pools', { waitUntil: 'networkidle' })
     await saPage.waitForTimeout(600)
     await saPage.locator('.el-collapse-item__header').filter({ hasText: '按原单编号领取' }).click()
@@ -414,7 +436,7 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     await clickByTest(saPage, 'manual-claim-btn')
     await saPage.locator('[data-test="manual-claim-success"]').waitFor({ state: 'visible', timeout: 10000 })
     const p1bAfter = await getRecordById(adminContext, 'crm-lead', p1b.id)
-    c.check('销售甲通过 UI 按编号领取公海记录成功（缺口 G20 兜底路径，真实 claim 接口）', p1bAfter.owner_id === S.salesA.employeeId && p1bAfter.assignment === 'assigned')
+    c.check('销售甲通过 UI 按编号领取公海记录成功（真实 claim 接口）', p1bAfter.owner_id === S.salesA.employeeId && p1bAfter.assignment === 'assigned')
     await shot(saPage, '26-sales-manual-pool-claim.png')
 
     // 并发领取 p2：两个销售同时抢同一条
@@ -487,7 +509,7 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
   await runScenario('E2E-14', '商机看板新建、推进阶段确认抽屉落库、手工赢单 02_016_WON 拒绝与暂停激活', {
     uiCodes: ['UI-02-10', 'API-02-015', 'API-02-016'],
     mode: 'UI 新建与推进 + API 禁赢单校验',
-    fixturesUsed: ['crm_pipeline/crm_stage SQL 夹具'],
+    fixturesUsed: ['流程/阶段已由 setupCrmActors 通过真实 HTTP 创建（无 SQL 夹具）'],
   }, async (c) => {
     await saPage.goto('/crm/opportunities', { waitUntil: 'networkidle' })
     await clickByTest(saPage, 'create-opp-btn')

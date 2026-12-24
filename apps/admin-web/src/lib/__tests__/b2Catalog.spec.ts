@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   ALL_B2_FORMAL_PAGES,
   CONTRACT_GAPS,
+  DEFERRED_SCOPE_ITEMS,
+  RESOLVED_GAPS,
   FORM_MAPPINGS,
   MODULE1_PAGES,
   MODULE2_PAGES,
@@ -42,18 +44,41 @@ describe('B2 正式页面台账与校验器 b2Catalog.ts', () => {
     expect(findFormalPage('NOPE')).toBeUndefined()
   })
 
-  it('契约缺口台账完整且编号唯一，gapsForUi 正确分流', () => {
-    expect(CONTRACT_GAPS.length).toBeGreaterThanOrEqual(16)
+  it('活动缺口台账不含已解除/部分阻断项，已解除与顺延六项单独归档', () => {
+    expect(CONTRACT_GAPS.length).toBeGreaterThanOrEqual(12)
     const gapCodes = CONTRACT_GAPS.map((g) => g.code)
     expect(new Set(gapCodes).size).toBe(gapCodes.length)
     for (const g of CONTRACT_GAPS) {
       expect(g.evidence.length).toBeGreaterThan(10)
       expect(g.handling.length).toBeGreaterThan(10)
       expect(g.uiCodes.length).toBeGreaterThan(0)
+      expect(g.level).not.toBe('部分阻断')
+      expect(g.resolvedIn).toBeUndefined()
     }
 
-    expect(gapsForUi('UI-01-15').some((g) => g.code === 'B2-FE-G02')).toBe(true)
-    expect(gapsForUi('UI-02-06').some((g) => g.code === 'B2-FE-G17')).toBe(true)
+    // 已解除缺口（域名/栏目/页面上下架/坐席/掩码/公海列表/流程字典/幂等回放/确认越权）移入 RESOLVED_GAPS 追溯
+    expect(gapCodes).not.toContain('B2-FE-G02')
+    expect(gapCodes).not.toContain('B2-FE-G22')
+    expect(gapCodes).not.toContain('B2-FE-G23')
+    const resolvedCodes = RESOLVED_GAPS.map((g) => g.code)
+    for (const c of ['B2-FE-G02', 'B2-FE-G03', 'B2-FE-G04', 'B2-FE-G08', 'B2-FE-G17', 'B2-FE-G20', 'B2-FE-G21', 'B2-FE-G22', 'B2-FE-G23']) {
+      expect(resolvedCodes).toContain(c)
+    }
+    for (const g of RESOLVED_GAPS) expect(g.resolvedIn).toBeTruthy()
+
+    // 顺延六项完整且唯一
+    expect(DEFERRED_SCOPE_ITEMS).toHaveLength(6)
+    expect(DEFERRED_SCOPE_ITEMS.map((d) => d.key)).toEqual([
+      'scheduled-release',
+      'pdf-excel-export',
+      'oss-direct-upload',
+      'team-todo-sse',
+      'approval-center',
+      'ai-service',
+    ])
+
+    expect(gapsForUi('UI-01-15').some((g) => g.code === 'B2-FE-G02')).toBe(false)
+    expect(gapsForUi('UI-02-06').some((g) => g.code === 'B2-FE-G25')).toBe(true)
     expect(gapsForUi('UI-01-01').every((g) => !['全部 B2 页面'].includes(g.uiCodes[0]))).toBe(true)
   })
 
@@ -96,6 +121,9 @@ describe('B2 正式页面台账与校验器 b2Catalog.ts', () => {
     expect(n?.props).not.toHaveProperty('onclick')
     expect(n?.props).not.toHaveProperty('onLoad')
     expect(normalizeBlock({ component: 'x', revision: 3, props: {} })?.revision).toBe(3)
+    // G02 render_page 输出 {code, revision, props} 兼容
+    const byCode = normalizeBlock({ code: 'hero', revision: 2, props: { title: '公开快照标题' } })
+    expect(byCode).toMatchObject({ component: 'hero', revision: 2, props: { title: '公开快照标题' } })
   })
 
   it('validateFormDesign 全分支预校验（与服务端白名单对齐）', () => {

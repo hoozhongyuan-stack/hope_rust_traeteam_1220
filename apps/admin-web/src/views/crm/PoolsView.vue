@@ -12,7 +12,7 @@ import RecordField from '@/components/b2/RecordField.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
 import { ApiClientError } from '@/lib/http'
-import { validatePoolInput } from '@/lib/b2Logic'
+import { validatePoolInput, routeRuleTransitionActions, routeMemberTransitionActions, parseJsonObjectText } from '@/lib/b2Logic'
 import { POOL_RULE_BASELINE } from '@/lib/b2Catalog'
 import { enumLabel, str, type Row } from '@/lib/b2Types'
 
@@ -23,6 +23,7 @@ const rules = ref<Row[]>([])
 const members = ref<Row[]>([])
 const leads = ref<Row[]>([])
 const customers = ref<Row[]>([])
+const employees = ref<Row[]>([])
 const loading = ref(true)
 const error = ref<unknown>(null)
 
@@ -103,6 +104,7 @@ async function loadAll() {
       ctx.guardedLoad('crm-route-member', () => listRecords('crm-route-member'), (r) => (members.value = r)),
       ctx.guardedLoad('crm-lead', () => listRecords('crm-lead'), (r) => (leads.value = r), (e) => (error.value = e)),
       ctx.guardedLoad('crm-customer', () => listRecords('crm-customer'), (r) => (customers.value = r)),
+      ctx.guardedLoad('org-employee', () => listRecords('org-employee'), (r) => (employees.value = r)),
     ])
     if (!manualClaim.pool_id && poolsForClaimKind.value[0]) {
       manualClaim.pool_id = str(poolsForClaimKind.value[0], 'id')
@@ -222,11 +224,161 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
     onSuccess: loadAll,
   })
 }
+
+// ---------------- 分配规则（API-02-004 / sm0212-1）与成员（API-02-027 / sm0213-1） ----------------
+
+const ruleFormOpen = ref(false)
+const ruleFormSaving = ref(false)
+const ruleFormError = ref('')
+const ruleForm = reactive({ code: '', priority: 10, method: 'weighted', criteriaText: '{}', employeeIds: [] as string[], extraIdsText: '', weight: 1 })
+
+function openRuleCreate() {
+  Object.assign(ruleForm, {
+    code: `rr_${Date.now().toString(36).slice(-5)}`,
+    priority: 10,
+    method: 'weighted',
+    criteriaText: '{}',
+    employeeIds: [],
+    extraIdsText: '',
+    weight: 1,
+  })
+  ruleFormError.value = ''
+  ruleFormOpen.value = true
+}
+
+async function submitRuleCreate() {
+  ruleFormError.value = ''
+  const cr = parseJsonObjectText(ruleForm.criteriaText, 'criteria 匹配条件')
+  if (!cr.ok) {
+    ruleFormError.value = cr.error || 'criteria 非法'
+    return
+  }
+  if (!ruleForm.code.trim() || ruleForm.code.trim().length > 48) {
+    ruleFormError.value = '规则编码 code 必填且不超过 48 字'
+    return
+  }
+  if (!Number.isInteger(Number(ruleForm.priority))) {
+    ruleFormError.value = '优先级 priority 必须为整数'
+    return
+  }
+  const extraIds = ruleForm.extraIdsText.split(/[\s,，;]+/).map((s) => s.trim()).filter(Boolean)
+  const mergedIds = Array.from(new Set([...ruleForm.employeeIds, ...extraIds]))
+  for (const id of mergedIds) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      ruleFormError.value = `成员 employee_id「${id}」不是合法 UUID`
+      return
+    }
+  }
+  if (!mergedIds.length) {
+    ruleFormError.value = '至少选择或输入一名初始分配成员（服务端要求 members 非空）'
+    return
+  }
+  if (!Number.isInteger(Number(ruleForm.weight)) || Number(ruleForm.weight) <= 0) {
+    ruleFormError.value = '成员权重 weight 必须为正整数'
+    return
+  }
+  ruleFormSaving.value = true
+  try {
+    await ctx.runAction('routeRule.create', () =>
+      crmB2Api.createRoutingRule({
+        code: ruleForm.code.trim(),
+        priority: Number(ruleForm.priority),
+        method: ruleForm.method,
+        criteria: cr.value,
+        members: mergedIds.map((id) => ({ employee_id: id, weight: Number(ruleForm.weight) })),
+      }), {
+        throwOnError: true,
+        onSuccess: async (res) => {
+          ruleFormOpen.value = false
+          ElMessage.success(`分配规则已创建（rule_id=${str(res, 'rule_id')}，revision=${Number(res.revision || 1)}，初态停用，启用需点击「启用规则」）`)
+          await loadAll()
+        },
+      })
+  } catch (err) {
+    ruleFormError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    ruleFormSaving.value = false
+  }
+}
+
+const rmFormOpen = ref(false)
+const rmFormSaving = ref(false)
+const rmFormError = ref('')
+const rmForm = reactive({ rule_id: '', employee_id: '', weight: 1, dailyCap: null as number | null, holdingCap: null as number | null })
+
+function openMemberCreate() {
+  rmForm.rule_id = str(sortedRules.value[0], 'id')
+  rmForm.employee_id = ''
+  rmForm.weight = 1
+  rmForm.dailyCap = null
+  rmForm.holdingCap = null
+  rmFormError.value = ''
+  rmFormOpen.value = true
+}
+
+async function submitMemberCreate() {
+  rmFormError.value = ''
+  if (!rmForm.rule_id || !rmForm.employee_id) {
+    rmFormError.value = '请选择目标规则与员工'
+    return
+  }
+  if (!Number.isInteger(Number(rmForm.weight)) || Number(rmForm.weight) <= 0) {
+    rmFormError.value = '权重 weight 必须为正整数'
+    return
+  }
+  if ((rmForm.dailyCap !== null && rmForm.dailyCap < 0) || (rmForm.holdingCap !== null && rmForm.holdingCap < 0)) {
+    rmFormError.value = '上限配置不得为负数'
+    return
+  }
+  rmFormSaving.value = true
+  try {
+    await ctx.runAction('routeMember.create', () =>
+      crmB2Api.createRouteMember({
+        rule_id: rmForm.rule_id,
+        employee_id: rmForm.employee_id,
+        weight: Number(rmForm.weight),
+        ...(rmForm.dailyCap !== null ? { daily_cap: Number(rmForm.dailyCap) } : {}),
+        ...(rmForm.holdingCap !== null ? { holding_cap: Number(rmForm.holdingCap) } : {}),
+      }), {
+        throwOnError: true,
+        onSuccess: async () => {
+          rmFormOpen.value = false
+          ElMessage.success('分配成员已加入规则（初始 accepting=true；重复加入同一规则返回 409 02_027_DUPLICATE）')
+          await loadAll()
+        },
+      })
+  } catch (err) {
+    rmFormError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    rmFormSaving.value = false
+  }
+}
+
+const cfgActDlg = reactive({ open: false, kind: 'rule' as 'rule' | 'member', row: null as Row | null, act: '', ruleId: '', label: '', reason: '' })
+
+function startCfgAction(kind: 'rule' | 'member', row: Row, opt: { act: string; ruleId: string; label: string; reasonDefault: string }) {
+  Object.assign(cfgActDlg, { open: true, kind, row, act: opt.act, ruleId: opt.ruleId, label: opt.label, reason: opt.reasonDefault })
+}
+
+async function submitCfgAction() {
+  if (!cfgActDlg.row || !cfgActDlg.reason.trim()) return
+  const row = cfgActDlg.row
+  const task = cfgActDlg.kind === 'rule'
+    ? () => crmB2Api.routeRuleAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), Number(row.row_version || 1))
+    : () => crmB2Api.routeMemberAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), Number(row.row_version || 1))
+  await ctx.runAction(cfgActDlg.ruleId, task, {
+    successText: `${cfgActDlg.label}成功`,
+    onSuccess: async () => {
+      cfgActDlg.open = false
+      await loadAll()
+    },
+  })
+}
 </script>
 
 <template>
   <div class="page-wrap">
-    <PageHeader title="公海及自动分配" ui-code="UI-02-03" description="公海池支持真实新建/启停与领取（行锁 + 条件更新 + 版本复核，并发仅一人成功）；分配规则与成员参数当前只读（写接口未挂载）">
+    <PageHeader title="公海及自动分配" ui-code="UI-02-03" description="公海池新建/启停与行锁领取、分配规则与成员新建/启停（配置写仅 all_authorized 主管/管理员可办）均已接真实接口">
       <template #breadcrumb>员工 PC 后台 / CRM 客户管理 / 公海及自动分配</template>
       <template #actions>
         <el-button :loading="loading" @click="loadAll">刷新</el-button>
@@ -234,7 +386,7 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G13', 'B2-FE-G15', 'B2-FE-G20']" />
+    <ContractGapAlert :codes="['B2-FE-G09']" />
 
     <!-- 公海池 -->
     <div class="panel">
@@ -261,7 +413,7 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
           </template>
         </el-table-column>
       </el-table>
-      <EmptyBlock v-if="!filteredPools.length && !loading" description="当前数据范围下未返回公海池档案（self_and_collab 池主档归属判定限制见 B2-FE-G13）；主管 all_authorized 可正常查看与管理" :can-create="ctx.canDo('pool.create')" create-label="新建公海池" @create="openCreate" />
+      <EmptyBlock v-if="!filteredPools.length && !loading" description="当前范围内暂无公海池档案（后端已将公海池标记 shared 开放读列表）；可点击「新建公海池」创建" :can-create="ctx.canDo('pool.create')" create-label="新建公海池" @create="openCreate" />
     </div>
 
     <!-- 公海领取 -->
@@ -282,10 +434,10 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
           </template>
         </el-table-column>
       </el-table>
-      <EmptyBlock v-if="!poolCandidates.length" :description="claimTab === 'lead' ? '当前账号数据范围内未返回可领公海列表（self_and_collab 对 owner_id 为空的公海记录不返回，见 B2-FE-G20；可用下方按编号领取或联系主管分配）' : '当前账号数据范围内未返回可领公海客户列表（见 B2-FE-G20；可用下方按编号领取或联系主管分配）'" />
+      <EmptyBlock v-if="!poolCandidates.length" description="当前范围内暂无未领取的公海候选记录（已领取的记录进入私海不再出现在本列表）" />
 
       <el-collapse style="margin-top: 12px">
-        <el-collapse-item title="按原单编号领取（数据范围未返回公海列表时使用 · 仍走真实行锁领取接口）" name="manual">
+        <el-collapse-item title="按原单编号领取（按已知编号直接行锁领取 · 走真实领取接口）" name="manual">
           <div v-if="manualClaimErr" class="field-error-msg" role="alert" data-test="manual-claim-error">{{ manualClaimErr }}</div>
           <el-alert v-if="manualClaimMsg" type="success" :closable="false" :title="manualClaimMsg" style="margin-bottom: 8px" data-test="manual-claim-success" />
           <el-form label-position="top" @submit.prevent="submitManualClaim">
@@ -309,34 +461,49 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
       </div>
     </div>
 
-    <!-- 自动分配规则与成员（只读） -->
+    <!-- 自动分配规则与成员（已放开真实写接口） -->
     <div class="panel">
       <div class="panel-title">
-        <span>自动分配规则优先级（本地只读排序展示，不代表已保存拖拽结果）</span>
+        <span>自动分配规则优先级（按 priority 升序展示；写操作需 all_authorized 主管/管理员）</span>
         <div class="actions-row">
-          <el-tooltip content="分配规则新建 API-02-004 未挂载（B2-FE-G15）" placement="top"><span><el-button size="small" type="primary" disabled>新建分配规则</el-button></span></el-tooltip>
-          <el-tooltip content="规则启停 API-02-056/057 未挂载（B2-FE-G15）" placement="top"><span><el-button size="small" disabled>启停规则</el-button></span></el-tooltip>
+          <ActionButton rule-id="routeRule.create" label="新建分配规则" size="small" type="primary" test-id="create-route-rule-btn" @click="openRuleCreate" />
         </div>
       </div>
-      <el-alert type="info" :closable="false" show-icon title="匹配顺序规则" description="先判已有客户与已有未转化线索归属，再按 priority 从小到大匹配首个有效启用规则；全部未命中或无人可接收 → 转 assignment=pending 待分配并通知主管。" style="margin-bottom: 12px" />
-      <el-table :data="sortedRules" size="small" row-key="id">
+      <el-alert type="info" :closable="false" show-icon title="匹配顺序与配置权限" description="先判已有客户与已有未转化线索归属，再按 priority 从小到大匹配首个有效启用规则；全部未命中或无人可接收 → 转 assignment=pending 待分配。普通销售（self_and_collab）可读规则列表，配置写仅 all_authorized 主管/管理员可见入口（服务端同样强校验）。" style="margin-bottom: 12px" />
+      <el-table :data="sortedRules" size="small" row-key="id" data-test="route-rules-table">
         <el-table-column prop="code" label="规则编码" width="150" />
-        <el-table-column prop="priority" label="优先级（数字小优先）" width="150" />
-        <el-table-column prop="method" label="分配方式 method" width="150" />
-        <el-table-column label="条件 criteria" min-width="200"><template #default="{ row }"><span class="mono" style="font-size: 11px">{{ JSON.stringify(row.criteria) }}</span></template></el-table-column>
+        <el-table-column label="版本" width="70"><template #default="{ row }">V{{ row.revision }}</template></el-table-column>
+        <el-table-column prop="priority" label="优先级" width="90" />
+        <el-table-column prop="method" label="分配方式 method" width="130" />
+        <el-table-column label="条件 criteria" min-width="180"><template #default="{ row }"><span class="mono" style="font-size: 11px">{{ JSON.stringify(row.criteria) }}</span></template></el-table-column>
         <el-table-column label="启用状态" width="100"><template #default="{ row }"><StatusPill :value="row.enabled ? 'active' : 'disabled'" :label="row.enabled ? '启用' : '停用'" /></template></el-table-column>
+        <el-table-column label="操作" width="140" fixed="right">
+          <template #default="{ row }">
+            <template v-for="opt in routeRuleTransitionActions(row)" :key="opt.act">
+              <ActionButton :rule-id="opt.ruleId" :label="opt.label" size="small" plain :danger="Boolean(row.enabled)" :test-id="`route-rule-act-${opt.act}-${row.id}`" @click="startCfgAction('rule', row, opt)" />
+            </template>
+          </template>
+        </el-table-column>
       </el-table>
-      <EmptyBlock v-if="!rules.length" description="暂无自动分配规则记录（写接口未挂载）" />
+      <EmptyBlock v-if="!rules.length" description="暂无自动分配规则记录（主管/管理员可点击「新建分配规则」创建）" />
 
-      <el-divider content-position="left">分配成员负荷与接单状态（crm_route_member 只读）</el-divider>
+      <el-divider content-position="left">分配成员负荷与接单状态（crm_route_member）</el-divider>
       <div class="actions-row" style="margin-bottom: 8px">
-        <el-tooltip content="成员配置/启停 API-02-027/058/059 未挂载（B2-FE-G15）" placement="top"><span><el-button size="small" disabled>配置成员 / 暂停接单</el-button></span></el-tooltip>
+        <ActionButton rule-id="routeMember.create" label="配置 / 新增分配成员" size="small" type="primary" plain test-id="create-route-member-btn" @click="openMemberCreate" />
       </div>
-      <el-table :data="members" size="small" row-key="id">
+      <el-table :data="members" size="small" row-key="id" data-test="route-members-table">
         <el-table-column label="员工 ID" min-width="170"><template #default="{ row }"><span class="mono">{{ row.employee_id }}</span></template></el-table-column>
-        <el-table-column prop="weight" label="权重 weight" width="110" />
-        <el-table-column label="日上限 / 持有上限" width="170"><template #default="{ row }">{{ row.daily_cap ?? '—' }} / {{ row.holding_cap ?? '—' }}</template></el-table-column>
-        <el-table-column label="接单状态" width="120"><template #default="{ row }"><StatusPill :value="row.accepting ? 'active' : 'paused'" :label="row.accepting ? '可接收' : '暂停接收'" /></template></el-table-column>
+        <el-table-column label="所属规则" min-width="130"><template #default="{ row }"><span class="mono">{{ str(rules.find((r) => str(r, 'id') === str(row, 'rule_id')) || {}, 'code') || str(row, 'rule_id').slice(0, 8) }}</span></template></el-table-column>
+        <el-table-column prop="weight" label="权重 weight" width="100" />
+        <el-table-column label="日上限 / 持有上限" width="160"><template #default="{ row }">{{ row.daily_cap ?? '—' }} / {{ row.holding_cap ?? '—' }}</template></el-table-column>
+        <el-table-column label="接单状态" width="110"><template #default="{ row }"><StatusPill :value="row.accepting ? 'active' : 'paused'" :label="row.accepting ? '可接收' : '暂停接收'" /></template></el-table-column>
+        <el-table-column label="操作" width="150" fixed="right">
+          <template #default="{ row }">
+            <template v-for="opt in routeMemberTransitionActions(row)" :key="opt.act">
+              <ActionButton :rule-id="opt.ruleId" :label="opt.label" size="small" plain :test-id="`route-member-act-${opt.act}-${row.id}`" @click="startCfgAction('member', row, opt)" />
+            </template>
+          </template>
+        </el-table-column>
       </el-table>
     </div>
 
@@ -394,6 +561,86 @@ async function poolAction(row: Row, opt: { act: string; ruleId: string; label: s
       <template #footer>
         <el-button @click="claimOpen = false">关闭</el-button>
         <ActionButton rule-id="pool.claim" label="确认领取（锁定防连点）" :loading="claimLoading" test-id="confirm-claim-btn" @click="submitClaim" />
+      </template>
+    </el-dialog>
+
+    <!-- 新建分配规则（API-02-004） -->
+    <el-dialog v-model="ruleFormOpen" title="新建自动分配规则（API-02-004）" width="640px" data-test="route-rule-create-dialog">
+      <div v-if="ruleFormError" class="field-error-msg" role="alert" data-test="route-rule-create-error">{{ ruleFormError }}</div>
+      <el-alert type="info" :closable="false" show-icon title="版本化配置说明" description="同一 code 重复创建自动生成新 revision（MAX(revision)+1），初态 enabled=false 且创建时批量写入初始成员（crm_route_member）；启用前须保证至少一名成员 accepting=true。" style="margin-bottom: 12px" />
+      <el-form label-position="top" @submit.prevent="submitRuleCreate">
+        <div style="display: grid; grid-template-columns: 1.4fr 1fr 1.2fr; gap: 12px">
+          <el-form-item label="规则编码 code（≤48）" required><el-input v-model="ruleForm.code" maxlength="48" data-test="route-rule-code-input" /></el-form-item>
+          <el-form-item label="优先级 priority（整数）" required><el-input-number v-model="ruleForm.priority" style="width: 100%" data-test="route-rule-priority-input" /></el-form-item>
+          <el-form-item label="分配方式 method">
+            <el-select v-model="ruleForm.method" style="width: 100%" data-test="route-rule-method-select">
+              <el-option label="weighted 按权重" value="weighted" />
+              <el-option label="round_robin 轮询" value="round_robin" />
+              <el-option label="fixed 固定" value="fixed" />
+              <el-option label="pool 公海池" value="pool" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="匹配条件 criteria（JSON 对象）"><el-input v-model="ruleForm.criteriaText" type="textarea" :rows="2" class="mono" data-test="route-rule-criteria-input" /></el-form-item>
+        <el-form-item label="初始分配成员（下拉选择，或在下方输入员工 UUID）" required>
+          <el-select v-model="ruleForm.employeeIds" multiple filterable placeholder="从可读取的员工目录选择（非组织角色目录接口可能 403 不可读）" style="width: 100%" data-test="route-rule-employees-select">
+            <el-option v-for="e in employees" :key="str(e, 'id')" :value="str(e, 'id')" :label="`${str(e, 'name')}（${str(e, 'staff_no')}）`" />
+          </el-select>
+          <el-input
+            v-model="ruleForm.extraIdsText"
+            class="mono"
+            style="margin-top: 8px"
+            placeholder="补充或直接输入员工 employee_id UUID（多个用逗号或空格分隔）"
+            data-test="route-extra-member-ids-input"
+          />
+        </el-form-item>
+        <el-form-item label="初始成员统一权重 weight（正整数）"><el-input-number v-model="ruleForm.weight" :min="1" style="width: 180px" data-test="route-rule-weight-input" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="ruleFormOpen = false">取消</el-button>
+        <ActionButton rule-id="routeRule.create" label="创建分配规则" :loading="ruleFormSaving" test-id="submit-route-rule" @click="submitRuleCreate" />
+      </template>
+    </el-dialog>
+
+    <!-- 新增分配成员（API-02-027） -->
+    <el-dialog v-model="rmFormOpen" title="新增分配成员（API-02-027）" width="540px" data-test="route-member-create-dialog">
+      <div v-if="rmFormError" class="field-error-msg" role="alert" data-test="route-member-create-error">{{ rmFormError }}</div>
+      <el-form label-position="top" @submit.prevent="submitMemberCreate">
+        <el-form-item label="所属分配规则 rule_id" required>
+          <el-select v-model="rmForm.rule_id" style="width: 100%" data-test="route-member-rule-select">
+            <el-option v-for="r in rules" :key="str(r, 'id')" :value="str(r, 'id')" :label="`${str(r, 'code')} V${r.revision}`" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="员工 employee_id（须在职且 accepts_lead=true）" required>
+          <el-select v-if="employees.length" v-model="rmForm.employee_id" filterable placeholder="选择员工" style="width: 100%" data-test="route-member-employee-select">
+            <el-option v-for="e in employees" :key="str(e, 'id')" :value="str(e, 'id')" :label="`${str(e, 'name')}（${str(e, 'staff_no')}）`" />
+          </el-select>
+          <el-input
+            v-else
+            v-model="rmForm.employee_id"
+            class="mono"
+            placeholder="员工目录列表对当前角色 403 不可读：请直接输入员工 employee_id UUID（服务端强校验在职与 accepts_lead）"
+            data-test="route-member-employee-input"
+          />
+        </el-form-item>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
+          <el-form-item label="权重 weight"><el-input-number v-model="rmForm.weight" :min="1" style="width: 100%" data-test="route-member-weight" /></el-form-item>
+          <el-form-item label="日上限 daily_cap"><el-input-number v-model="rmForm.dailyCap" :min="0" placeholder="不限" style="width: 100%" /></el-form-item>
+          <el-form-item label="持有上限 holding_cap"><el-input-number v-model="rmForm.holdingCap" :min="0" placeholder="不限" style="width: 100%" /></el-form-item>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button @click="rmFormOpen = false">取消</el-button>
+        <ActionButton rule-id="routeMember.create" label="添加分配成员" :loading="rmFormSaving" test-id="submit-route-member" @click="submitMemberCreate" />
+      </template>
+    </el-dialog>
+
+    <!-- 规则/成员启停原因弹窗 -->
+    <el-dialog v-model="cfgActDlg.open" :title="`${cfgActDlg.label}（${cfgActDlg.act}）`" width="480px" data-test="cfg-action-dialog">
+      <el-input v-model="cfgActDlg.reason" type="textarea" :rows="3" maxlength="500" data-test="cfg-action-reason" />
+      <template #footer>
+        <el-button @click="cfgActDlg.open = false">取消</el-button>
+        <el-button type="primary" :disabled="!cfgActDlg.reason.trim()" data-test="submit-cfg-action" @click="submitCfgAction">确认提交</el-button>
       </template>
     </el-dialog>
   </div>

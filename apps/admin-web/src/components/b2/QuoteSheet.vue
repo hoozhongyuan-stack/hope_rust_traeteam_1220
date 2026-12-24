@@ -24,7 +24,7 @@ const leaks = computed(() => findForbiddenQuoteKeys(props.quote))
       <div style="text-align: right">
         <div>有效期至：<strong>{{ quote.valid_until || '—' }}</strong></div>
         <div class="muted" style="margin-top: 4px; font-size: 13px">
-          <span v-if="quote.confirmed_at">客户确认时间：{{ formatDateTime(quote.confirmed_at) }}</span>
+          <span v-if="quote.confirmed_at && (quote.status === 'confirmed' || !quote.status)" data-test="quote-confirmed-at">客户确认时间：{{ formatDateTime(quote.confirmed_at) }}</span>
           <span v-else>当前状态：{{ quote.status || '待客户确认' }}</span>
         </div>
       </div>

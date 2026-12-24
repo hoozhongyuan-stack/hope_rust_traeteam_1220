@@ -13,7 +13,8 @@ import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ExportCsvDialog from '@/components/b2/ExportCsvDialog.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
-import { deriveTermState, buildPatchBody } from '@/lib/b2Logic'
+import { deriveTermState, buildPatchBody, customerDimensionActions, buildCustomerActionBody } from '@/lib/b2Logic'
+import type { TransitionOption } from '@/lib/b2Logic'
 import { paginate } from '@/lib/collection'
 import { CUSTOMER_KINDS } from '@/lib/b2Catalog'
 import { asRow, enumLabel, str, type Row } from '@/lib/b2Types'
@@ -316,6 +317,106 @@ async function submitDeleteRequest() {
     },
   })
 }
+
+// ---------------- 客户五维流转（SM0202-1/2/3/4） ----------------
+
+const custTransOpen = ref(false)
+const custTransOpt = ref<TransitionOption | null>(null)
+const custTransReason = ref('')
+const custTransEvidence = ref('')
+const custTransReceiver = ref('')
+const custTransSaving = ref(false)
+const custTransError = ref('')
+const employees = ref<Row[]>([])
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const custDimOptions = computed(() => (detailCustomer.value ? customerDimensionActions(detailCustomer.value) : []))
+const canAnyCustomerTransition = computed(() =>
+  ['customer.lifecycle', 'customer.ownership', 'customer.cooperation', 'customer.risk'].some((r) => ctx.canDo(r)),
+)
+
+function groupedCustOpts(dim: string): TransitionOption[] {
+  return custDimOptions.value.filter((o) => o.dim === dim)
+}
+
+async function openCustTransitions() {
+  custTransOpt.value = null
+  custTransReason.value = ''
+  custTransEvidence.value = ''
+  custTransReceiver.value = ''
+  custTransError.value = ''
+  custTransOpen.value = true
+  if (!employees.value.length) {
+    const ok = await ctx.guardedLoad('org-employee', () => listRecords('org-employee'), (r) => (employees.value = r))
+    void ok
+  }
+}
+
+function pickCustOpt(opt: TransitionOption) {
+  custTransOpt.value = opt
+  custTransReason.value = opt.reasonDefault
+  custTransEvidence.value = ''
+  custTransReceiver.value = ''
+  custTransError.value = ''
+}
+
+async function submitCustTransition() {
+  const c = detailCustomer.value
+  const opt = custTransOpt.value
+  if (!c || !opt) return
+  custTransError.value = ''
+  const evList = custTransEvidence.value.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean)
+  for (const ev of evList) {
+    if (!UUID_RE.test(ev)) {
+      custTransError.value = `事实依据 evidence_id「${ev}」不是合法 UUID`
+      return
+    }
+  }
+  if (opt.needsEvidence && !evList.length) {
+    custTransError.value = '恢复为成交客户（sm0202-1-a07）必须填写至少一个事实依据文件 evidence_ids（UUID）'
+    return
+  }
+  if (custTransReceiver.value.trim() && !UUID_RE.test(custTransReceiver.value.trim())) {
+    custTransError.value = '指定负责人 receiver_id 必须为合法员工 UUID'
+    return
+  }
+  const built = buildCustomerActionBody({
+    reason: custTransReason.value,
+    evidenceIds: evList,
+    receiverId: custTransReceiver.value.trim(),
+  })
+  if (!built.ok) {
+    custTransError.value = built.error || '请求参数非法'
+    return
+  }
+  const cid = str(c, 'id')
+  custTransSaving.value = true
+  try {
+    await ctx.runAction(opt.ruleId, async () => {
+      const fresh = await listRecords('crm-customer')
+      const frow = fresh.find((x) => str(x, 'id') === cid)
+      return crmB2Api.customerAction(cid, opt.act, built.body as { reason: string; evidence_ids?: string[]; receiver_id?: string; until?: string }, Number(frow?.row_version || c.row_version || 1))
+    }, {
+      throwOnError: true,
+      onSuccess: async (res) => {
+        custTransOpen.value = false
+        ElMessage.success(`${opt.label}已完成：${str(res, 'dim') || opt.dim}=${str(res, 'state')}（审计 history_id=${str(res, 'history_id').slice(0, 8)}…）`)
+        await loadAll()
+        const freshRow = customers.value.find((x) => str(x, 'id') === cid)
+        if (freshRow) {
+          detailCustomer.value = freshRow
+          await loadOverview()
+          loadedTabs.delete('protections')
+          await loadTabData('overview')
+        }
+      },
+    })
+  } catch (err) {
+    custTransError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    custTransSaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -333,7 +434,7 @@ async function submitDeleteRequest() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G10', 'B2-FE-G12', 'B2-FE-G13', 'B2-FE-G17']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G12', 'B2-FE-G13']" />
 
     <div class="panel">
       <div class="query-bar">
@@ -442,9 +543,11 @@ async function submitDeleteRequest() {
             <el-button size="small" plain @click="router.push({ path: '/crm/quotes', query: { customer: str(detailCustomer, 'id') } })">新报价</el-button>
             <el-button size="small" plain disabled title="合同起草属模块 03 B3，未开放">建合同（B3 未开放）</el-button>
             <ActionButton rule-id="customer.protect" label="申请保护" plain @click="openProtect" />
+            <el-button v-if="canAnyCustomerTransition" size="small" type="warning" plain data-test="open-cust-trans-btn" @click="openCustTransitions">五维状态流转</el-button>
+            <ActionButton rule-id="crmMerge.submit" label="提交合并申请" plain test-id="customer-merge-entry-btn" @click="router.push({ path: '/crm/ownership', query: { action: 'merge', customer: str(detailCustomer, 'id') } })" />
             <ActionButton rule-id="customer.deleteRequest" label="删除申请（进回收站）" danger plain @click="deleteOpen = true" />
           </div>
-          <div class="muted" style="font-size: 12px; margin-top: 8px">row_version=v{{ detailCustomer.row_version }} · 负责人 {{ detailCustomer.owner_id || '无' }} · 手动生命周期/合作/风险流转接口未挂载（B2-FE-G10），不可用下拉直改</div>
+          <div class="muted" style="font-size: 12px; margin-top: 8px">row_version=v{{ detailCustomer.row_version }} · 负责人 {{ detailCustomer.owner_id || '无' }} · 五维状态请通过「五维状态流转」按 SM0202-1/2/3/4 精确尾码变更（服务维只读不可手工改）</div>
         </div>
 
         <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
@@ -477,6 +580,7 @@ async function submitDeleteRequest() {
               <el-table-column label="主联系人" width="100"><template #default="{ row }">{{ row.main_flag ? '是' : '否' }}</template></el-table-column>
               <el-table-column label="在职关系" width="110"><template #default="{ row }"><StatusPill :value="row.employment" :label="enumLabel(row.employment)" /></template></el-table-column>
             </el-table>
+            <p class="muted" style="font-size: 12px; margin-top: 6px">联系人资料/渠道修改与在职离职流转请前往「联系人与企业关系」页操作；标签/回收站恢复未挂载说明见页面顶部边界台账。</p>
 
             <el-divider content-position="left">基础资料只读明细</el-divider>
             <el-descriptions :column="2" size="small" border>
@@ -595,6 +699,66 @@ async function submitDeleteRequest() {
     </el-dialog>
 
     <ExportCsvDialog v-model="exportOpen" object-type="crm-customer" object-label="客户档案" />
+
+    <!-- 客户五维流转弹窗 -->
+    <el-dialog v-model="custTransOpen" :title="`客户五维状态流转 · ${str(detailCustomer, 'name')}`" width="820px" style="max-width: calc(100vw - 32px)" data-test="customer-transition-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+      <div class="cust-dim-current actions-row" style="margin-bottom: 10px">
+        <el-tag size="small">生命周期：{{ enumLabel(detailCustomer?.lifecycle) }}</el-tag>
+        <el-tag size="small" type="info">归属：{{ enumLabel(detailCustomer?.ownership) }}</el-tag>
+        <el-tag size="small" type="warning">合作：{{ enumLabel(detailCustomer?.cooperation || 'normal') }}</el-tag>
+        <el-tag size="small" type="danger">风险：{{ enumLabel(detailCustomer?.risk || 'normal') }}</el-tag>
+      </div>
+      <div class="cust-dim-grid">
+        <div v-for="grp in [
+          { key: 'lifecycle', label: '生命周期 SM0202-1' },
+          { key: 'ownership', label: '归属 SM0202-2' },
+          { key: 'cooperation', label: '合作 SM0202-3' },
+          { key: 'risk', label: '风险 SM0202-4' },
+        ]" :key="grp.key" class="cust-dim-box">
+          <div style="font-weight: 600; margin-bottom: 8px; font-size: 13px">{{ grp.label }}</div>
+          <div class="actions-row" style="flex-direction: column; align-items: stretch; gap: 6px">
+            <template v-for="opt in groupedCustOpts(grp.key)" :key="opt.act">
+              <ActionButton
+                :rule-id="opt.ruleId"
+                :label="opt.label"
+                size="small"
+                :danger="opt.danger"
+                :type="custTransOpt?.act === opt.act ? (opt.danger ? 'danger' : 'primary') : (opt.danger ? 'danger' : 'info')"
+                :plain="custTransOpt?.act !== opt.act"
+                :test-id="`cust-trans-opt-${opt.act}`"
+                @click="pickCustOpt(opt)"
+              />
+            </template>
+            <span v-if="!groupedCustOpts(grp.key).length" class="muted" style="font-size: 12px">当前状态无可执行流转边</span>
+          </div>
+        </div>
+      </div>
+
+      <el-divider content-position="left">提交参数（CustomerActionReq 白名单：reason / evidence_ids / receiver_id）</el-divider>
+      <div v-if="custTransError" class="field-error-msg" role="alert" data-test="cust-trans-error">{{ custTransError }}</div>
+      <template v-if="custTransOpt">
+        <p style="font-size: 13px; margin: 0 0 8px">已选动作：<strong>{{ custTransOpt.label }}</strong>（<code class="mono">{{ custTransOpt.act }}</code>，维度 {{ custTransOpt.dimLabel }} → 目标状态见服务端返回）</p>
+        <el-form label-position="top" @submit.prevent="submitCustTransition">
+          <el-form-item label="操作原因 reason（必填，1~500 字）" required>
+            <el-input v-model="custTransReason" type="textarea" :rows="2" maxlength="500" data-test="cust-trans-reason" />
+          </el-form-item>
+          <el-form-item :label="custTransOpt.needsEvidence ? '事实依据 evidence_ids（必填，多个 UUID 用逗号或空格分隔）' : '事实依据 evidence_ids（可选，多个 UUID 用逗号分隔）'">
+            <el-input v-model="custTransEvidence" class="mono" placeholder="如已上传的凭证文件 UUID（仅真实证据 UUID，不伪造占位）" data-test="cust-trans-evidence" />
+          </el-form-item>
+          <el-form-item :label="custTransOpt.needsReceiver ? '指定责任人 receiver_id（员工 UUID，留空默认当前员工）' : '指定责任人 receiver_id（可选，仅归属流转生效）'">
+            <el-select v-model="custTransReceiver" filterable allow-create clearable placeholder="默认当前登录员工（或选择在职员工）" style="width: 100%" data-test="cust-trans-receiver">
+              <el-option v-for="e in employees" :key="str(e, 'id')" :value="str(e, 'id')" :label="`${str(e, 'name')}（${str(e, 'staff_no')}）`" />
+            </el-select>
+          </el-form-item>
+        </el-form>
+      </template>
+      <p v-else class="muted" style="font-size: 13px">请在上方四个维度卡片中选择一项要执行的流转动作。</p>
+      <template #footer>
+        <el-button @click="custTransOpen = false">关闭</el-button>
+        <el-button type="primary" :loading="custTransSaving" :disabled="!custTransOpt || !custTransReason.trim()" data-test="submit-cust-trans" @click="submitCustTransition">确认执行流转</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -615,5 +779,16 @@ async function submitDeleteRequest() {
   border-radius: 8px;
   padding: 10px 12px;
   background: #fff;
+}
+.cust-dim-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.cust-dim-box {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 10px;
+  background: #fafcff;
 }
 </style>

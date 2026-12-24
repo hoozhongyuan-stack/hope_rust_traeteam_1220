@@ -147,7 +147,7 @@ export async function apiRequest<T = unknown>(
   method: string,
   path: string,
   options: ApiRequestOptions = {},
-): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string }> {
+): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string; page?: { has_more?: boolean; next_cursor?: string | null } }> {
   const upperMethod = method.toUpperCase()
   const write = isWriteMethod(upperMethod)
   const csrfExempt = CSRF_EXEMPT_PATHS.includes(path)
@@ -270,10 +270,20 @@ export async function apiRequest<T = unknown>(
     idempotencyKeys.reset(options.idempotencyScope)
   }
 
+  const pageRaw = body?.page
+  const page =
+    pageRaw && typeof pageRaw === 'object'
+      ? {
+          has_more: Boolean((pageRaw as Record<string, unknown>).has_more),
+          next_cursor: typeof (pageRaw as Record<string, unknown>).next_cursor === 'string' ? ((pageRaw as Record<string, unknown>).next_cursor as string) : null,
+        }
+      : undefined
+
   return {
     data: body!.data as T,
     etagVersion,
     csrfHeader,
     requestId,
+    page,
   }
 }

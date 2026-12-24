@@ -10,7 +10,7 @@ import QuoteSheet from '@/components/b2/QuoteSheet.vue'
 import { listRecords, getRecord, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
 import { useSessionStore } from '@/stores/session'
-import { findForbiddenQuoteKeys, projectCustomerQuote, maskDeliverySummary, type CustomerQuoteView } from '@/lib/b2Logic'
+import { findForbiddenQuoteKeys, projectCustomerQuote, maskDeliverySummary, quoteAccessErrorCopy, type CustomerQuoteView } from '@/lib/b2Logic'
 import { ApiClientError } from '@/lib/http'
 import { enumLabel, str, type Row } from '@/lib/b2Types'
 import { formatDateTime } from '@/lib/time'
@@ -41,6 +41,10 @@ const errorStatus = computed<number | undefined>(() => {
   const e = loadError.value as { status?: number } | null
   return e && typeof e.status === 'number' ? e.status : undefined
 })
+
+const errorCode = computed<string>(() => (loadError.value instanceof ApiClientError ? loadError.value.code : ''))
+
+const accessErrorCopy = computed(() => quoteAccessErrorCopy(errorStatus.value, errorCode.value))
 
 const projection = computed<CustomerQuoteView | null>(() => {
   if (isCustomer.value) {
@@ -132,7 +136,7 @@ async function loadLatest() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="isCustomer ? ['B2-FE-G01', 'B2-FE-G19', 'B2-FE-G22', 'B2-FE-G23'] : ['B2-FE-G01', 'B2-FE-G22', 'B2-FE-G23']" />
+    <ContractGapAlert :codes="isCustomer ? ['B2-FE-G01', 'B2-FE-G19'] : ['B2-FE-G01']" />
 
     <div class="panel query-bar" style="margin-bottom: 0">
       <el-select v-if="!isCustomer" v-model="quoteIdInput" filterable placeholder="选择可见报价单（或输入报价 UUID）" style="width: 360px" data-test="readonly-quote-select">
@@ -148,8 +152,8 @@ async function loadLatest() {
       type="info"
       :closable="false"
       show-icon
-      title="客户侧确认安全规则（API-02-021 已由后端 B2-D-01 支持）"
-      description="后端在 API-02-020 响应中下发当前成员匹配的 delivery_id（仅 UUID，不含访问令牌明文），确认接口仅投递接收人本人可调用。本任务为「客户确认只读视图」，因此此页不渲染代客确认提交按钮；客户确认写链路已在联调中以真实客户会话调用 POST /portal/quotes/{id}/confirm 实测验证并回读 confirmed 状态。"
+      title="客户侧确认安全规则（API-02-021 非接收人返回 409 02_021_STALE_QUOTE）"
+      description="服务端先校验客户归属与当前成员投递接收人资格，再判断报价状态：非投递接收人本人即便对已确认报价调 confirm 也返回 409 02_021_STALE_QUOTE 且响应不含 confirmed_at。本视图按派工仅作只读核对不代客确认；幂等重放已由后端按首响应快照返回同形 DTO，联调 E2E-16 已直接验证。"
       data-test="customer-confirm-policy-note"
     />
     <el-alert
@@ -157,14 +161,25 @@ async function loadLatest() {
       type="info"
       :closable="false"
       show-icon
-      title="员工只读预览红线"
-      description="下方「对客报价单」使用严格白名单投影函数 projectCustomerQuote，仅含 code/revision/valid_until/total/lines(title,qty,unit,unit_price,tax_rate,amount)/对客 terms 白名单，绝不把内部折扣、成本、底价或审批意见放进客户视图。"
+      title="员工只读预览与字段隔离纵深防御说明"
+      description="下方「对客报价单」使用白名单投影函数 projectCustomerQuote，仅含 code/revision/valid_until/total/lines(白名单)/对客 terms。保留原因：字段隔离纵深防御（防止内部折扣、成本、底价或审批意见进入对客视图），而非规避幂等回放差异——后端自 fe33f80 起幂等回放已与首响应快照同形。非 confirmed 状态绝不回显 confirmed_at。"
     />
 
     <ErrorBanner
+      v-if="!accessErrorCopy"
       :error="loadError"
       :title="errorStatus === 409 ? '报价已撤销、过期或已被新版本替代（02_020_QUOTE_ACCESS）' : undefined"
       @close="loadError = null"
+    />
+    <el-alert
+      v-if="loadError && accessErrorCopy"
+      type="warning"
+      :closable="false"
+      show-icon
+      :title="accessErrorCopy.title"
+      :description="accessErrorCopy.detail"
+      data-test="quote-access-error-alert"
+      style="margin-bottom: 12px"
     />
 
     <div v-if="projection" class="readonly-layout">
@@ -194,7 +209,7 @@ async function loadLatest() {
             <StatusPill :value="staffQuote.status" :label="enumLabel(staffQuote.status)" />
             <el-tag v-if="staffQuote.status === 'confirmed'" type="success" size="small">客户已确认</el-tag>
           </div>
-          <p style="font-size: 13px">客户确认时间：{{ staffQuote.confirmed_at ? formatDateTime(str(staffQuote, 'confirmed_at')) : '尚未确认' }}</p>
+          <p style="font-size: 13px">客户确认时间：{{ staffQuote.status === 'confirmed' && staffQuote.confirmed_at ? formatDateTime(str(staffQuote, 'confirmed_at')) : '尚未确认（非 confirmed 状态不回显 confirmed_at）' }}</p>
           <p class="muted" style="font-size: 12px">staff 详情 row_version = v{{ staffQuote.row_version }}（员工无手工把报价改为 confirmed 的接口）</p>
           <el-divider content-position="left">投递记录（脱敏摘要）</el-divider>
           <div v-for="d in staffDeliveries" :key="str(d, 'id')" class="deliv-item">
@@ -208,7 +223,7 @@ async function loadLatest() {
     </div>
 
     <div v-else-if="!loading" class="panel">
-      <EmptyBlock description="请输入报价编号加载只读视图（若返回 409 02_020_QUOTE_ACCESS 说明报价已撤销/过期/被替代或不属于当前成员）" />
+      <EmptyBlock :description="accessErrorCopy ? '报价当前不可见（409 拒绝）：已隐藏报价单与确认时间，不展示 confirmed_at。' : '请输入报价编号加载只读视图（若返回 409 02_020_QUOTE_ACCESS / 02_021_STALE_QUOTE 说明报价已撤销/过期/被替代或非本成员投递）'" />
     </div>
   </div>
 </template>

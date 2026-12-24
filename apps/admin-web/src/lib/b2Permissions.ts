@@ -8,7 +8,7 @@ import { hasPermission } from '@/lib/permissions'
  * 2. proxy：后端 handler 鉴权的 (resource, action) 未收录于 B1_PERMISSIONS，导致 me_view 不投影该动作码
  *    （详见契约缺口 B2-FE-G09）。此时要求 me.permissions 至少具备列明的同域代理权限点，
  *    一旦服务端返回 403 立即写入会话内内存拒绝集合并隐藏/禁用入口，绝不重复发送请求。
- * 3. contract-gap：后端 routes.rs 未挂载该写接口，恒不可执行，任何情况下不发业务请求。
+ * 3. contract-gap：预留给后续批次仍未挂载且需恒禁用的接口（任何情况下不发业务请求）。本轮 P2 必需写接口均已挂载并放开为真实规则。
  */
 
 export interface B2ActionRule {
@@ -188,13 +188,80 @@ const RAW_RULES: B2ActionRule[] = [
   },
   { id: 'quote.deliver', label: '投递发送报价', anyPairs: [['crm_quote', 'deliver']] },
   { id: 'todo.readTarget', label: '打开待办原单', anyPairs: [['desk_todo', 'read']] },
-  // 契约未挂载动作：恒禁用且经守卫拒绝执行（任何权限都不可绕过）
-  { id: 'domain.unbind', label: '解绑域名', contractGap: '域名解绑接口 API-01-042 未在 routes.rs 挂载（B2-FE-G02），不发请求。', gapCode: 'B2-FE-G02' },
-  { id: 'cmsDir.create', label: '新建栏目', contractGap: '栏目新建接口 API-01-015 未在 routes.rs 挂载（B2-FE-G03），不发请求。', gapCode: 'B2-FE-G03' },
-  { id: 'cmsDir.sort', label: '栏目拖拽排序保存', contractGap: '栏目排序/修改接口未定义（TBD-14 / B2-FE-G03），禁止拖拽后假保存。', gapCode: 'B2-FE-G03' },
-  { id: 'crmMerge.submit', label: '提交客户合并', contractGap: '客户合并申请接口 API-02-010 未在 routes.rs 挂载（B2-FE-G13），不发请求。', gapCode: 'B2-FE-G13' },
-  { id: 'demo.create', label: '预约产品演示', contractGap: '产品演示业务写接口按 TECH §12.7 顺延未挂载（B2-FE-G15），不发请求。', gapCode: 'B2-FE-G15' },
-  { id: 'pipeline.create', label: '新建销售流程', contractGap: '销售流程新建接口 API-02-028 未在 routes.rs 挂载（B2-FE-G15），不发请求。', gapCode: 'B2-FE-G15' },
+
+  // ---- P2 已挂载写入口（TECH §14.3，fe33f80 放开）----
+  // handler 动作码未收录 B1_PERMISSIONS 的按 G09 代理同域目录权限点 + 403 内存锁；
+  // 配置类 all_authorized 写操作以 API-02-003（crm_lead:assign，sales 显式 deny 不投影）裁剪，仅主管/管理员可见。
+  { id: 'domain.update', label: '修改域名策略（跳主域/证书）', proxy: true, anyApiIds: ['API-01-012', 'API-01-084'], gapCode: 'B2-FE-G09' },
+  { id: 'domain.reverify', label: '域名复验（sm0102-1-a04）', proxy: true, anyApiIds: ['API-01-012', 'API-01-084'], gapCode: 'B2-FE-G09' },
+  { id: 'domain.setPrimary', label: '设/切主域（sm0102-1-a08）', proxy: true, anyApiIds: ['API-01-012', 'API-01-084'], gapCode: 'B2-FE-G09' },
+  { id: 'domain.unbind', label: '解绑域名（sm0102-1-a05~a07）', proxy: true, anyApiIds: ['API-01-012', 'API-01-084'], gapCode: 'B2-FE-G09' },
+
+  { id: 'cmsDir.create', label: '新建栏目（API-01-015）', proxy: true, anyApiIds: ['API-01-085', 'API-01-030'], gapCode: 'B2-FE-G09' },
+  { id: 'cmsDir.update', label: '修改栏目资料（PATCH）', proxy: true, anyApiIds: ['API-01-085', 'API-01-030'], gapCode: 'B2-FE-G09' },
+  { id: 'cmsDir.sort', label: '调整栏目排序（position PATCH）', proxy: true, anyApiIds: ['API-01-085', 'API-01-030'], gapCode: 'B2-FE-G09' },
+  { id: 'cmsDir.disable', label: '停用栏目（sm0107-1-a01）', proxy: true, anyApiIds: ['API-01-085', 'API-01-030'], gapCode: 'B2-FE-G09' },
+  { id: 'cmsDir.enable', label: '启用栏目（sm0107-1-a02）', proxy: true, anyApiIds: ['API-01-085', 'API-01-030'], gapCode: 'B2-FE-G09' },
+
+  { id: 'page.online', label: '页面手工上线（sm0103-1-a01/a02）', proxy: true, anyApiIds: ['API-01-030', 'API-01-035'], gapCode: 'B2-FE-G09' },
+  { id: 'page.offline', label: '页面手工下架（sm0103-1-a03）', proxy: true, anyApiIds: ['API-01-030', 'API-01-035'], gapCode: 'B2-FE-G09' },
+  { id: 'page.recycle', label: '页面回收（sm0103-1-a04/a05）', proxy: true, anyApiIds: ['API-01-030', 'API-01-035'], gapCode: 'B2-FE-G09' },
+  { id: 'page.restore', label: '页面恢复草稿（sm0103-1-a06）', proxy: true, anyApiIds: ['API-01-030', 'API-01-035'], gapCode: 'B2-FE-G09' },
+
+  { id: 'media.create', label: '登记素材到 cms_media（API-01-017）', proxy: true, anyApiIds: ['API-15-007', 'API-01-083'], gapCode: 'B2-FE-G09' },
+
+  { id: 'campaign.create', label: '配置推广活动（API-01-019）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'campaign.cost', label: '登记渠道费用（API-01-020）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'prompt.enable', label: '启用营销弹窗（sm0118-1-a01）', proxy: true, anyApiIds: ['API-01-083', 'API-01-098'], gapCode: 'B2-FE-G09' },
+  { id: 'prompt.disable', label: '停用营销弹窗（sm0118-1-a02）', proxy: true, anyApiIds: ['API-01-083', 'API-01-098'], gapCode: 'B2-FE-G09' },
+
+  { id: 'seoRule.create', label: '新建 SEO/跳转规则（API-01-033）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'seoRule.enable', label: '启用 SEO 规则（sm0121-1-a02）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'seoRule.disable', label: '停用 SEO 规则（sm0121-1-a01）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'seoScan.create', label: '发起 SEO 巡检（API-01-021）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'seoIssue.ignore', label: '忽略 SEO 问题（sm0122-1-a02）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'seoIssue.reopen', label: '重开 SEO 问题（sm0122-1-a03）', proxy: true, anyApiIds: ['API-01-083'], gapCode: 'B2-FE-G09' },
+
+  { id: 'chat.route', label: '转接人工会话（sm0123-1-a01）', proxy: true, anyApiIds: ['API-01-008', 'API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'chat.takeover', label: '坐席接入会话（sm0123-1-a02）', proxy: true, anyApiIds: ['API-01-008', 'API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'chat.close', label: '结束会话（sm0123-1-a03~a05）', proxy: true, anyApiIds: ['API-01-008', 'API-01-083'], gapCode: 'B2-FE-G09' },
+  { id: 'chat.reply', label: '发送坐席人工回复（API-01-131）', proxy: true, anyApiIds: ['API-01-008', 'API-01-083'], gapCode: 'B2-FE-G09' },
+
+  { id: 'customer.lifecycle', label: '客户生命周期流转（SM0202-1）', proxy: true, anyApiIds: ['API-02-031', 'API-02-079'], gapCode: 'B2-FE-G09' },
+  { id: 'customer.ownership', label: '客户归属流转（SM0202-2）', proxy: true, anyApiIds: ['API-02-031', 'API-02-079'], gapCode: 'B2-FE-G09' },
+  { id: 'customer.cooperation', label: '客户合作状态流转（SM0202-3）', proxy: true, anyApiIds: ['API-02-031', 'API-02-079'], gapCode: 'B2-FE-G09' },
+  { id: 'customer.risk', label: '客户风险状态流转（SM0202-4）', proxy: true, anyApiIds: ['API-02-031', 'API-02-079'], gapCode: 'B2-FE-G09' },
+  // 客户合并申请 handler 鉴权 crm_customer:update（目录内 API-02-009/012/031）-> exact
+  { id: 'crmMerge.submit', label: '提交客户合并申请（API-02-010）', anyPairs: [['crm_customer', 'update']] },
+  { id: 'contact.update', label: '修改联系人与联系渠道（API-02-032）', proxy: true, anyApiIds: ['API-02-009', 'API-02-031'], gapCode: 'B2-FE-G09' },
+  { id: 'contact.employment', label: '联系人关系核实/离职（SM0205-1）', proxy: true, anyApiIds: ['API-02-009', 'API-02-031'], gapCode: 'B2-FE-G09' },
+  { id: 'collaborator.revoke', label: '撤销业务协作（SM0217-1）', proxy: true, anyApiIds: ['API-02-011'], gapCode: 'B2-FE-G09' },
+
+  // 分配规则/成员与流程/阶段配置写要求 all_authorized，用 sales 被 deny 的 API-02-003 代理裁剪
+  { id: 'routeRule.create', label: '新建分配规则（API-02-004）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'routeRule.enable', label: '启用分配规则（sm0212-1-a01）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'routeRule.disable', label: '停用分配规则（sm0212-1-a02）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'routeMember.create', label: '新增分配成员（API-02-027）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'routeMember.enable', label: '恢复成员接单（sm0213-1-a02）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'routeMember.disable', label: '暂停成员接单（sm0213-1-a01）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'pipeline.create', label: '新建销售流程（API-02-028）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'pipeline.enable', label: '启用销售流程（sm0221-1-a01）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'pipeline.disable', label: '停用销售流程（sm0221-1-a02）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+  { id: 'stage.create', label: '新建销售阶段（API-02-029）', proxy: true, anyApiIds: ['API-02-003'], gapCode: 'B2-FE-G09' },
+
+  // 演示预约/改期/流转
+  { id: 'demo.create', label: '预约产品演示（API-02-017）', anyPairs: [['crm_opportunity', 'update']] },
+  { id: 'demo.reschedule', label: '演示改期（API-02-024）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+  { id: 'demo.confirm', label: '确认演示场次（sm0227-1-a01）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+  { id: 'demo.start', label: '开始演示（sm0227-1-a02）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+  { id: 'demo.complete', label: '完成演示（sm0227-1-a03）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+  { id: 'demo.absent', label: '登记演示缺席（sm0227-1-a04）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+  { id: 'demo.cancel', label: '取消演示（sm0227-1-a05/a06）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
+
+  // 客户中心企业成员（API-01-132~134，仅客户身份域调用）
+  { id: 'portalMember.read', label: '查询本企业成员（API-01-132）', anyApiIds: ['API-09-087'] },
+  { id: 'portalMember.update', label: '编辑企业成员资料（API-01-133）', proxy: true, anyApiIds: ['API-09-087', 'API-09-088'], gapCode: 'B2-FE-G09' },
+  { id: 'portalMember.disable', label: '停用企业成员（API-01-134）', proxy: true, anyApiIds: ['API-09-087', 'API-09-088'], gapCode: 'B2-FE-G09' },
 ]
 
 export const B2_ACTION_RULES: ReadonlyMap<string, B2ActionRule> = new Map(RAW_RULES.map((r) => [r.id, r]))

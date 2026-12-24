@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -16,6 +16,7 @@ import { useSessionStore } from '@/stores/session'
 import { projectCustomerQuote, type CustomerQuoteView } from '@/lib/b2Logic'
 import type { ContextOption } from '@/types/api'
 import { formatDateTime } from '@/lib/time'
+import { str, type Row } from '@/lib/b2Types'
 
 const props = defineProps<{ section: 'home' | 'company' | 'downloads' | 'renewals' }>()
 const router = useRouter()
@@ -24,7 +25,7 @@ const ctx = provideB2Context()
 
 const META = {
   home: { title: '客户服务中心首页', ui: 'UI-01-13', desc: '按门户开放策略、当前成员权限与已交付模块渲染菜单；对客报价区仅展示已投递生效版本' },
-  company: { title: '我的企业与成员', ui: 'UI-01-25', desc: '当前企业与站点上下文核对；成员管理仅企业管理员可操作且依赖 G07/模块 09 契约' },
+  company: { title: '我的企业与成员', ui: 'UI-01-25', desc: '客户会话读取本企业成员列表（API-01-132）、编辑部门职务（133）与停用成员撤权（134）；邀请注册属模块 09 顺延' },
   downloads: { title: '资料下载中心', ui: 'UI-01-26', desc: '原单与文件附件同时对当前成员开放才可见可下载；不直链对象存储，每次重新鉴权' },
   renewals: { title: '我的续费', ui: 'UI-01-27', desc: '永久软件使用权与周期服务期限分开；续费意向不自动签合同、不扣款、不延长授权' },
 }
@@ -42,6 +43,98 @@ const customerQuote = ref<CustomerQuoteView | null>(null)
 
 const renewalNote = ref('')
 const selectedRightPreview = ref(false)
+
+// ---------------- UI-01-25 本企业成员（API-01-132/133/134，仅 realm=customer 调用） ----------------
+const members = ref<Row[]>([])
+const membersLoading = ref(false)
+const membersError = ref<unknown>(null)
+
+const editMemberOpen = ref(false)
+const editMemberRow = ref<Row | null>(null)
+const editMemberForm = reactive({ department: '', job_title: '' })
+const editMemberSaving = ref(false)
+const editMemberError = ref('')
+
+const disableMemberOpen = ref(false)
+const disableMemberRow = ref<Row | null>(null)
+const disableMemberReason = ref('')
+const disableMemberSaving = ref(false)
+const disableMemberError = ref('')
+
+async function loadMembers() {
+  members.value = []
+  membersError.value = null
+  if (!isCustomer.value) return
+  membersLoading.value = true
+  try {
+    members.value = await crmB2Api.portalMembers()
+  } catch (err) {
+    membersError.value = err
+    members.value = []
+  } finally {
+    membersLoading.value = false
+  }
+}
+
+function openEditMember(row: Row) {
+  editMemberRow.value = row
+  editMemberForm.department = str(row, 'department')
+  editMemberForm.job_title = str(row, 'job_title')
+  editMemberError.value = ''
+  editMemberOpen.value = true
+}
+
+async function submitEditMember() {
+  const row = editMemberRow.value
+  if (!row) return
+  editMemberError.value = ''
+  const body: { department?: string; job_title?: string } = {}
+  if (editMemberForm.department.trim() !== str(row, 'department')) body.department = editMemberForm.department.trim()
+  if (editMemberForm.job_title.trim() !== str(row, 'job_title')) body.job_title = editMemberForm.job_title.trim()
+  if (Object.keys(body).length === 0) {
+    editMemberError.value = '部门与职务均未变更（修改为空将返回 422 01_133_PROFILE_EMPTY）'
+    return
+  }
+  editMemberSaving.value = true
+  try {
+    await crmB2Api.patchPortalMember(str(row, 'id'), body, Number(row.row_version || 1))
+    editMemberOpen.value = false
+    ElMessage.success('成员部门/职务已更新（If-Match 版本校验通过；不会修改全局身份或权限）')
+    await loadMembers()
+  } catch (err) {
+    editMemberError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    editMemberSaving.value = false
+  }
+}
+
+function openDisableMember(row: Row) {
+  disableMemberRow.value = row
+  disableMemberReason.value = ''
+  disableMemberError.value = ''
+  disableMemberOpen.value = true
+}
+
+async function submitDisableMember() {
+  const row = disableMemberRow.value
+  if (!row) return
+  disableMemberError.value = ''
+  if (!disableMemberReason.value.trim()) {
+    disableMemberError.value = '请填写停用原因（1~500 字，写入审计依据）'
+    return
+  }
+  disableMemberSaving.value = true
+  try {
+    const res = await crmB2Api.disablePortalMember(str(row, 'id'), disableMemberReason.value.trim(), Number(row.row_version || 1))
+    disableMemberOpen.value = false
+    ElMessage.success(`成员已停用（state=disabled），服务端已撤销该成员在本企业的 ${Number(res.sessions_revoked || 0)} 个会话`)
+    await loadMembers()
+  } catch (err) {
+    disableMemberError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    disableMemberSaving.value = false
+  }
+}
 
 const currentCompany = computed(() => {
   const hit = contexts.value.find((c) => c.current)
@@ -85,6 +178,7 @@ onMounted(() => {
       lookupQuoteId.value = q
       void lookupQuote()
     }
+    if (props.section === 'company') void loadMembers()
   })
 })
 
@@ -110,7 +204,10 @@ async function switchSpace(item: ContextOption) {
     customerQuote.value = null
     lookupQuoteId.value = ''
     quoteError.value = null
+    members.value = []
+    membersError.value = null
     await loadContexts()
+    if (props.section === 'company') await loadMembers()
     ElMessage.success('已切换客户空间并清空上一企业的视图与缓存')
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '空间切换失败')
@@ -229,24 +326,65 @@ async function lookupQuote() {
     <!-- UI-01-25 企业与成员 -->
     <template v-else-if="section === 'company'">
       <div class="panel">
-        <div class="panel-title">企业关系与成员（G07 隔离边界）</div>
-        <el-alert type="warning" :closable="false" show-icon title="成员邀请/编辑/停用接口未在 B2 挂载（G07 API-01-132~134 与模块 09 邀请流程未交付）" description="普通成员不可见企业管理员专属操作；任何编辑不得修改全局身份或权限，也不展示他企任职关系、他企名称与全局凭据。以下按钮显式禁用且不发业务请求。" style="margin-bottom: 14px" />
-        <el-table :data="contexts" size="small" border>
-          <el-table-column label="成员关系" min-width="180"><template #default="{ row }"><span class="mono">{{ row.member_id || '—' }}</span></template></el-table-column>
-          <el-table-column prop="company" label="本企业（仅当前上下文）" min-width="200" />
-          <el-table-column prop="site_id" label="准入站点" min-width="180" />
-          <el-table-column label="状态" width="120"><template #default="{ row }"><StatusPill value="active" :label="row.current ? '当前成员空间' : '有效空间关系'" /></template></el-table-column>
-          <el-table-column label="管理操作" width="220">
-            <template #default>
-              <div class="actions-row">
-                <el-tooltip content="G07 成员编辑接口未挂载（B2-FE-G01）" placement="top"><span><el-button size="small" disabled>编辑资料</el-button></span></el-tooltip>
-                <el-tooltip content="G07 停用接口未挂载（二次确认/最后管理员保护）" placement="top"><span><el-button size="small" type="danger" plain disabled>停用</el-button></span></el-tooltip>
-              </div>
-            </template>
-          </el-table-column>
-        </el-table>
+        <div class="panel-title">
+          <span>本企业成员（API-01-132 /portal/members）</span>
+          <el-button v-if="isCustomer" size="small" :loading="membersLoading" data-test="reload-portal-members" @click="loadMembers">刷新成员列表</el-button>
+        </div>
+        <el-alert
+          v-if="isCustomer"
+          type="info"
+          :closable="false"
+          show-icon
+          title="本企业成员边界（服务端按 principal.customer_id 强隔离）"
+          description="成员列表只返回当前客户企业的 iam_member；停用成员将写入 state=disabled 并撤销其在本企业的会话（禁止停用本人 01_134_MEMBER_PROTECTED、禁止停用最后一名有效成员 01_134_MEMBER_PROTECTED）。成员邀请/注册审核链路属模块 09 顺延未开放。"
+          style="margin-bottom: 14px"
+        />
+        <template v-if="isCustomer">
+          <ErrorBanner :error="membersError" title="本企业成员读取失败" @close="membersError = null" />
+          <el-table :data="members" size="small" border v-loading="membersLoading" row-key="id" data-test="portal-members-table">
+            <el-table-column prop="name" label="成员姓名" min-width="150" />
+            <el-table-column label="部门 department" min-width="150"><template #default="{ row }">{{ row.department || '—' }}</template></el-table-column>
+            <el-table-column label="职务 job_title" min-width="150"><template #default="{ row }">{{ row.job_title || '—' }}</template></el-table-column>
+            <el-table-column label="状态" width="120"><template #default="{ row }"><StatusPill :value="row.state" :label="row.state === 'active' ? '有效成员' : '已停用'" /></template></el-table-column>
+            <el-table-column label="版本" width="80"><template #default="{ row }">v{{ row.row_version }}</template></el-table-column>
+            <el-table-column label="管理操作" width="240" fixed="right">
+              <template #default="{ row }">
+                <div class="actions-row">
+                  <ActionButton
+                    rule-id="portalMember.update"
+                    label="编辑资料"
+                    size="small"
+                    :disabled-reason="row.state !== 'active' ? '成员已失效/停用，不可编辑（01_133_MEMBER_DISABLED）' : ''"
+                    :test-id="`portal-member-edit-${row.id}`"
+                    @click="openEditMember(row)"
+                  />
+                  <ActionButton
+                    rule-id="portalMember.disable"
+                    label="停用"
+                    size="small"
+                    type="danger"
+                    plain
+                    :disabled-reason="String(row.id) === String(session.me?.member_id) ? '不允许停用本人（01_134_MEMBER_PROTECTED）' : row.state !== 'active' ? '仅有效成员可停用' : ''"
+                    :test-id="`portal-member-disable-${row.id}`"
+                    @click="openDisableMember(row)"
+                  />
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+          <EmptyBlock v-if="!members.length && !membersLoading && !membersError" description="未查询到本企业成员记录" />
+        </template>
+        <template v-else>
+          <el-alert type="info" :closable="false" show-icon title="员工侧客户视图预览（只读，不调用客户身份域成员接口）" description="API-01-132~134 要求 principal.realm=customer，员工会话调用将被服务端 403 拒绝（01_132_MEMBER_SCOPE）。请以客户账号登录客户中心体验真实成员列表、编辑与停用。" style="margin-bottom: 12px" />
+          <el-table :data="contexts" size="small" border>
+            <el-table-column label="成员关系" min-width="180"><template #default="{ row }"><span class="mono">{{ row.member_id || '—' }}</span></template></el-table-column>
+            <el-table-column prop="company" label="本企业（仅当前上下文）" min-width="200" />
+            <el-table-column prop="site_id" label="准入站点" min-width="180" />
+            <el-table-column label="状态" width="140"><template #default="{ row }"><StatusPill value="active" :label="row.current ? '当前成员空间' : '有效空间关系'" /></template></el-table-column>
+          </el-table>
+        </template>
         <div class="actions-row" style="margin-top: 12px">
-          <el-tooltip content="客户自助邀请/注册审核链路属模块 09（B2-FE-G15 / TBD-05）" placement="top"><span><el-button type="primary" disabled>邀请企业成员（接口未开放）</el-button></span></el-tooltip>
+          <el-tooltip content="客户自助邀请/注册审核链路属模块 09（B2-FE-G15 / TECH §14.5）" placement="top"><span><el-button type="primary" disabled>邀请企业成员（模块 09 顺延未开放）</el-button></span></el-tooltip>
         </div>
       </div>
     </template>
@@ -282,6 +420,30 @@ async function lookupQuote() {
     </template>
 
     <div class="muted" style="font-size: 12px">客户会话 CSRF 驻留内存；401 回当前身份域登录页，不混用员工域与客户域 Cookie 缓存。{{ isCustomer ? formatDateTime(new Date().toISOString()) : '' }}</div>
+
+    <!-- 编辑成员部门/职务弹窗（API-01-133） -->
+    <el-dialog v-model="editMemberOpen" title="编辑本企业成员资料（API-01-133）" width="480px" data-test="portal-member-edit-dialog">
+      <div v-if="editMemberError" class="field-error-msg" role="alert" data-test="portal-member-edit-error">{{ editMemberError }}</div>
+      <el-form label-position="top" @submit.prevent="submitEditMember">
+        <el-form-item label="部门 department（≤100 字）"><el-input v-model="editMemberForm.department" maxlength="100" data-test="portal-member-dept-input" /></el-form-item>
+        <el-form-item label="职务 job_title（≤100 字）"><el-input v-model="editMemberForm.job_title" maxlength="100" data-test="portal-member-title-input" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editMemberOpen = false">取消</el-button>
+        <el-button type="primary" :loading="editMemberSaving" data-test="submit-portal-member-edit" @click="submitEditMember">保存修改</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 停用成员确认弹窗（API-01-134） -->
+    <el-dialog v-model="disableMemberOpen" :title="`停用企业成员 · ${str(disableMemberRow, 'name')}`" width="500px" data-test="portal-member-disable-dialog">
+      <el-alert type="warning" :closable="false" show-icon title="停用即离职撤权并撤销会话" description="服务端将该成员 iam_member.state 置 disabled，并撤销其在本企业的有效会话。禁止停用本人，禁止停用最后一名有效成员（返回 409 01_134_MEMBER_PROTECTED）。" style="margin-bottom: 12px" />
+      <div v-if="disableMemberError" class="field-error-msg" role="alert" data-test="portal-member-disable-error">{{ disableMemberError }}</div>
+      <el-input v-model="disableMemberReason" type="textarea" :rows="3" maxlength="500" placeholder="填写停用原因（1~500 字）" data-test="portal-member-disable-reason" />
+      <template #footer>
+        <el-button @click="disableMemberOpen = false">取消</el-button>
+        <el-button type="danger" :loading="disableMemberSaving" :disabled="!disableMemberReason.trim()" data-test="submit-portal-member-disable" @click="submitDisableMember">确认停用并撤销会话</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 

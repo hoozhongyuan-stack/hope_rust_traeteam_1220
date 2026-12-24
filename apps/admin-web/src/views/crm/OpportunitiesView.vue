@@ -84,7 +84,7 @@ const openStages = computed(() => visibleStages.value.filter((s) => str(s, 'outc
 const wonStages = computed(() => visibleStages.value.filter((s) => str(s, 'outcome') === 'won'))
 const lostStages = computed(() => visibleStages.value.filter((s) => str(s, 'outcome') === 'lost'))
 
-// B2-FE-G21：阶段字典对 self_and_collab 未返回时，用当前可见商机 stage_id 合成泳道列防止卡片被隐藏
+// 兜底保护：阶段字典未返回时，用当前可见商机 stage_id 合成泳道列防止卡片被隐藏
 const boardStages = computed(() => {
   if (openStages.value.length) return openStages.value
   const ids: string[] = []
@@ -377,8 +377,8 @@ function openDetail(opp: Row) {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G10', 'B2-FE-G12', 'B2-FE-G13', 'B2-FE-G21']" />
-    <el-alert v-if="!openStages.length && !loading" type="info" :closable="false" show-icon title="阶段字典列表对当前数据范围未返回（B2-FE-G21）" description="crm_stage 对销售 self_and_collab 返回空列表：泳道列按可见商机的 stage_id 合成展示；新建与推进阶段可直接填写 stage_id UUID（服务端校验阶段有效性）。" />
+    <ContractGapAlert :codes="['B2-FE-G10', 'B2-FE-G12', 'B2-FE-G13']" />
+    <el-alert v-if="!openStages.length && !loading" type="info" :closable="false" show-icon title="当前未读取到 open 阶段字典" description="阶段泳道列按可见商机的 stage_id 合成展示；新建与推进阶段仍可直接填写 stage_id UUID（服务端校验阶段有效性与权限）。" />
 
     <div class="panel query-bar" style="margin-bottom: 0">
       <el-select v-model="pipelineFilter" clearable placeholder="全部流程（按阶段归属筛选）" style="width: 240px">
@@ -492,7 +492,7 @@ function openDetail(opp: Row) {
             <el-select v-if="openStages.length" v-model="createForm.stage_id" style="width: 100%" data-test="opp-stage-select">
               <el-option v-for="s in openStages" :key="str(s, 'id')" :value="str(s, 'id')" :label="str(s, 'name')" />
             </el-select>
-            <el-input v-else v-model="createForm.stage_id" class="mono" data-test="opp-stage-id-input" placeholder="输入启用初始阶段 stage_id UUID（B2-FE-G21）" />
+            <el-input v-else v-model="createForm.stage_id" class="mono" data-test="opp-stage-id-input" placeholder="输入启用初始阶段 stage_id UUID（阶段字典为空时兜底）" />
           </el-form-item>
           <el-form-item label="预计金额 expected（十进制文本）" required><el-input v-model="createForm.expected" class="mono" data-test="opp-expected-input" /></el-form-item>
         </div>
@@ -507,7 +507,7 @@ function openDetail(opp: Row) {
     <el-drawer v-model="stageOpen" title="阶段推进确认（本地预览未落库）" size="560px" data-test="stage-advance-drawer">
       <template v-if="stageOpp">
         <div v-if="!stages.length" style="margin-bottom: 12px">
-          <el-input v-model="stageTargetId" class="mono" placeholder="输入目标 stage_id UUID（阶段字典未返回，B2-FE-G21）" data-test="stage-target-id-input" />
+          <el-input v-model="stageTargetId" class="mono" placeholder="输入目标 stage_id UUID（阶段字典为空时兜底）" data-test="stage-target-id-input" />
         </div>
         <div class="diff-grid" style="margin-bottom: 14px">
           <div class="diff-box"><h4>当前阶段</h4><p>{{ str(stages.find((s) => str(s, 'id') === str(stageOpp, 'stage_id')) || {}, 'name') || '阶段 ' + str(stageOpp, 'stage_id').slice(0, 8) + '…' }}</p></div>

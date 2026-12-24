@@ -6,7 +6,7 @@ import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
-import { listRecords, uploadControlledFile, fetchControlledFile } from '@/lib/apiB2'
+import { listRecords, uploadControlledFile, fetchControlledFile, cmsB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
 import { paginate } from '@/lib/collection'
 import { enumLabel, str, type Row } from '@/lib/b2Types'
@@ -146,6 +146,58 @@ function openRefs(row: Row) {
   refsTarget.value = row
   refsDrawer.value = true
 }
+
+// ---------------- POST /staff/media 登记可复用素材（API-01-017） ----------------
+const mediaFormOpen = ref(false)
+const mediaFormSaving = ref(false)
+const mediaFormError = ref('')
+const mediaForm = ref({ file_id: '', folder: '通用素材', name: '', alt_text: '' })
+
+function openRegisterMedia(prefillFileId = '', prefillName = '') {
+  mediaForm.value = {
+    file_id: prefillFileId || lastUploadedFileId.value || '',
+    folder: '通用素材',
+    name: prefillName || lastUploadedName.value || '',
+    alt_text: '',
+  }
+  mediaFormError.value = ''
+  mediaFormOpen.value = true
+}
+
+async function submitRegisterMedia() {
+  mediaFormError.value = ''
+  const f = mediaForm.value
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(f.file_id.trim())) {
+    mediaFormError.value = 'file_id 必须为合法 UUID（须为本账号真实上传完成核验的文件）'
+    return
+  }
+  if (!f.folder.trim() || !f.name.trim()) {
+    mediaFormError.value = '素材目录 folder 与素材名称 name 必填'
+    return
+  }
+  mediaFormSaving.value = true
+  try {
+    await ctx.runAction('media.create', () =>
+      cmsB2Api.createMedia({
+        file_id: f.file_id.trim(),
+        folder: f.folder.trim(),
+        name: f.name.trim(),
+        ...(f.alt_text.trim() ? { alt_text: f.alt_text.trim() } : {}),
+      }), {
+        throwOnError: true,
+        onSuccess: async () => {
+          mediaFormOpen.value = false
+          uploadVisible.value = false
+          ElMessage.success('素材已登记到 cms_media（state=active，初始 row_version=1）')
+          await loadAll()
+        },
+      })
+  } catch (err) {
+    mediaFormError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    mediaFormSaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -158,6 +210,7 @@ function openRefs(row: Row) {
       <template #breadcrumb>员工 PC 后台 / 官网管理 / 素材中心</template>
       <template #actions>
         <el-button :loading="loading" @click="loadAll">刷新</el-button>
+        <ActionButton rule-id="media.create" label="登记素材到 cms_media" plain test-id="open-register-media-btn" @click="openRegisterMedia('')" />
         <ActionButton rule-id="file.upload" label="上传受控文件（API-15-007/008）" test-id="open-upload-btn" @click="openUpload" />
       </template>
     </PageHeader>
@@ -194,7 +247,10 @@ function openRefs(row: Row) {
 
     <!-- cms_media 台账 -->
     <div class="panel">
-      <div class="panel-title"><span>可复用素材台账（cms_media 元数据只读）</span></div>
+      <div class="panel-title">
+        <span>可复用素材台账（cms_media）</span>
+        <ActionButton rule-id="media.create" label="登记素材" size="small" type="primary" plain test-id="register-media-inline-btn" @click="openRegisterMedia('')" />
+      </div>
       <div class="query-bar">
         <el-select v-model="folderFilter" clearable placeholder="全部目录 folder" class="small" style="width: 180px" @change="page = 1">
           <el-option v-for="f in folders" :key="f" :label="f" :value="f" />
@@ -225,7 +281,7 @@ function openRefs(row: Row) {
       <EmptyBlock
         v-else
         :filter-empty="Boolean(folderFilter || keyword) && media.length > 0"
-        description="cms_media 素材登记表暂无记录（文件上传请使用上方「上传受控文件」入口；登记到 cms_media 的 API-01-017 未挂载，不伪造素材卡片）。"
+        description="cms_media 素材登记表暂无记录（上传文件后可一键登记到 cms_media，或用「登记素材到 cms_media」输入已上传 file_id 登记）。"
         :can-create="ctx.canDo('file.upload')"
         create-label="上传受控文件"
         @clear="folderFilter = ''; keyword = ''"
@@ -247,6 +303,7 @@ function openRefs(row: Row) {
         <div class="actions-row" style="margin-top: 8px">
           <el-button size="small" @click="copyId(lastUploadedFileId)">复制 file_id</el-button>
           <ActionButton rule-id="file.download" label="立即受控下载验证" plain @click="downloadFile(lastUploadedFileId, lastUploadedName)" />
+          <ActionButton rule-id="media.create" label="登记到素材中心（API-01-017）" type="primary" test-id="register-last-uploaded-btn" @click="openRegisterMedia(lastUploadedFileId, lastUploadedName)" />
         </div>
       </div>
       <template #footer>
@@ -264,5 +321,20 @@ function openRefs(row: Row) {
       </el-table>
       <EmptyBlock v-if="!currentRefs.length" description="当前无引用记录（服务端回收前置仍须以「无生效引用」把关）" />
     </el-drawer>
+
+    <el-dialog v-model="mediaFormOpen" title="登记素材到 cms_media（API-01-017，POST /staff/media）" width="540px" data-test="register-media-dialog">
+      <el-alert type="info" :closable="false" show-icon title="登记边界" description="file_id 须为当前操作账号本人所有且已核验的文件；同一 file_id 全局仅可登记一次（重复返回 422 01_017_MEDIA）。登记后进入 cms_media（state=active）。" style="margin-bottom: 12px" />
+      <div v-if="mediaFormError" class="field-error-msg" role="alert" data-test="register-media-error">{{ mediaFormError }}</div>
+      <el-form label-position="top" @submit.prevent="submitRegisterMedia">
+        <el-form-item label="文件 ID file_id（UUID）" required><el-input v-model="mediaForm.file_id" class="mono" data-test="media-file-id-input" /></el-form-item>
+        <el-form-item label="素材目录 folder（1~512 字）" required><el-input v-model="mediaForm.folder" maxlength="512" data-test="media-folder-input" /></el-form-item>
+        <el-form-item label="素材名称 name（1~180 字）" required><el-input v-model="mediaForm.name" maxlength="180" data-test="media-name-input" /></el-form-item>
+        <el-form-item label="替代文本 alt_text（可选，≤512 字）"><el-input v-model="mediaForm.alt_text" maxlength="512" data-test="media-alt-input" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="mediaFormOpen = false">取消</el-button>
+        <ActionButton rule-id="media.create" label="提交素材登记" :loading="mediaFormSaving" test-id="submit-register-media" @click="submitRegisterMedia" />
+      </template>
+    </el-dialog>
   </div>
 </template>
