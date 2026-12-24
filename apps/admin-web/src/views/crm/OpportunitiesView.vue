@@ -113,7 +113,10 @@ function columnCards(stageId: string) {
 }
 
 function nextOpenStageId(stageId: string): string {
-  const cols = boardStages.value
+  // 严格在同一流程（pipeline_id）内按 sort 升序取下一非 won 阶段，避免多流程阶段字典混排时跨流程选阶段
+  const cur = stages.value.find((s) => str(s, 'id') === stageId)
+  const pool: Row[] = cur ? stages.value.filter((s) => str(s, 'pipeline_id') === str(cur, 'pipeline_id')) : boardStages.value
+  const cols = [...pool].sort((a, b) => Number(a.sort || 0) - Number(b.sort || 0))
   const idx = cols.findIndex((s) => str(s, 'id') === stageId)
   if (idx < 0) return ''
   for (let i = idx + 1; i < cols.length; i += 1) {

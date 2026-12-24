@@ -557,8 +557,18 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     }
     await fillByTest(sdlg, 'stage-reason-input', '初步沟通完成，方案与报价已发送客户')
     await clickByTest(sdlg, 'submit-stage-btn')
-    await saPage.waitForTimeout(1200)
-    const oppAfter = await getRecordById(saCtx, 'crm-opportunity', opp.id)
+    // 条件轮询服务端阶段变更（替代固定 sleep 赌时序）；若抽屉未关且有错误则抛出抽屉错误文本便于诊断
+    let oppAfter = null
+    for (let i = 0; i < 40; i += 1) {
+      const cand = await getRecordById(saCtx, 'crm-opportunity', opp.id)
+      if (cand.stage_id === S.stageS2Id) { oppAfter = cand; break }
+      const errEl = sdlg.locator('.field-error-msg')
+      if ((await sdlg.isVisible().catch(() => false)) && (await errEl.count()) && (await errEl.first().innerText().catch(() => '')).trim()) {
+        throw new Error(`推进阶段抽屉报错：${(await errEl.first().innerText()).trim()}`)
+      }
+      await saPage.waitForTimeout(200)
+    }
+    oppAfter = oppAfter || (await getRecordById(saCtx, 'crm-opportunity', opp.id))
     c.check('UI 推进阶段确认抽屉提交后商机阶段切换到「方案报价」', oppAfter.stage_id === S.stageS2Id, `stage_id=${oppAfter.stage_id}, expected=${S.stageS2Id}`)
 
     // 手工赢单拒绝

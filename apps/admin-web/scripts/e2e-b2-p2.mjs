@@ -309,6 +309,8 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     await clickByTest(page, 'submit-campaign-create')
     const camp = await pollUntil(async () => (await listRecordsAny(adminContext, 'cms-campaign')).find((x) => x.channel === 'douyin_p2' && x.site_id === S.siteId), { label: 'campaign created' })
     await page.locator('[data-test="campaign-create-receipt"]').waitFor({ state: 'visible', timeout: 10000 })
+    // 回执文本先于 onSuccess 内 await loadAll() 完成渲染，轮询等待活动表格刷新出新活动行再断言
+    await pollUntil(async () => (await page.locator('[data-test="campaigns-table"]').innerText()).includes('utm_source=douyin_p2'), { label: 'campaigns-table contains new utm_source row' })
     const campTableText = await page.locator('[data-test="campaigns-table"]').innerText()
     c.check('UI 创建推广活动成功返回服务端 url（campaign_url 含 utm_campaign），列表跟踪链接使用真实 verified 域名而非 .example.invalid 占位', Boolean(camp.code) && campTableText.includes('utm_source=douyin_p2') && !campTableText.includes('.example.invalid'), campTableText.slice(0, 180).replace(/\n/g, ' '))
     await page.getByRole('button', { name: '关闭' }).click().catch(() => page.keyboard.press('Escape'))
