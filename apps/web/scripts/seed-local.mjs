@@ -4,7 +4,7 @@
  * 页面、装修草稿、提审待发布、发布批次、表单定义/启用、域名绑定、站点启停全部调用真实 hope-api。
  * 仅以下无对应后端 HTTP 接口的前置事实使用 SQL 夹具（并在输出中显式登记）：
  *   1) cms_domain.verify_state -> 'verified'（DNS 外部核验动作未在 b2/backend 注册路由，与 b2_integration.rs 一致）；
- *   2) 客户账号密码哈希复用/iam_member（客户注册审核属 TBD-05 顺延范围，仅用于验证客户域会话守卫）；
+ *   2) 客户守卫用 crm_customer 基础主体行 + 客户账号密码哈希复用/iam_member（客户注册 TBD-05 顺延；0010 权限收敛后 org_admin 默认无 crm_* 建档权限，改用 SQL 夹具造守卫前置主体，仅用于会话守卫验证）；
  *   3) cms_seo_rule 301/302 重定向规则行（routes.rs 未注册 cms_seo_rule 的员工写入 HTTP 路由，仅插入规则数据，跳转执行走真实 GET /public/redirects）。
  *
  * 运行环境变量：
@@ -44,6 +44,11 @@ async function login(realm, loginName, password) {
 }
 
 const admin = await login('staff', ADMIN_LOGIN, ADMIN_PASSWORD)
+
+function rowVersionOf(table, id) {
+  if (!/^[a-z][a-z0-9_]*$/.test(table)) throw new Error('非法表名: ' + table)
+  return Number(sql(`SELECT row_version FROM ${table} WHERE id = '${id}';`))
+}
 
 async function staffReq(method, path, body, opts = {}) {
   const headers = { 'Content-Type': 'application/json', Cookie: admin.cookie, 'X-CSRF-Token': admin.csrf }
@@ -102,7 +107,7 @@ async function ensureDomainVerified(siteId, host, primary = true) {
 async function createActiveForm(siteId, form) {
   const r = await staffReq('POST', `/api/v1/staff/sites/${siteId}/forms`, form)
   const formId = r.body.data.form_id
-  await staffReq('POST', `/api/v1/staff/actions/cms-form/${formId}/sm0116-1-a01`, { reason: '启用表单版本', approval_id: null })
+  await staffReq('POST', `/api/v1/staff/actions/cms-form/${formId}/sm0116-1-a01`, { reason: '启用表单版本', approval_id: null }, { ifMatch: rowVersionOf('cms_form', formId) })
   return formId
 }
 
@@ -129,8 +134,8 @@ async function saveReadyVersion(siteId, page) {
   })
   const pageId = r.body.data.page_id
   const versionId = r.body.data.version_id
-  await staffReq('POST', `/api/v1/staff/actions/cms-page-version/${versionId}/sm0106-1-a01`, { reason: '提交审核', approval_id: null })
-  await staffReq('POST', `/api/v1/staff/actions/cms-page-version/${versionId}/sm0106-1-a04`, { reason: '审核通过进入待发布（关闭内容审核直发）', approval_id: null })
+  await staffReq('POST', `/api/v1/staff/actions/cms-page-version/${versionId}/sm0106-1-a01`, { reason: '提交审核', approval_id: null }, { ifMatch: rowVersionOf('cms_page_version', versionId) })
+  await staffReq('POST', `/api/v1/staff/actions/cms-page-version/${versionId}/sm0106-1-a04`, { reason: '审核通过进入待发布（关闭内容审核直发）', approval_id: null }, { ifMatch: rowVersionOf('cms_page_version', versionId) })
   return { pageId, versionId }
 }
 
@@ -600,12 +605,17 @@ const siteDraft = await ensureSiteByCode('site-draft-web', '未发布草稿站',
 await ensureDomainVerified(siteDraft, 'draft.example.test', true)
 
 // ---------------- 客户账号夹具（仅用于客户域会话守卫验证；真实登录走 /auth/sessions） ----------------
-let customerId = sql(`SELECT id FROM crm_customer WHERE credit_code = '91110000MA01SYNTH1X' OR name = '合成客户企业甲有限公司' LIMIT 1;`)
+// 0010 最小权限收敛后 org_admin 不再默认拥有 crm_customer 建档权限（B2-QA-01 修复生效）：
+// 客户守卫测试仅需一个 iam_member 归属主体，改用 SQL 夹具插入该客户基础行并登记，不改角色规则、不借后台员工接口越权。
+let customerId = sql(`SELECT id FROM crm_customer WHERE credit_code = '91110000MA01SYNTH1X' LIMIT 1;`)
 if (!customerId) {
-  const custR = await staffReq('POST', '/api/v1/staff/customers', { name: '合成客户企业甲有限公司', kind: 'enterprise', source: '官网表单', credit_code: '91110000MA01SYNTH1X' })
-  customerId = custR?.body?.data?.customer_id || custR?.body?.data?.id || sql(`SELECT id FROM crm_customer WHERE credit_code = '91110000MA01SYNTH1X' LIMIT 1;`)
+  customerId = sql(`INSERT INTO crm_customer (code, name, kind, first_source, lifecycle, ownership, credit_code, created_at, updated_at)
+    VALUES ('CU-GUARD-FIXTURE', '合成客户企业甲有限公司', 'enterprise', '测试夹具', 'prospect', 'private', '91110000MA01SYNTH1X', now(), now()) RETURNING id;`)
+  fixtures.push({ table: 'crm_customer', action: `insert guard-only customer base row id=${customerId} code=CU-GUARD-FIXTURE`, reason: '0010 权限收敛后 org_admin 默认无 crm_* 权限；该客户仅作客户会话守卫 iam_member 归属前置事实，不参与公开表单线索/转化统计' })
 }
 if (!customerId) throw new Error('未能创建或找到客户前置记录，请确认 API 数据库与 psql PGDATABASE 为同一隔离库')
+const orgAdminCrmRuleCnt = Number(sql(`SELECT count(*) FROM iam_rule WHERE role_id = '01900000-0000-7000-8000-000000000001' AND resource LIKE 'crm_%';`))
+if (orgAdminCrmRuleCnt !== 0) throw new Error(`0010 未生效：org_admin 仍有 ${orgAdminCrmRuleCnt} 条 crm_* 默认规则`)
 const adminHash = sql(`SELECT pwd_hash FROM iam_account WHERE login = '${ADMIN_LOGIN}' AND realm = 'staff' ORDER BY created_at ASC LIMIT 1;`)
 let custAccId = sql(`SELECT id FROM iam_account WHERE login = 'cust_guard_demo' AND realm = 'customer' LIMIT 1;`)
 if (custAccId) {
@@ -628,7 +638,7 @@ const summary = {
   siteDraft: { id: siteDraft, host: 'draft.example.test' },
   formsA: { demo: formDemoA, message: formMessageA, trialChallenge: formTrialChallengeA, newsletter: formNewsletterA, looseContact: formLooseContactA, attachment: formAttachmentA },
   formB,
-  customerFixture: { login: 'cust_guard_demo', password: ADMIN_PASSWORD, customerId, accountId: custAccId },
+  customerFixture: { login: 'cust_guard_demo', password: ADMIN_PASSWORD, customerId, accountId: custAccId, orgAdminCrmRuleCount: orgAdminCrmRuleCnt },
   fixtures,
 }
 writeFileSync(OUT, JSON.stringify(summary, null, 2), 'utf8')

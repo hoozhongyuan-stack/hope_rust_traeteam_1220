@@ -592,7 +592,7 @@ python3 scripts/ci/check_docs.py
 
 ### 15.1 范围、合并基线与工程约束
 
-- 分支：初版从 `origin/b2/backend`（`f391f67`）新建并合并 `origin/b2/product`；此前合并后端补齐 `origin/b2/backend`（实现 `edc55a9`，文档 HEAD `e66f020`，合并提交 `117ad70`）；此前合并 `fe33f80`（合并提交 `6b926b5`）；最终轮合并 `origin/b2/backend` HEAD `612e24a`（含 `484013b` 终验与 `328fef7` 五项阻断修复：0010 权限收敛、空来源 Origin/Referer 拒绝、18 类状态动作强制 `If-Match`、报价 A03 审批依据、回退保留 B1 `cms_site`、D-006 CI 台账更正，迁移至 0010），保留 03 §14（含 §14.6～14.8）原节号，本包前端说明在 §15；未合并 `main`、未打 tag、未部署。
+- 分支：初版从 `origin/b2/backend`（`f391f67`）新建并合并 `origin/b2/product`；此前合并后端补齐 `origin/b2/backend`（实现 `edc55a9`，文档 HEAD `e66f020`，合并提交 `117ad70`）；此前合并 `fe33f80`（合并提交 `6b926b5`）；最终轮合并 `origin/b2/backend` HEAD `612e24a`（含 `484013b` 终验与 `328fef7` 五项阻断修复：0010 权限收敛、空来源 Origin/Referer 拒绝、18 类状态动作强制 `If-Match`、报价 A03 审批依据、回退保留 B1 `cms_site`、D-006 CI 台账更正，迁移至 0010），合并提交 `987116d1156ce0ce98f8a2bdfe53ef5748f95ecd`（保留 03 §14 含 §14.6～14.8 原节号，本包前端说明在 §15）；未合并 `main`、未打 tag、未部署。
 - 改动边界：仅修改 `apps/web` 与 `docs/TECH.md`、`docs/PROGRESS.md`；后端、`crates/`、`migrations/`、`Cargo.*`、`.github/`、`apps/admin-web`、`docs/PRODUCT.md` 与 `docs/requirements/` 零改动。对齐依据为本文 **§13.2 / §13.3** 与后端 `edc55a9` 源码实测。
 
 ### 15.2 六项收口适配明细
@@ -623,7 +623,23 @@ python3 scripts/ci/check_docs.py
   3. **搜索受众三重过滤（B2-D-14）**：移除上一轮匿名搜索受限页风险探针登记与说明，改为正向断言：匿名搜索 `伙伴专刊`（标题词）与 `SECRET-PARTNER-BODY-9911`（受限区块正文词）均返回 **0** 条结果，搜索页 SSR 可见结果无 `/partner-only` 链接；公开内容检索与游标分页不受影响。此前 6 项适配全部原样通过。
 - **GitHub CI**：收口适配提交 `2d9a43a1fc5b29d08ac4d67103401eb98bfb2bfa`（`2d9a43a`）CI 运行 [`51635323707`](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51635323707) 四任务全部 `success`；本段所在文档回填 HEAD 的 CI 运行号见分支最新 GitHub Actions 记录与交付汇报。
 
-### 15.4 剩余未补项、契约观察与部署要求
+### 15.4 `docs/QUALITY.md` §13 中前台相关项核对结论（按正式需求逐项核对，不改 `QUALITY.md` 验收结论）
+
+> 说明：`docs/QUALITY.md` 属 05 独立验收记录，本包不修改 05 的结论或编号，只在本节与 `PROGRESS.md` 登记前台核对事实，最终由 05 复验裁定。分支 `b2/web` 仅含官网公开端 Nuxt 应用与本分支的 B1 基线 `apps/admin-web`；05 §13 中指向 `b2/admin` 分支（PC 后台 17 文件版本，含 `b2Catalog.ts`/`b2Permissions.ts`/`e2e-b2-crm.mjs`）的问题不属于本分支可写范围。
+
+| 编号 / 事项 | 归属与正式依据核对 | 本包（`b2/web`）处理与证据 | 结论 |
+|---|---|---|---|
+| **B2-QA-01** 内置角色默认权限过度授予（org_admin 全 `crm_*`、site_operator 无站点范围等） | 服务端 RBAC 与迁移问题，正式依据 SRS §9.3、03 正式需求 §3.3 角色边界 | 后端迁移 0010 已收敛（`org_admin` 去除 `crm_%`/`desk_todo`、`site_operator` 去除发布/留资/费用并加 `require_site`、`sales_manager` 改 `self_and_subordinates`）。本包合并后 E2E 实测 `org_admin` `crm_*` 默认规则数为 **0**、纯 bootstrap admin 调 `GET /api/v1/staff/records/crm-lead` 返回 **403**；`apps/web` 公开端本来即逐对象服务端鉴权。seed 中客户守卫归属主体改用 SQL 夹具并在 `sqlFixturesUsed` 登记，不改角色规则。 | 后端已修，合并后 E2E 核验通过 |
+| **B2-QA-02** 空 `Origin:` / 空 `Referer:` 绕过同源校验落库 | 公开写接口安全（TECH §13.1、§14.8） | 后端 `328fef7` 修复（trim 过滤空串、要求非空同源候选）。前端公开请求本就携带同源 `Origin`，`apps/web` 无需改；E2E 在既有 Origin 断言上补 **空 `Origin:`、空 `Referer:`、双空、纯空白** 共 4 组用例，同时走经 Nuxt BFF 与直连后端两层路径，并补访客会话空来源与「合法同源 Origin + 空 Referer」正向对照，断言全部空头 403 `ORIGIN_FORBIDDEN` 且 `cms_submission` 0 行、`cms_visitor_session` 0 新增。 | 后端已修 + 前端 E2E 补空头用例实测通过 |
+| **B2-QA-03** 报价 `SM0228-1-A03` 审批绕过 | 员工后台报价流程（模块 02 后台，非官网公开页） | 后端已加审批单绑定/审批人/不自批校验（`02_078_APPROVAL`）；公开官网无报价操作入口，不涉及本包页面。 | 后端已修（后台线回归） |
+| **B2-QA-04** 18 类状态动作缺 `If-Match` | 员工后台状态动作并发契约（PRODUCT §5.1）；公开附件 `complete` 前端本已传 `If-Match: "1"` | 后端已强制 `If-Match`（缺 428 `VERSION_REQUIRED`、旧版本 412 `STALE_VERSION`）。`apps/web` 公开业务代码无需变更；仅在本包 seed/E2E **测试脚本**中对员工侧流转调用按目标 `row_version` 自动携带 `If-Match`。E2E 额外实测缺 `If-Match` 的员工状态动作返回 **428** 且 `row_version` 不变。 | 后端已修 + 测试脚本对齐（0 业务代码改动） |
+| **B2-QA-05** 回退脚本误删 B1 `cms_site` 规则 | 后端回退脚本 `scripts/db/b2_cms_crm_rollback.sql` | 后端 `328fef7` 已改为显式删除 B2 新增资源并补 `it_15_04` 断言，本包无该脚本改动；合并后干净库两次迁移与 `check-separation` 实测通过。 | 后端已修 |
+| **B2-QA-06** PC 后台分支未对齐后端 `484013b`、E2E 证据路径硬编码与旧断言冲突 | 位置均在 `b2/admin` 分支 `apps/admin-web/scripts/e2e-b2-crm.mjs`、`b2Catalog.ts`、`DemosView.vue`、`LeadsView.vue` 与 `TECH.md` §12.9.4 | **不属 `b2/web` 可写范围**：本分支 `apps/admin-web` 仅为 B1 基线版本（无 `b2Catalog.ts`），任务边界禁止改后台与跨分支。`b2/web` 自身 E2E 证据在仓库内 `artifacts/b2-web-evidence/` 与共享目录 `/home/trae/b2-web-frontend-evidence/` 默认路径产出、JSON `commit` 与实现提交一致，可供 05 核验；后台 QA-06 须由 `b2/admin` 分支合并 `612e24a` 后另行闭环。 | 登记归口 `b2/admin`（不越界改后台，不虚报后台已修） |
+| **B2-QA-07**（05 §13.5 原文：`PROJECT.md` D-006 引用 `cancelled` CI `51632057906`） | 05 原文为 CI 运行号台账准确性（`3f041a5` 运行 `51632057906` 实际 `cancelled`，`0c8b83d` 的 `51632597298` 为 `success`） | ① 经 `gh run view` 复核：`51632057906` 确为 `cancelled`（`3f041a5`），`51632597298` 确为 `success`（`0c8b83d`）。② 后端 `612e24a` 已在 `PROJECT.md` D-006 更正（标注取消原因并引用 `51632597298`），随本次合并自动带入本分支，无需本包手改 `PROJECT.md`。 | 已由后端合并修正并核实运行状态 |
+| **「续费契约」口径核对**（负责人提及「续费契约 B2-QA-07」） | **事实核对**：`docs/QUALITY.md` §13 全文未出现「续费」二字，该节编号 `B2-QA-07` 指上述 D-006 CI 运行号问题；负责人所称「续费契约」若另指 `REQ-01-1.11`（01 正式需求 §1.11 客户服务中心菜单中的「我的续费」/`UI-01-27 我的续费`），按 `PRODUCT.md` `DIFF-D-02` 与页面清单 `UI-01-27` 行核对：续费进度依赖 `API-07-007`（**模块 07 软件资产权益，B4 批次，未建表未开始**）与 G09 `API-01-135/136`（未挂载）及 `SM0719-1/SM0720-1`，故属**模块 07 / 客户中心履约顺延**，不在本包公开官网（UI-01-01～12）或原批准客户中心占位范围。 | **页面上已如实说明、不伪造，无需改业务代码**：`/portal` 守卫占位首页原文已明示「客户中心业务页面（UI-01-13、UI-01-25～27 等）不在实现范围内」——`UI-01-25～27` 明确包含 `UI-01-27 我的续费`；`/portal/[...slug].vue` 对 `/portal/renewals` 等任意续费子路径在服务端守卫下只返回明示「不在本次任务范围内，未做实现」的占位说明，`noindex` + `Cache-Control: no-store`、零 `<form>`、无任何续费提交入口或「续费成功/已延期」文案。E2E 在既有守卫检查中新增对匿名拦截与登录后占位文案的硬断言。 | 属履约顺延，页面已如实说明不伪造（0 页面代码变更） |
+| **B2-QA-08** ① 后端 `PROGRESS.md` 时间戳；② admin `b2Catalog.ts` UI-01-09 摘要；③ admin `b2Permissions.ts` portal 成员权限映射 | ① 后端台账；②③ `b2/admin` 分支 `apps/admin-web` 文件 | ① 后端 `612e24a` 已更新；本包 `PROGRESS.md` 更新时间同步刷新为当前北京时间；②③ 属 `b2/admin` 分支，同 QA-06 归口后台分支处理，不在 `b2/web` 越界改。 | ① 已随合并解决；②③ 归口 `b2/admin` |
+
+### 15.5 剩余未补项、契约观察与部署要求
 
 - **§13.5 后端顺延项（本批仍未补，前端如实呈现、不计为已完成）**：
   - `API-01-024` WebSocket 实时推送未启用（固定 426 转 REST 轮询，非实时秒达）；

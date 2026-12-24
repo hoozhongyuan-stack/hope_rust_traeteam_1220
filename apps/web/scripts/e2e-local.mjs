@@ -133,6 +133,16 @@ async function adminLogin() {
 const admin = await adminLogin()
 
 async function staffApi(method, apiPath, body, ifMatch) {
+  // B2-QA-04（18 类状态动作强制 If-Match）：脚本调用员工流转未显式指定版本时按目标当前行版本自动携带；显式版本仍保留用于 412/428 负向测试
+  if (method === 'POST' && (ifMatch === undefined || ifMatch === null) && apiPath.startsWith('/api/v1/staff/actions/')) {
+    const parts = apiPath.split('/')
+    const table = String(parts[5] || '').replace(/-/g, '_')
+    const targetId = String(parts[6] || '')
+    if (/^[a-z][a-z0-9_]*$/.test(table) && /^[0-9a-f-]{36}$/i.test(targetId)) {
+      const rv = psql(`SELECT row_version FROM ${table} WHERE id = '${targetId}';`)
+      if (rv) ifMatch = rv
+    }
+  }
   const headers = { Cookie: admin.cookie, 'X-CSRF-Token': admin.csrf }
   if (method !== 'GET') headers['Idempotency-Key'] = `e2e-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
   if (ifMatch !== undefined && ifMatch !== null) headers['If-Match'] = `"${ifMatch}"`
@@ -865,6 +875,76 @@ try {
     })
     assert(nullOrigin.status === 403 && nullOrigin.json?.code === 'ORIGIN_FORBIDDEN', `Origin:null 返回 ${nullOrigin.status}`)
 
+    // B2-QA-02 / TECH §14.8：空值/纯空白 Origin 或 Referer 显式请求头一律 403 ORIGIN_FORBIDDEN 且零落库
+    const emptyVsBefore = Number(psql('SELECT count(*) FROM cms_visitor_session;'))
+    const emptyHeaderKeys = []
+    const emptyCases = [
+      ['ORIGIN_EMPTY', { Origin: '' }],
+      ['REFERER_EMPTY', { Referer: '' }],
+      ['BOTH_EMPTY', { Origin: '', Referer: '' }],
+      ['BOTH_WHITESPACE', { Origin: '   ', Referer: '  \t' }],
+    ]
+    for (const [tag, extraHeaders] of emptyCases) {
+      const idem = `E2E-EMPTY-${tag}`
+      emptyHeaderKeys.push(idem)
+      const bffR = await rawHttp({
+        hostHeader: HEAD_HOST_A,
+        path: `/api/public/forms/${seed.formsA.demo}/submissions`,
+        method: 'POST',
+        headers: { ...extraHeaders, 'Idempotency-Key': idem },
+        body: { revision: 1, payload: { person: '空头测试', phone: '13700009991' }, consent: true },
+      })
+      assert(bffR.status === 403 && bffR.json?.code === 'ORIGIN_FORBIDDEN', `经 BFF 空头 [${tag}] 未返回 403 ORIGIN_FORBIDDEN: HTTP=${bffR.status} body=${bffR.text.slice(0, 200)}`)
+
+      // 直连后端（原始空头不经 BFF 过滤）同样必须 403
+      const directR = await rawHttp({
+        port: API_PORT,
+        hostHeader: `a.example.test:${API_PORT}`,
+        path: `/api/v1/public/forms/${seed.formsA.demo}/submissions`,
+        method: 'POST',
+        headers: { ...extraHeaders, 'Idempotency-Key': idem + '-DIRECT' },
+        body: { revision: 1, payload: { person: '直连空头测试', phone: '13700009992' }, consent: true },
+      })
+      emptyHeaderKeys.push(idem + '-DIRECT')
+      assert(directR.status === 403 && directR.json?.code === 'ORIGIN_FORBIDDEN', `直连后端空头 [${tag}] 未返回 403 ORIGIN_FORBIDDEN: HTTP=${directR.status} body=${directR.text.slice(0, 200)}`)
+    }
+
+    // 访客会话接口空 Origin 同样拒绝（BFF 与直连后端），不产生 cms_visitor_session 行
+    for (const [label, port, hostHdr] of [['bff', NUXT_PORT, HEAD_HOST_A], ['direct', API_PORT, `a.example.test:${API_PORT}`]]) {
+      const vr = await rawHttp({
+        port,
+        hostHeader: hostHdr,
+        path: label === 'bff' ? '/api/public/visitor-sessions' : '/api/v1/public/visitor-sessions',
+        method: 'POST',
+        headers: { Origin: '', Referer: '', 'Idempotency-Key': `E2E-VS-EMPTY-${label}` },
+        body: {},
+      })
+      assert(vr.status === 403 && vr.json?.code === 'ORIGIN_FORBIDDEN', `访客会话空来源（${label}）未拒: ${vr.status} ${vr.text}`)
+    }
+
+    // 正向对照：至少一个非空同源候选存在（合法同源 Origin + 空 Referer:）时正常放行
+    const validOriginEmptyRef = await rawHttp({
+      hostHeader: HEAD_HOST_A,
+      path: `/api/public/forms/${seed.formsA.demo}/submissions`,
+      method: 'POST',
+      headers: { Origin: `http://${HEAD_HOST_A}`, Referer: '', 'Idempotency-Key': 'E2E-VALID-ORIGIN-EMPTY-REF' },
+      body: { revision: 1, payload: { person: '有效Origin空头Referer对照', phone: '13700009993' }, consent: true },
+    })
+    assert(validOriginEmptyRef.status === 200 && validOriginEmptyRef.json?.data?.receipt, `合法同源 Origin 被误伤: ${validOriginEmptyRef.status} ${validOriginEmptyRef.text}`)
+
+    const emptyRows = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key IN (${emptyHeaderKeys.map((k) => `'${k}'`).join(',')});`))
+    const emptyVsAfter = Number(psql('SELECT count(*) FROM cms_visitor_session;'))
+    assert(emptyRows === 0, `空来源写请求在 cms_submission 落库 ${emptyRows} 行（期望 0）`)
+    assert(emptyVsAfter === emptyVsBefore, `空来源访客会话落库 ${emptyVsAfter - emptyVsBefore} 行（期望 0）`)
+    backendSecurityVerified.emptyOriginHeaders = {
+      bffCasesTested: emptyCases.map((c) => c[0]),
+      directBackendCasesTested: emptyCases.map((c) => c[0] + '_DIRECT'),
+      visitorSessionEmptyRejectedBothPaths: true,
+      positiveControlSameOriginWithEmptyReferer: { status: validOriginEmptyRef.status },
+      cmsSubmissionRowsFromRejected: emptyRows,
+      visitorSessionRowsAddedByRejected: emptyVsAfter - emptyVsBefore,
+    }
+
     // 3) 在 B 站域名下读取 A 站 form_id 表单定义：后端 public_form 按 site_id 隔离返回真实 409 01_003_FORM
     const getForeign = await rawHttp({ hostHeader: HEAD_HOST_B, path: `/api/public/forms/${seed.formsA.demo}?page_path=/` })
     assert(getForeign.status === 409 && getForeign.json?.code === '01_003_FORM', `B 站域名读取 A 站表单定义返回 ${getForeign.status} ${getForeign.text}`)
@@ -877,7 +957,7 @@ try {
     assert(zeroRows === 0, '伪造/无来源请求产生了提交行')
 
     await shot(page, '13-site-b-portal-closed-1440.png')
-    return `浏览器在 B 站提交 A 表单返回真实 403 ORIGIN_FORBIDDEN（DB 0 行）；伪造 Origin / 无 Origin / Origin:null 经 Nuxt BFF 透传后端均返回 403 ORIGIN_FORBIDDEN（DB 0 行）；B 域名读取 A 表单返回后端真实 409 01_003_FORM，读取 B 自有表单 200`
+    return `跨站/伪造/无来源与空头全部拒且 0 落库：B 站提交 A 表单 403；伪造 Origin / 无 Origin / Origin:null 403；空 Origin、空 Referer、双空、纯空白 8 组用例（经 BFF 4 组 + 直连后端 4 组）及访客会话空来源（BFF/直连）全部 403 ORIGIN_FORBIDDEN，cms_submission 落库 0、cms_visitor_session 新增 0；合法同源 Origin + 空 Referer 对照 200 不误伤；B 域名读取 A 表单 409 01_003_FORM，读取 B 自有表单 200`
   })
 
   await runCheck('browser-cross-site-session-storage-isolated', '跨站隔离', 'S18-I02 本站上下文存储不串站', async () => {
@@ -937,6 +1017,31 @@ try {
     assert(uploadNoVisitor.status === 401 && uploadNoVisitor.json?.code === 'VISITOR_SESSION_REQUIRED', `无 hope_visitor 上传申请返回 ${uploadNoVisitor.status}`)
     assert(inserted === 0, `直连后端绕过产生脏数据 ${inserted} 行`)
 
+    // B2-QA-01（迁移 0010）与 B2-QA-04（18 类状态动作强制 If-Match）合并后正向核验
+    const orgAdminCrmRules = Number(psql(`SELECT count(*) FROM iam_rule WHERE role_id = '01900000-0000-7000-8000-000000000001' AND resource LIKE 'crm_%';`))
+    const orgAdminReadCrm = await rawHttp({
+      port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, path: '/api/v1/staff/records/crm-lead',
+      headers: { Cookie: admin.cookie },
+    })
+    assert(orgAdminCrmRules === 0 && orgAdminReadCrm.status === 403, `0010 最小权限未生效: rules=${orgAdminCrmRules} GET crm-lead=${orgAdminReadCrm.status}`)
+
+    const rvBefore428 = Number(psql(`SELECT row_version FROM cms_form WHERE id = '${seed.formsA.attachment}';`))
+    const noIfMatchAction = await rawHttp({
+      port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, method: 'POST',
+      path: `/api/v1/staff/actions/cms-form/${seed.formsA.attachment}/sm0116-1-a01`,
+      headers: { Cookie: admin.cookie, 'X-CSRF-Token': admin.csrf, 'Idempotency-Key': `E2E-IFMATCH-428-${Date.now()}` },
+      body: { reason: '缺 If-Match 428 验证（不应执行任何状态变更）' },
+    })
+    const rvAfter428 = Number(psql(`SELECT row_version FROM cms_form WHERE id = '${seed.formsA.attachment}';`))
+    assert(noIfMatchAction.status === 428 && noIfMatchAction.json?.code === 'VERSION_REQUIRED' && rvAfter428 === rvBefore428, `状态动作缺 If-Match 未返回 428 或版本变化: status=${noIfMatchAction.status} code=${noIfMatchAction.json?.code} rv ${rvBefore428}->${rvAfter428}`)
+    backendSecurityVerified.migration0010AndIfMatch = {
+      orgAdminCrmDefaultRules: orgAdminCrmRules,
+      orgAdminReadCrmLeadStatus: orgAdminReadCrm.status,
+      transitionWithoutIfMatchStatus: noIfMatchAction.status,
+      transitionWithoutIfMatchCode: noIfMatchAction.json?.code,
+      rowVersionUnchanged: rvBefore428 === rvAfter428,
+    }
+
     backendSecurityVerified.directBackend = {
       crossHostOriginSubmit: { status: directCross.status, code: directCross.json?.code },
       missingOriginSubmit: { status: directNoOrigin.status, code: directNoOrigin.json?.code },
@@ -945,7 +1050,7 @@ try {
       rowsInsertedInDb: inserted,
       note: '绕过 Nuxt 直连 hope-api（127.0.0.1:' + API_PORT + '）实测：后端自身已拒绝跨站 Host/Origin、无 Origin 写入、未绑定 Host 与无 hope_visitor 上传，BFF 不再承担兜底安全边界（生产仍须按 TECH §13.1 保持 hope-api 不直接暴露公网）',
     }
-    return `直连后端自身校验全部生效：他站 Host/Origin 403 ORIGIN_FORBIDDEN、无 Origin/Referer 403 ORIGIN_FORBIDDEN、未绑定 Host 403 ORIGIN_FORBIDDEN、无 hope_visitor 附件申请 401 VISITOR_SESSION_REQUIRED，DB 落库 0 行`
+    return `直连后端安全与 0010 权限/版本防线全部生效：跨站 Host/Origin、无来源、未绑定 Host 均 403 ORIGIN_FORBIDDEN 且 0 落库、无 hope_visitor 上传 401；0010 生效（org_admin crm_* 规则 0 条，纯 admin GET crm-lead 返回 403）；18 类动作强制 If-Match 生效（缺 If-Match 返回 428 VERSION_REQUIRED 且 row_version 不变）`
   })
 
   // =====================================================================
@@ -997,6 +1102,14 @@ try {
     assert(String(rCust.headers['cache-control']).includes('no-store'), `/portal HTML 未 no-store: ${rCust.headers['cache-control']}`)
     assert(rCust.text.includes('客户会话守卫已通过') && rCust.text.includes(seed.customerFixture.customerId), '客户占位页未显示已验证客户会话信息')
 
+    // QUALITY §13 续费契约核对：UI-01-27「我的续费」依赖模块 07 B4 权益数据，属履约顺延；守卫子路径占位必须如实说明且无任何续费表单/假入口
+    const renewAnon = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/portal/renewals' })
+    assert(renewAnon.status === 302 && String(renewAnon.headers.location).startsWith('/portal/login'), `匿名访问续费子路径未受守卫拦截: ${renewAnon.status}`)
+    const renewAuth = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/portal/renewals', headers: { Cookie: `hope_session=${customerToken}` } })
+    assert(renewAuth.status === 200 && String(renewAuth.headers['cache-control']).includes('no-store') && renewAuth.text.includes('noindex'), `续费子路径缓存或索引头不安全: ${renewAuth.status}`)
+    assert(renewAuth.text.includes('不在本次任务范围内') || renewAuth.text.includes('不在实现范围内'), '续费子路径未在页面如实说明未开放/不在范围')
+    assert((renewAuth.text.match(/<form\b/g) || []).length === 0 && !renewAuth.text.includes('API-01-135'), '续费占位页出现了续费提交表单或伪造接口说明')
+
     // 浏览器携带该客户 Cookie 实测（本地 HTTP 通过 CDP 注入；生产 HTTPS 由后端 HttpOnly;Secure Cookie 原生承载）
     const custCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
     await custCtx.addCookies([{ name: 'hope_session', value: customerToken, domain: 'a.example.test', path: '/', httpOnly: true, sameSite: 'Lax' }])
@@ -1007,7 +1120,7 @@ try {
     assert(cc.includes('no-store'), `浏览器客户页响应 Cache-Control=${cc}`)
     await shot(cp, '14-portal-customer-guard-placeholder-1440.png')
     await custCtx.close()
-    return `客户真实登录（realm=customer）后 /portal 返回 200 占位页并显示客户企业上下文；Cache-Control=${cc}（本地 HTTP 经 CDP 注入 Cookie，生产由后端 Secure 头原生保护）`
+    return `客户真实登录（realm=customer）后 /portal 返回 200 占位页并显示客户企业上下文（Cache-Control=${cc}）；UI-01-27 续费（B4 顺延）子路径 /portal/renewals 匿名 302 拒入、登录后仅见明示未实现的守卫占位且 0 续费表单/假接口声明、no-store+noindex（页面既有文案已如实说明，0 业务代码变更）`
   })
 
   await runCheck('audience-restricted-page-ssr-auth-and-cache', '受限内容保护', 'UI-01-07 / REQ-01-1.3 audience 受限与私密缓存', async () => {
