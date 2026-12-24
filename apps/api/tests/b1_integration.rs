@@ -4836,6 +4836,30 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B2 角色最小权限收敛回退（须先于客户成员管理员回退，恢复 0004 默认角色规则并移除 require_site）
+    let rollback_b2_least =
+        include_str!("../../../scripts/db/b2_role_least_privilege_rollback.sql");
+    sqlx::raw_sql(rollback_b2_least)
+        .execute(&migrator)
+        .await
+        .expect("b2 role least privilege rollback script");
+    let require_site_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE scope_spec ? 'require_site'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(require_site_left, 0, "回退后 require_site 标记应移除");
+    let org_admin_crm_restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule WHERE role_id = '01900000-0000-7000-8000-000000000001' AND resource LIKE 'crm_%' AND action = '*' AND effect = 'allow'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(
+        org_admin_crm_restored > 0,
+        "回退后 org_admin 0004 默认规则应恢复"
+    );
+
     // B2 客户成员管理员迁移回退（须先于页面写接口/幂等快照/公开运行时回退，移除 member_role 与 portal 成员权限点）
     let rollback_b2_portal_admin =
         include_str!("../../../scripts/db/b2_portal_member_admin_rollback.sql");
@@ -4911,11 +4935,54 @@ async fn it_15_04_migration_separation_audit_rollback() {
     );
 
     // B2 回退演练（须先于 B1 0003/0002 回退，因 wf_instance/sys_file 被 cms_*/crm_* 引用）
+    // B2-QA-05：回退只能删除 B2 新增规则，不得误删 B1 权限（cms_site 13 条与 portal 基础规则须保留）。
+    let b1_cms_site_rules_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'cms_site'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        b1_cms_site_rules_before, 13,
+        "回退前 cms_site 规则应为 13 条（B1 基线）"
+    );
+    let b1_portal_rules_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule WHERE resource = 'portal' AND action IN ('contexts', 'context_switch', 'me_profile')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
     let rollback_b2 = include_str!("../../../scripts/db/b2_cms_crm_rollback.sql");
     sqlx::raw_sql(rollback_b2)
         .execute(&migrator)
         .await
         .expect("b2 rollback script");
+    let b1_cms_site_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'cms_site'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        b1_cms_site_rules_after, b1_cms_site_rules_before,
+        "B2 回退后 B1 cms_site 权限必须保留（不得误删）"
+    );
+    assert_eq!(b1_cms_site_rules_after, 13);
+    let b1_portal_rules_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule WHERE resource = 'portal' AND action IN ('contexts', 'context_switch', 'me_profile')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(
+        b1_portal_rules_after, b1_portal_rules_before,
+        "B2 回退后 B1 portal 基础权限必须保留"
+    );
+    let b2_rules_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'crm_%' OR resource = 'desk_todo' OR resource IN ('cms_page', 'cms_release', 'cms_submission', 'cms_domain', 'cms_chat')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b2_rules_left, 0, "B2 回退后本批新增 B2 规则应移除");
     let b2_tables_left: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND ((table_name LIKE 'cms_%' AND table_name <> 'cms_site') OR table_name LIKE 'crm_%' OR table_name = 'desk_todo')",
     )

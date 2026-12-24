@@ -4,9 +4,23 @@
 
 BEGIN;
 
--- 1) 移除 B2 内置权限规则与客户一次性码规则
+-- 1) 仅移除本批（20261224000400 / 0005 补充）新增的 B2 权限规则与客户一次性码规则；
+--    不得按 cms_% 通配删除 B1 既有规则（例如 cms_site 13 条与 portal contexts 等）。
 DELETE FROM iam_rule
-WHERE resource LIKE 'cms_%' OR resource LIKE 'crm_%' OR resource = 'desk_todo'
+WHERE resource IN (
+    'cms_domain', 'cms_page', 'cms_component', 'cms_template', 'cms_page_version',
+    'cms_directory', 'cms_content', 'cms_model', 'cms_content_version', 'cms_content_link',
+    'cms_release', 'cms_release_item', 'cms_media', 'cms_media_ref', 'cms_form',
+    'cms_campaign', 'cms_prompt', 'cms_submission', 'cms_visit_event', 'cms_seo_rule',
+    'cms_seo_issue', 'cms_chat', 'cms_chat_line', 'cms_campaign_cost',
+    'crm_lead', 'crm_customer', 'crm_contact', 'crm_contact_method', 'crm_customer_contact',
+    'crm_tag', 'crm_customer_tag', 'crm_intent', 'crm_inquiry', 'crm_conversion',
+    'crm_pool', 'crm_route_rule', 'crm_route_member', 'crm_assignment', 'crm_protection',
+    'crm_review', 'crm_collaborator', 'crm_follow', 'crm_follow_revision', 'crm_follow_plan',
+    'crm_pipeline', 'crm_stage', 'crm_opportunity', 'crm_opp_contact', 'crm_opp_product',
+    'crm_stage_event', 'crm_demo', 'crm_quote', 'crm_quote_line', 'crm_demo_participant',
+    'crm_quote_delivery', 'desk_todo'
+)
    OR (resource = 'portal' AND action = 'site_code');
 
 -- 2) 移除补充到 B1 表的外键

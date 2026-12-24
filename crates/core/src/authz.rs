@@ -89,6 +89,9 @@ pub struct ScopeSpec {
     pub site_ids: Vec<Uuid>,
     #[serde(default)]
     pub customer_ids: Vec<Uuid>,
+    /// 站点范围必需（B2-QA-01）：目标对象必须属于当前会话站点，未绑定站点会话一律拒绝（不可跨站）。
+    #[serde(default)]
+    pub require_site: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,9 +143,14 @@ pub struct TargetObject {
     pub customer_id: Option<Uuid>,
     pub collaborator_account_ids: Vec<Uuid>,
     pub collaborator_employee_ids: Vec<Uuid>,
-    /// 共享配置对象（公海池、销售流程/阶段、路由规则、标签等）：所有已授权 CRM
-    /// 角色可读/列表（self_and_collab 视为命中），写操作仍要求管理者范围（all_authorized）。
+    /// 共享配置对象（公海池、销售流程/阶段、路由规则、标签等）与公海线索/客户：已授权 CRM
+    /// 角色可读/列表（self_and_collab / self_and_subordinates 视为命中），写操作仍按归属/主管范围。
     pub shared: bool,
+    /// 待分配（pending）线索等未归属队列（B2-QA-01 后收敛）：仅主管范围（self_and_subordinates）
+    /// 可读/列表/分配，不向普通销售共享。
+    pub unassigned: bool,
+    /// 公海可领取对象（如公海客户）：普通销售可按领取动作认领为本人负责，仍受领取规则校验。
+    pub claimable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -323,8 +331,11 @@ fn scope_matches(
     match rule.scope_kind {
         ScopeKind::SelfOnly => is_self(principal, target),
         ScopeKind::SelfAndCollab => {
-            // 共享配置仅对读/列表放开 self_and_collab；配置写操作仍归管理者。
+            // 共享配置/公海仅对读/列表放开 self_and_collab；配置写操作仍归管理者。
+            // pending 未归属队列（unassigned）不向普通销售共享。
             (target.shared && matches!(action, "read" | "list"))
+                || (target.claimable
+                    && matches!(action, "read" | "list" | "claim" | "sm0202-2-a01"))
                 || is_self(principal, target)
                 || contains(&target.collaborator_account_ids, &principal.account_id)
                 || principal
@@ -332,7 +343,11 @@ fn scope_matches(
                     .is_some_and(|e| contains(&target.collaborator_employee_ids, &e))
         }
         ScopeKind::SelfAndSubordinates => {
-            is_self(principal, target)
+            // 主管按核定范围管理团队：可处理下属/本人记录、团队待分配队列与共享配置/公海只读。
+            target.unassigned
+                || target.claimable && matches!(action, "read" | "list" | "claim" | "sm0202-2-a01")
+                || (target.shared && matches!(action, "read" | "list"))
+                || is_self(principal, target)
                 || target
                     .owner_employee_id
                     .is_some_and(|e| contains(&principal.subordinate_employee_ids, &e))
@@ -399,6 +414,15 @@ fn rule_matches(
     }
     if !isolation_ok(principal, target) {
         return false;
+    }
+    // B2-QA-01：站点范围必需规则仅允许当前会话站点内对象；无站点范围会话不可跨站访问。
+    if rule.scope_spec.require_site {
+        let Some(session_site) = principal.site_id else {
+            return false;
+        };
+        if target.site_id != Some(session_site) {
+            return false;
+        }
     }
     scope_matches(principal, rule, target, action)
 }

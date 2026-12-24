@@ -576,7 +576,16 @@ async fn transition_version_inner(
         &action,
         resource,
         Some(id),
-        hope_crm::cms::transition_version(&mut tx, &wctx, resource, id, &act, &body).await
+        hope_crm::cms::transition_version(
+            &mut tx,
+            &wctx,
+            resource,
+            id,
+            &act,
+            if_match(&headers),
+            &body
+        )
+        .await
     );
     finish_write_snapshot(
         &state,
@@ -672,7 +681,7 @@ pub async fn transition_form(
         &action,
         "cms_form",
         Some(id),
-        hope_crm::cms::transition_form(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::cms::transition_form(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -830,7 +839,8 @@ pub async fn transition_submission(
         &action,
         "cms_submission",
         Some(id),
-        hope_crm::cms::transition_submission(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::cms::transition_submission(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1387,13 +1397,23 @@ pub async fn transfer_customer(
     ApiJson(body): ApiJson<TransferCustomer>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    authorize_existing(
+    let target = authorize_existing(
         &state,
         &req_id,
         &principal,
         "crm_customer",
         customer_id,
         "transfer",
+    )
+    .await?;
+    // B2-QA-01：强制转移默认不对任何内置角色开放，须显式授予 crm_sensitive/customer_transfer。
+    authorize_target(
+        &state,
+        &req_id,
+        &principal,
+        &target,
+        "crm_sensitive",
+        "customer_transfer",
     )
     .await?;
     let action = "crm_customer.transfer";
@@ -1633,7 +1653,8 @@ pub async fn transition_follow_plan(
         &action,
         "crm_follow_plan",
         Some(id),
-        hope_crm::crm::transition_follow_plan(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::crm::transition_follow_plan(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1822,7 +1843,8 @@ pub async fn transition_opportunity(
         &action,
         "crm_opportunity",
         Some(id),
-        hope_crm::crm::transition_opportunity(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::crm::transition_opportunity(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1902,7 +1924,7 @@ pub async fn transition_quote(
     headers: HeaderMap,
     Auth(principal): Auth,
     Path((id, action_code)): Path<(Uuid, String)>,
-    ApiJson(body): ApiJson<ReasonOnly>,
+    ApiJson(body): ApiJson<CmsActionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let act = action_code.to_ascii_lowercase();
@@ -1924,7 +1946,7 @@ pub async fn transition_quote(
         &action,
         "crm_quote",
         Some(id),
-        hope_crm::crm::transition_quote(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::crm::transition_quote(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -2064,7 +2086,7 @@ pub async fn transition_pool(
         &action,
         "crm_pool",
         Some(id),
-        hope_crm::crm::transition_pool(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::crm::transition_pool(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -2702,7 +2724,7 @@ pub async fn transition_review(
         &action,
         "crm_review",
         Some(id),
-        hope_crm::crm::transition_review(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::crm::transition_review(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -2739,7 +2761,16 @@ pub async fn transition_inquiry(
         WriteStart::Tx(tx) => tx,
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
-    let data = match hope_crm::crm::transition_inquiry(&mut tx, &wctx, id, &act, &body).await {
+    let data = match hope_crm::crm::transition_inquiry(
+        &mut tx,
+        &wctx,
+        id,
+        &act,
+        if_match(&headers),
+        &body,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             let _ = tx.rollback().await;
