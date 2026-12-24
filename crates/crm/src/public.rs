@@ -356,10 +356,17 @@ pub async fn public_search(
         FROM cms_site s
         JOIN cms_release r ON r.id = s.published_id AND r.site_id = s.id AND r.status = 'active'
         JOIN cms_release_item i ON i.release_id = r.id
+        LEFT JOIN cms_page_version v ON v.id = i.page_version_id
+        LEFT JOIN cms_page p ON p.id = v.page_id AND p.site_id = s.id
         WHERE s.id = $1 AND s.status = 'active'
           AND i.revoked_at IS NULL
           AND (i.expires_at IS NULL OR i.expires_at > $2)
           AND COALESCE(i.payload->>'audience', 'public') = 'public'
+          AND COALESCE(p.audience, 'public') = 'public'
+          AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(COALESCE(i.payload->'blocks', '[]'::jsonb)) blk
+              WHERE COALESCE(blk->'props'->>'audience', 'public') <> 'public'
+          )
           AND (
               i.payload->>'title' ILIKE $3 ESCAPE '\'
               OR COALESCE(i.payload->>'blocks', '') ILIKE $3 ESCAPE '\'

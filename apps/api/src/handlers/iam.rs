@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx, extract_token, header_str};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
-    start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write, finish_write_snapshot,
+    if_match, row_version_tx, start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -71,14 +71,20 @@ pub async fn create_dept(
         None,
         hope_iam::create_dept(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_dept", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"dept_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "org_dept", id).await;
+    let response_data = json!({"dept_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_dept", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn update_dept(
@@ -111,13 +117,19 @@ pub async fn update_dept(
         Some(id),
         hope_iam::update_dept(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_dept", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn reparent_dept(
@@ -150,13 +162,19 @@ pub async fn reparent_dept(
         Some(id),
         hope_iam::reparent_dept(&mut tx, &wctx, id, if_match(&headers), body.parent_id).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "parent_id": body.parent_id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "parent_id": body.parent_id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_dept", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn set_head(
@@ -189,16 +207,20 @@ pub async fn set_head(
         None,
         hope_iam::set_head(&mut tx, &wctx, id, &body).await
     );
-    finish_write(
-        &state, tx, &principal, action, &headers, "org_head", head_id,
+    let rv = row_version_tx(&mut tx, "org_head", head_id).await;
+    let response_data = json!({"head_id": head_id, "id": head_id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_head", head_id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_head", head_id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"head_id": head_id, "id": head_id, "row_version": rv}),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_position(
@@ -245,14 +267,20 @@ pub async fn create_position(
         None,
         hope_iam::create_position(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_position", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_position", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"position_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "org_position", id).await;
+    let response_data = json!({"position_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_position", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn position_roles(
@@ -293,9 +321,17 @@ pub async fn position_roles(
         Some(id),
         hope_iam::update_position_roles(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_position", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_position", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -337,10 +373,19 @@ pub async fn transition_dept(
         Some(id),
         hope_iam::transition_dept(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "org_dept", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    let response_data = json!(out);
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("org_dept", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_position(
@@ -382,18 +427,19 @@ pub async fn transition_position(
         hope_iam::transition_position(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
     );
-    finish_write(
+    let response_data = json!(out);
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "org_position",
-        id,
+        ("org_position", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 // ---------------------------------------------------------------------------
@@ -444,14 +490,20 @@ pub async fn create_employee(
         None,
         hope_iam::create_employee(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_employee", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_employee", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"employee_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "org_employee", id).await;
+    let response_data = json!({"employee_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_employee", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn update_employee(
@@ -484,13 +536,19 @@ pub async fn update_employee(
         Some(id),
         hope_iam::update_employee(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_employee", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_employee", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_assignment(
@@ -531,22 +589,20 @@ pub async fn create_assignment(
         None,
         hope_iam::create_assignment(&mut tx, &wctx, employee_id, &body).await
     );
-    finish_write(
+    let rv = row_version_tx(&mut tx, "org_assignment", id).await;
+    let response_data = json!({"assignment_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "org_assignment",
-        id,
+        ("org_assignment", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_assignment", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"assignment_id": id, "id": id, "row_version": rv}),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_handover(
@@ -594,14 +650,20 @@ pub async fn create_handover(
         None,
         hope_iam::create_handover(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "org_handover", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "org_handover", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"handover_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "org_handover", id).await;
+    let response_data = json!({"handover_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("org_handover", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_handover(
@@ -643,18 +705,19 @@ pub async fn transition_handover(
         hope_iam::transition_handover(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
     );
-    finish_write(
+    let response_data = json!(out);
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "org_handover",
-        id,
+        ("org_handover", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_handover_item(
@@ -713,18 +776,19 @@ pub async fn transition_handover_item(
         )
         .await
     );
-    finish_write(
+    let response_data = json!(out);
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "org_handover_item",
-        id,
+        ("org_handover_item", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_employee(
@@ -766,18 +830,19 @@ pub async fn transition_employee(
         hope_iam::transition_employee(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
     );
-    finish_write(
+    let response_data = json!(out);
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "org_employee",
-        id,
+        ("org_employee", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 // ---------------------------------------------------------------------------
@@ -834,14 +899,14 @@ pub async fn create_account(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| api_err(&req_id, ApiError::internal("account id missing")))?;
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_account",
-        account_id,
+        ("iam_account", account_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -895,14 +960,14 @@ pub async fn reset_account(
         )
         .await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_account",
-        account_id,
+        ("iam_account", account_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -948,28 +1013,26 @@ pub async fn disable_account(
         hope_iam::disable_account(&mut tx, &wctx, account_id, if_match(&headers), &body.reason)
             .await
     );
-    finish_write(
+    let response_data = json!({
+        "id": out.id,
+        "state": out.state,
+        "row_version": out.row_version,
+        "action_code": out.action_code,
+        "history_id": out.history_id,
+        "revoked": revoked
+    });
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_account",
-        account_id,
+        ("iam_account", account_id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "id": out.id,
-            "state": out.state,
-            "row_version": out.row_version,
-            "action_code": out.action_code,
-            "history_id": out.history_id,
-            "revoked": revoked
-        }),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-09-051 登录账号·重开（SM0909-1-A07）：disabled → pending 并重新签发激活挑战。
@@ -1026,14 +1089,14 @@ pub async fn transition_account(
         )
         .await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "iam_account",
-        account_id,
+        ("iam_account", account_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1078,22 +1141,20 @@ pub async fn create_binding(
         None,
         hope_iam::create_binding(&mut tx, &wctx, account_id, if_match(&headers), &body).await
     );
-    finish_write(
+    let rv = row_version_tx(&mut tx, "iam_binding", binding_id).await;
+    let response_data = json!({"binding_id": binding_id, "id": binding_id, "row_version": rv});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_binding",
-        binding_id,
+        ("iam_binding", binding_id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "iam_binding", binding_id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"binding_id": binding_id, "id": binding_id, "row_version": rv}),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_role(
@@ -1132,14 +1193,20 @@ pub async fn create_role(
         None,
         hope_iam::create_role(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "iam_role", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "iam_role", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"role_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "iam_role", id).await;
+    let response_data = json!({"role_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("iam_role", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn update_role(
@@ -1172,13 +1239,19 @@ pub async fn update_role(
         Some(id),
         hope_iam::update_role(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "iam_role", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("iam_role", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_role(
@@ -1219,10 +1292,19 @@ pub async fn transition_role(
         Some(id),
         hope_iam::transition_role(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "iam_role", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    let response_data = json!(out);
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("iam_role", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_rule(
@@ -1261,14 +1343,20 @@ pub async fn create_rule(
         None,
         hope_iam::create_rule(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "iam_rule", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "iam_rule", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"rule_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "iam_rule", id).await;
+    let response_data = json!({"rule_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("iam_rule", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn access_check(
@@ -1304,14 +1392,14 @@ pub async fn access_check(
         Some(body.account_id),
         hope_iam::access_check(&state.pool, &principal, &req_id, &body, now).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_account",
-        body.account_id,
+        ("iam_account", body.account_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1366,24 +1454,22 @@ pub async fn revoke_session(
         )
         .await
     );
-    finish_write(
+    let response_data = json!({
+        "session_id": session_id,
+        "revoked_at": hope_core::format_beijing(revoked_at)
+    });
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_session",
-        session_id,
+        ("iam_session", session_id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "session_id": session_id,
-            "revoked_at": hope_core::format_beijing(revoked_at)
-        }),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn list_sessions(
@@ -1508,14 +1594,14 @@ pub async fn issue_site_code(
         None,
         hope_iam::issue_site_code(&mut tx, &wctx, &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_member",
-        principal.member_id.unwrap_or(Uuid::nil()),
+        ("iam_member", principal.member_id.unwrap_or(Uuid::nil())),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1837,14 +1923,14 @@ pub async fn me_profile(
         Some(member_id),
         hope_iam::update_me_profile(&mut tx, &wctx, if_match(&headers), &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_member",
-        member_id,
+        ("iam_member", member_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;

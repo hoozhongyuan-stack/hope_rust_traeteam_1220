@@ -1,17 +1,34 @@
 use chrono::{DateTime, Duration, Utc};
 use hope_core::{ApiError, AppResult};
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Claim {
     New,
     Replay {
         object_type: Option<String>,
         object_id: Option<Uuid>,
+        /// 首响应 data 快照（BE-B2-IDEM-REPLAY-01）：与首响应同形，重放直接返回。
+        response_snapshot: Option<Value>,
     },
+}
+
+/// 幂等凭据查询行：(payload_hash, status, object_type, object_id, response_snapshot)。
+type StoredRequest = (String, String, Option<String>, Option<Uuid>, Option<Value>);
+
+/// 完成写事务所需信息（避免参数过多）。
+pub struct Completion<'a> {
+    pub principal_key: &'a str,
+    pub action: &'a str,
+    pub request_key: &'a str,
+    pub object_type: &'a str,
+    pub object_id: Uuid,
+    pub response_snapshot: Option<&'a Value>,
+    pub now: DateTime<Utc>,
 }
 
 pub fn payload_hash<T: Serialize>(payload: &T) -> AppResult<String> {
@@ -63,9 +80,9 @@ pub async fn claim(
         return Ok(Claim::New);
     }
 
-    let existing: Option<(String, String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+    let existing: Option<StoredRequest> = sqlx::query_as(
         r#"
-        SELECT payload_hash, status, object_type, object_id
+        SELECT payload_hash, status, object_type, object_id, response_snapshot
         FROM sys_request
         WHERE principal_key = $1 AND action = $2 AND request_key = $3
         "#,
@@ -77,7 +94,7 @@ pub async fn claim(
     .await
     .map_err(ApiError::internal)?;
 
-    let (stored_hash, status, object_type, object_id) =
+    let (stored_hash, status, object_type, object_id, response_snapshot) =
         existing.ok_or_else(|| ApiError::conflict("KEY_CONFLICT", "幂等凭据状态异常"))?;
     if stored_hash != hash {
         return Err(ApiError::key_conflict());
@@ -86,6 +103,7 @@ pub async fn claim(
         "done" => Ok(Claim::Replay {
             object_type,
             object_id,
+            response_snapshot,
         }),
         "accepted" | "unknown" => Err(ApiError::conflict(
             "KEY_CONFLICT",
@@ -124,29 +142,24 @@ pub async fn mark_failed(
     Ok(())
 }
 
-/// 业务事务内完成幂等凭据，记录结果对象；与业务写入同提交。
-pub async fn complete(
-    tx: &mut Transaction<'_, Postgres>,
-    principal_key: &str,
-    action: &str,
-    request_key: &str,
-    object_type: &str,
-    object_id: Uuid,
-    now: DateTime<Utc>,
-) -> AppResult<()> {
+/// 业务事务内完成幂等凭据，记录结果对象与首响应快照；与业务写入同提交。
+/// `response_snapshot` 为 None 时保持旧对象安全视图回放（仅用于不重放令牌的认证类写操作）。
+pub async fn complete(tx: &mut Transaction<'_, Postgres>, c: Completion<'_>) -> AppResult<()> {
     let affected = sqlx::query(
         r#"
         UPDATE sys_request
-        SET status = 'done', object_type = $4, object_id = $5, updated_at = $6, row_version = row_version + 1
+        SET status = 'done', object_type = $4, object_id = $5, response_snapshot = $6,
+            updated_at = $7, row_version = row_version + 1
         WHERE principal_key = $1 AND action = $2 AND request_key = $3 AND status = 'accepted'
         "#,
     )
-    .bind(principal_key)
-    .bind(action)
-    .bind(request_key)
-    .bind(object_type)
-    .bind(object_id)
-    .bind(now)
+    .bind(c.principal_key)
+    .bind(c.action)
+    .bind(c.request_key)
+    .bind(c.object_type)
+    .bind(c.object_id)
+    .bind(c.response_snapshot)
+    .bind(c.now)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?

@@ -4183,3 +4183,1679 @@ async fn it_01_public_search_chat_upload_redirect() {
     assert_eq!(bad_code.body["code"], "01_REDIRECT_CODE");
     env.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// B2 联调缺陷修复：P0 幂等快照同形 + 报价确认越权；P1 归属/掩码；P2 页面写接口
+// ---------------------------------------------------------------------------
+
+async fn mk_pipeline_stage(env: &TestEnv, code: &str, stage_name: &str, sort: i32) -> (Uuid, Uuid) {
+    let pipe = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-pipeline",
+            Some(json!({"code": code, "name": format!("流程-{code}"), "criteria": {}})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pipe.status, 200, "{}", pipe.body);
+    let pipeline_id = Uuid::parse_str(pipe.body["data"]["id"].as_str().unwrap()).unwrap();
+    let stage = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-stage",
+            Some(json!({"pipeline_id": pipeline_id, "name": stage_name, "sort": sort, "probability": "0.10", "required_data": {}})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(stage.status, 200, "{}", stage.body);
+    let stage_id = Uuid::parse_str(stage.body["data"]["id"].as_str().unwrap()).unwrap();
+    let enable = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-pipeline/{pipeline_id}/sm0221-1-a01"),
+            Some(json!({"reason": "启用流程"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(enable.status, 200, "{}", enable.body);
+    (pipeline_id, stage_id)
+}
+
+async fn admin_employee_id(env: &TestEnv) -> Uuid {
+    sqlx::query_scalar("SELECT employee_id FROM iam_account WHERE id = $1")
+        .bind(env.admin_account_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn it_b2_p0_idem_replay_snapshot_and_confirm_authz() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let (_pipe, stage_id) = mk_pipeline_stage(&env, &format!("RP-{}", env.suffix), "初步", 1).await;
+    let sales_a = create_staff(&env, "rpa", "sales", None).await;
+
+    // P0-1：报价确认首响应与幂等重放必须同形且不含整行内部字段
+    let cus = Req::new(Method::POST, "/api/v1/staff/customers")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "重放客户", "kind": "enterprise", "source": "展会"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(cus.status, 200, "{}", cus.body);
+    let customer_id = Uuid::parse_str(cus.body["data"]["customer_id"].as_str().unwrap()).unwrap();
+    let contact = Req::new(Method::POST, format!("/api/v1/staff/customers/{customer_id}/contacts"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "接收人", "methods": [{"kind": "phone", "value": "13800138011"}], "roles": ["purchase"], "main_flag": true}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(contact.status, 200, "{}", contact.body);
+    let contact_id = Uuid::parse_str(contact.body["data"]["contact_id"].as_str().unwrap()).unwrap();
+    let recv_login = format!("recv-{}", env.suffix);
+    let (recv_acc, recv_member) =
+        create_customer_member(&env, &recv_login, customer_id, &[env.site_id]).await;
+    sqlx::query("UPDATE iam_member SET contact_id = $2 WHERE id = $1")
+        .bind(recv_member)
+        .bind(contact_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let _ = recv_acc;
+    let recv_resp = login_customer(&env.app, &recv_login, "Admin#12345").await;
+    assert_eq!(recv_resp.status, 200, "{}", recv_resp.body);
+    let recv_token = recv_resp.set_cookie_token();
+
+    let opp = Req::new(Method::POST, "/api/v1/staff/opportunities")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"customer_id": customer_id, "name": "重放商机", "kind": "new", "source": "展会", "stage_id": stage_id, "expected": "1000"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(opp.status, 200, "{}", opp.body);
+    let opp_id = Uuid::parse_str(opp.body["data"]["opportunity_id"].as_str().unwrap()).unwrap();
+    let quote = Req::new(Method::POST, format!("/api/v1/staff/opportunities/{opp_id}/quotes"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({
+            "prior_id": null,
+            "valid_until": "2026-02-01",
+            "tax_included": true,
+            "lines": [{"title": "软件授权", "unit": "套", "qty": "1", "unit_price": "2000.00", "tax_rate": "0.13"}],
+            "discount": "100.00",
+            "terms": {"payment": "签约后支付"}
+        }))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(quote.status, 200, "{}", quote.body);
+    let quote_id = Uuid::parse_str(quote.body["data"]["quote_id"].as_str().unwrap()).unwrap();
+    let issued = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/crm-quote/{quote_id}/sm0228-1-a02"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"reason": "出具"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(issued.status, 200, "{}", issued.body);
+    let qrv = row_version(&env, "crm_quote", quote_id).await;
+    let delivery = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/quotes/{quote_id}/deliveries"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"contact_id": contact_id, "channel": "portal"}))
+    .idem(&key())
+    .if_match(qrv)
+    .send(&env.app)
+    .await;
+    assert_eq!(delivery.status, 200, "{}", delivery.body);
+    let delivery_id =
+        Uuid::parse_str(delivery.body["data"]["delivery_id"].as_str().unwrap()).unwrap();
+
+    let ck = key();
+    let confirm = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&recv_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&recv_token)))
+    .body(json!({"delivery_id": delivery_id}))
+    .idem(&ck)
+    .send(&env.app)
+    .await;
+    assert_eq!(confirm.status, 200, "{}", confirm.body);
+    let confirm_data = confirm.body["data"].clone();
+    let confirm_keys: Vec<&str> = confirm_data
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        confirm_keys.len(),
+        3,
+        "确认首响应字段应为 confirmed_at/delivery_id/row_version: {confirm_keys:?}"
+    );
+    for forbidden in [
+        "discount",
+        "seller_id",
+        "customer_id",
+        "terms",
+        "subtotal",
+        "total",
+    ] {
+        assert!(
+            confirm_data.get(forbidden).is_none(),
+            "首响应不得含整行字段 {forbidden}"
+        );
+    }
+    let replay = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&recv_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&recv_token)))
+    .body(json!({"delivery_id": delivery_id}))
+    .idem(&ck)
+    .send(&env.app)
+    .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(
+        replay.body["data"], confirm_data,
+        "幂等重放必须与首响应 DTO 完全同形"
+    );
+    assert!(
+        replay.body["data"].get("replayed").is_none(),
+        "不得附加整行标记"
+    );
+
+    // P0-2：同企业非接收人对已确认报价再次确认必须被拒绝（且不泄露 confirmed_at）
+    let other_login = format!("other-rec-{}", env.suffix);
+    let (_other_acc, _other_member) =
+        create_customer_member(&env, &other_login, customer_id, &[env.site_id]).await;
+    let other_resp = login_customer(&env.app, &other_login, "Admin#12345").await;
+    assert_eq!(other_resp.status, 200, "{}", other_resp.body);
+    let other_token = other_resp.set_cookie_token();
+    let other_confirm = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&other_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&other_token)))
+    .body(json!({"delivery_id": delivery_id}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(other_confirm.status, 409, "{}", other_confirm.body);
+    assert_eq!(other_confirm.body["code"], "02_021_STALE_QUOTE");
+    assert!(
+        other_confirm.body["data"].is_null(),
+        "越权拒绝响应不得携带 confirmed_at"
+    );
+    // 他客户成员同样拒绝
+    let stranger_login = format!("stranger-{}", env.suffix);
+    let stranger_customer = Uuid::new_v4();
+    let (_sa, _sm) =
+        create_customer_member(&env, &stranger_login, stranger_customer, &[env.site_id]).await;
+    let stranger_resp = login_customer(&env.app, &stranger_login, "Admin#12345").await;
+    let stranger_token = stranger_resp.set_cookie_token();
+    let stranger_confirm = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&stranger_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&stranger_token)))
+    .body(json!({}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(stranger_confirm.status, 409, "{}", stranger_confirm.body);
+
+    // 顺带验证线索/客户创建类自定义 DTO 重放同形
+    let lk = key();
+    let lead_body = json!({"title": "重放线索", "source": "官网表单", "company": "重放科技", "phone": "13600136011"});
+    let lead_first = Req::new(Method::POST, "/api/v1/staff/leads")
+        .bearer(Some(&sales_a.token))
+        .body(lead_body.clone())
+        .idem(&lk)
+        .send(&env.app)
+        .await;
+    assert_eq!(lead_first.status, 200, "{}", lead_first.body);
+    let lead_replay = Req::new(Method::POST, "/api/v1/staff/leads")
+        .bearer(Some(&sales_a.token))
+        .body(lead_body)
+        .idem(&lk)
+        .send(&env.app)
+        .await;
+    assert_eq!(lead_replay.status, 200, "{}", lead_replay.body);
+    assert_eq!(lead_replay.body["data"], lead_first.body["data"]);
+    assert!(lead_replay.body["data"].get("mobile").is_none());
+    let req_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_request WHERE response_snapshot IS NOT NULL AND action = 'crm_lead.create'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(req_count >= 1);
+    let _ = base;
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn it_b2_p1_scope_and_field_mask() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let (_pipe, stage_id) =
+        mk_pipeline_stage(&env, &format!("SC-{}", env.suffix), "阶段一", 1).await;
+    let sales_a = create_staff(&env, "scA", "sales", None).await;
+    let sales_b = create_staff(&env, "scB", "sales", None).await;
+    let admin_emp = admin_employee_id(&env).await;
+
+    // G21：销售 self_and_collab 可读共享配置（阶段/流程/分配规则/公海池）
+    let rule = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/routing-rules",
+            Some(json!({"code": format!("R-{}", env.suffix), "priority": 1, "method": "weighted", "criteria": {}, "members": [{"employee_id": sales_a.employee_id, "weight": 2}]})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(rule.status, 200, "{}", rule.body);
+    let rule_id = Uuid::parse_str(rule.body["data"]["rule_id"].as_str().unwrap()).unwrap();
+    let pool = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-pool",
+            Some(json!({"code": format!("P-{}", env.suffix), "kind": "lead", "scope": {}, "first_hours": 24, "lead_days": 7, "customer_days": 30, "daily_limit": 5, "reminder": {}})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pool.status, 200, "{}", pool.body);
+    let pool_id = Uuid::parse_str(pool.body["data"]["id"].as_str().unwrap()).unwrap();
+    for (res, expect) in [
+        ("crm-stage", stage_id),
+        ("crm-pipeline", _pipe),
+        ("crm-route-rule", rule_id),
+        ("crm-pool", pool_id),
+    ] {
+        let list = Req::new(Method::GET, format!("/api/v1/staff/records/{res}"))
+            .bearer(Some(&sales_a.token))
+            .send(&env.app)
+            .await;
+        assert_eq!(list.status, 200, "{res}: {}", list.body);
+        let ids: Vec<String> = list.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            ids.contains(&expect.to_string()),
+            "{res} 销售列表应可见 {expect}: {ids:?}"
+        );
+    }
+
+    // G20：公海线索（owner_id=NULL, assignment=pool）对销售可读/列表
+    let lead = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/leads",
+            Some(json!({"title": "公海线索", "source": "官网表单", "company": "公海科技", "phone": "13600136111"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(lead.status, 200, "{}", lead.body);
+    let lead_id = Uuid::parse_str(lead.body["data"]["lead_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE crm_lead SET landline = '010-88886666' WHERE id = $1")
+        .bind(lead_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let lrv = row_version(&env, "crm_lead", lead_id).await;
+    let to_pool = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-lead/{lead_id}/sm0201-2-a03"),
+            Some(json!({"reason": "人工入池", "pool_id": pool_id})),
+            Some(&key()),
+            Some(lrv),
+        )
+        .await;
+    assert_eq!(to_pool.status, 200, "{}", to_pool.body);
+    let lead_list = Req::new(Method::GET, "/api/v1/staff/records/crm-lead")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(lead_list.status, 200, "{}", lead_list.body);
+    let lead_ids: Vec<String> = lead_list.body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        lead_ids.contains(&lead_id.to_string()),
+        "公海线索应出现在销售列表"
+    );
+    // P1-4：landline 默认掩码
+    let lead_detail = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/crm-lead/{lead_id}"),
+    )
+    .bearer(Some(&sales_a.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(lead_detail.status, 200, "{}", lead_detail.body);
+    let landline_val = lead_detail.body["data"]["landline"].as_str().unwrap_or("");
+    assert!(
+        landline_val.contains('*') && landline_val != "010-88886666",
+        "landline 应默认掩码: {landline_val}"
+    );
+
+    // G13：复核单销售可见/可撤回；且申请人不得裁定本人申请
+    let cus = Req::new(Method::POST, "/api/v1/staff/customers")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "复核客户", "kind": "enterprise", "source": "展会"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(cus.status, 200, "{}", cus.body);
+    let customer_id = Uuid::parse_str(cus.body["data"]["customer_id"].as_str().unwrap()).unwrap();
+    let review_req = Req::new(Method::POST, "/api/v1/staff/collaboration-requests")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"customer_id": customer_id, "proposed_employee_id": sales_b.employee_id, "role": "presale", "grants": ["view"], "reason": "申请协作"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(review_req.status, 200, "{}", review_req.body);
+    let review_id =
+        Uuid::parse_str(review_req.body["data"]["review_id"].as_str().unwrap()).unwrap();
+    let review_list = Req::new(Method::GET, "/api/v1/staff/records/crm-review")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(review_list.status, 200, "{}", review_list.body);
+    let review_ids: Vec<String> = review_list.body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        review_ids.contains(&review_id.to_string()),
+        "申请人应可见本人复核单"
+    );
+    let self_approve = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/crm-review/{review_id}/sm0216-1-a01"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"reason": "自批"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(self_approve.status, 403, "{}", self_approve.body);
+    let withdraw = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/crm-review/{review_id}/sm0216-1-a03"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"reason": "撤回"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(withdraw.status, 200, "{}", withdraw.body);
+    assert_eq!(withdraw.body["data"]["state"], "withdrawn");
+
+    // P1-4：crm_contact_method.value 默认按 kind 掩码
+    let add = Req::new(Method::POST, format!("/api/v1/staff/customers/{customer_id}/contacts"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "掩码联系人", "methods": [{"kind": "phone", "value": "13800138022"}, {"kind": "landline", "value": "010-12345678"}, {"kind": "email", "value": "mask@example.com"}], "roles": ["purchase"], "main_flag": true}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(add.status, 200, "{}", add.body);
+    let methods = Req::new(Method::GET, "/api/v1/staff/records/crm-contact-method")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(methods.status, 200, "{}", methods.body);
+    let rows = methods.body["data"]["items"].as_array().unwrap();
+    let mine: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["contact_id"] == json!(add.body["data"]["contact_id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(mine.len(), 3, "应返回 3 条联系渠道: {}", methods.body);
+    for row in &mine {
+        let value = row["value"].as_str().unwrap_or("");
+        assert!(
+            value.contains('*'),
+            "crm_contact_method.value 必须默认掩码: {row}"
+        );
+        assert!(
+            !value.contains("13800138022")
+                && !value.contains("mask@example.com")
+                && !value.contains("010-12345678")
+        );
+    }
+    let _ = (&sales_b, admin_emp, base);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn it_b2_p2_cms_ops() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let site_id = env.site_id;
+    let admin_emp = admin_employee_id(&env).await;
+    let host = format!("ops-{}.example.com", env.suffix);
+    let _release = publish_site_fixture(&env, site_id, &host).await;
+
+    // 域名：新增不抢主域 → 验证后 PATCH 改主域 → 动作解绑/复验
+    let d1 = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_id}/domains"),
+            Some(json!({"host": format!("a-{}.example.com", env.suffix), "primary_flag": true})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(d1.status, 200, "{}", d1.body);
+    let d1_id = Uuid::parse_str(d1.body["data"]["domain_id"].as_str().unwrap()).unwrap();
+    let d1_db = sqlx::query_as::<_, (bool, String)>(
+        "SELECT primary_flag, verify_state FROM cms_domain WHERE id = $1",
+    )
+    .bind(d1_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(!d1_db.0, "新建未核验域名不得直接成为主域");
+    assert_eq!(d1_db.1, "pending");
+    // 未验证设置主域被拒
+    let bad_primary = Req::new(
+        Method::PATCH,
+        format!("/api/v1/staff/records/cms-domain/{d1_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"primary_flag": true}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(bad_primary.status, 409, "{}", bad_primary.body);
+    sqlx::query("UPDATE cms_domain SET verify_state = 'verified' WHERE id = $1")
+        .bind(d1_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let set_primary = Req::new(
+        Method::PATCH,
+        format!("/api/v1/staff/records/cms-domain/{d1_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"primary_flag": true, "redirect_main": false}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(set_primary.status, 200, "{}", set_primary.body);
+    assert_eq!(set_primary.body["data"]["primary_flag"], true);
+    // 解绑主域后顺位提升已核验域
+    let unbind = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-domain/{d1_id}/sm0102-1-a05"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "解绑域名"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(unbind.status, 200, "{}", unbind.body);
+    assert_eq!(unbind.body["data"]["verify_state"], "released");
+    // failed → pending 复验
+    let d2 = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_id}/domains"),
+            Some(json!({"host": format!("b-{}.example.com", env.suffix)})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(d2.status, 200, "{}", d2.body);
+    let d2_id = Uuid::parse_str(d2.body["data"]["domain_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE cms_domain SET verify_state = 'failed' WHERE id = $1")
+        .bind(d2_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let recheck = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-domain/{d2_id}/sm0102-1-a04"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "修复解析复验"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(recheck.status, 200, "{}", recheck.body);
+    assert_eq!(recheck.body["data"]["verify_state"], "pending");
+
+    // 栏目：新增、编辑、停用/启用
+    let dir = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_id}/directories"),
+            Some(json!({"title": "产品中心", "position": 1, "terminal": "pc"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(dir.status, 200, "{}", dir.body);
+    let dir_id = Uuid::parse_str(dir.body["data"]["directory_id"].as_str().unwrap()).unwrap();
+    let dir_patch = Req::new(
+        Method::PATCH,
+        format!("/api/v1/staff/records/cms-directory/{dir_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"title": "产品与方案", "position": 2}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(dir_patch.status, 200, "{}", dir_patch.body);
+    let dir_off = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-directory/{dir_id}/sm0107-1-a01"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "停用栏目"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(dir_off.status, 200, "{}", dir_off.body);
+    assert_eq!(dir_off.body["data"]["enabled"], false);
+    let dir_on = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-directory/{dir_id}/sm0107-1-a02"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "启用栏目"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(dir_on.status, 200, "{}", dir_on.body);
+    assert_eq!(dir_on.body["data"]["enabled"], true);
+
+    // 页面手工上下架（站点已有生效批次）
+    let page = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/cms-page",
+            Some(json!({"site_id": site_id, "title": "运营页", "kind": "article", "path": format!("/p-{}", env.suffix)})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let page_id = Uuid::parse_str(page.body["data"]["id"].as_str().unwrap()).unwrap();
+    let up = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-page/{page_id}/sm0103-1-a01"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "手工上线"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(up.status, 200, "{}", up.body);
+    assert_eq!(up.body["data"]["status"], "live");
+    let down = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/cms-page/{page_id}/sm0103-1-a03"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"reason": "手工下架"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(down.status, 200, "{}", down.body);
+    assert_eq!(down.body["data"]["status"], "offline");
+
+    // 素材登记：上传 → cms_media
+    let content = b"media-bytes";
+    let init = Req::new(Method::POST, "/api/v1/staff/uploads")
+        .bearer(Some(&env.admin_token))
+        .body(json!({"name": "logo.txt", "size": content.len(), "mime": "text/plain", "purpose": "cms_media"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(init.status, 200, "{}", init.body);
+    let upload_id = Uuid::parse_str(init.body["data"]["id"].as_str().unwrap()).unwrap();
+    let done = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/uploads/{upload_id}/complete"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"digest": sha256_hex(content), "content_base64": b64(content)}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    let file_id = Uuid::parse_str(done.body["data"]["file_id"].as_str().unwrap()).unwrap();
+    let mk = key();
+    let media_body =
+        json!({"file_id": file_id, "folder": "/logo", "name": "站点标志", "alt_text": "品牌标识"});
+    let media = Req::new(Method::POST, "/api/v1/staff/media")
+        .bearer(Some(&env.admin_token))
+        .body(media_body.clone())
+        .idem(&mk)
+        .send(&env.app)
+        .await;
+    assert_eq!(media.status, 200, "{}", media.body);
+    let media_id = Uuid::parse_str(media.body["data"]["media_id"].as_str().unwrap()).unwrap();
+    let media_replay = Req::new(Method::POST, "/api/v1/staff/media")
+        .bearer(Some(&env.admin_token))
+        .body(media_body)
+        .idem(&mk)
+        .send(&env.app)
+        .await;
+    assert_eq!(media_replay.status, 200, "{}", media_replay.body);
+    assert_eq!(
+        media_replay.body["data"], media.body["data"],
+        "媒体登记重放同形"
+    );
+    let media_row: Option<Uuid> = sqlx::query_scalar("SELECT id FROM cms_media WHERE id = $1")
+        .bind(media_id)
+        .fetch_optional(&env.pool)
+        .await
+        .unwrap();
+    assert!(media_row.is_some());
+
+    // 活动与费用
+    let camp = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_id}/campaigns"),
+            Some(json!({"channel": "baidu", "plan": "春季推广", "page_id": page_id, "starts_at": base.to_rfc3339(), "ends_at": (base + Duration::days(7)).to_rfc3339()})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(camp.status, 200, "{}", camp.body);
+    let campaign_id = Uuid::parse_str(camp.body["data"]["campaign_id"].as_str().unwrap()).unwrap();
+    assert!(
+        camp.body["data"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("utm_source=baidu")
+    );
+    let cost = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/campaigns/{campaign_id}/costs"),
+            Some(json!({"cost_no": format!("C-{}", env.suffix), "start_on": "2026-01-01", "end_on": "2026-01-31", "amount": "1234.50"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(cost.status, 200, "{}", cost.body);
+    let cost_dup = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/campaigns/{campaign_id}/costs"),
+            Some(json!({"cost_no": format!("C-{}", env.suffix), "start_on": "2026-01-01", "end_on": "2026-01-31", "amount": "1.00"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(cost_dup.status, 409, "{}", cost_dup.body);
+
+    // SEO：规则新建/启停、巡检 202+进度、问题忽略/重开
+    let seo_rule = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/cms-seo-rule",
+            Some(json!({"site_id": site_id, "kind": "redirect", "rule_key": format!("/old-{}", env.suffix), "target": "/new", "http_code": 301})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(seo_rule.status, 200, "{}", seo_rule.body);
+    let seo_rule_id = Uuid::parse_str(seo_rule.body["data"]["id"].as_str().unwrap()).unwrap();
+    let seo_on = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-seo-rule/{seo_rule_id}/sm0121-1-a02"),
+            Some(json!({"reason": "启用规则"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(seo_on.status, 200, "{}", seo_on.body);
+    assert_eq!(seo_on.body["data"]["enabled"], true);
+    let seo_off = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-seo-rule/{seo_rule_id}/sm0121-1-a01"),
+            Some(json!({"reason": "停用规则"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(seo_off.status, 200, "{}", seo_off.body);
+    let scan = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_id}/seo-scans"),
+            Some(json!({"paths": []})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, 202, "{}", scan.body);
+    let job_id = Uuid::parse_str(scan.body["data"]["job_id"].as_str().unwrap()).unwrap();
+    let progress = Req::new(Method::GET, format!("/api/v1/staff/jobs/{job_id}/progress"))
+        .bearer(Some(&env.admin_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(progress.status, 200, "{}", progress.body);
+    assert_eq!(progress.body["data"]["state"], "succeeded");
+    let issue_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO cms_seo_issue (site_id, path, kind, detail, hits, last_seen, state, created_at, updated_at) VALUES ($1, '/x', 'missing_title', '缺标题', 1, $2, 'open', $2, $2) RETURNING id",
+    )
+    .bind(site_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let ignore = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-seo-issue/{issue_id}/sm0122-1-a02"),
+            Some(json!({"reason": "忽略"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(ignore.status, 200, "{}", ignore.body);
+    assert_eq!(ignore.body["data"]["state"], "ignored");
+    let reopen = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-seo-issue/{issue_id}/sm0122-1-a03"),
+            Some(json!({"reason": "重开"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(reopen.status, 200, "{}", reopen.body);
+    assert_eq!(reopen.body["data"]["state"], "open");
+
+    // 坐席台：转接 → 接入（独占）→ 回复 → 正文 → 结束
+    let chat_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO cms_chat (site_id, visitor_key, channel, started_at, state, created_at, updated_at) VALUES ($1, 'vtest', 'human', $2, 'open', $2, $2) RETURNING id",
+    )
+    .bind(site_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let route = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-chat/{chat_id}/sm0123-1-a01"),
+            Some(json!({"reason": "请求人工", "receiver_id": admin_emp})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(route.status, 200, "{}", route.body);
+    assert_eq!(route.body["data"]["state"], "routing");
+    let take = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-chat/{chat_id}/sm0123-1-a02"),
+            Some(json!({"reason": "接入会话"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(take.status, 200, "{}", take.body);
+    assert_eq!(take.body["data"]["state"], "human");
+    let chat_rv = row_version(&env, "cms_chat", chat_id).await;
+    let reply = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/chats/{chat_id}/replies"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"body": "您好，请问需要什么帮助？"}))
+    .idem(&key())
+    .if_match(chat_rv)
+    .send(&env.app)
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["data"]["seq"], 1);
+    let transcript = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/chats/{chat_id}/transcript"),
+    )
+    .bearer(Some(&env.admin_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(transcript.status, 200, "{}", transcript.body);
+    let lines = transcript.body["data"]["items"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["sender"], "employee");
+    assert_eq!(lines[0]["body"], "您好，请问需要什么帮助？");
+    let close = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-chat/{chat_id}/sm0123-1-a05"),
+            Some(json!({"reason": "结束会话"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(close.status, 200, "{}", close.body);
+    assert_eq!(close.body["data"]["state"], "closed");
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn it_b2_p2_crm_ops() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let sales_a = create_staff(&env, "crmoA", "sales", None).await;
+    let sales_b = create_staff(&env, "crmoB", "sales", None).await;
+    let (_pipe, stage_id) = mk_pipeline_stage(&env, &format!("OP-{}", env.suffix), "阶段", 1).await;
+
+    // 客户五维流转
+    let cus = Req::new(Method::POST, "/api/v1/staff/customers")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "五维客户", "kind": "enterprise", "source": "展会"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(cus.status, 200, "{}", cus.body);
+    let customer_id = Uuid::parse_str(cus.body["data"]["customer_id"].as_str().unwrap()).unwrap();
+    let act = |suffix: &str| format!("/api/v1/staff/actions/crm-customer/{customer_id}/{suffix}");
+    let dis = env
+        .acall(
+            Method::POST,
+            &act("sm0202-1-a04"),
+            Some(json!({"reason": "限制新交易"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(dis.status, 200, "{}", dis.body);
+    assert_eq!(dis.body["data"]["lifecycle"], "disabled");
+    let rec = env
+        .acall(
+            Method::POST,
+            &act("sm0202-1-a08"),
+            Some(json!({"reason": "恢复潜在"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(rec.status, 200, "{}", rec.body);
+    assert_eq!(rec.body["data"]["lifecycle"], "prospect");
+    let to_pool = env
+        .acall(
+            Method::POST,
+            &act("sm0202-2-a02"),
+            Some(json!({"reason": "人工回收"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(to_pool.status, 200, "{}", to_pool.body);
+    assert_eq!(to_pool.body["data"]["ownership"], "pool");
+    let claim = env
+        .acall(
+            Method::POST,
+            &act("sm0202-2-a01"),
+            Some(json!({"reason": "指定负责人", "receiver_id": sales_a.employee_id})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(claim.status, 200, "{}", claim.body);
+    assert_eq!(claim.body["data"]["ownership"], "private");
+    let pause = env
+        .acall(
+            Method::POST,
+            &act("sm0202-3-a01"),
+            Some(json!({"reason": "暂停合作"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, 200, "{}", pause.body);
+    assert_eq!(pause.body["data"]["cooperation"], "paused");
+    let unrest = env
+        .acall(
+            Method::POST,
+            &act("sm0202-3-a02"),
+            Some(json!({"reason": "恢复合作"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(unrest.status, 200, "{}", unrest.body);
+    let watch = env
+        .acall(
+            Method::POST,
+            &act("sm0202-4-a01"),
+            Some(json!({"reason": "关注"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(watch.status, 200, "{}", watch.body);
+    assert_eq!(watch.body["data"]["risk"], "watch");
+    let clear = env
+        .acall(
+            Method::POST,
+            &act("sm0202-4-a10"),
+            Some(json!({"reason": "解除关注"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(clear.status, 200, "{}", clear.body);
+    assert_eq!(clear.body["data"]["risk"], "normal");
+
+    // 联系人联系方式变更 + 离职
+    let contact = Req::new(Method::POST, format!("/api/v1/staff/customers/{customer_id}/contacts"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "王采购", "methods": [{"kind": "phone", "value": "13800138033"}], "roles": ["purchase"], "main_flag": true}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(contact.status, 200, "{}", contact.body);
+    let contact_id = Uuid::parse_str(contact.body["data"]["contact_id"].as_str().unwrap()).unwrap();
+    let relation_id =
+        Uuid::parse_str(contact.body["data"]["relation_id"].as_str().unwrap()).unwrap();
+    let patch_contact = Req::new(Method::PATCH, format!("/api/v1/staff/records/crm-contact/{contact_id}"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "王经理", "preferred": "phone", "methods": [{"kind": "email", "value": "wang@example.com"}]}))
+        .idem(&key())
+        .if_match(1)
+        .send(&env.app)
+        .await;
+    assert_eq!(patch_contact.status, 200, "{}", patch_contact.body);
+    let new_methods: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM crm_contact_method WHERE contact_id = $1 AND kind = 'email'",
+    )
+    .bind(contact_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_methods, 1);
+    let leave = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/crm-customer-contact/{relation_id}/sm0205-1-a02"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"reason": "核实离职", "left_on": "2026-01-04"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(leave.status, 200, "{}", leave.body);
+    assert_eq!(leave.body["data"]["employment"], "left");
+    assert_eq!(leave.body["data"]["main_flag"], false);
+
+    // 客户合并申请 → 主管裁定 → 关系迁移
+    let dup = Req::new(Method::POST, "/api/v1/staff/customers")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "五维客户（重复）", "kind": "enterprise", "source": "展会"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(dup.status, 200, "{}", dup.body);
+    let dup_id = Uuid::parse_str(dup.body["data"]["customer_id"].as_str().unwrap()).unwrap();
+    let dup_contact = Req::new(Method::POST, format!("/api/v1/staff/customers/{dup_id}/contacts"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "重复联系人", "methods": [{"kind": "phone", "value": "13800138044"}], "roles": ["purchase"], "main_flag": true}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(dup_contact.status, 200, "{}", dup_contact.body);
+    let merge_req = Req::new(Method::POST, format!("/api/v1/staff/customers/{customer_id}/merge-requests"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"duplicate_id": dup_id, "field_choices": {"fields": ["name"], "sources": ["master"]}, "evidence_ids": []}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(merge_req.status, 200, "{}", merge_req.body);
+    let review_id = Uuid::parse_str(merge_req.body["data"]["review_id"].as_str().unwrap()).unwrap();
+    let before_merge: Option<Uuid> =
+        sqlx::query_scalar("SELECT merged_to FROM crm_customer WHERE id = $1")
+            .bind(dup_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(before_merge.is_none(), "审批前不得迁移");
+    let approve = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-review/{review_id}/sm0216-1-a01"),
+            Some(json!({"reason": "同意合并"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(approve.status, 200, "{}", approve.body);
+    let merged_to: Option<Uuid> =
+        sqlx::query_scalar("SELECT merged_to FROM crm_customer WHERE id = $1")
+            .bind(dup_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(merged_to, Some(customer_id));
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM crm_customer_contact WHERE customer_id = $1 AND contact_id = (SELECT contact_id FROM crm_customer_contact WHERE customer_id = $2 LIMIT 1)",
+    )
+    .bind(customer_id)
+    .bind(dup_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let dup_relations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_customer_contact WHERE customer_id = $1")
+            .bind(dup_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(dup_relations, 0, "重复档联系人关系应迁移");
+    let _ = moved;
+
+    // 协作撤销 SM0217-1
+    let collab = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/customers/{customer_id}/collaborators"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(json!({"employee_id": sales_b.employee_id, "role": "preseller", "grants": ["view"]}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(collab.status, 200, "{}", collab.body);
+    let collab_id =
+        Uuid::parse_str(collab.body["data"]["collaborator_id"].as_str().unwrap()).unwrap();
+    let revoke = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-collaborator/{collab_id}/sm0217-1-a05"),
+            Some(json!({"reason": "提前撤销协作"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(revoke.status, 200, "{}", revoke.body);
+    assert_eq!(revoke.body["data"]["term"], "revoked");
+
+    // 分配规则与流程配置启停
+    let rule = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/routing-rules",
+            Some(json!({"code": format!("OR-{}", env.suffix), "priority": 2, "method": "weighted", "criteria": {}, "members": [{"employee_id": sales_a.employee_id, "weight": 1}]})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(rule.status, 200, "{}", rule.body);
+    let rule_id = Uuid::parse_str(rule.body["data"]["rule_id"].as_str().unwrap()).unwrap();
+    let rule_on = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-route-rule/{rule_id}/sm0212-1-a01"),
+            Some(json!({"reason": "启用分配规则"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(rule_on.status, 200, "{}", rule_on.body);
+    assert_eq!(rule_on.body["data"]["enabled"], true);
+    let member = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-route-member",
+            Some(json!({"rule_id": rule_id, "employee_id": sales_b.employee_id, "weight": 2, "daily_cap": 5})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(member.status, 200, "{}", member.body);
+    let member_id = Uuid::parse_str(member.body["data"]["id"].as_str().unwrap()).unwrap();
+    let member_off = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-route-member/{member_id}/sm0213-1-a01"),
+            Some(json!({"reason": "停用成员"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(member_off.status, 200, "{}", member_off.body);
+    assert_eq!(member_off.body["data"]["accepting"], false);
+    let member_on = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-route-member/{member_id}/sm0213-1-a02"),
+            Some(json!({"reason": "启用成员"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(member_on.status, 200, "{}", member_on.body);
+    assert_eq!(member_on.body["data"]["accepting"], true);
+    let pipe = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-pipeline",
+            Some(json!({"code": format!("PP-{}", env.suffix), "name": "配置流程", "criteria": {}})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pipe.status, 200, "{}", pipe.body);
+    let pipe_id = Uuid::parse_str(pipe.body["data"]["id"].as_str().unwrap()).unwrap();
+    let pipe_stage = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/crm-stage",
+            Some(json!({"pipeline_id": pipe_id, "name": "配置阶段", "sort": 1, "probability": "0.2", "required_data": {}})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pipe_stage.status, 200, "{}", pipe_stage.body);
+    let pipe_on = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-pipeline/{pipe_id}/sm0221-1-a01"),
+            Some(json!({"reason": "启用流程"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pipe_on.status, 200, "{}", pipe_on.body);
+    assert_eq!(pipe_on.body["data"]["enabled"], true);
+    let pipe_off = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-pipeline/{pipe_id}/sm0221-1-a02"),
+            Some(json!({"reason": "停用流程"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(pipe_off.status, 200, "{}", pipe_off.body);
+    assert_eq!(pipe_off.body["data"]["enabled"], false);
+
+    // 产品演示：预约 → 改期 → 确认 → 开始 → 完成；缺席/取消
+    let opp = Req::new(Method::POST, "/api/v1/staff/opportunities")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"customer_id": customer_id, "name": "演示商机", "kind": "new", "source": "展会", "stage_id": stage_id, "expected": "5000"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(opp.status, 200, "{}", opp.body);
+    let opp_id = Uuid::parse_str(opp.body["data"]["opportunity_id"].as_str().unwrap()).unwrap();
+    let attendee_id: Uuid = sqlx::query_scalar(
+        "SELECT contact_id FROM crm_customer_contact WHERE customer_id = $1 ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(customer_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let begin = base + Duration::days(1);
+    let end = base + Duration::days(1) + Duration::hours(1);
+    let demo = Req::new(Method::POST, "/api/v1/staff/demos")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"opportunity_id": opp_id, "product_id": "01900000-0000-7000-8000-000000001001", "presenter_id": sales_a.employee_id, "begin_at": begin.to_rfc3339(), "end_at": end.to_rfc3339(), "attendees": [attendee_id]}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(demo.status, 200, "{}", demo.body);
+    let demo_id = Uuid::parse_str(demo.body["data"]["demo_id"].as_str().unwrap()).unwrap();
+    // 同演示人时间冲突被拒
+    let conflict = Req::new(Method::POST, "/api/v1/staff/demos")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"opportunity_id": opp_id, "product_id": "01900000-0000-7000-8000-000000001001", "presenter_id": sales_a.employee_id, "begin_at": begin.to_rfc3339(), "end_at": end.to_rfc3339(), "attendees": [attendee_id]}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(conflict.status, 409, "{}", conflict.body);
+    let reschedule = Req::new(Method::POST, format!("/api/v1/staff/demos/{demo_id}/reschedule"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"begins_at": (begin + Duration::days(1)).to_rfc3339(), "ends_at": (end + Duration::days(1)).to_rfc3339(), "reason": "客户改期"}))
+        .idem(&key())
+        .if_match(1)
+        .send(&env.app)
+        .await;
+    assert_eq!(reschedule.status, 200, "{}", reschedule.body);
+    let new_demo_id =
+        Uuid::parse_str(reschedule.body["data"]["demo_id"].as_str().unwrap()).unwrap();
+    assert_eq!(reschedule.body["data"]["previous_id"], demo_id.to_string());
+    for (act_code, expect) in [
+        ("sm0227-1-a01", "booked"),
+        ("sm0227-1-a02", "running"),
+        ("sm0227-1-a03", "completed"),
+    ] {
+        let resp = Req::new(
+            Method::POST,
+            format!("/api/v1/staff/actions/crm-demo/{new_demo_id}/{act_code}"),
+        )
+        .bearer(Some(&sales_a.token))
+        .body(json!({"reason": "推进演示", "conclusion": "客户认可产品"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+        assert_eq!(resp.status, 200, "{act_code}: {}", resp.body);
+        assert_eq!(resp.body["data"]["state"], expect);
+    }
+
+    // 客户中心企业成员：查询/编辑资料/停用（离职撤权）
+    let m1_login = format!("pm1-{}", env.suffix);
+    let m2_login = format!("pm2-{}", env.suffix);
+    let (_, m1_id) = create_customer_member(&env, &m1_login, customer_id, &[env.site_id]).await;
+    let (_, m2_id) = create_customer_member(&env, &m2_login, customer_id, &[env.site_id]).await;
+    let m1_resp = login_customer(&env.app, &m1_login, "Admin#12345").await;
+    assert_eq!(m1_resp.status, 200, "{}", m1_resp.body);
+    let m1_token = m1_resp.set_cookie_token();
+    let m2_resp = login_customer(&env.app, &m2_login, "Admin#12345").await;
+    assert_eq!(m2_resp.status, 200, "{}", m2_resp.body);
+    let m2_token = m2_resp.set_cookie_token();
+    let members = Req::new(Method::GET, "/api/v1/portal/members")
+        .cookie(Some(&m1_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(members.status, 200, "{}", members.body);
+    let member_ids: Vec<String> = members.body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(member_ids.contains(&m1_id.to_string()) && member_ids.contains(&m2_id.to_string()));
+    let edit_member = Req::new(Method::PATCH, format!("/api/v1/portal/members/{m2_id}"))
+        .cookie(Some(&m1_token))
+        .csrf(Some(&hope_iam::csrf_token_for(&m1_token)))
+        .body(json!({"department": "采购部", "job_title": "采购经理"}))
+        .idem(&key())
+        .if_match(1)
+        .send(&env.app)
+        .await;
+    assert_eq!(edit_member.status, 200, "{}", edit_member.body);
+    assert_eq!(edit_member.body["data"]["row_version"], 2);
+    let self_disable = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/members/{m1_id}/disable"),
+    )
+    .cookie(Some(&m1_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&m1_token)))
+    .body(json!({"reason": "自停"}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(self_disable.status, 409, "{}", self_disable.body);
+    let disable = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/members/{m2_id}/disable"),
+    )
+    .cookie(Some(&m1_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&m1_token)))
+    .body(json!({"reason": "员工离职"}))
+    .idem(&key())
+    .if_match(2)
+    .send(&env.app)
+    .await;
+    assert_eq!(disable.status, 200, "{}", disable.body);
+    assert_eq!(disable.body["data"]["state"], "disabled");
+    let revoked_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .cookie(Some(&m2_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(
+        revoked_me.status, 401,
+        "停用成员会话应被撤销: {}",
+        revoked_me.body
+    );
+    let _ = base;
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn it_b2_p3_search_audience_and_missing_contact_submission() {
+    let env = TestEnv::setup().await;
+    let site = create_active_site(&env, &format!("SA-{}", env.suffix)).await;
+    let host = format!("sa-{}.example.com", env.suffix);
+    let origin = format!("https://{host}");
+    let _ = publish_site_fixture(&env, site, &host).await;
+
+    // 1) 受限页：受众来自区块 props.audience（/api 新建页面 audience 默认 public）
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let restricted_block = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": null,
+                "title": "合作伙伴内部专刊",
+                "path": "/partner-only",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "伙伴专刊正文", "audience": "customer", "html": "<p>SECRET-PARTNER-BODY-9911</p>"}}],
+                "seo": {"title": "合作伙伴内部专刊", "description": "合作伙伴专刊（需客户登录）", "indexable": false}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(restricted_block.status, 200, "{}", restricted_block.body);
+    let pv_restricted = Uuid::parse_str(
+        restricted_block.body["data"]["version_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    // 受限页：受众来自 cms_page.audience（页面主档）
+    let page_aud = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/cms-page",
+            Some(json!({"site_id": site, "title": "伙伴政策页", "kind": "single", "path": "/partner-policy"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(page_aud.status, 200, "{}", page_aud.body);
+    let page_aud_id = Uuid::parse_str(page_aud.body["data"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE cms_page SET audience = 'customer' WHERE id = $1")
+        .bind(page_aud_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let pv_page_aud = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": page_aud_id,
+                "title": "伙伴政策页",
+                "path": "/partner-policy",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "伙伴政策", "html": "<p>SECRET-POLICY</p>"}}],
+                "seo": {"title": "伙伴政策页", "description": "内部政策", "indexable": false}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(pv_page_aud.status, 200, "{}", pv_page_aud.body);
+    let pv_page_aud_id =
+        Uuid::parse_str(pv_page_aud.body["data"]["version_id"].as_str().unwrap()).unwrap();
+    // 公开页
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let public_page = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": null,
+                "title": "公开新闻样本",
+                "path": "/news/public-sample",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "公开正文", "html": "<p>PUBLIC-BODY</p>"}}],
+                "seo": {"title": "公开新闻样本", "description": "公开描述", "indexable": true}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(public_page.status, 200, "{}", public_page.body);
+    let pv_public =
+        Uuid::parse_str(public_page.body["data"]["version_id"].as_str().unwrap()).unwrap();
+    for vid in [pv_restricted, pv_page_aud_id, pv_public] {
+        for act in ["sm0106-1-a01", "sm0106-1-a04"] {
+            let r = env
+                .acall(
+                    Method::POST,
+                    &format!("/api/v1/staff/actions/cms-page-version/{vid}/{act}"),
+                    Some(json!({"reason": "审核", "approval_id": null})),
+                    Some(&key()),
+                    None,
+                )
+                .await;
+            assert_eq!(r.status, 200, "{act}: {}", r.body);
+        }
+    }
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let rel = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/releases"),
+            Some(
+                json!({"versions": [pv_restricted, pv_page_aud_id, pv_public], "content_ids": []}),
+            ),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(rel.status, 200, "{}", rel.body);
+
+    // 发布批次顶层 audience 已按页面/区块受众写入
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT path, COALESCE(payload->>'audience','') FROM cms_release_item WHERE release_id = $1 ORDER BY path",
+    )
+    .bind(Uuid::parse_str(rel.body["data"]["release_id"].as_str().unwrap()).unwrap())
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/partner-only" && a == "customer"),
+        "区块受限受众应写入发布 payload: {stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/partner-policy" && a == "customer"),
+        "页面受限受众应写入发布 payload: {stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/news/public-sample" && a == "public")
+    );
+
+    // 匿名搜索：不得命中受限页（标题/路径/摘要），公开页可命中
+    for kw in ["合作伙伴", "伙伴政策", "专刊"] {
+        let s = Req::new(
+            Method::GET,
+            format!("/api/v1/public/search?keyword={}", urlencode(kw)),
+        )
+        .host(&host)
+        .send(&env.app)
+        .await;
+        assert_eq!(s.status, 200, "{}", s.body);
+        let items = s.body["data"]["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|i| {
+                let p = i["path"].as_str().unwrap_or("");
+                p != "/partner-only" && p != "/partner-policy"
+            }),
+            "匿名搜索命中受限页（{kw}）: {}",
+            s.body
+        );
+    }
+    let s_pub = Req::new(
+        Method::GET,
+        format!(
+            "/api/v1/public/search?keyword={}",
+            urlencode("公开新闻样本")
+        ),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(s_pub.status, 200, "{}", s_pub.body);
+    assert!(
+        s_pub.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["path"] == "/news/public-sample"),
+        "公开页应被匿名搜索命中: {}",
+        s_pub.body
+    );
+    // 兼容历史发布批次（payload 顶层无 audience）：去掉顶层 audience 后仍按区块/页面受众排除
+    sqlx::query(
+        "UPDATE cms_release_item SET payload = payload - 'audience' WHERE path = '/partner-only'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let s_legacy = Req::new(
+        Method::GET,
+        format!("/api/v1/public/search?keyword={}", urlencode("合作伙伴")),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(s_legacy.status, 200, "{}", s_legacy.body);
+    assert!(
+        s_legacy.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["path"] != "/partner-only"),
+        "历史 payload 无顶层 audience 时也不得泄露受限页: {}",
+        s_legacy.body
+    );
+
+    // 2) route_crm=true 且无 phone/email：按 01 正式需求 §1.7/§2.4 独立保存原始记录为 failed，不建线索
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let form = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/forms"),
+            Some(json!({
+                "code": format!("LOOSE-{}", env.suffix),
+                "title": "合作意向预登记",
+                "kind": "cooperation",
+                "fields": [{"key": "company", "type": "text", "required": true, "mapping": "company"}],
+                "guard": {"limit": 100, "window_seconds": 60, "challenge": false},
+                "success_action": {"message": "已受理，稍后联系", "to_crm": true}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(form.status, 200, "{}", form.body);
+    let form_id = Uuid::parse_str(form.body["data"]["form_id"].as_str().unwrap()).unwrap();
+    let enable = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-form/{form_id}/sm0116-1-a01"),
+            Some(json!({"reason": "启用", "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(enable.status, 200, "{}", enable.body);
+    let submit = Req::new(
+        Method::POST,
+        format!("/api/v1/public/forms/{form_id}/submissions"),
+    )
+    .body(json!({"revision": 1, "payload": {"company": "缺联系方式合成企业"}, "consent": true}))
+    .idem(&key())
+    .host(&host)
+    .origin(&origin)
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        submit.status, 200,
+        "缺少联系方式应仅标受理: {}",
+        submit.body
+    );
+    let receipt = Uuid::parse_str(submit.body["data"]["receipt"].as_str().unwrap()).unwrap();
+    let row = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT process_state, error_text FROM cms_submission WHERE id = $1",
+    )
+    .bind(receipt)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "failed", "原始咨询保留为 failed 待处理: {row:?}");
+    assert!(
+        row.1
+            .clone()
+            .unwrap_or_default()
+            .contains("缺少有效联系方式"),
+        "failed 原因应记录缺少联系方式: {row:?}"
+    );
+    let lead_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_lead WHERE company = '缺联系方式合成企业'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let inq_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_inquiry WHERE submission_id = $1")
+            .bind(receipt)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(lead_cnt, 0, "缺少有效联系方式不得建立线索");
+    assert_eq!(inq_cnt, 0);
+    // 重试仍缺联系方式：保持 failed 且不重复建档/保留同一条原始记录
+    let retry = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-submission/{receipt}/sm0119-1-a03"),
+            Some(json!({"reason": "重试", "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    assert_eq!(retry.body["data"]["process_state"], "failed");
+    let sub_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cms_submission WHERE payload->>'company' = '缺联系方式合成企业'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(sub_cnt, 1, "原始咨询仅保留一条");
+    env.cleanup().await;
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

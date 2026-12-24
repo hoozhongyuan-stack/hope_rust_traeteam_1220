@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx, header_str};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
-    start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write_snapshot, if_match,
+    row_version_tx, start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -100,14 +100,20 @@ pub async fn create_entity(
         None,
         hope_settings::create_entity(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "sys_entity", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "sys_entity", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "active": false, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "sys_entity", id).await;
+    let response_data = json!({"id": id, "active": false, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_entity", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_entity(
@@ -156,19 +162,25 @@ pub async fn transition_entity(
         )
         .await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "sys_entity", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "id": id,
-            "active": active,
-            "row_version": version,
-            "action_code": code,
-            "history_id": history_id
-        }),
-    ))
+    let response_data = json!({
+        "id": id,
+        "active": active,
+        "row_version": version,
+        "action_code": code,
+        "history_id": history_id
+    });
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("sys_entity", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 async fn setting_target(state: &AppState, scope_key: &str) -> TargetObject {
@@ -239,14 +251,22 @@ pub async fn preview_setting(
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| api_err(&req_id, ApiError::internal("preview id missing")))?;
-    finish_write(&state, tx, &principal, action, &headers, "sys_setting", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "sys_setting", id).await;
+    let rv = row_version_tx(&mut tx, "sys_setting", id).await;
     let mut data = data;
     if let Some(map) = data.as_object_mut() {
         map.insert("row_version".into(), json!(rv));
     }
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_setting", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -298,14 +318,14 @@ pub async fn submit_setting(
         )
         .await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_setting",
-        body.preview_id,
+        ("sys_setting", body.preview_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -389,9 +409,17 @@ pub async fn transition_setting(
             .await
         )
     };
-    finish_write(&state, tx, &principal, &action, &headers, "sys_setting", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("sys_setting", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -439,21 +467,19 @@ pub async fn create_dict_item(
         None,
         hope_settings::create_dict_item(&mut tx, &wctx, &body).await
     );
-    finish_write(
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_dict_item",
-        id,
+        ("sys_dict_item", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn update_dict_item(
@@ -486,21 +512,19 @@ pub async fn update_dict_item(
         Some(id),
         hope_settings::update_dict_item(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_dict_item",
-        id,
+        ("sys_dict_item", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_dict_item(
@@ -549,27 +573,25 @@ pub async fn transition_dict_item(
         )
         .await
     );
-    finish_write(
+    let response_data = json!({
+        "id": id,
+        "active": active,
+        "row_version": version,
+        "action_code": code,
+        "history_id": history_id
+    });
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "sys_dict_item",
-        id,
+        ("sys_dict_item", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "id": id,
-            "active": active,
-            "row_version": version,
-            "action_code": code,
-            "history_id": history_id
-        }),
-    ))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn create_calendar(
@@ -616,14 +638,20 @@ pub async fn create_calendar(
         None,
         hope_settings::create_calendar(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "sys_calendar", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "sys_calendar", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "revision": revision, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "sys_calendar", id).await;
+    let response_data = json!({"id": id, "revision": revision, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_calendar", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn calendar_exception(
@@ -661,14 +689,14 @@ pub async fn calendar_exception(
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(id);
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_calendar_day",
-        day_id,
+        ("sys_calendar_day", day_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -722,8 +750,16 @@ pub async fn company_profile(
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or_else(Uuid::nil);
-    finish_write(&state, tx, &principal, action, &headers, "sys_profile", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_profile", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }

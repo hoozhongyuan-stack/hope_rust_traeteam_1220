@@ -140,6 +140,9 @@ pub struct TargetObject {
     pub customer_id: Option<Uuid>,
     pub collaborator_account_ids: Vec<Uuid>,
     pub collaborator_employee_ids: Vec<Uuid>,
+    /// 共享配置对象（公海池、销售流程/阶段、路由规则、标签等）：所有已授权 CRM
+    /// 角色可读/列表（self_and_collab 视为命中），写操作仍要求管理者范围（all_authorized）。
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +310,12 @@ fn is_self(principal: &Principal, target: &TargetObject) -> bool {
         || principal.employee_id.is_some_and(|e| target.id == e)
 }
 
-fn scope_matches(principal: &Principal, rule: &EffectiveRule, target: &TargetObject) -> bool {
+fn scope_matches(
+    principal: &Principal,
+    rule: &EffectiveRule,
+    target: &TargetObject,
+    action: &str,
+) -> bool {
     if !scope_filters_ok(&rule.scope_spec, target) {
         return false;
     }
@@ -315,7 +323,9 @@ fn scope_matches(principal: &Principal, rule: &EffectiveRule, target: &TargetObj
     match rule.scope_kind {
         ScopeKind::SelfOnly => is_self(principal, target),
         ScopeKind::SelfAndCollab => {
-            is_self(principal, target)
+            // 共享配置仅对读/列表放开 self_and_collab；配置写操作仍归管理者。
+            (target.shared && matches!(action, "read" | "list"))
+                || is_self(principal, target)
                 || contains(&target.collaborator_account_ids, &principal.account_id)
                 || principal
                     .employee_id
@@ -390,7 +400,7 @@ fn rule_matches(
     if !isolation_ok(principal, target) {
         return false;
     }
-    scope_matches(principal, rule, target)
+    scope_matches(principal, rule, target, action)
 }
 
 /// 权限判定：显式禁止优先；每条规则的资源操作与数据范围成组判定，禁止跨角色拼接范围。
@@ -471,6 +481,7 @@ pub fn field_mode<'a>(fields: &'a FieldModes, field: &str) -> Option<&'a str> {
 const FIELD_SENSITIVE_EXACT: &[&str] = &[
     "phone",
     "mobile",
+    "landline",
     "email",
     "contact",
     "contacts",
@@ -491,6 +502,7 @@ const FIELD_SENSITIVE_EXACT: &[&str] = &[
 const FIELD_SENSITIVE_SUFFIX: &[&str] = &[
     "_phone",
     "_mobile",
+    "_landline",
     "_email",
     "_wechat",
     "_address",
@@ -515,7 +527,7 @@ fn mask_field_value(key: &str, current: &serde_json::Value) -> serde_json::Value
         serde_json::Value::String(s) => {
             if k.contains("email") {
                 serde_json::Value::String(crate::redact::mask_email(s))
-            } else if k.contains("phone") || k.contains("mobile") {
+            } else if k.contains("phone") || k.contains("mobile") || k.contains("landline") {
                 serde_json::Value::String(crate::redact::mask_phone(s))
             } else if k.contains("bank_account") {
                 serde_json::Value::String(crate::redact::mask_bank_account(s))
@@ -632,6 +644,39 @@ fn apply_field_modes_recursive(value: &mut serde_json::Value, fields: &FieldMode
 /// 仅显式 full 模式返回明文（B1-R07）。
 pub fn apply_field_modes(value: &mut serde_json::Value, fields: &FieldModes) {
     apply_field_modes_recursive(value, fields);
+}
+
+/// 联系人方式行（`crm_contact_method`）的 `value` 字段策略：按 `value` / `methods.value`
+/// 字段模式处理，默认掩码（邮箱按邮箱掩码、其余按电话掩码），hidden 移除，显式 full 才明文。
+/// 通用行投影的键名 `value` 不直接敏感，避免误伤字典值等其他表，故按资源单独应用（P1-4）。
+pub fn apply_contact_method_modes(value: &mut serde_json::Value, fields: &FieldModes) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let mode = field_mode(fields, "value")
+        .or_else(|| field_mode(fields, "methods.value"))
+        .or_else(|| field_mode(fields, "methods"));
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match mode {
+        Some("full") => {}
+        Some("hidden") => {
+            obj.remove("value");
+        }
+        _ => {
+            if let Some(serde_json::Value::String(v)) = obj.get("value").cloned() {
+                let masked = if kind.contains("email") {
+                    crate::redact::mask_email(&v)
+                } else {
+                    crate::redact::mask_phone(&v)
+                };
+                obj.insert("value".into(), serde_json::Value::String(masked));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -901,6 +946,34 @@ mod tests {
         assert_eq!(v["phone"], "138****8000");
         assert_eq!(v["methods"][0]["value"], "139****9000");
         assert_eq!(v["methods"][1]["value"], "a***@example.com");
+        // P1-4：landline 固话默认掩码；crm_contact_method 行 value 按 kind 掩码且支持字段策略
+        let mut lead = serde_json::json!({"landline": "010-88886666", "contact_id": "x"});
+        apply_field_modes(&mut lead, &FieldModes::default());
+        assert!(
+            lead["landline"].as_str().unwrap().contains('*'),
+            "landline 默认掩码: {}",
+            lead["landline"]
+        );
+        let mut method = serde_json::json!({"kind": "email", "value": "alice@example.com"});
+        apply_contact_method_modes(&mut method, &FieldModes::default());
+        assert_eq!(method["value"], "a***@example.com");
+        let mut method2 = serde_json::json!({"kind": "phone", "value": "13900139000"});
+        apply_contact_method_modes(&mut method2, &FieldModes::default());
+        assert_eq!(method2["value"], "139****9000");
+        let hidden = FieldModes {
+            fields: vec!["value".into()],
+            modes: vec!["hidden".into()],
+        };
+        let mut method3 = serde_json::json!({"kind": "phone", "value": "13900139000"});
+        apply_contact_method_modes(&mut method3, &hidden);
+        assert!(method3.get("value").is_none());
+        let full = FieldModes {
+            fields: vec!["methods.value".into()],
+            modes: vec!["full".into()],
+        };
+        let mut method4 = serde_json::json!({"kind": "phone", "value": "13900139000"});
+        apply_contact_method_modes(&mut method4, &full);
+        assert_eq!(method4["value"], "13900139000");
         // 显式 full 才输出明文（methods.value 支持点路径策略）
         let full = FieldModes {
             fields: vec!["methods.value".into(), "demand".into()],

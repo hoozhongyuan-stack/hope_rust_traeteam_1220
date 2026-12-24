@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx, header_str};
-use crate::handlers::{WriteStart, fail_write, finish_write, start_write};
+use crate::handlers::{WriteStart, fail_write, finish_write, finish_write_snapshot, start_write};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -222,21 +222,20 @@ pub async fn logout(
         fail_write(&state, tx, &principal, action, &headers).await;
         return Err(map_err(&req_id, e));
     }
-    finish_write(
+    let data = json!({"revoked": true});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_session",
-        principal.session_id,
+        ("iam_session", principal.session_id),
+        Some(&data),
     )
     .await
     .map_err(|e| map_err(&req_id, e))?;
     // B1-FE-03：注销成功同时撤销会话并清除浏览器 Cookie。
-    Ok(clear_cookie(
-        ApiOk::new(&req_id, json!({"revoked": true})).into_response(),
-    ))
+    Ok(clear_cookie(ApiOk::new(&req_id, data).into_response()))
 }
 
 /// API-09-032 获取本站会话防伪值：仅当前有效会话可取，返回 `csrf` 与到期时间，不缓存（B1-FE-02）。
@@ -365,14 +364,14 @@ pub async fn complete_password(
             return Err(map_err(&req_id, e));
         }
     };
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "iam_account",
-        account_id,
+        ("iam_account", account_id),
+        Some(&data),
     )
     .await
     .map_err(|e| map_err(&req_id, e))?;
