@@ -403,3 +403,113 @@ $ gh run view 51555986659 --json headSha,headBranch,conclusion,event
 $ python3 scripts/ci/check_docs.py   # 通过
 $ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
 ```
+
+---
+
+## 10 B1 平台底座第三轮复验记录（整改提交 d735439 / 台账 da2262d）
+
+> 复验日期：2026-12-24（北京时间）
+> 复验人：05 独立质量与安全
+> 复验对象：`b1/platform` 提交 `d735439`（第三轮整改）与 `da2262d`（台账），父提交 `0bca251`（第二轮复验记录）；`origin/main=d8f85aa` 未变，未合并 `main`、无 tag。
+> 依据：`docs/requirements/` 13 份 V1.0 文档、`AGENTS.md`、`docs/QUALITY.md` §9.3 的 B1-R01~R10 与负责人特批边界（MFA/激活重置带外投递且响应不返回 proof；审批仅消费侧绑定 object_id/action/source_version 并一次性消费，创建/决定接口留 B4；org_admin 去 full_admin 短路并禁重建 iam_member/sys_audit）。
+> 方式：只读复核 `git diff 0bca251..d735439`、当前源码/迁移/回退脚本、CI 运行与日志；本地执行文档/基线校验。未修改实现代码，仅追加本记录并单独提交。
+> 环境：同 §8/§9；本地仍无 PostgreSQL/Docker/`cc`，测试实测证据来自 GitHub Actions 真实 PostgreSQL 18 日志。
+
+### 10.1 结论
+
+**有条件通过（B1-R01~R07 核心阻断已关闭；但发现 2 项验收前必须关闭的残余，当前不建议直接转「已验收」，维持「待验收」）。**
+
+- **R01~R07 逐项关闭**：带外投递响应不含 proof；审批消费侧绑定对象/动作/原版本并一次性消费（`FOR UPDATE` + 条件更新）；org_admin 取消 full_admin 短路且无法重建 `iam_member/sys_audit` 规则；审计实体谓词不再放行无主体行，logout/revoke/complete_password/登录失败均写实体/客户范围；auditor 移除 `iam_member` 规则且员工隔离校验客户归属；站点审计 contacts 脱敏、字段策略覆盖 `legal_no/billing` 及内嵌账号；创建类响应补 `row_version`/ETag，`verify_mfa`/`logout` 与幂等同事务，`switch_context` 轮换会话使旧令牌立即失效。
+- **R08~R10 已回归**：SM0905 休假移出分配池/返岗重算接单资格、参数预览 `pg_advisory_xact_lock`、证据归属/ready 校验、`me_view` 对任意范围禁止规则剔除权限点、`TECH.md` §3/§5/§6/§8/§9/§10 与追踪矩阵旧用例名已同步。
+- **测试与 CI 真实**：CI `51568634249`（`d735439`）与 `51568942530`（`da2262d`）均 success；真实 `postgres:18` 启动，迁移连续两次 `migrations applied`、`violations=0`、`account separation ok`；实测 8 集成 + 13 core + 2 iam + 1 settings = **24 项**通过、0 失败/0 忽略；无 `#[ignore]`、无 `||` 弱断言、无静默跳过。
+- **新发现残余**：① `POST /portal/context` 的响应体仍包含新 `session_token`（`service.rs:1238-1246` + `handlers/iam.rs:1477-1497`），破坏 HttpOnly 会话凭据边界并与 API-09-018 响应字段不符（B1-R11，阻断）；② 审批复核人授权查询只校验资源/动作，不校验复核人规则范围/主体/任职有效期（`service.rs:1433-1461`、`settings/service.rs:569-593`），受限复核人可跨范围复核（B1-R12，高）；另有 B1-R13~R16 中低风险记录。
+
+### 10.2 B1-R01~R10 逐条结果
+
+| 编号 | 结果 | 核对证据与残余说明 |
+|---|---|---|
+| B1-R01（MFA 带外投递） | **关闭（有边界说明）** | 已修：登录 `mfa_required` 响应仅返回 `challenge_id/expires_at/authenticated=false`，不下发会话 Cookie（`handlers/auth.rs:82-112`）；proof 经 `DeliveryAdapter::deliver` 投递（`auth.rs:246-560`、`delivery.rs:9-65`），测试从 `sys_delivery_outbox` 读取并断言响应/审计不含 proof、仅凭口令空 proof 409（`b1_integration.rs:1092-1160`）；`sys_delivery_outbox` 不在 `table_for_resource` 白名单（`service.rs:611-636`），无任何 HTTP 读取入口。边界：默认 `OutboxDelivery` 将 proof 明文写入 outbox（`delivery.rs:46-64`、迁移 `0003:11-26`），本地/CI 模拟渠道，生产必须替换适配器并清理/保护 outbox；数据库/DBA 层可读，非 HTTP 调用方不可读；`TECH.md:159/189` 已声明。 |
+| B1-R02（激活/重置 proof） | **关闭（有边界说明）** | 已修：`create_account` 响应仅 `account_id/id/row_version/expires_at`（`org.rs:1565-1616`）；`issue_reset_challenge` 响应仅 `expires_at`（`org.rs:1619-1689`）；`reopen_account` 响应无 proof/challenge_id；`CompletePassword` 使用 `proof`、响应 `completed:true`、错误码 `09_012_*`、失败 attempts 落库；测试断言管理员响应无 proof/challenge_id、审计无 proof 明文、错误 proof 后 attempts 递增（`b1_integration.rs:881-996`、`1039-1064`）。边界同 B1-R01：凭据仅落 outbox，管理员/HTTP 调用方不可读；生产需替换投递适配器。 |
+| B1-R03（审批消费侧） | **关闭（有保留）** | 已修：迁移 `0003:33-35` 增加 `consumed_at/consumed_by`；`validate_approval`/`validate_setting_approval` 校验 `resource/state/object_id/action/source_version/applicant/decided_by≠申请人` 与复核人在职有权，`SELECT ... FOR UPDATE` + `UPDATE ... WHERE consumed_at IS NULL` 一次性消费（`service.rs:1353-1480`、`settings/service.rs:494-608`）；所有调用点传入真实对象/动作/版本（`org.rs:525-535/2442-2472/2635-2668`、`settings/service.rs:843-865/939-965`）；测试覆盖无审批/伪造/未通过/自审/无权复核/重复使用/跨对象复用/版本不符/参数审批一次性（`b1_integration.rs:1507-1703`、`2335-2459`、`3256-3378`），夹具已用 `fixture_approval` 标注且 `TECH.md:190` 声明创建/决定接口留 B4。并发保护：行锁 + 条件更新可防并发重复消费（测试为顺序复用，未单独并发压测）；保留：复核人范围校验缺口见 B1-R12；无审批创建/决定 API 属特批 B4 边界。 |
+| B1-R04（org_admin 收敛） | **关闭** | 已修：`check_rule_grant` 删除 full_admin 短路，allow/deny 均要求调用人自身有效 allow 规则覆盖资源/动作/数据范围（`service.rs:1636-1679`）；`caller_can_grant_role` 逐项校验目标角色规则/范围/字段覆盖（`:1514-1585`）；`create_rule` 对通配、`iam_member`/`sys_audit`、显式禁止、字段 full 强制审批（`org.rs:2631-2669`）；整改迁移移除 org_admin 通配与 `iam_member/sys_audit/portal`；测试验证纯 org_admin 读成员/审计 403、org_admin 重建 `iam_member/sys_audit`（含 deny）被 422 拒绝且数据库无新规则（`b1_integration.rs:1411-1470`、`1534-1573`）。 |
+| B1-R05（审计范围） | **关闭（有保留）** | 已修：`SCOPE_PREDICATE` 实体改为 `entity_id = $7 OR (entity_id IS NULL AND account_id = $9)`，不再整体放行空实体（`db/audit.rs:218-222`）；`logout`、`revoke_session`、`complete_password`、登录失败/成功均写站点/主体/客户范围（`auth.rs:285-333/385-410/573/630/803/855-862/926-927`、`org.rs:1739-1745/1790-1814`）；测试断言 logout/session.revoke/password.complete/登录失败审计带实体，无主体且非本人的审计行对审计员不可见（`b1_integration.rs:987-996`、`1220-1351`、`2129-2185`）。保留：未知账号登录（account_id 为空）与客户事件（entity_id 为空）不满足 `account_id=$9`，对审计员不可见——属可见性不足而非越权泄露，见 B1-R14。 |
+| B1-R06（客户隔离/auditor 收敛） | **关闭（有保留）** | 已修：迁移 `0003:41-43` 删除 auditor 的 `iam_member` 规则，回退脚本可恢复且回退演练验证恢复 2 条、重新迁移后归零（`b1_integration.rs:4258-4338`）；`isolation_ok` 员工分支对 `target.customer_id` 要求 `allowed_customer_ids` 包含（`authz.rs:259-265`）；测试验证审计员 `access_check iam_member` 为 false、成员列表被拒（`:2188-2220`）。保留：员工侧 `allowed_customer_ids` 从未填充（仅客户分支赋值，`auth.rs:1153-1157/1269-1273/1206/1318`），导致任何员工对客户归属对象的访问一律拒绝（含显式客户范围规则），属过度收紧的功能限制，见 B1-R13。 |
+| B1-R07（脱敏/契约/轮换） | **关闭（有保留）** | 已修：`create_site/update_site/branding` 审计经 `redacted_for_audit` 脱敏 contacts/seo/branding（`service.rs:136-140/797-804/870-888/930-931`）；`apply_field_modes` 递归覆盖 `legal_no/billing/bank_account/card_no/id_card/id_number/tax_no` 及内嵌对象（`authz.rs:465-545`）；创建类响应补 `row_version`（`handlers/iam.rs:76-79/193-196/246-249/441-444/534-537/588-591/1072-1075/1117-1120/1243-1246`、`handlers/sites.rs:59-62`、`handlers/settings.rs:105-108/242-245/448/494/559/612-615`），`ApiOk` 输出 `ETag`（`error.rs:15-31`）；`verify_mfa`/`logout` 与 `start_write` 同事务（`handlers/auth.rs:138-188/200-224`）；`switch_context` 撤销旧会话并签发新会话（`service.rs:1186-1246`），测试断言旧令牌 401、新令牌 200、Cookie 含 Secure（`b1_integration.rs:1982-2016`）。残余：① 切换空间响应体仍含新 `session_token`（B1-R11）；② 跨站一次性码兑换未实现（G08，见 B1-R15）；③ `redact_json` 敏感键清单未含 `legal_no/billing`（当前实体审计未写这两字段，见 B1-R16）；④ `switch_context` 幂等重放不可达（旧令牌已撤销）且响应无 `row_version`。 |
+| B1-R08（创建响应/事务/切换） | **关闭（见 R07 残余）** | 创建类响应已补 `row_version` 并输出 ETag；`verify_mfa`/`logout` 已合并事务；`switch_context` 已轮换会话并撤销旧令牌；`me_view` 已对任意范围有效禁止规则剔除权限点（`service.rs:1692-1699`）。保留 B1-R11/R15。 |
+| B1-R09（文档虚报） | **关闭** | `TECH.md` §9 已改为 16 单元 + 8 集成 = 24 项并列出实际用例名（`:163-172`），§10 已更新 MFA 带外投递、审批 B4 边界、字段脱敏与重放视图（`:184-195`）；追踪矩阵旧用例名已清除（检索 `it_09_02_dept_employee_state_and_audit`/`it_09_04_state_guards`/`it_15_02_settings_dict_calendar_site_worker` 无命中）；`TECH.md` 与追踪矩阵无“23 项/7 集成/多因素未实现”残留。保留：`TECH.md:194` 称主体 `legal_no/billing` 审计脱敏，但 `redact_json` 键表未含二者（当前审计未写该字段），见 B1-R16。 |
+| B1-R10（状态机副作用/并发/证据/me_view） | **关闭** | SM0905 休假写入 `on_duty=false/accepts_lead=false`、返岗重算接单资格（`org.rs:1102-1149`）；参数预览使用 `pg_advisory_xact_lock`（`settings/service.rs:660`）；证据校验要求 `sys_file.status='ready' AND owner_id=操作人`（`settings/service.rs:610-630`）；`me_view` 禁止规则不再限 `AllAuthorized`；测试覆盖 SM0905 分配池、预览并发锁/证据归属、me_view（`b1_integration.rs` 对应用例，CI 24 项通过）。 |
+
+### 10.3 首轮 16 条回归结果
+
+| 原编号 | 当前状态 | 依据 |
+|---|---|---|
+| B1-QA-01 | **已关闭** | 见 B1-R02；`proof` 契约/attempts/带外投递完成；管理员响应无 proof。 |
+| B1-QA-02 | **已关闭** | 见 B1-R01；未完成 MFA 不建会话、不下发 Cookie、`mfa_verified` 强制校验。 |
+| B1-QA-03 | **已关闭** | 任职有效期/绑定窗口/可授范围校验保持；无回归。 |
+| B1-QA-04 | **已关闭** | contexts 过滤、审计范围/404、org_admin 收敛、auditor 收敛均保持；新发现见 B1-R13/R14。 |
+| B1-QA-05 | **已关闭（消费侧）** | 审批绑定与一次性消费已实现；复核人范围缺口见 B1-R12。 |
+| B1-QA-06 | **已关闭** | 响应/重放/审计脱敏与 `legal_no/billing` 字段策略已实现并测试；键表潜在缺口见 B1-R16。 |
+| B1-QA-07 | **已关闭** | CSRF/ETag/幂等/If-Match/错误码保持；创建类 ETag 已补；事务合并与切换轮换已实现；残余见 B1-R11/R15。 |
+| B1-QA-08 | **已关闭** | 状态机幂等动作码无回归。 |
+| B1-QA-09 | **已关闭** | SM0905/0909/1505 与 A07 无回归，A02/A03 副作用已补。 |
+| B1-QA-10 | **已关闭** | 审计同事务、拒绝留痕、摘要/脱敏、TRUNCATE 触发器无回归；可见性缺口见 B1-R14。 |
+| B1-QA-11 | **已关闭** | 凭据尝试次数与失败幂等提交无回归。 |
+| B1-QA-12 | **已关闭** | G28/API-09-088 客户本人展示资料无回归。 |
+| B1-QA-13 | **已关闭** | TECH/追踪矩阵已同步实际 24 项与边界；无旧用例名/虚报残留。 |
+| B1-QA-14 | **已关闭** | 参数登记/预览/审批/Worker/日历/档案无回归，预览锁与证据归属已补。 |
+| B1-QA-15 | **已关闭** | 24 项实测、独立隔离库、无静默跳过/弱断言；无 `#[ignore]`。 |
+| B1-QA-16 | **已关闭** | 列表全量鉴权、账号分离权限面、TRUNCATE 触发器、0003/0002 回退演练均通过。 |
+
+### 10.4 残余阻断与影响
+
+| 编号 | 等级 | 位置 | 问题与影响 |
+|---|---|---|---|
+| B1-R11 | 阻断 | `crates/iam/src/service.rs:1238-1246`；`apps/api/src/handlers/iam.rs:1477-1497`；`b1_integration.rs:1982-2001` | `POST /portal/context` 响应 `data` 原样包含新 `session_token`（同时经 Cookie 下发）。会话凭据进入响应体，前端 JS/浏览器插件/XSS 可读取，破坏 HttpOnly 边界；API-09-018 响应仅定义 `customer_id/site_id`。测试只断言 Cookie 轮换与旧令牌失效，未断言响应体不含令牌。 |
+| B1-R12 | 高 | `crates/iam/src/service.rs:1433-1461`；`crates/settings/src/service.rs:569-593` | 审批复核人授权查询仅校验 `resource/action`、账号 active，不校验复核人规则的数据范围（主体/站点/客户/部门）、绑定 `assignment_id` 任职有效期与员工状态。仅具实体 E1 复核权限的账号可复核 E2 目标，或任职已结束的复核人仍可复核，偏离“另一名有权限人员复核”的逐对象口径。测试仅覆盖无权限普通员工复核，未覆盖受限范围复核人。 |
+| B1-R13 | 中 | `crates/iam/src/auth.rs:1153-1157`、`1269-1273`；`crates/core/src/authz.rs:259-265` | 员工 `Principal.allowed_customer_ids` 从未填充（仅客户分支赋值），导致任何员工（含显式授予客户范围规则）对 `iam_member` 等客户归属对象的访问一律被拒；属过度收紧的功能限制，B2/B4 客户成员管理需修正。 |
+| B1-R14 | 中 | `crates/db/src/audit.rs:218-222`；`crates/iam/src/auth.rs:187-201`；`b1_integration.rs:1364-1371` | 未知账号登录失败（`account_id=NULL`）与客户事件（`entity_id=NULL`、`account_id=客户`）不满足审计谓词 `account_id=$9`，对审计员不可见；测试仅用 SQL 统计未知账号 deny 行，未通过审计 API 验证。属审计可见性不足，不构成越权泄露。 |
+| B1-R15 | 中 | `crates/iam/src/service.rs:1147-1166`；`docs/requirements/专项操作权限与状态机矩阵-V1.0.md:153` | `switch_context` 会话绑定站点时只能沿用原站点，跨站切换仍依赖重新登录；未实现 G08“跨站通过一次性码兑换”。同时切换后无 `row_version`/ETag，幂等重放因旧令牌已撤销不可达（客户端丢响应需重新登录）。 |
+| B1-R16 | 低 | `crates/core/src/redact.rs:8-32`；`crates/iam/src/service.rs:136-140`；`crates/settings/src/service.rs:145-152` | `redact_json` 敏感键表未含 `legal_no/billing`，`redacted_for_audit` 依赖该表；当前实体创建/流转审计未写这两字段故未实际泄露，但 `TECH.md:194` 的“主体 legal_no/billing 审计脱敏”声明缺少直接实现，后续新增实体审计字段时存在回归风险。另 `sys_delivery_outbox` 明文落盘且默认适配器不实际发送，属已声明的本地/CI 边界，生产部署前必须替换适配器并制定 outbox 清理/保护策略。 |
+
+### 10.5 是否可转「已验收」的依据
+
+**当前不建议直接转「已验收」，维持「待验收」；在关闭 B1-R11、B1-R12 后可由负责人决定转「已验收」。** 依据：
+
+1. 首轮 16 条与第二轮 B1-R01~R10 的核心阻断均已逐项验证关闭；CI 两轮 success、24 项真实测试通过、迁移 0003 追加与 0003/0002 回退演练可复现、文档与追踪矩阵已同步。
+2. 但 B1-R11 使轮换后的会话令牌进入响应体（安全边界回退），B1-R12 使受限复核人可跨范围复核（授权口径缺口）；二者均属安全/授权实质问题，不宜以“有条件”直接放行。
+3. 建议整改最小范围：`switch_context` 从响应 `data` 移除 `session_token`（仅保留 Cookie 下发；`csrf_token` 可保留或按契约处理），并补“响应体不含会话令牌”测试；`validate_approval`/`validate_setting_approval` 的复核人查询复用 `load_rules_in` 或补充规则范围/主体/站点/客户/任职有效期校验，并补“受限范围复核人被拒”测试。
+4. B1-R13~R16 可在 B2/B4 或部署前处理，但应在 `TECH.md` 与进度台账登记为已知边界/待办；其中 R13 影响后续客户成员管理，R14 影响审计可见性，R15 影响跨站切换，R16 属潜在回归风险。
+5. 上述两项修复后推送并触发新 CI，05 复验 R11/R12 关闭且无回归，即可提交“可转已验收”的依据；当前结论为**有条件通过（暂不转已验收）**。
+
+### 10.6 未测项与限制
+
+1. 本地无 PostgreSQL/Docker/`cc`，未本地复跑 24 项测试与回退演练；实测证据来自 CI 真实 PostgreSQL 18 日志（已核对提交哈希、日志与用例名）。
+2. 审批一次性消费的并发保护经源码核对（`FOR UPDATE` + 条件 `UPDATE`），未单独做双连接并发消费测试；复核人范围缺口、`switch_context` 响应体令牌、allowed_customer_ids 空值、审计可见性缺口为静态确认。
+3. 未做动态渗透、XSS 验证、性能压测、备份恢复与离线安装演练；未对全部 88/135 接口逐项验收。
+4. 未核查 GitHub 分支保护/必需审批人等仓库设置；仅核对 refs、tag 与 CI 运行状态。
+
+### 10.7 证据命令摘要
+
+```text
+# 提交与分支
+$ git log --oneline -5 origin/b1/platform
+# da2262d B1: 进度台账回写为待验收（第三轮整改 d735439，CI 51568634249，待 05 复验）
+# d735439 B1 第三轮整改：按特批边界修复 B1-R01~R10（QUALITY.md §9.3）
+# 0bca251 B1: 第二轮复验记录（部分关闭，残余阻断 B1-R01~R10）
+$ git merge-base --is-ancestor origin/main HEAD && echo ok   # ok；origin/main=d8f85aa
+$ git ls-remote --tags origin                                # 空
+
+# CI（两轮均 success，真实 postgres:18）
+$ gh run view 51568634249 --json headSha,headBranch,conclusion,event
+# headSha=d735439e710c50e82cf6949df0c57121d79c1c2c, headBranch=b1/platform, conclusion=success, event=push
+$ gh run view 51568942530 --json headSha,headBranch,conclusion,event
+# headSha=da2262d130661678563ba65978333ed8d37b048b, headBranch=b1/platform, conclusion=success, event=push
+# 日志：docker pull postgres:18 / migrations applied ×2
+#       migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0 / account separation ok
+#       test result: 8 passed（集成）；13 passed（core）；2 passed（iam）；1 passed（settings）
+#       合计 24 passed / 0 failed / 0 ignored
+
+# 文档与基线（本地）
+$ python3 scripts/ci/check_docs.py   # 通过
+$ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
+```
