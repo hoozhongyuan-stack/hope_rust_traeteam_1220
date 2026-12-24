@@ -194,7 +194,7 @@ python3 scripts/ci/check_docs.py
 - 客户企业表 `crm_customer` 属模块 02（B2）；B1 的 `iam_member.customer_id` 暂为无物理外键的 UUID，B2 建表后以追加迁移补外键。
 - `cms_site` 的 `logo_id/dark_logo_id/icon_id/published_id` 暂未建物理外键（对应 `sys_file`/`cms_release` 属 B2/B6）；站点装修、域名、发布在 B2。
 - 字段级加密与脱敏展示（成本、底价等业务字段）待 B2/B4 结合业务字段落地；B1 已保证日志/审计/响应视图不含凭据与联系方式/证件号/开票信息明文（站点 `contacts`、主体 `legal_no/billing` 纳入字段策略与审计脱敏）。
-- 幂等重放返回结果对象当前安全视图（`sys_request` 未新增响应快照列，保持数据库设计 V1.0 字段）；若对象在重放前被再次修改，重放视图以当前状态为准。
+- 幂等重放返回首响应 DTO 快照（0007 追加 `sys_request.response_snapshot`，与业务写入同事务；与首响应同形，详见 §14.1）；认证令牌类响应不落快照。
 - 状态流转响应的 `history_id`：授权类变更取 `iam_policy_event.id`，其余取同事务审计事件 `sys_audit.id`。
 - 选择客户空间（API-09-018，B1-R11）：响应体仅返回 `customer_id`/`site_id`，轮换后的新会话令牌只经 `HttpOnly; Secure` Cookie 下发，不进入响应体或日志；轮换后的新会话防伪值经响应头 `X-CSRF-Token` 返回并附 `Cache-Control: no-store`（B1-FE-02，见 §10.3）。
 - 会话防伪值（B1-FE-02）：`GET /api/v1/auth/csrf`（API-09-032）返回 `data.csrf` 与 `data.expires_at`（北京时间 ISO 8601 含偏移），`Cache-Control: no-store`，无效/缺失会话统一 401 `09_032_SESSION`；`GET /api/v1/auth/me`（API-09-028）的 `data.csrf` 与之一致。CSRF 计算仍为 `SHA256(会话令牌 + ":csrf")`，令牌仅存于 HttpOnly Cookie。API 文档所述“`auth/csrf` 还允许访客会话”中访客会话不在 B1 范围，故匿名请求当前返回 401，待后续批次访客会话落地后再开放。
@@ -392,7 +392,7 @@ python3 scripts/ci/check_docs.py
 
 ### 12.5 迁移与回退演练
 
-- 0004/0005 均为追加迁移；CI 以迁移账号执行幂等迁移与账号分离校验；`it_15_04` 已按「0005 回退 → 0004 回退 → B1 0003/0002 回退 → 重新迁移」演练，断言 B2 表/补充表移除与恢复。
+- 0004/0005/0006/0007/0008 均为追加迁移；CI 以迁移账号执行幂等迁移与账号分离校验；`it_15_04` 已按「0008 → 0007 → 0006 → 0005 → 0004 → B1 0003/0002 回退 → 重新迁移」演练，断言各表/列移除与恢复（§14.3）。
 - 生产回退须逐次另批；先备份并经负责人批准，按 `b2_supplement_rollback.sql` → `b2_cms_crm_rollback.sql` 顺序执行，保留 `sys_audit` 历史；回退将删除 B2 业务数据，执行前须确认无已验收数据或已备份。
 
 ### 12.6 测试与验证（真实 PostgreSQL 18，独立隔离库/用例）
@@ -406,7 +406,7 @@ python3 scripts/ci/check_docs.py
 
 ### 12.7 顺延项（P0-1：§18 按本批可独立实测项判定）
 
-- 已登记顺延、不硬凑通过：合同签约/变更/生效触发商机成交（B3）；回款与应收、财务对账（B4）；AI 销售助手/知识检索智能体（B5）；模块 09 客户注册审核与缺失申请接口深化（B5/B6）；模块 10 审批中心与审批创建接口（B5）；产品演示日程/参与人（`crm_demo` 表已建，业务接口属后续）；自定义字段、批量导入批次（B6）；报价订单/签约转化与客户中心续费（B3/B4）；定时发布调度 Worker（表/字段已建，当前即时发布，定时发布占位）；对象存储真实直传（当前 A 版最小流式上传/受控下载）；模块 13 团队待办汇总与其他节点（B6）。
+- 已登记顺延、不硬凑通过：合同签约/变更/生效触发商机成交（B3）；回款与应收、财务对账（B4）；AI 销售助手/知识检索智能体（B5）；模块 09 客户注册审核与缺失申请接口深化（B5/B6）；模块 10 审批中心与审批创建接口（B5）；产品演示日程/参与人（P2 补充已落地，见 §14.3）；自定义字段、批量导入批次（B6）；报价订单/签约转化与客户中心续费（B3/B4）；定时发布调度 Worker（表/字段已建，当前即时发布，定时发布占位）；对象存储真实直传（当前 A 版最小流式上传/受控下载）；模块 13 团队待办汇总与其他节点（B6）。
 - 与本批无关的旧边界保持登记：outbox 投递适配器生产替换（部署前必须）、B1-ACC-03 测试缺口。
 
 ### 12.8 契约差异与正式文档冲突登记
@@ -477,6 +477,76 @@ python3 scripts/ci/check_docs.py
 
 - `API-01-024` WebSocket 实时双向推送：按本轮口径降级为 REST 轮询（`426 01_024_REST_POLLING`），需后续批准连接/广播基础设施后实施。
 - `API-01-005 登记访问事件`、`API-01-009~023` 等其余公开接口本轮未在清单内，仍为后续批次；`cms_visit_event` 表已建。
-- 人工客服坐席端接入/回复/结束（模块 01 后台会话、SM0123-1 人工接入）与 AI 客服（B5）未在本批，公开会话当前 `mode=human/state=open→routing`，后台坐席能力顺延；不宣称 AI/坐席已可用。
+- 人工客服坐席端接入/回复/结束（模块 01 后台会话、SM0123-1 人工接入）与 AI 客服（B5）未在本批，公开会话当前 `mode=human/state=open→routing`，后台坐席能力顺延（P2 补充已落地 API-01-080/081/082/131/140，见 §14.3）；AI 客服仍属 B5，不宣称 AI 可用。
 - 访客附件病毒扫描/隔离队列与对象存储直传、限时直传 URL 签名：A 版以 `sys_file_blob` 受控存储替代，生产替换与扫描队列登记部署前/后续批次。
 - 公开接口按来源细粒度限频（除表单 `guard` 外）未建分布式限流；当前依赖同源校验、表单 guard 与网关限流，登记部署要求。
+
+## 14 B2 后台联调缺陷修复、归属与掩码修复及页面必需写接口（分支 `b2/backend`）
+
+> 背景：04 在 `b2/admin`（提交 `7be4de0`，CI `51626729484`）完成 27 页 + 13 页后台并在隔离库联调，发现 P0 幂等回放泄露/越权、P1 归属与字段掩码缺口及 P2 页面写接口缺口。本轮全部在后端修复并补测试，**不改动前端**（前端按钮由 04 统一放开并复跑 `e2e-b2.mjs`，要求 `backendDefectsFound=0`）。
+
+### 14.1 P0 修复
+
+- **`BE-B2-IDEM-REPLAY-01` 幂等快照与首响应同形**
+  - 迁移 `20261224000700_b2_idem_snapshot.sql`：`sys_request` 增加 `response_snapshot jsonb`；回退 `scripts/db/b2_idem_snapshot_rollback.sql`。
+  - `crates/db/src/idempotency.rs`：`Claim::Replay` 返回 `response_snapshot`；`complete(Completion)` 在同一业务事务内写入 `status='done'`、对象标识与首响应快照。
+  - `apps/api/src/handlers/mod.rs`：新增 `finish_write_snapshot(state, tx, principal, action, headers, (object_type, object_id), Some(&data))`，`data` 与最终返回客户端的 `data` 为同一对象；旧 `finish_write` 仅保留给认证令牌/上下文轮换等自定义重放语义。
+  - `crates/db/src/replay.rs::load_replay`：优先返回首响应快照（仅做凭据键兜底剔除），**不再回放整行 JSON、不再附加 `replayed:true`**；无快照的认证类旧凭据回落对象安全视图。
+  - 覆盖范围：`b2.rs` 全部 46 处、`b2_ops.rs` 全部 33 处、`public.rs` 4 处（会话/消息/访客上传，访客会话仍自定义轮换令牌重放）、`iam.rs/settings.rs/sites.rs/auth.rs` 普通写处理器（`verify_mfa`、`exchange_site_code`、`switch_context` 保持不落会话凭据的自定义重放）。历史 B1 普通写接口回放也改为与首响应同形（如员工创建回放不再返回整行 phone/email）。
+  - 测试：`it_b2_p0_idem_replay_snapshot_and_confirm_authz` 断言报价确认首响应仅 `{confirmed_at, delivery_id, row_version}`、重放 `data` 与首响应完全相等且无 `discount/seller_id/customer_id/terms/subtotal/total`、无 `replayed`；线索/媒体登记重放同形；`b1_integration` 两处旧整行回放断言更新为首响应同形且不含 phone/email。
+- **`BE-B2-CONFIRM-AUTHZ-01` 报价确认越权**
+  - `crates/crm/src/crm.rs::confirm_quote`：先校验客户归属 `quote.customer_id == principal.customer_id`，再按 `delivery_id`（或该成员最新未撤销投递）校验 `quote_id + member_id + revoked_at IS NULL`，无有效投递一律 `409 02_021_STALE_QUOTE`；通过后才判断 `confirmed` 重复确认返回（响应补 `delivery_id`），`active` 确认增加投递过期校验。非接收人（同企业其他成员或他客户成员）对已确认报价调用返回 409 且不携带 `confirmed_at`。
+  - 测试：`it_b2_p0_idem_replay_snapshot_and_confirm_authz` 覆盖接收人确认、同企业非接收人、他客户成员三种越权负向场景。
+
+### 14.2 P1 归属与字段掩码修复
+
+- **`G13/G20/G21` 数据范围与归属**
+  - `crates/core/src/authz.rs`：`TargetObject` 新增 `shared`；`self_and_collab` 对 `shared` 对象仅在 `read/list` 动作命中，配置写操作仍要求 `all_authorized`（主管/管理员）。
+  - `crates/iam/src/service.rs::load_target`：
+    - `crm_pool`、`crm_pipeline`、`crm_stage`、`crm_route_rule`、`crm_route_member`、`crm_tag` 标记 `shared=true`，销售可读/列表（G21）；
+    - `crm_lead`（`owner_id IS NULL` 且 `assignment IN ('pending','pool')`）与 `crm_customer`（`owner_id IS NULL` 且 `ownership='pool'`）标记 `shared=true`，公海/待分配记录对销售列表可见（G20）；写操作仍需负责人/协作/主管权限；
+    - `crm_review` 按 `COALESCE(applicant_id, 客户/线索负责人)` 设归属与来源/目标负责人及客户协作人，申请人可读/撤回，主管 `all_authorized` 裁定（G13）；
+    - 补齐 `crm_inquiry`、`crm_conversion`、`crm_demo`、`crm_demo_participant`、`crm_quote_delivery`、`crm_opp_contact`、`crm_opp_product`、`crm_stage_event` 的归属/协作人。
+  - `crates/crm/src/crm.rs::transition_review`：申请人不得裁定本人申请（`403`）；撤回仅申请人（或拥有全授权且非申请人的主管可裁定），避免自批越权。
+- **`P1-4` 字段默认掩码**
+  - `crates/core/src/authz.rs`：`FIELD_SENSITIVE_EXACT` 增 `landline`、后缀增 `_landline`，掩码按电话处理；新增 `apply_contact_method_modes` 对 `crm_contact_method` 行 `value` 按 `value` / `methods.value` / `methods` 字段策略处理（默认按 `kind` 掩码邮箱/电话，`hidden` 移除，`full` 才明文）。
+  - `load_records`/`get_record`（`crates/iam/src/service.rs`）与旧版 `replay.rs` 对 `crm_contact_method` 应用该策略；`crm_lead.landline` 由通用字段策略默认掩码。测试：`authz` 单测 + `it_b2_p1_scope_and_field_mask` 断言列表/详情掩码。
+
+### 14.3 P2 页面必需写接口（已落地，路径与返回 DTO 稳定）
+
+- **模块 01 官网管理**
+  - 域名：`PATCH /api/v1/staff/records/cms-domain/{id}`（`primary_flag` 仅 `verified` 可切换主域并原子清除同站旧主域、`redirect_main`、`certificate_ref`）；`POST /api/v1/staff/actions/cms-domain/{id}/{action}`：`sm0102-1-a04`（failed→pending 复验）、`a05/a06/a07`（verified/pending/failed→released 解绑并顺位提升已核验主域）、`a08`（verified 设/切主域）。`create_domain` 已修正：新建未核验域名不再直接成为主域或取消既有主域。
+  - 栏目：`POST /api/v1/staff/sites/{id}/directories`（API-01-015）、`PATCH /api/v1/staff/records/cms-directory/{id}`（改标题/上级/排序/终端/目标页 + If-Match）、`POST /api/v1/staff/actions/cms-directory/{id}/{action}`（`sm0107-1-a01/a02` 停用/启用）。
+  - 页面：`POST /api/v1/staff/actions/cms-page/{id}/{action}`（`sm0103-1-a01` draft→live、`a02` offline→live 需站点已发布批次；`a03` live→offline 且首页需替代首页齐备；`a04/a05` →recycled；`a06` recycled→draft 路径可用校验）。
+  - 素材：`POST /api/v1/staff/media`（API-01-017，校验文件归属、唯一登记 `cms_media`）。
+  - 活动费用与 SEO：`POST /api/v1/staff/sites/{id}/campaigns`（API-01-019，返回 `campaign_id/url`）；`POST /api/v1/staff/campaigns/{id}/costs`（API-01-020，十进制文本金额校验、`cost_no` 全局去重）；`POST /api/v1/staff/definitions/cms-seo-rule`（API-01-033，redirect 仅 301/302 且阻断循环）；`POST /api/v1/staff/actions/cms-seo-rule/{id}/{action}`（`sm0121-1-a01/a02`）；`POST /api/v1/staff/sites/{id}/seo-scans`（API-01-021，202 受理且同步轻量巡检当前发布快照并登记 `cms_seo_scan`（迁移 `20261224000800_b2_ops_jobs.sql`，回退 `scripts/db/b2_ops_jobs_rollback.sql`）；返回 `job_id`）；`GET /api/v1/staff/jobs/{job_id}/progress`（按站点逐对象鉴权重读进度）；`POST /api/v1/staff/actions/cms-seo-issue/{id}/{action}`（`sm0122-1-a01/a02/a03` 修复/忽略/重开）；`POST /api/v1/staff/actions/cms-prompt/{id}/{action}`（`sm0118-1-a01/a02` 弹窗启停）。
+  - 坐席台：`POST /api/v1/staff/actions/cms-chat/{id}/{action}`（`sm0123-1-a01` open→routing 指定 receiver、`a02` routing→human 独占接入（已被他人承接 `409 01_081_GUARD`）、`a03/a04/a05` →closed）；`POST /api/v1/staff/chats/{id}/replies`（API-01-131，仅本人承接的 human 会话可回复，行锁递增 `seq`，`If-Match` 校验，返回 `{id,seq,sent_at,row_version}`）；`GET /api/v1/staff/chats/{id}/transcript`（API-01-140，过滤 `internal`，按 `seq` 稳定排序与 `o:` 游标分页，本人或授权质检可读）。
+- **模块 02 CRM / 客户中心**
+  - 客户五维流转：`POST /api/v1/staff/actions/crm-customer/{id}/{action}` 支持 SM0202-1（a03/a04/a07/a08/a09 生命周期，恢复需 `evidence_ids`）、SM0202-2（a01 pool→private 校验负责人有效、a02 private→pool 校验无有效保护期）、SM0202-3（a01/a02/a03 合作）、SM0202-4（a01/a04/a07/a10 风险），返回 `{id,state,row_version,action_code,history_id}` 并带维度字段（lifecycle/ownership/cooperation/risk）。
+  - 合并申请：`POST /api/v1/staff/customers/{id}/merge-requests`（API-02-010，登记 `crm_review kind=merge`，审批前不迁移）；复核裁定 `approved` 时同事务执行 `execute_customer_merge`（联系人关系/标签/协作迁移、商机/报价/意向/跟进/演示/保护/咨询/转化/复核转主档、重复档写 `merged_to`）。
+  - 联系方式变更/离职/撤权：`PATCH /api/v1/staff/records/crm-contact/{id}`（API-02-032，支持 `name/preferred/methods` 全量替换联系渠道）；`POST /api/v1/staff/actions/crm-customer-contact/{id}/{action}`（SM0205-1 `a01` unknown→employed、`a02/a03` →left 并取消主联系人，`left_on` 可传）；`POST /api/v1/staff/actions/crm-collaborator/{id}/{action}`（SM0217-1 `a04/a05` 撤销协作）；客户中心成员 `GET /api/v1/portal/members`（API-01-132）、`PATCH /api/v1/portal/members/{id}`（API-01-133）、`POST /api/v1/portal/members/{id}/disable`（API-01-134，禁自停/最后一名有效成员，写 `disabled` 并撤销该成员会话）。
+  - 分配规则与流程配置：`POST /api/v1/staff/routing-rules`（API-02-004，返回 `rule_id`，含成员权重校验，初态停用）；`POST /api/v1/staff/definitions/crm-route-member`（API-02-027，排除离职/停用/不接收线索）；`POST /api/v1/staff/definitions/crm-pipeline`（API-02-028）；`POST /api/v1/staff/definitions/crm-stage`（API-02-029，概率 0..1、won=1/lost=0）；动作 `crm-route-rule` `sm0212-1-a01/a02`、`crm-route-member` `sm0213-1-a01/a02`、`crm-pipeline` `sm0221-1-a01/a02`。
+  - 产品演示：`POST /api/v1/staff/demos`（API-02-017，校验商机/产品/演示人/参与联系人与演示人排期冲突 `409 02_017_CONFLICT`）；`POST /api/v1/staff/demos/{id}/reschedule`（API-02-024，原场次置 `moved` 并新建 `prior_id` 链新场次、复制参与人）；`POST /api/v1/staff/actions/crm-demo/{id}/{action}`（SM0227-1 `a01` 确认、`a02` 开始、`a03` 完成、`a04` 缺席、`a05/a06` 取消）。
+- **权限与幂等**：新写接口全部沿用 `start_write` / `finish_write_snapshot`（幂等快照同形）、`authorize_existing`/`authorize_target` 逐对象鉴权与 `hope_iam::write_audit`（`history_id` 为审计事件 id）；配置类新建（路由规则/成员/流程/阶段）要求 `all_authorized`（销售主管/管理员）。
+- **迁移与回退**：新增 0007（幂等快照列）与 0008（`cms_seo_scan`）；回退顺序更新为 0008 → 0007 → 0006 → 0005 → 0004 → B1 0003/0002，`it_15_04` 已演练并断言 `cms_seo_scan` 与 `response_snapshot` 移除。
+
+### 14.4 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增集成测试 4 项：`it_b2_p0_idem_replay_snapshot_and_confirm_authz`、`it_b2_p1_scope_and_field_mask`、`it_b2_p2_cms_ops`、`it_b2_p2_crm_ops`；新增 `hope-core` 字段掩码断言（`landline`、`crm_contact_method.value` 默认/`hidden`/`full`）。
+- 本地全量：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features` 全绿；Rust 单元 23 项、集成 22 项（`b1_integration` 8 + `b2_integration` 14），合计 45 项。
+- 前端未改动；`apps/admin-web` 与 `apps/web` 无本提交变更。
+
+### 14.5 仍无法在本批完成项（顺延清单，前端不得伪造）
+
+| 项目 | 原因 | 顺延批次 |
+|---|---|---|
+| 定时发布 Worker / 定时发布调度 | 需独立调度 Worker 与发布队列、时钟/失败重试/取消语义联调；本批仅即时发布与 `cms_release.pending` 占位 | B3/B4 独立调度批次 |
+| PDF / Excel 导出 | 需服务端文档渲染与模板/字体/分页稳定输出，且依赖模块 15 导出批次与队列（当前仅 CSV 受控导出） | B6（模块 15 完整导出批次） |
+| 对象存储真实直传（预签名/分片） | 依赖 OpenDAL OSS/内网对象存储适配与部署凭据，本批为最小受控上传/下载 | 部署准备批次（B6/上线前） |
+| 团队待办 SSE / 实时推送 | 需模块 13 团队待办范围与推送通道（含访客 WebSocket 连接管理），本批仅个人待办与 REST 轮询降级 | B6（模块 13 完整待办） |
+| 审批中心（模块 10，B5） | 审批创建/决定/模板中心属模块 10 全量，B2 仅最小复核单与审批凭据校验夹具 | B5 |
+| AI 客服 / AI 销售助手 / 知识检索（模块 12，B5） | 模型接入、知识库权限检索与降级策略属模块 12 全量；本批不接入外部模型，保留人工入口 | B5 |
+| 客户中心在线续费（API-01-135/136） | 依赖模块 03 合同/续费与模块 07 许可权益 | B3/B4 |
+| 客户注册/邀请/审核与 OIDC/短信 | 属模块 09 客户侧全流程与外部认证渠道 | B5/B6 |
+
+> 其余差异：`API-01-005` 访问事件、`API-01-014` 预览凭据、`cms-component/cms-template/cms-model` 写接口、素材标签/替换/回收恢复、`crm_opp_product` 手工写与商机日常转交、客户回收站恢复等仍按 §12.7 顺延，前端保持禁用说明；本轮按 04 列出的页面必需写接口优先补齐，不扩大模块 07/10/12/14 全量。
