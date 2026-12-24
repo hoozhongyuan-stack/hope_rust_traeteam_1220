@@ -213,7 +213,7 @@ python3 scripts/ci/check_docs.py
 
 ### 10.2 前端联调发现的契约缺口、后端缺陷与文档差异（含 04 适配后当前状态）
 
-> 来源：04 在隔离本地环境以真实 `hope-api` + PostgreSQL 18.7 + Chromium（Vite 同源代理 `/api`，`hope_session` 为 `HttpOnly; Secure; SameSite=Lax`）联调并核对路由/模型源码发现。按负责人当时要求，**未修改后端与契约**，按影响在界面做保守兜底并呈报助理/负责人。`B1-R13`–`B1-R16` 与 outbox 投递边界沿用 §10.1 原结论，不重复展开。**后续处置（负责人批准方案 A，仅修 B1-FE-01/02/04/06）见 §10.3。**04 前端适配与真实浏览器复测已完成（最后一列“当前状态”）：B1-FE-01/02/04/06 已关闭（待 05 独立验收确认），B1-FE-03 退出清 Cookie 与 B1-FE-05 主体隔离按要求继续保持登记未关闭。****
+> 来源：04 在隔离本地环境以真实 `hope-api` + PostgreSQL 18.7 + Chromium（Vite 同源代理 `/api`，`hope_session` 为 `HttpOnly; Secure; SameSite=Lax`）联调并核对路由/模型源码发现。按负责人当时要求，**未修改后端与契约**，按影响在界面做保守兜底并呈报助理/负责人。`B1-R13`–`B1-R16` 与 outbox 投递边界沿用 §10.1 原结论，不重复展开。**后续处置（负责人批准方案 A，仅修 B1-FE-01/02/04/06）见 §10.3。**04 前端适配与真实浏览器复测已完成（最后一列“当前状态”）：B1-FE-01/02/04/06 已关闭（05 独立验收通过（复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12）），B1-FE-03 退出清 Cookie 与 B1-FE-05 主体隔离按要求继续保持登记未关闭。****
 
 | 编号 | 类别/级别 | 出处 | 事实与实测证据 | 影响与前端处理（不编造规则） | 建议处理  当前状态（04 适配复测） |
 |---|---|---|---|---|---|---|
@@ -234,14 +234,14 @@ python3 scripts/ci/check_docs.py
 
 ### 10.3 B1 前端联调暴露项处置（负责人批准方案 A，2026-12-24）
 
-> 范围约束：本轮仅修复后端 B1-FE-01/02/04/06；B1-FE-03、B1-FE-05 及 B1-R13–R16、outbox 投递边界只登记不改。修复提交 `4f996ef662d178e32e51d503844b2a1c36da3155`（分支 `b1/platform`）；04 已完成前端适配与回归（已改用 `auth/me.csrf`、`GET /auth/csrf` 与切换响应头 `X-CSRF-Token`；去除日历例外与岗位角色兜底；最后管理员停用改为真实后端 409 验证），实测证据见 §11.4。最终独立复验结论仍由 05 给出。
+> 范围约束：本轮仅修复后端 B1-FE-01/02/04/06；B1-FE-03、B1-FE-05 及 B1-R13–R16、outbox 投递边界只登记不改。修复提交 `4f996ef662d178e32e51d503844b2a1c36da3155`（分支 `b1/platform`）；04 已完成前端适配与回归（已改用 `auth/me.csrf`、`GET /auth/csrf` 与切换响应头 `X-CSRF-Token`；去除日历例外与岗位角色兜底；最后管理员停用改为真实后端 409 验证），实测证据见 §11.4。05 独立复验已通过（复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12，验收人 05，验收日期 2026-12-24）。
 
 | 编号 | 状态 | 修复位置 | 说明 |
 |---|---|---|---|
-| B1-FE-01 | 已修复并经 04 真实复测（待 05 独立验收） | `apps/api/src/handlers/mod.rs` `svc_try!`（约 229–253 行）；调用点 `apps/api/src/handlers/iam.rs`（28 处）、`settings.rs`（12 处）、`sites.rs`（4 处） | 宏签名增加 `$tx`；Err 分支先 `$tx.rollback().await` 释放业务事务（含 `iam_account` 等行锁），再由独立连接写拒绝审计 `record_rejection`（仍为独立事务，不随业务回滚）。覆盖全部 409/412/422/428 拒绝路径。 |
-| B1-FE-02 | 已修复并完成 04 前端适配与实测（待 05 独立验收） | `apps/api/src/routes.rs`（`/api/v1/auth/csrf`）；`apps/api/src/handlers/auth.rs` `csrf`（227–263 行）与 `me`（265–282 行）；`apps/api/src/handlers/iam.rs` `switch_context`（1515–1526 行） | `GET /auth/csrf` 返回 `data.csrf`/`data.expires_at`、`Cache-Control: no-store`、无效会话 401 `09_032_SESSION`；`auth/me` 增加 `data.csrf`；`switch_context` 响应体仍仅 `customer_id`/`site_id`（保持 B1-R11），新 CSRF 经响应头 `X-CSRF-Token` 返回并加 `no-store`。访客会话未在 B1 实现，匿名请求返回 401，待后续批次开放。 |
-| B1-FE-04 | 已修复并完成 04 前端适配与实测（待 05 独立验收） | `crates/iam/src/service.rs` `authz_resource_for`（675–682 行）、`list_records`（684–731 行）、`get_record`（733–766 行）；`apps/api/src/handlers/records.rs` `map_resource`（43 行） | 表资源 `sys_calendar_day` 的规则匹配与逐对象鉴权映射到权限目录资源 `sys_calendar`（`list_day`/`read_day`，API-15-074/104），`table_for_resource`/`load_target` 仍按 `sys_calendar_day` 取数与取范围。 |
-| B1-FE-06 | 已修复并完成 04 前端适配与实测（待 05 独立验收） | `apps/api/src/handlers/records.rs` `map_resource`（29–30 行）；`crates/core/src/permissions.rs`（API-09-058，约 270–277 行）；`crates/iam/src/service.rs` `load_target`（515–533 行）、`table_for_resource`（668 行）、`authz_resource_for`（679 行） | 开放 `GET /staff/records/org-position-role`（及详情），鉴权资源归 `org_position`/`config_roles`（API-09-058/085）；`load_target` 由 `dept_id` 推导部门子树与主体范围；权限目录补 `API-09-058`。 |
+| B1-FE-01 | 已修复并经 04 真实复测（05 独立验收通过：复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12） | `apps/api/src/handlers/mod.rs` `svc_try!`（约 229–253 行）；调用点 `apps/api/src/handlers/iam.rs`（28 处）、`settings.rs`（12 处）、`sites.rs`（4 处） | 宏签名增加 `$tx`；Err 分支先 `$tx.rollback().await` 释放业务事务（含 `iam_account` 等行锁），再由独立连接写拒绝审计 `record_rejection`（仍为独立事务，不随业务回滚）。覆盖全部 409/412/422/428 拒绝路径。 |
+| B1-FE-02 | 已修复并完成 04 前端适配与实测（05 独立验收通过：复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12） | `apps/api/src/routes.rs`（`/api/v1/auth/csrf`）；`apps/api/src/handlers/auth.rs` `csrf`（227–263 行）与 `me`（265–282 行）；`apps/api/src/handlers/iam.rs` `switch_context`（1515–1526 行） | `GET /auth/csrf` 返回 `data.csrf`/`data.expires_at`、`Cache-Control: no-store`、无效会话 401 `09_032_SESSION`；`auth/me` 增加 `data.csrf`；`switch_context` 响应体仍仅 `customer_id`/`site_id`（保持 B1-R11），新 CSRF 经响应头 `X-CSRF-Token` 返回并加 `no-store`。访客会话未在 B1 实现，匿名请求返回 401，待后续批次开放。 |
+| B1-FE-04 | 已修复并完成 04 前端适配与实测（05 独立验收通过：复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12） | `crates/iam/src/service.rs` `authz_resource_for`（675–682 行）、`list_records`（684–731 行）、`get_record`（733–766 行）；`apps/api/src/handlers/records.rs` `map_resource`（43 行） | 表资源 `sys_calendar_day` 的规则匹配与逐对象鉴权映射到权限目录资源 `sys_calendar`（`list_day`/`read_day`，API-15-074/104），`table_for_resource`/`load_target` 仍按 `sys_calendar_day` 取数与取范围。 |
+| B1-FE-06 | 已修复并完成 04 前端适配与实测（05 独立验收通过：复验提交 `e94c468`，[docs/QUALITY.md](QUALITY.md) §12） | `apps/api/src/handlers/records.rs` `map_resource`（29–30 行）；`crates/core/src/permissions.rs`（API-09-058，约 270–277 行）；`crates/iam/src/service.rs` `load_target`（515–533 行）、`table_for_resource`（668 行）、`authz_resource_for`（679 行） | 开放 `GET /staff/records/org-position-role`（及详情），鉴权资源归 `org_position`/`config_roles`（API-09-058/085）；`load_target` 由 `dept_id` 推导部门子树与主体范围；权限目录补 `API-09-058`。 |
 
 新增/加强测试（`apps/api/tests/b1_integration.rs`，合计仍为 8 集成 + 16 单元 = 24 项）：
 
