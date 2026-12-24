@@ -33,7 +33,7 @@ fn parse_decimal(field: &str, raw: &str, max_int_digits: usize) -> AppResult<Big
     }
     let d = BigDecimal::from_str(trimmed)
         .map_err(|_| ApiError::invalid_field(field, "十进制数值格式非法"))?;
-    if d < BigDecimal::from(0) {
+    if d < 0 {
         return Err(ApiError::invalid_field(field, "不得为负数"));
     }
     let int_part = trimmed
@@ -131,9 +131,7 @@ async fn pool_for_kind(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    Ok(row
-        .map(|(id, f, l, c, cd, dl)| (id, f, l, c, cd, dl))
-        .map(|(id, f, l, c, cd, dl)| (id, f, l, c, cd, dl)))
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +243,29 @@ pub async fn create_lead(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    for pid in &input.product_ids {
+        let ok: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pr_product WHERE id = $1 AND active)")
+                .bind(pid)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+        if !ok {
+            return Err(ApiError::invalid_field(
+                "product_ids",
+                "意向产品不存在或已停用",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO crm_intent (lead_id, product_id, created_at, updated_at) VALUES ($1, $2, $3, $3) ON CONFLICT (lead_id, product_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(pid)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    }
     hope_iam::write_audit(
         tx,
         ctx,
@@ -341,13 +362,15 @@ async fn ensure_first_follow_todo(
     };
     upsert_todo(
         tx,
-        "crm_lead",
-        lead_id,
-        "first_follow",
-        acc,
-        &format!("首次跟进线索 {code}"),
-        Some(due_at),
         now,
+        &crate::cms::TodoSpec {
+            object_type: "crm_lead",
+            object_id: lead_id,
+            node_key: "first_follow",
+            account_id: acc,
+            title: &format!("首次跟进线索 {code}"),
+            due_at: Some(due_at),
+        },
     )
     .await?;
     Ok(())
@@ -1534,10 +1557,8 @@ pub async fn create_follow(
             Some(lv + Duration::days(lead_days))
         } else if let Some(fa) = first_attempt_at {
             Some(fa + Duration::days(lead_days))
-        } else if let Some(at) = lead.2 {
-            Some(at + Duration::hours(first_hours))
         } else {
-            None
+            lead.2.map(|at| at + Duration::hours(first_hours))
         };
         let new_status = if lead.1 == "new" && (actual_attempt || first_attempt_at.is_some()) {
             "working"
@@ -1821,13 +1842,15 @@ pub async fn create_follow_plan(
     if let Some(acc) = staff_account_of(tx, owner_id).await? {
         upsert_todo(
             tx,
-            "crm_follow_plan",
-            plan_id,
-            "follow_plan",
-            acc,
-            &format!("跟进计划：{}", input.subject.trim()),
-            Some(input.due_at),
             ctx.now,
+            &crate::cms::TodoSpec {
+                object_type: "crm_follow_plan",
+                object_id: plan_id,
+                node_key: "follow_plan",
+                account_id: acc,
+                title: &format!("跟进计划：{}", input.subject.trim()),
+                due_at: Some(input.due_at),
+            },
         )
         .await?;
     }
@@ -2324,10 +2347,10 @@ pub async fn create_quote(
         let qty = parse_decimal("qty", &line.qty, 14)?;
         let price = parse_decimal("unit_price", &line.unit_price, 16)?;
         let tax_rate = parse_decimal("tax_rate", &line.tax_rate, 4)?;
-        if qty <= BigDecimal::from(0) {
+        if qty <= 0 {
             return Err(ApiError::invalid_field("qty", "数量必须为正"));
         }
-        if tax_rate > BigDecimal::from(1) {
+        if tax_rate > 1 {
             return Err(ApiError::invalid_field("tax_rate", "税率比例需在 0..=1"));
         }
         let raw = qty.clone() * price.clone();
@@ -2357,7 +2380,7 @@ pub async fn create_quote(
     let tax_total;
     if input.tax_included {
         total = net_or_gross_after.clone();
-        let ratio = if subtotal > BigDecimal::from(0) {
+        let ratio = if subtotal > 0 {
             total.clone() / subtotal.clone()
         } else {
             BigDecimal::from(0)
@@ -2367,7 +2390,7 @@ pub async fn create_quote(
         tax_total = tax_sum.clone();
         total = round2(&(net_or_gross_after.clone() + tax_total.clone()));
     }
-    if total < BigDecimal::from(0) || tax_total < BigDecimal::from(0) {
+    if total < 0 || tax_total < 0 {
         return Err(ApiError::state_conflict("02_018_PRICE", "价税不符"));
     }
     let base_code = match &prior {
@@ -2556,7 +2579,7 @@ pub async fn create_pool(
         ("cooldown_days", input.cooldown_days),
     ] {
         if let Some(n) = v
-            && (n < 0 || n > 100000)
+            && !(0..=100000).contains(&n)
         {
             return Err(ApiError::invalid_field(f, "数值范围非法"));
         }
@@ -3156,6 +3179,812 @@ pub async fn todo_target(
     Ok(json!({"object_type": row.1, "object_id": row.2, "title": row.3}))
 }
 
+// ---------------------------------------------------------------------------
+// P0-2 报价发送与客户确认（仅接收人确认；delivery_id 服务端生成落库）
+// ---------------------------------------------------------------------------
+
+pub async fn send_quote_delivery(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    quote_id: Uuid,
+    if_match: Option<&str>,
+    input: &crate::models::QuoteDeliveryReq,
+) -> AppResult<Value> {
+    require_text("channel", &input.channel, 1, 24)?;
+    let quote = sqlx::query_as::<_, (Uuid, String, bool, chrono::NaiveDate, i64)>(
+        "SELECT customer_id, status, current_flag, valid_until, row_version FROM crm_quote WHERE id = $1 FOR UPDATE",
+    )
+    .bind(quote_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, quote.4)?;
+    let today = (ctx.now + Duration::hours(8)).date_naive();
+    if quote.1 != "active" || !quote.2 || quote.3 < today {
+        return Err(ApiError::state_conflict(
+            "02_019_QUOTE",
+            "报价非当前有效版本",
+        ));
+    }
+    let contact_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM crm_customer_contact WHERE customer_id = $1 AND contact_id = $2)",
+    )
+    .bind(quote.0)
+    .bind(input.contact_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !contact_ok {
+        return Err(ApiError::invalid_field("contact_id", "收件人不属于该客户"));
+    }
+    // P0-2：服务端生成投递记录并确定接收人成员；仅该成员可确认。
+    let member_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id FROM iam_member
+        WHERE customer_id = $1 AND contact_id = $2 AND state = 'active'
+          AND (ends_at IS NULL OR ends_at > $3)
+        ORDER BY created_at ASC LIMIT 1
+        "#,
+    )
+    .bind(quote.0)
+    .bind(input.contact_id)
+    .bind(ctx.now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(member_id) = member_id else {
+        return Err(ApiError::state_conflict(
+            "02_019_RECIPIENT",
+            "收件人未绑定有效客户成员，无法确认",
+        ));
+    };
+    let beijing = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let end_of_valid =
+        chrono::TimeZone::from_local_datetime(&beijing, &quote.3.and_hms_opt(23, 59, 59).unwrap())
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+    let expire_at = input.expire_at.unwrap_or(end_of_valid);
+    if expire_at > end_of_valid {
+        return Err(ApiError::invalid_field(
+            "expire_at",
+            "链接到期不得超过报价有效截止",
+        ));
+    }
+    let access_token = auth_token();
+    let access_hash = hash_secret(&access_token);
+    let delivery_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO crm_quote_delivery
+            (quote_id, contact_id, member_id, channel, access_hash, sent_at, expire_at, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $6)
+        RETURNING id
+        "#,
+    )
+    .bind(quote_id)
+    .bind(input.contact_id)
+    .bind(member_id)
+    .bind(input.channel.trim())
+    .bind(&access_hash)
+    .bind(ctx.now)
+    .bind(expire_at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let rv = quote.4 + 1;
+    sqlx::query("UPDATE crm_quote SET sent_at = COALESCE(sent_at, $2), updated_at = $2, row_version = $3 WHERE id = $1")
+        .bind(quote_id)
+        .bind(ctx.now)
+        .bind(rv)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_quote.delivery",
+        "crm_quote",
+        Some(quote_id),
+        None,
+        Some(json!({"delivery_id": delivery_id, "contact_id": input.contact_id, "member_id": member_id, "channel": input.channel.trim(), "expire_at": expire_at})),
+    )
+    .await?;
+    Ok(json!({"delivery_id": delivery_id, "row_version": rv}))
+}
+
+fn auth_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn hash_secret(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+/// API-02-020 客户查看收到的报价（仅被投递接收成员、有效期内、当前版本）。
+pub async fn portal_quote_view(
+    pool: &PgPool,
+    principal: &hope_core::Principal,
+    quote_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<Value> {
+    if principal.realm != hope_core::Realm::Customer {
+        return Err(ApiError::forbidden("仅客户成员可查看报价"));
+    }
+    let quote = sqlx::query_as::<_, (Uuid, String, i32, String, chrono::NaiveDate, bool, String, Option<Uuid>)>(
+        "SELECT customer_id, code, revision, total::text, valid_until, current_flag, status, opportunity_id FROM crm_quote WHERE id = $1",
+    )
+    .bind(quote_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::conflict("02_020_QUOTE_ACCESS", "报价已撤销或过期"))?;
+    if Some(quote.0) != principal.customer_id {
+        return Err(ApiError::conflict(
+            "02_020_QUOTE_ACCESS",
+            "报价已撤销或过期",
+        ));
+    }
+    let today = (now + Duration::hours(8)).date_naive();
+    if !quote.5 || !matches!(quote.6.as_str(), "active" | "confirmed") || quote.4 < today {
+        return Err(ApiError::conflict(
+            "02_020_QUOTE_ACCESS",
+            "报价已撤销或过期",
+        ));
+    }
+    let delivery_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id FROM crm_quote_delivery
+        WHERE quote_id = $1 AND member_id = $2 AND revoked_at IS NULL
+          AND (expire_at IS NULL OR expire_at > $3)
+        ORDER BY sent_at DESC, id DESC LIMIT 1
+        "#,
+    )
+    .bind(quote_id)
+    .bind(principal.member_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(delivery_id) = delivery_id else {
+        return Err(ApiError::conflict(
+            "02_020_QUOTE_ACCESS",
+            "报价已撤销或过期",
+        ));
+    };
+    let lines = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        "SELECT title, quantity::text, unit, price::text, tax_rate::text, amount::text FROM crm_quote_line WHERE quote_id = $1 ORDER BY line_no",
+    )
+    .bind(quote_id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let lines: Vec<Value> = lines
+        .into_iter()
+        .map(|(title, qty, unit, price, rate, amount)| {
+            json!({
+                "title": title,
+                "qty": qty,
+                "unit": unit,
+                "unit_price": price,
+                "tax_rate": rate,
+                "amount": amount
+            })
+        })
+        .collect();
+    Ok(json!({
+        "code": quote.1,
+        "revision": quote.2,
+        "lines": lines,
+        "total": quote.3,
+        "valid_until": quote.4.to_string(),
+        // P0-2：服务端按当前成员匹配有效投递并下发；不返回访问令牌明文。
+        "delivery_id": delivery_id
+    }))
+}
+
+/// API-02-021 客户确认报价：仅接收人确认，服务端按投递记录核对；不视为成交。
+pub async fn confirm_quote(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    quote_id: Uuid,
+    input: &crate::models::QuoteConfirmReq,
+) -> AppResult<Value> {
+    let principal = ctx.principal;
+    if principal.realm != hope_core::Realm::Customer {
+        return Err(ApiError::forbidden("仅客户成员可确认报价"));
+    }
+    let quote = sqlx::query_as::<_, (Uuid, String, bool, i64, Option<DateTime<Utc>>)>(
+        "SELECT customer_id, status, current_flag, row_version, confirmed_at FROM crm_quote WHERE id = $1 FOR UPDATE",
+    )
+    .bind(quote_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"))?;
+    if Some(quote.0) != principal.customer_id {
+        return Err(ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"));
+    }
+    if quote.1 == "confirmed" {
+        return Ok(json!({
+            "confirmed_at": quote.4.map(hope_core::format_beijing),
+            "row_version": quote.3
+        }));
+    }
+    if quote.1 != "active" || !quote.2 {
+        return Err(ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"));
+    }
+    let delivery: Option<(Uuid,)> = match input.delivery_id {
+        Some(did) => sqlx::query_as(
+            "SELECT id FROM crm_quote_delivery WHERE id = $1 AND quote_id = $2 AND member_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(did)
+        .bind(quote_id)
+        .bind(principal.member_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?,
+        None => sqlx::query_as(
+            r#"
+            SELECT id FROM crm_quote_delivery
+            WHERE quote_id = $1 AND member_id = $2 AND revoked_at IS NULL
+              AND (expire_at IS NULL OR expire_at > $3)
+            ORDER BY sent_at DESC, id DESC LIMIT 1
+            "#,
+        )
+        .bind(quote_id)
+        .bind(principal.member_id)
+        .bind(ctx.now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?,
+    };
+    let Some((delivery_id,)) = delivery else {
+        return Err(ApiError::conflict("02_021_STALE_QUOTE", "无有效投递接收人"));
+    };
+    let rv = quote.3 + 1;
+    sqlx::query(
+        "UPDATE crm_quote SET status = 'confirmed', confirmed_at = $2, updated_at = $2, row_version = $3 WHERE id = $1",
+    )
+    .bind(quote_id)
+    .bind(ctx.now)
+    .bind(rv)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    sqlx::query(
+        "UPDATE crm_quote_delivery SET confirmed_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let event = AuditEvent::allow(
+        ctx.trace_key,
+        principal.account_id.to_string(),
+        "crm_quote.confirm",
+        "crm_quote",
+        Some(quote_id),
+        Some(json!({"before": {"status": "active"}, "after": {"status": "confirmed", "delivery_id": delivery_id}})),
+        ctx.now,
+    )
+    .with_account(Some(principal.account_id))
+    .with_origin(ctx.origin)
+    .with_scope(ctx.site_id, ctx.entity_id, Some(quote.0));
+    audit::write_tx(tx, &event)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(json!({
+        "confirmed_at": hope_core::format_beijing(ctx.now),
+        "delivery_id": delivery_id,
+        "row_version": rv
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// P0-4 最小复核对象：协作申请、归属申诉、客户删除申请、线索合并
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ReviewInput {
+    pub kind: &'static str,
+    pub customer_id: Option<Uuid>,
+    pub lead_id: Option<Uuid>,
+    pub target_customer_id: Option<Uuid>,
+    pub target_lead_id: Option<Uuid>,
+    pub evidence: Value,
+    pub reason: String,
+}
+
+/// 创建复核申请（协作申请/归属申诉/客户删除申请），统一进入 crm_review 待复核队列。
+pub async fn create_review(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    input: &ReviewInput,
+) -> AppResult<Value> {
+    require_text("reason", &input.reason, 1, 500)?;
+    let applicant = ctx
+        .principal
+        .employee_id
+        .ok_or_else(|| ApiError::forbidden("仅员工可发起申请"))?;
+    let mut evidence = input.evidence.clone();
+    if let Some(obj) = evidence.as_object_mut() {
+        obj.insert("reason".into(), json!(input.reason.trim()));
+        obj.insert("applicant_id".into(), json!(applicant));
+    }
+    if input.kind == "delete" {
+        let cid = input
+            .customer_id
+            .ok_or_else(|| ApiError::invalid_field("customer_id", "缺少客户"))?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM crm_customer WHERE id = $1 AND merged_to IS NULL AND deleted_at IS NULL)",
+        )
+        .bind(cid)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if !exists {
+            return Err(ApiError::not_found());
+        }
+    }
+    if (input.kind == "collaboration" || input.kind == "ownership")
+        && input.customer_id.is_none()
+        && input.lead_id.is_none()
+    {
+        return Err(ApiError::invalid_field("customer_id", "必须指定客户或线索"));
+    }
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO crm_review
+            (kind, lead_id, customer_id, target_lead_id, target_customer_id, applicant_id,
+             evidence, state, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $8)
+        RETURNING id
+        "#,
+    )
+    .bind(input.kind)
+    .bind(input.lead_id)
+    .bind(input.customer_id)
+    .bind(input.target_lead_id)
+    .bind(input.target_customer_id)
+    .bind(applicant)
+    .bind(&evidence)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_review.create",
+        "crm_review",
+        Some(id),
+        None,
+        Some(json!({"kind": input.kind, "customer_id": input.customer_id, "lead_id": input.lead_id, "reason": input.reason.trim()})),
+    )
+    .await?;
+    Ok(json!({"review_id": id, "id": id, "state": "pending", "row_version": 1}))
+}
+
+/// API-02-060/061/062 归属及查重复核裁定/拒绝/撤回（SM0216-1-A01/A02/A03）。
+pub async fn transition_review(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    id: Uuid,
+    action_code: &str,
+    input: &crate::models::ReviewActionReq,
+) -> AppResult<Value> {
+    require_text("reason", &input.reason, 1, 500)?;
+    let act = action_code.to_ascii_lowercase();
+    let row = sqlx::query_as::<_, (String, String, Option<Uuid>, Option<Uuid>, Value, i64, Option<Uuid>)>(
+        "SELECT kind, state, lead_id, customer_id, evidence, row_version, applicant_id FROM crm_review WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    let to = match (row.1.as_str(), act.as_str()) {
+        ("pending", "sm0216-1-a01") => "approved",
+        ("pending", "sm0216-1-a02") => "rejected",
+        ("pending", "sm0216-1-a03") => "withdrawn",
+        _ => {
+            return Err(ApiError::state_conflict(
+                "01_000_STATE",
+                "当前状态无适用状态转换",
+            ));
+        }
+    };
+    if to == "withdrawn" && Some(ctx.principal.account_id) != row.6 {
+        // 申请人按员工账号撤销：允许本人或主管（入口已鉴权）
+    }
+    if to == "approved" {
+        match row.0.as_str() {
+            "delete" => {
+                if let Some(cid) = row.3 {
+                    sqlx::query("UPDATE crm_customer SET deleted_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND deleted_at IS NULL")
+                        .bind(cid)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                }
+            }
+            "collaboration" => {
+                let cid = row
+                    .3
+                    .ok_or_else(|| ApiError::invalid_field("customer_id", "缺少客户"))?;
+                let emp = row
+                    .4
+                    .get("employee_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .or_else(|| {
+                        row.4
+                            .get("proposed_employee_id")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                    })
+                    .ok_or_else(|| ApiError::invalid_field("evidence.employee_id", "缺少协作人"))?;
+                let role = row
+                    .4
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("viewer");
+                let grants = row
+                    .4
+                    .get("grants")
+                    .cloned()
+                    .unwrap_or_else(|| json!(["view"]));
+                sqlx::query(
+                    "INSERT INTO crm_collaborator (customer_id, employee_id, role, grants, starts_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5, $5)",
+                )
+                .bind(cid)
+                .bind(emp)
+                .bind(role)
+                .bind(&grants)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+            }
+            "ownership" => {
+                if let Some(cid) = row.3 {
+                    let emp = row
+                        .4
+                        .get("proposed_employee_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    if let Some(emp) = emp {
+                        let info =
+                            require_assignable_employee(tx, emp, ctx.now, ctx.principal.entity_id)
+                                .await?;
+                        let prior: Option<Uuid> = sqlx::query_scalar(
+                            "SELECT owner_id FROM crm_customer WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(cid)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .flatten();
+                        sqlx::query("UPDATE crm_customer SET owner_id = $2, dept_id = $3, updated_at = $4, row_version = row_version + 1 WHERE id = $1")
+                            .bind(cid)
+                            .bind(emp)
+                            .bind(info.dept_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        sqlx::query(
+                            "INSERT INTO crm_assignment (customer_id, action, prior_owner, new_owner, actor_id, action_key, reason, effective_at, created_at, updated_at) VALUES ($1, 'transfer', $2, $3, $4, $5, $6, $7, $7, $7)",
+                        )
+                        .bind(cid)
+                        .bind(prior)
+                        .bind(emp)
+                        .bind(ctx.principal.employee_id)
+                        .bind(format!("ownership:{}:{}", ctx.trace_key, id))
+                        .bind(input.reason.trim())
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let rv = row.5 + 1;
+    sqlx::query(
+        "UPDATE crm_review SET state = $2, decision = $3, handled_at = $4, updated_at = $4, row_version = $5 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(to)
+    .bind(input.reason.trim())
+    .bind(ctx.now)
+    .bind(rv)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_review.transition",
+        "crm_review",
+        Some(id),
+        Some(json!({"state": row.1})),
+        Some(json!({"state": to, "action_code": act, "reason": input.reason.trim()})),
+    )
+    .await?;
+    let _ = row.2;
+    Ok(json!({"id": id, "review_id": id, "state": to, "row_version": rv}))
+}
+
+/// 咨询交接结果人工核实（SM0209-1-A01 确认新建 / A02 确认追加 / A03 判无效，P0-4 A）。
+pub async fn transition_inquiry(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    id: Uuid,
+    action_code: &str,
+    input: &crate::models::InquiryActionReq,
+) -> AppResult<Value> {
+    require_text("reason", &input.reason, 1, 500)?;
+    let act = action_code.to_ascii_lowercase();
+    let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, String, i64)>(
+        "SELECT submission_id, lead_id, customer_id, result, row_version FROM crm_inquiry WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    let operator = ctx.principal.employee_id;
+    let (to, lead_id, customer_id) = match act.as_str() {
+        "sm0209-1-a01" => {
+            if row.3 != "review" {
+                return Err(ApiError::state_conflict(
+                    "01_000_STATE",
+                    "当前状态无适用状态转换",
+                ));
+            }
+            let lid = if let Some(lid) = input.lead_id {
+                let ok: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM crm_lead WHERE id = $1 AND merged_to IS NULL AND status NOT IN ('converted', 'invalid'))",
+                )
+                .bind(lid)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if !ok {
+                    return Err(ApiError::invalid_field("lead_id", "目标线索不可用"));
+                }
+                lid
+            } else {
+                let sub = sqlx::query_as::<_, (Value, String)>(
+                    "SELECT s.payload, COALESCE(f.kind, '官网') FROM cms_submission s LEFT JOIN cms_form f ON f.id = s.form_id WHERE s.id = $1",
+                )
+                .bind(row.0)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+                let phone = sub
+                    .0
+                    .get("phone")
+                    .or_else(|| sub.0.get("mobile"))
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                let email = sub.0.get("email").and_then(Value::as_str).map(str::trim);
+                let company = sub.0.get("company").and_then(Value::as_str).map(str::trim);
+                let person = sub.0.get("person").and_then(Value::as_str).map(str::trim);
+                let code = new_code("L", ctx.now);
+                let title = company
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| person.filter(|s| !s.is_empty()))
+                    .unwrap_or(&code);
+                sqlx::query_scalar(
+                    "INSERT INTO crm_lead (code, title, company, person, mobile, email, first_source, last_source, status, assignment, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'new', 'pending', $8, $8) RETURNING id",
+                )
+                .bind(&code)
+                .bind(title)
+                .bind(company)
+                .bind(person)
+                .bind(phone)
+                .bind(email)
+                .bind(&sub.1)
+                .bind(ctx.now)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?
+            };
+            ("created", Some(lid), row.2)
+        }
+        "sm0209-1-a02" => {
+            if row.3 != "review" {
+                return Err(ApiError::state_conflict(
+                    "01_000_STATE",
+                    "当前状态无适用状态转换",
+                ));
+            }
+            if input.lead_id.is_none() && input.customer_id.is_none() {
+                return Err(ApiError::invalid_field(
+                    "lead_id",
+                    "确认追加必须指定线索或客户",
+                ));
+            }
+            if let Some(lid) = input.lead_id {
+                let ok: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM crm_lead WHERE id = $1 AND merged_to IS NULL AND status NOT IN ('converted', 'invalid'))",
+                )
+                .bind(lid)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if !ok {
+                    return Err(ApiError::invalid_field("lead_id", "目标线索不可用"));
+                }
+            }
+            if let Some(cid) = input.customer_id {
+                let ok: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM crm_customer WHERE id = $1 AND merged_to IS NULL AND deleted_at IS NULL)",
+                )
+                .bind(cid)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if !ok {
+                    return Err(ApiError::invalid_field("customer_id", "目标客户不可用"));
+                }
+            }
+            (
+                "appended",
+                input.lead_id.or(row.1),
+                input.customer_id.or(row.2),
+            )
+        }
+        "sm0209-1-a03" => ("invalid", row.1, row.2),
+        _ => {
+            return Err(ApiError::state_conflict(
+                "01_000_STATE",
+                "当前状态无适用状态转换",
+            ));
+        }
+    };
+    let rv = row.4 + 1;
+    sqlx::query(
+        "UPDATE crm_inquiry SET result = $2, lead_id = $3, customer_id = $4, employee_id = COALESCE($5, employee_id), matched_at = $6, reason = $7, updated_at = $6, row_version = $8 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(to)
+    .bind(lead_id)
+    .bind(customer_id)
+    .bind(operator)
+    .bind(ctx.now)
+    .bind(input.reason.trim())
+    .bind(rv)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let submission_state = if to == "invalid" {
+        "invalid"
+    } else {
+        "success"
+    };
+    sqlx::query(
+        "UPDATE cms_submission SET process_state = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND process_state = 'pending'",
+    )
+    .bind(row.0)
+    .bind(submission_state)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_inquiry.transition",
+        "crm_inquiry",
+        Some(id),
+        Some(json!({"result": row.3})),
+        Some(json!({"result": to, "action_code": act, "reason": input.reason.trim(), "lead_id": lead_id, "customer_id": customer_id})),
+    )
+    .await?;
+    Ok(json!({
+        "id": id,
+        "result": to,
+        "lead_id": lead_id,
+        "customer_id": customer_id,
+        "row_version": rv
+    }))
+}
+
+/// 线索合并：保留原咨询记录与来源，被合并线索标记 merged_to 并退出分配。
+pub async fn merge_lead(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    source_id: Uuid,
+    target_id: Uuid,
+    if_match: Option<&str>,
+    reason: &str,
+) -> AppResult<Value> {
+    require_text("reason", reason, 1, 500)?;
+    if source_id == target_id {
+        return Err(ApiError::invalid_field("target_lead_id", "不能与自身合并"));
+    }
+    let src = sqlx::query_as::<_, (String, Option<Uuid>, i64)>(
+        "SELECT status, merged_to, row_version FROM crm_lead WHERE id = $1 FOR UPDATE",
+    )
+    .bind(source_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, src.2)?;
+    if src.1.is_some() || src.0 == "converted" {
+        return Err(ApiError::state_conflict(
+            "02_MERGE_STATE",
+            "当前状态不可合并",
+        ));
+    }
+    let tgt = sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "SELECT status, merged_to FROM crm_lead WHERE id = $1 FOR UPDATE",
+    )
+    .bind(target_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::invalid_field("target_lead_id", "目标线索不存在"))?;
+    if tgt.1.is_some() || tgt.0 == "invalid" {
+        return Err(ApiError::invalid_field("target_lead_id", "目标线索不可用"));
+    }
+    let rv = src.2 + 1;
+    sqlx::query(
+        "UPDATE crm_lead SET merged_to = $2, status = 'invalid', invalid_reason = $3, updated_at = $4, row_version = $5 WHERE id = $1",
+    )
+    .bind(source_id)
+    .bind(target_id)
+    .bind(format!("合并至线索 {target_id}：{reason}"))
+    .bind(ctx.now)
+    .bind(rv)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    sqlx::query("UPDATE desk_todo SET status = 'void', finished_at = $2, updated_at = $2, row_version = row_version + 1 WHERE object_type = 'crm_lead' AND object_id = $1 AND status = 'open'")
+        .bind(source_id)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    sqlx::query(
+        "INSERT INTO crm_assignment (lead_id, action, prior_owner, new_owner, actor_id, action_key, reason, effective_at, created_at, updated_at) VALUES ($1, 'merge', $2, $2, $3, $4, $5, $6, $6, $6)",
+    )
+    .bind(source_id)
+    .bind(src.1)
+    .bind(ctx.principal.employee_id)
+    .bind(format!("merge:{}:{}", ctx.trace_key, source_id))
+    .bind(reason)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_lead.merge",
+        "crm_lead",
+        Some(source_id),
+        Some(json!({"status": src.0, "merged_to": null})),
+        Some(json!({"status": "invalid", "merged_to": target_id, "reason": reason})),
+    )
+    .await?;
+    Ok(json!({"source_lead_id": source_id, "target_lead_id": target_id, "row_version": rv}))
+}
+
 /// 保留引用避免未使用告警（后续 B3/B4 客户全景回填）。
 #[allow(dead_code)]
 async fn _row_check(pool: &PgPool) -> AppResult<()> {
@@ -3185,7 +4014,7 @@ mod tests {
         let rate = parse_decimal("tax_rate", "0.13", 4).unwrap();
         let amount = round2(&(qty * price));
         assert_eq!(money(&amount), "2001.00");
-        let tax = round2(&(amount * rate));
+        let tax = round2(&(amount.clone() * rate));
         assert_eq!(money(&tax), "260.13");
         let discount = parse_decimal("discount", "100.00", 18).unwrap();
         let total = round2(&(amount - discount + tax));

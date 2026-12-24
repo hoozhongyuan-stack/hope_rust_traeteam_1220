@@ -30,12 +30,24 @@ describe('REQ-09.3/9.4 权限点目录与按钮可见性', () => {
     expect(hasPermission({ ...baseMe, permissions: [] }, 'api.09.055')).toBe(false)
   })
 
-  it('目录外后端实际支持的动作交由服务端逐对象鉴权（不因目录缺项误隐藏 org-handover list）', () => {
-    expect(hasPermission(baseMe, 'API-99-999')).toBe(true)
-    expect(hasResourceAction(baseMe, 'org_handover', 'list')).toBe(true)
+  it('目录外权限 fail-closed：未在 me.permissions 显式出现一律拒绝', () => {
+    expect(hasPermission(baseMe, 'API-99-999')).toBe(false)
+    expect(hasPermission(baseMe, 'api.99.999')).toBe(false)
+    expect(hasResourceAction(baseMe, 'org_handover', 'list')).toBe(false)
     expect(hasResourceAction(baseMe, 'org_dept', 'list')).toBe(true)
     expect(hasResourceAction(baseMe, 'org_dept', 'create')).toBe(false)
     expect(hasResourceAction(null, 'org_dept', 'list')).toBe(false)
+    // 显式出现在 me.permissions 的目录外点位可按 resource/action 放行
+    const extended: MeInfo = {
+      ...baseMe,
+      permissions: [
+        ...baseMe.permissions,
+        { api_id: 'API-02-002', code: 'api.02.002', resource: 'crm_lead', action: 'create' },
+      ],
+    }
+    expect(hasPermission(extended, 'API-02-002')).toBe(true)
+    expect(hasResourceAction(extended, 'crm_lead', 'create')).toBe(true)
+    expect(hasResourceAction(extended, 'crm_lead', 'assign')).toBe(false)
     expect(permissionLabel('API-09-055')).toContain('org_dept')
     expect(permissionLabel('API-XX')).toBe('API-XX')
     expect(PERMISSION_CATALOG.size).toBeGreaterThanOrEqual(90)

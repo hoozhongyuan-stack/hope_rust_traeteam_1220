@@ -1414,16 +1414,15 @@ fn field_value_str(v: &Value) -> Option<String> {
     }
 }
 
-fn extract_contact(
-    payload: &Value,
-    fields: &Value,
-) -> (
+type ContactTuple = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
-) {
+);
+
+fn extract_contact(payload: &Value, fields: &Value) -> ContactTuple {
     let mut phone = None;
     let mut email = None;
     let mut wechat = None;
@@ -1445,21 +1444,21 @@ fn extract_contact(
             }
         }
     }
-    if let Some(items) = fields.as_array() {
-        if let Some(obj) = some {
-            for f in items {
-                let key = f.get("key").and_then(Value::as_str).unwrap_or("");
-                let mapping = f.get("mapping").and_then(Value::as_str).unwrap_or(key);
-                let val = obj.get(key).and_then(field_value_str);
-                match mapping {
-                    "phone" | "mobile" => phone = phone.or(val),
-                    "email" => email = email.or(val),
-                    "wechat" => wechat = wechat.or(val),
-                    "company" => company = company.or(val),
-                    "person" => person = person.or(val),
-                    "credit_code" => credit_code = credit_code.or(val),
-                    _ => {}
-                }
+    if let Some(items) = fields.as_array()
+        && let Some(obj) = some
+    {
+        for f in items {
+            let key = f.get("key").and_then(Value::as_str).unwrap_or("");
+            let mapping = f.get("mapping").and_then(Value::as_str).unwrap_or(key);
+            let val = obj.get(key).and_then(field_value_str);
+            match mapping {
+                "phone" | "mobile" => phone = phone.or(val),
+                "email" => email = email.or(val),
+                "wechat" => wechat = wechat.or(val),
+                "company" => company = company.or(val),
+                "person" => person = person.or(val),
+                "credit_code" => credit_code = credit_code.or(val),
+                _ => {}
             }
         }
     }
@@ -1511,8 +1510,6 @@ fn validate_submission(fields: &Value, payload: &Value) -> AppResult<()> {
 /// 提交记录写入 CRM：新线索、追加未转化线索、或挂到已有客户，均保留原始提交。
 pub async fn route_submission_to_crm(
     tx: &mut Transaction<'_, Postgres>,
-    ctx: &WriteCtx<'_>,
-    site_id: Uuid,
     submission_id: Uuid,
     form_fields: &Value,
     form_kind: &str,
@@ -1585,36 +1582,6 @@ pub async fn route_submission_to_crm(
     } else {
         None
     };
-    if let Some((customer_id, owner_id, dept_id)) = customer {
-        let inquiry_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO crm_inquiry (submission_id, customer_id, result, matched_at, employee_id, created_at, updated_at) VALUES ($1, $2, 'appended', $3, $4, $3, $3) RETURNING id",
-        )
-        .bind(submission_id)
-        .bind(customer_id)
-        .bind(now)
-        .bind(owner_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
-        if let Some(owner) = owner_id
-            && let Some(acc) = staff_account_of(tx, owner).await?
-        {
-            upsert_todo(
-                tx,
-                "crm_customer",
-                customer_id,
-                "inquiry",
-                acc,
-                &format!("客户新咨询 {inquiry_id}"),
-                None,
-                now,
-            )
-            .await?;
-        }
-        let _ = dept_id;
-        return Ok(());
-    }
-    // 2) 匹配已有未转化线索
     let lead: Option<(Uuid, Option<Uuid>, Option<Uuid>)> = if let Some(p) = &phone {
         sqlx::query_as(
             "SELECT id, owner_id, dept_id FROM crm_lead WHERE (mobile = $1 OR landline = $1) AND status NOT IN ('converted', 'invalid') AND merged_to IS NULL LIMIT 1",
@@ -1634,6 +1601,53 @@ pub async fn route_submission_to_crm(
     } else {
         None
     };
+    // 疑似重复/身份冲突：同时命中客户与未转化线索时进入人工核实（SM0209-1 review）
+    if let (Some((customer_id, owner_id, _)), Some((lead_id, lead_owner, _))) = (&customer, &lead) {
+        sqlx::query(
+            "INSERT INTO crm_inquiry (submission_id, lead_id, customer_id, result, matched_at, employee_id, reason, created_at, updated_at) VALUES ($1, $2, $3, 'review', $4, $5, '同时命中客户与未转化线索，需人工核实', $4, $4)",
+        )
+        .bind(submission_id)
+        .bind(lead_id)
+        .bind(customer_id)
+        .bind(now)
+        .bind(lead_owner.or(*owner_id))
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        return Ok(());
+    }
+    if let Some((customer_id, owner_id, dept_id)) = customer {
+        let inquiry_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO crm_inquiry (submission_id, customer_id, result, matched_at, employee_id, created_at, updated_at) VALUES ($1, $2, 'appended', $3, $4, $3, $3) RETURNING id",
+        )
+        .bind(submission_id)
+        .bind(customer_id)
+        .bind(now)
+        .bind(owner_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if let Some(owner) = owner_id
+            && let Some(acc) = staff_account_of(tx, owner).await?
+        {
+            upsert_todo(
+                tx,
+                now,
+                &TodoSpec {
+                    object_type: "crm_customer",
+                    object_id: customer_id,
+                    node_key: "inquiry",
+                    account_id: acc,
+                    title: &format!("客户新咨询 {inquiry_id}"),
+                    due_at: None,
+                },
+            )
+            .await?;
+        }
+        let _ = dept_id;
+        return Ok(());
+    }
+    // 2) 匹配已有未转化线索
     if let Some((lead_id, owner_id, _dept_id)) = lead {
         let inquiry_id: Uuid = sqlx::query_scalar(
             "INSERT INTO crm_inquiry (submission_id, lead_id, result, matched_at, employee_id, created_at, updated_at) VALUES ($1, $2, 'appended', $3, $4, $3, $3) RETURNING id",
@@ -1657,13 +1671,15 @@ pub async fn route_submission_to_crm(
         {
             upsert_todo(
                 tx,
-                "crm_lead",
-                lead_id,
-                "inquiry",
-                acc,
-                &format!("线索追加咨询 {inquiry_id}"),
-                None,
                 now,
+                &TodoSpec {
+                    object_type: "crm_lead",
+                    object_id: lead_id,
+                    node_key: "inquiry",
+                    account_id: acc,
+                    title: &format!("线索追加咨询 {inquiry_id}"),
+                    due_at: None,
+                },
             )
             .await?;
         }
@@ -1705,8 +1721,6 @@ pub async fn route_submission_to_crm(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let _ = ctx;
-    let _ = site_id;
     Ok(())
 }
 
@@ -1723,16 +1737,28 @@ pub(crate) async fn staff_account_of(
     .map_err(ApiError::internal)
 }
 
+pub(crate) struct TodoSpec<'a> {
+    pub object_type: &'a str,
+    pub object_id: Uuid,
+    pub node_key: &'a str,
+    pub account_id: Uuid,
+    pub title: &'a str,
+    pub due_at: Option<DateTime<Utc>>,
+}
+
 pub(crate) async fn upsert_todo(
     tx: &mut Transaction<'_, Postgres>,
-    object_type: &str,
-    object_id: Uuid,
-    node_key: &str,
-    account_id: Uuid,
-    title: &str,
-    due_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    spec: &TodoSpec<'_>,
 ) -> AppResult<Uuid> {
+    let TodoSpec {
+        object_type,
+        object_id,
+        node_key,
+        account_id,
+        title,
+        due_at,
+    } = *spec;
     let existing: Option<(Uuid, i64)> = sqlx::query_as(
         "SELECT id, row_version FROM desk_todo WHERE object_type = $1 AND object_id = $2 AND node_key = $3 AND status = 'open' ORDER BY round_no DESC, id DESC LIMIT 1 FOR UPDATE",
     )
@@ -1889,8 +1915,6 @@ pub async fn submit_form(
     if route_crm {
         match route_submission_to_crm(
             tx,
-            ctx,
-            site_id,
             submission_id,
             &form.2,
             "官网表单",
@@ -1900,8 +1924,20 @@ pub async fn submit_form(
         .await
         {
             Ok(()) => {
-                sqlx::query("UPDATE cms_submission SET process_state = 'success', updated_at = $2, row_version = row_version + 1 WHERE id = $1")
+                let result: Option<String> =
+                    sqlx::query_scalar("SELECT result FROM crm_inquiry WHERE submission_id = $1")
+                        .bind(submission_id)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                let state = if result.as_deref() == Some("review") {
+                    "pending"
+                } else {
+                    "success"
+                };
+                sqlx::query("UPDATE cms_submission SET process_state = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
                     .bind(submission_id)
+                    .bind(state)
                     .bind(ctx.now)
                     .execute(&mut **tx)
                     .await
@@ -2022,8 +2058,7 @@ pub async fn transition_submission(
         if already {
             process_state = "success";
         } else {
-            match route_submission_to_crm(tx, ctx, row.0, id, &fields, &kind, &row.4, ctx.now).await
-            {
+            match route_submission_to_crm(tx, id, &fields, &kind, &row.4, ctx.now).await {
                 Ok(()) => process_state = "success",
                 Err(e) if matches!(e.status, 422 | 409) => process_state = "failed",
                 Err(e) => return Err(e),

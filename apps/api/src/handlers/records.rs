@@ -99,6 +99,8 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "crm-demo-participant" => ("crm_demo_participant", "list", "read"),
         "crm-quote-delivery" => ("crm_quote_delivery", "list", "read"),
         "desk-todo" => ("desk_todo", "list", "read"),
+        "pr-product" => ("pr_product", "list", "read"),
+        "pr-edition" => ("pr_edition", "list", "read"),
         _ => return None,
     })
 }

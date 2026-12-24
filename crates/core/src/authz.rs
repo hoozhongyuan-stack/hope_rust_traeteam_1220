@@ -466,13 +466,19 @@ pub fn field_mode<'a>(fields: &'a FieldModes, field: &str) -> Option<&'a str> {
         .map(|m| m.as_str())
 }
 
-/// 受字段策略保护的敏感键（含内嵌联系方式、证件号、开票信息；B1-R07）。
-const FIELD_SENSITIVE: &[&str] = &[
+/// 受字段策略保护的敏感键（含内嵌联系方式、微信、地址、需求、金额、证件号、开票信息）。
+/// 使用显式键名/后缀匹配，避免 `contact_id` 这类外键标识被误判为联系方式（B2 字段权限缺陷修复）。
+const FIELD_SENSITIVE_EXACT: &[&str] = &[
     "phone",
     "mobile",
     "email",
     "contact",
     "contacts",
+    "wechat",
+    "address",
+    "demand",
+    "expected",
+    "discount",
     "legal_no",
     "billing",
     "bank_account",
@@ -482,9 +488,24 @@ const FIELD_SENSITIVE: &[&str] = &[
     "tax_no",
 ];
 
+const FIELD_SENSITIVE_SUFFIX: &[&str] = &[
+    "_phone",
+    "_mobile",
+    "_email",
+    "_wechat",
+    "_address",
+    "_demand",
+    "_expected",
+    "_discount",
+    "_legal_no",
+    "_tax_no",
+    "_bank_account",
+];
+
 fn is_field_sensitive(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    FIELD_SENSITIVE.iter().any(|k| lower.contains(k))
+    FIELD_SENSITIVE_EXACT.contains(&lower.as_str())
+        || FIELD_SENSITIVE_SUFFIX.iter().any(|s| lower.ends_with(s))
 }
 
 fn mask_field_value(key: &str, current: &serde_json::Value) -> serde_json::Value {
@@ -505,6 +526,13 @@ fn mask_field_value(key: &str, current: &serde_json::Value) -> serde_json::Value
                 || k.contains("tax_no")
             {
                 serde_json::Value::String(crate::redact::mask_id_card(s))
+            } else if k.contains("wechat")
+                || k.contains("address")
+                || k.contains("demand")
+                || k.contains("expected")
+                || k.contains("discount")
+            {
+                serde_json::Value::String(mask_general(s))
             } else {
                 serde_json::Value::String(crate::redact::redact_text(s))
             }
@@ -517,11 +545,61 @@ fn mask_field_value(key: &str, current: &serde_json::Value) -> serde_json::Value
     }
 }
 
+fn mask_general(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 2 {
+        return "***".to_string();
+    }
+    let head: String = chars[..1].iter().collect();
+    let tail: String = chars[chars.len() - 1..].iter().collect();
+    format!("{head}***{tail}")
+}
+
+/// `methods[].value` 等嵌套联系方式数组：按 `methods.value` / `methods` / `value` 字段策略处理，
+/// 默认掩码，显式 hidden 移除、full 才输出明文。
+fn apply_method_value_modes(items: &mut [serde_json::Value], fields: &FieldModes) {
+    let mode = field_mode(fields, "methods.value")
+        .or_else(|| field_mode(fields, "methods"))
+        .or_else(|| field_mode(fields, "value"));
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match mode {
+            Some("full") => {}
+            Some("hidden") => {
+                obj.remove("value");
+            }
+            _ => {
+                if let Some(serde_json::Value::String(v)) = obj.get("value").cloned() {
+                    let masked = if kind.contains("email") {
+                        crate::redact::mask_email(&v)
+                    } else {
+                        crate::redact::mask_phone(&v)
+                    };
+                    obj.insert("value".into(), serde_json::Value::String(masked));
+                }
+            }
+        }
+    }
+}
+
 fn apply_field_modes_recursive(value: &mut serde_json::Value, fields: &FieldModes) {
     match value {
         serde_json::Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
+                if key.eq_ignore_ascii_case("methods")
+                    && let Some(serde_json::Value::Array(items)) = map.get_mut(&key)
+                {
+                    apply_method_value_modes(items, fields);
+                    continue;
+                }
                 if is_field_sensitive(&key) {
                     let Some(current) = map.get(&key).cloned() else {
                         continue;
@@ -779,5 +857,61 @@ mod tests {
         let mut other_site = own.clone();
         other_site.site_id = Some(Uuid::from_u128(61));
         assert!(!evaluate(&p, &rules, &other_site, "portal", "contexts", now).allowed);
+    }
+
+    #[test]
+    fn field_modes_hide_sensitive_keys_and_keep_contact_id() {
+        let fields = FieldModes {
+            fields: vec![
+                "wechat".into(),
+                "address".into(),
+                "demand".into(),
+                "expected".into(),
+                "discount".into(),
+            ],
+            modes: vec![
+                "hidden".into(),
+                "hidden".into(),
+                "hidden".into(),
+                "hidden".into(),
+                "hidden".into(),
+            ],
+        };
+        let mut v = serde_json::json!({
+            "contact_id": "11111111-1111-7111-8111-111111111111",
+            "wechat": "wx_secret",
+            "address": "上海市浦东新区",
+            "demand": "需要私有化部署",
+            "expected": "120000.50",
+            "discount": "5000.00",
+            "phone": "13800138000",
+            "methods": [
+                {"kind": "phone", "value": "13900139000"},
+                {"kind": "email", "value": "alice@example.com"}
+            ]
+        });
+        apply_field_modes(&mut v, &fields);
+        assert_eq!(
+            v["contact_id"], "11111111-1111-7111-8111-111111111111",
+            "contact_id 是外键标识，不得误掩"
+        );
+        for key in ["wechat", "address", "demand", "expected", "discount"] {
+            assert!(v.get(key).is_none(), "{key} 配 hidden 必须移除");
+        }
+        assert_eq!(v["phone"], "138****8000");
+        assert_eq!(v["methods"][0]["value"], "139****9000");
+        assert_eq!(v["methods"][1]["value"], "a***@example.com");
+        // 显式 full 才输出明文（methods.value 支持点路径策略）
+        let full = FieldModes {
+            fields: vec!["methods.value".into(), "demand".into()],
+            modes: vec!["full".into(), "full".into()],
+        };
+        let mut v2 = serde_json::json!({
+            "demand": "公开需求",
+            "methods": [{"kind": "phone", "value": "13900139000"}]
+        });
+        apply_field_modes(&mut v2, &full);
+        assert_eq!(v2["demand"], "公开需求");
+        assert_eq!(v2["methods"][0]["value"], "13900139000");
     }
 }

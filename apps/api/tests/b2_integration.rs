@@ -45,6 +45,7 @@ struct Resp {
     status: u16,
     body: Value,
     headers: HeaderMap,
+    raw: Vec<u8>,
 }
 
 impl Resp {
@@ -56,13 +57,6 @@ impl Resp {
             .and_then(|c| c.strip_prefix("hope_session="))
             .unwrap_or("")
             .to_string()
-    }
-
-    fn etag(&self) -> Option<i64> {
-        self.headers
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim_matches('"').parse().ok())
     }
 }
 
@@ -134,10 +128,6 @@ impl<'a> Req<'a> {
         self.site = Some(s);
         self
     }
-    fn header(mut self, n: &str, v: impl Into<String>) -> Self {
-        self.headers.push((n.to_string(), v.into()));
-        self
-    }
     async fn send(self, app: &Router) -> Resp {
         let mut builder = Request::builder()
             .method(self.method)
@@ -181,9 +171,7 @@ impl<'a> Req<'a> {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        if status >= 500 {
-            eprintln!("HTTP {status} BODY {}", String::from_utf8_lossy(&bytes));
-        }
+        let raw = bytes.to_vec();
         let body = if bytes.is_empty() {
             Value::Null
         } else {
@@ -193,6 +181,7 @@ impl<'a> Req<'a> {
             status,
             body,
             headers,
+            raw,
         }
     }
 }
@@ -207,7 +196,6 @@ struct TestEnv {
     now: DateTime<Utc>,
     admin_token: String,
     admin_account_id: Uuid,
-    admin_employee_id: Uuid,
     entity_id: Uuid,
     site_id: Uuid,
     dept_id: Uuid,
@@ -321,7 +309,6 @@ impl TestEnv {
             now,
             admin_token,
             admin_account_id: boot.account_id,
-            admin_employee_id: boot.employee_id,
             entity_id: boot.entity_id,
             site_id: boot.site_id,
             dept_id: boot.dept_id,
@@ -535,6 +522,16 @@ async fn create_customer_member(
         .await
         .expect("member site");
     }
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ($1, '01900000-0000-7000-8000-000000000009', $2, $3, $4)",
+    )
+    .bind(acc)
+    .bind(member)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .expect("customer member binding");
     (acc, member)
 }
 
@@ -591,15 +588,25 @@ async fn it_b1_fe05_entity_profile_scope() {
         .await;
     assert_eq!(detail.status, 200, "{}", detail.body);
 
-    // 可停用/启用其他主体
-    let k = key();
+    // P0-5：新主体初态为停用，财务复核后启用；随后可停用/再启用
+    assert_eq!(created.body["data"]["active"], false);
+    let enable_first = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/sys-entity/{entity2}/sm1501-1-a02"),
+            Some(json!({"reason": "财务复核后启用", "evidence_ids": null, "approval_id": null})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(enable_first.status, 200, "{}", enable_first.body);
     let disable = env
         .acall(
             Method::POST,
             &format!("/api/v1/staff/actions/sys-entity/{entity2}/sm1501-1-a01"),
             Some(json!({"reason": "停用第二主体", "evidence_ids": null, "approval_id": null})),
-            Some(&k),
-            Some(1),
+            Some(&key()),
+            Some(2),
         )
         .await;
     assert_eq!(disable.status, 200, "{}", disable.body);
@@ -609,7 +616,7 @@ async fn it_b1_fe05_entity_profile_scope() {
             &format!("/api/v1/staff/actions/sys-entity/{entity2}/sm1501-1-a02"),
             Some(json!({"reason": "恢复第二主体", "evidence_ids": null, "approval_id": null})),
             Some(&key()),
-            Some(2),
+            Some(3),
         )
         .await;
     assert_eq!(enable.status, 200, "{}", enable.body);
@@ -821,7 +828,7 @@ async fn it_b1_r13_r14_r16_closure() {
     let dis = env
         .acall(
             Method::POST,
-            &format!("/api/v1/staff/actions/sys-entity/{entity3}/sm1501-1-a01"),
+            &format!("/api/v1/staff/actions/sys-entity/{entity3}/sm1501-1-a02"),
             Some(json!({"reason": "R16 脱敏验证", "evidence_ids": null, "approval_id": null})),
             Some(&k),
             Some(1),
@@ -1392,6 +1399,99 @@ async fn it_01_form_submission_crm_flow() {
             .await
             .unwrap();
     assert_eq!(leads, 1, "已有未转化线索追加不重复建档");
+
+    // P0-4 A：同时命中客户与未转化线索进入人工核实，人工确认新建后闭环
+    let dup_cus = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO crm_customer (id, code, name, kind, first_source, lifecycle, ownership, created_at, updated_at) VALUES ($1, $2, '重复线索客户', 'enterprise', '测试', 'prospect', 'private', $3, $3)",
+    )
+    .bind(dup_cus)
+    .bind(format!("CU-{}", &dup_cus.simple().to_string()[..12]))
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let dup_contact: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_contact (name, created_at, updated_at) VALUES ('重复联系人', $1, $1) RETURNING id",
+    )
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO crm_contact_method (contact_id, kind, value, is_primary, created_at, updated_at) VALUES ($1, 'phone', '13800138000', true, $2, $2)")
+        .bind(dup_contact)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO crm_customer_contact (customer_id, contact_id, roles, main_flag, created_at, updated_at) VALUES ($1, $2, '[\"purchase\"]'::jsonb, true, $3, $3)")
+        .bind(dup_cus)
+        .bind(dup_contact)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let review_submit = Req::new(
+        Method::POST,
+        format!("/api/v1/public/forms/{form_id}/submissions"),
+    )
+    .body(json!({
+        "revision": 1,
+        "payload": {"person": "张三", "phone": "13800138000", "company": "星河科技", "demand": "第三次"},
+        "consent": true
+    }))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(review_submit.status, 200, "{}", review_submit.body);
+    let review_sub_id =
+        Uuid::parse_str(review_submit.body["data"]["receipt"].as_str().unwrap()).unwrap();
+    let review_inq = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT id, result FROM crm_inquiry WHERE submission_id = $1",
+    )
+    .bind(review_sub_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(review_inq.1, "review");
+    let sub_review_state: String =
+        sqlx::query_scalar("SELECT process_state FROM cms_submission WHERE id = $1")
+            .bind(review_sub_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(sub_review_state, "pending", "人工核实期间原提交保留待处理");
+    let confirm_create = env
+        .acall(
+            Method::POST,
+            &format!(
+                "/api/v1/staff/actions/crm-inquiry/{}/sm0209-1-a01",
+                review_inq.0
+            ),
+            Some(json!({"reason": "核实后确认新建", "lead_id": null, "customer_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(confirm_create.status, 200, "{}", confirm_create.body);
+    assert_eq!(confirm_create.body["data"]["result"], "created");
+    let leads_after_confirm: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_lead WHERE mobile = '13800138000'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        leads_after_confirm, 2,
+        "人工确认新建产生独立线索且不覆盖原线索"
+    );
+    let sub_after_confirm: String =
+        sqlx::query_scalar("SELECT process_state FROM cms_submission WHERE id = $1")
+            .bind(review_sub_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(sub_after_confirm, "success");
+
     // 审计脱敏：提交审计不含手机号明文
     let leak: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sys_audit WHERE action = 'cms_submission.create' AND changes::text LIKE '%13800138000%'",
@@ -2148,8 +2248,6 @@ async fn it_02_crm_conversion_opportunity_quote_and_rbac() {
     .unwrap();
     let mk_stage = |name: &'static str, sort: i32, prob: &'static str, outcome: &'static str| {
         let pool = env.pool.clone();
-        let pipeline_id = pipeline_id;
-        let base = base;
         async move {
             sqlx::query_scalar::<_, Uuid>(
                 "INSERT INTO crm_stage (pipeline_id, name, sort, probability, required_data, skip_allowed, outcome, created_at, updated_at) VALUES ($1, $2, $3, $4::numeric, '{}'::jsonb, true, $5, $6, $6) RETURNING id",
@@ -2481,8 +2579,8 @@ async fn it_02_crm_conversion_opportunity_quote_and_rbac() {
     .fetch_all(&env.pool)
     .await
     .unwrap();
-    assert_eq!(current[0].1, false, "旧版本当前标记清除");
-    assert_eq!(current[1].1, true, "仅当前有效版本保留 current");
+    assert!(!current[0].1, "旧版本当前标记清除");
+    assert!(current[1].1, "仅当前有效版本保留 current");
     // 作废第二版
     let void2 = Req::new(
         Method::POST,
@@ -2541,5 +2639,636 @@ async fn it_02_crm_conversion_opportunity_quote_and_rbac() {
             || q["opportunity_id"] == opp2_id.to_string()
     }));
     let _ = contact_id;
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// B2 补充（P0-2/P0-3/P0-4）：上传下载导出、报价投递确认、复核/合并、产品意向
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data))
+}
+
+fn b64(data: &[u8]) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    STANDARD.encode(data)
+}
+
+#[tokio::test]
+async fn it_b2_p0_files_quote_confirm_review_product() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let sales_a = create_staff(&env, "p0a", "sales", None).await;
+    let sales_b = create_staff(&env, "p0b", "sales", None).await;
+
+    // ---- P0-3：上传、核验、受控下载与导出 ----
+    let content = b"hello world";
+    let uk = key();
+    let init = Req::new(Method::POST, "/api/v1/staff/uploads")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "demo.txt", "size": content.len(), "mime": "text/plain", "purpose": "demo"}))
+        .idem(&uk)
+        .send(&env.app)
+        .await;
+    assert_eq!(init.status, 200, "{}", init.body);
+    let upload_id = Uuid::parse_str(init.body["data"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(init.body["data"]["method"], "stream");
+    // 摘要错误被拒
+    let bad_complete = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/uploads/{upload_id}/complete"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"digest": "deadbeef", "content_base64": b64(content)}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(bad_complete.status, 409, "{}", bad_complete.body);
+    assert_eq!(bad_complete.body["code"], "15_008_DIGEST");
+    let complete = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/uploads/{upload_id}/complete"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"digest": sha256_hex(content), "content_base64": b64(content)}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(complete.status, 200, "{}", complete.body);
+    assert_eq!(complete.body["data"]["status"], "ready");
+    let file_id = Uuid::parse_str(complete.body["data"]["file_id"].as_str().unwrap()).unwrap();
+    // 其他销售不可下载（逐次重验）
+    let denied = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/files/{file_id}/content"),
+    )
+    .bearer(Some(&sales_b.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(denied.status, 403, "{}", denied.body);
+    let dl = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/files/{file_id}/content"),
+    )
+    .bearer(Some(&sales_a.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.raw, content);
+    assert_eq!(
+        dl.headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/plain")
+    );
+    let dl_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'sys_file.download' AND object_id = $1",
+    )
+    .bind(file_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(dl_audit, 1, "受控下载必须写审计");
+
+    // 产品最小表与意向产品关联（fixture 插入产品，模块 07 全量属 B4）
+    let product_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO pr_product (code, name, category, active, created_at, updated_at) VALUES ($1, 'CRM 标准版', 'crm', true, $2, $2) RETURNING id",
+    )
+    .bind(format!("PR-{}", env.suffix))
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let lead = Req::new(Method::POST, "/api/v1/staff/leads")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"title": "产品意向线索", "source": "官网表单", "phone": "13800138010", "product_ids": [product_id]}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(lead.status, 200, "{}", lead.body);
+    let lead_id = Uuid::parse_str(lead.body["data"]["lead_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE crm_lead SET demand = '需求说明文本' WHERE id = $1")
+        .bind(lead_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let assign = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/leads/assignments",
+            Some(json!({"items": [{"lead_id": lead_id, "row_version": 1, "employee_id": sales_a.employee_id}], "reason": "分配供导出"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(assign.status, 200, "{}", assign.body);
+    let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM crm_intent WHERE lead_id = $1")
+        .bind(lead_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(intents, 1);
+    // 最小只读产品目录（P0-3 A）
+    let products = Req::new(Method::GET, "/api/v1/staff/records/pr-product")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(products.status, 200, "{}", products.body);
+    assert!(
+        products.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == "PR-SEED-CRM")
+    );
+    let bad_product = Req::new(Method::POST, "/api/v1/staff/leads")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"title": "无效产品", "source": "官网表单", "phone": "13800138011", "product_ids": [Uuid::new_v4()]}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(bad_product.status, 422);
+
+    // 受控导出：字段权限默认掩码，不可导出字段拒绝，文件可再次受控下载
+    let export_forbidden = Req::new(Method::POST, "/api/v1/staff/exports")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"object_type": "crm-lead", "fields": ["code", "cost"], "filters": {}}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(export_forbidden.status, 422, "{}", export_forbidden.body);
+    assert_eq!(export_forbidden.body["code"], "15_013_FIELD");
+    let export = Req::new(Method::POST, "/api/v1/staff/exports")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"object_type": "crm-lead", "fields": ["code", "title", "mobile", "demand"], "filters": {}}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(export.status, 202, "{}", export.body);
+    let export_file = Uuid::parse_str(export.body["data"]["file_id"].as_str().unwrap()).unwrap();
+    let exp_dl = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/files/{export_file}/content"),
+    )
+    .bearer(Some(&sales_a.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(exp_dl.status, 200);
+    let csv = String::from_utf8(exp_dl.raw.clone()).unwrap();
+    assert!(csv.starts_with("code,title,mobile,demand\n"), "{csv}");
+    assert!(csv.contains("138****8010"), "手机号默认掩码: {csv}");
+    assert!(
+        !csv.contains("13800138010"),
+        "导出不得泄露完整手机号: {csv}"
+    );
+    assert!(!csv.contains("需求说明文本"), "demand 默认掩码: {csv}");
+    let other_export_dl = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/files/{export_file}/content"),
+    )
+    .bearer(Some(&sales_b.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(other_export_dl.status, 403, "导出物不得被他人下载");
+
+    // ---- P0-2：报价投递（服务端生成 delivery_id）与仅接收人确认 ----
+    let pipeline_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_pipeline (code, revision, name, criteria, enabled, created_at, updated_at) VALUES ($1, 1, 'P0 管线', '{}'::jsonb, true, $2, $2) RETURNING id",
+    )
+    .bind(format!("P0P-{}", env.suffix))
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let stage_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_stage (pipeline_id, name, sort, probability, required_data, skip_allowed, outcome, created_at, updated_at) VALUES ($1, '初步沟通', 1, 0.1, '{}'::jsonb, true, 'open', $2, $2) RETURNING id",
+    )
+    .bind(pipeline_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    // 客户 + 联系人 + 绑定该联系人的客户成员
+    let cus = Req::new(Method::POST, "/api/v1/staff/customers")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "报价客户有限公司", "kind": "enterprise", "source": "展会"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(cus.status, 200, "{}", cus.body);
+    let customer_id = Uuid::parse_str(cus.body["data"]["customer_id"].as_str().unwrap()).unwrap();
+    let cus_rv = row_version(&env, "crm_customer", customer_id).await;
+    let contact = Req::new(Method::POST, format!("/api/v1/staff/customers/{customer_id}/contacts"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({"name": "采购负责人", "methods": [{"kind": "email", "value": "buyer@example.com"}], "roles": ["purchase"], "main_flag": true}))
+        .idem(&key())
+        .if_match(cus_rv)
+        .send(&env.app)
+        .await;
+    assert_eq!(contact.status, 200, "{}", contact.body);
+    let contact_id = Uuid::parse_str(contact.body["data"]["contact_id"].as_str().unwrap()).unwrap();
+    let member_login = format!("buyer-{}", env.suffix);
+    let cust_acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, pwd_hash, state) VALUES ('customer', $1, $2, 'active') RETURNING id",
+    )
+    .bind(&member_login)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let member_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_member (account_id, customer_id, contact_id, state, approved_at) VALUES ($1, $2, $3, 'active', $4) RETURNING id",
+    )
+    .bind(cust_acc)
+    .bind(customer_id)
+    .bind(contact_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ($1, $2, $3)")
+        .bind(member_id)
+        .bind(env.site_id)
+        .bind(base)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ($1, '01900000-0000-7000-8000-000000000009', $2, $3, $4)",
+    )
+    .bind(cust_acc)
+    .bind(member_id)
+    .bind(base)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let buyer_login = login_customer(&env.app, &member_login, "Admin#12345").await;
+    assert_eq!(buyer_login.status, 200, "{}", buyer_login.body);
+    let buyer_token = buyer_login.set_cookie_token();
+    // 其他客户成员（不接收报价）
+    let other_login = format!("otherbuyer-{}", env.suffix);
+    let _other_acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, pwd_hash, state) VALUES ('customer', $1, $2, 'active') RETURNING id",
+    )
+    .bind(&other_login)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let other_customer = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO crm_customer (id, code, name, kind, first_source, lifecycle, ownership, created_at, updated_at) VALUES ($1, $2, '其他客户', 'enterprise', '测试', 'prospect', 'private', $3, $3)",
+    )
+    .bind(other_customer)
+    .bind(format!("CU-{}", &other_customer.simple().to_string()[..12]))
+    .bind(base)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let other_member: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_member (account_id, customer_id, state, approved_at) VALUES ($1, $2, 'active', $3) RETURNING id",
+    )
+    .bind(_other_acc)
+    .bind(other_customer)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ($1, $2, $3)")
+        .bind(other_member)
+        .bind(env.site_id)
+        .bind(base)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ($1, '01900000-0000-7000-8000-000000000009', $2, $3, $4)",
+    )
+    .bind(_other_acc)
+    .bind(other_member)
+    .bind(base)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let other_login_resp = login_customer(&env.app, &other_login, "Admin#12345").await;
+    assert_eq!(other_login_resp.status, 200, "{}", other_login_resp.body);
+    let other_token = other_login_resp.set_cookie_token();
+
+    let opp = Req::new(Method::POST, "/api/v1/staff/opportunities")
+        .bearer(Some(&sales_a.token))
+        .body(json!({"customer_id": customer_id, "name": "报价商机", "kind": "new", "source": "展会", "stage_id": stage_id, "expected": "1000"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(opp.status, 200, "{}", opp.body);
+    let opp_id = Uuid::parse_str(opp.body["data"]["opportunity_id"].as_str().unwrap()).unwrap();
+    let quote = Req::new(Method::POST, format!("/api/v1/staff/opportunities/{opp_id}/quotes"))
+        .bearer(Some(&sales_a.token))
+        .body(json!({
+            "prior_id": null,
+            "valid_until": "2026-02-01",
+            "tax_included": false,
+            "lines": [{"title": "软件授权", "unit": "套", "qty": "1", "unit_price": "1000.00", "tax_rate": "0.00"}],
+            "discount": "0.00",
+            "terms": {}
+        }))
+        .idem(&key())
+        .if_match(1)
+        .send(&env.app)
+        .await;
+    assert_eq!(quote.status, 200, "{}", quote.body);
+    let quote_id = Uuid::parse_str(quote.body["data"]["quote_id"].as_str().unwrap()).unwrap();
+    // 草稿不可投递
+    let early_delivery = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/quotes/{quote_id}/deliveries"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"contact_id": contact_id, "channel": "portal"}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(early_delivery.status, 422, "{}", early_delivery.body);
+    let issue = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/crm-quote/{quote_id}/sm0228-1-a02"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"reason": "出具"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(issue.status, 200, "{}", issue.body);
+    let q_rv = row_version(&env, "crm_quote", quote_id).await;
+    let delivery = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/quotes/{quote_id}/deliveries"),
+    )
+    .bearer(Some(&sales_a.token))
+    .body(json!({"contact_id": contact_id, "channel": "portal"}))
+    .idem(&key())
+    .if_match(q_rv)
+    .send(&env.app)
+    .await;
+    assert_eq!(delivery.status, 200, "{}", delivery.body);
+    let delivery_id =
+        Uuid::parse_str(delivery.body["data"]["delivery_id"].as_str().unwrap()).unwrap();
+    let delivery_member: Option<Uuid> =
+        sqlx::query_scalar("SELECT member_id FROM crm_quote_delivery WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_member, Some(member_id), "服务端落库接收人成员");
+    // 接收人查看报价
+    let view = Req::new(Method::GET, format!("/api/v1/portal/quotes/{quote_id}"))
+        .cookie(Some(&buyer_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(view.status, 200, "{}", view.body);
+    assert_eq!(view.body["data"]["total"], "1000.00");
+    assert_eq!(view.body["data"]["lines"][0]["title"], "软件授权");
+    assert_eq!(
+        view.body["data"]["delivery_id"],
+        delivery_id.to_string(),
+        "P0-2：报价详情下发服务端生成的 delivery_id"
+    );
+    // 非接收企业不可查看/确认
+    let other_view = Req::new(Method::GET, format!("/api/v1/portal/quotes/{quote_id}"))
+        .cookie(Some(&other_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(other_view.status, 409, "{}", other_view.body);
+    // 确认：不传 delivery_id（P0-2，服务端自动匹配接收人投递）
+    let confirm = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&buyer_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&buyer_token)))
+    .body(json!({}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(confirm.status, 200, "{}", confirm.body);
+    assert!(
+        confirm.body["data"]["confirmed_at"]
+            .as_str()
+            .unwrap()
+            .contains("+08:00")
+    );
+    let q_state = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
+        "SELECT status, confirmed_at FROM crm_quote WHERE id = $1",
+    )
+    .bind(quote_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(q_state.0, "confirmed");
+    assert!(q_state.1.is_some());
+    let d_confirmed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT confirmed_at FROM crm_quote_delivery WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(d_confirmed.is_some(), "确认回写投递记录");
+    // 非接收成员确认被拒
+    let other_confirm = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/quotes/{quote_id}/confirm"),
+    )
+    .cookie(Some(&other_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&other_token)))
+    .body(json!({}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(other_confirm.status, 409, "{}", other_confirm.body);
+
+    // ---- P0-4：协作申请、归属申诉、客户删除申请、线索合并 ----
+    // 协作申请：乙申请协作，主管裁定后生成协作关系并可读客户
+    let collab_req = Req::new(Method::POST, "/api/v1/staff/collaboration-requests")
+        .bearer(Some(&sales_b.token))
+        .body(json!({"customer_id": customer_id, "proposed_employee_id": sales_b.employee_id, "role": "presale", "grants": ["view"], "reason": "申请售前协作"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(collab_req.status, 200, "{}", collab_req.body);
+    let collab_review =
+        Uuid::parse_str(collab_req.body["data"]["review_id"].as_str().unwrap()).unwrap();
+    let approve = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-review/{collab_review}/sm0216-1-a01"),
+            Some(json!({"reason": "同意协作"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(approve.status, 200, "{}", approve.body);
+    let b_can_read = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/crm-customer/{customer_id}"),
+    )
+    .bearer(Some(&sales_b.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        b_can_read.status, 200,
+        "裁定后协作人可读客户: {}",
+        b_can_read.body
+    );
+
+    // 归属申诉：乙申诉归属，主管裁定移交
+    let appeal = Req::new(Method::POST, "/api/v1/staff/ownership-appeals")
+        .bearer(Some(&sales_b.token))
+        .body(json!({"customer_id": customer_id, "proposed_employee_id": sales_b.employee_id, "reason": "实际由乙跟进"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(appeal.status, 200, "{}", appeal.body);
+    let appeal_id = Uuid::parse_str(appeal.body["data"]["review_id"].as_str().unwrap()).unwrap();
+    let appeal_approve = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-review/{appeal_id}/sm0216-1-a01"),
+            Some(json!({"reason": "核实后调整归属"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(appeal_approve.status, 200, "{}", appeal_approve.body);
+    let new_owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM crm_customer WHERE id = $1")
+            .bind(customer_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(new_owner, Some(sales_b.employee_id));
+    let assign_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM crm_assignment WHERE customer_id = $1 AND action = 'transfer'",
+    )
+    .bind(customer_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(assign_rows >= 1);
+
+    // 客户删除申请：审批前不删除，通过后进入回收站（deleted_at 设置，不物理删除）
+    let del_req = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/customers/{customer_id}/delete-requests"),
+    )
+    .bearer(Some(&sales_b.token))
+    .body(json!({"reason": "申请删除"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(del_req.status, 200, "{}", del_req.body);
+    let del_review = Uuid::parse_str(del_req.body["data"]["review_id"].as_str().unwrap()).unwrap();
+    let not_deleted: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM crm_customer WHERE id = $1")
+            .bind(customer_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(not_deleted.is_none(), "审批前不得删除");
+    let del_approve = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/crm-review/{del_review}/sm0216-1-a01"),
+            Some(json!({"reason": "同意进入回收站"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(del_approve.status, 200, "{}", del_approve.body);
+    let deleted: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM crm_customer WHERE id = $1")
+            .bind(customer_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(deleted.is_some(), "通过后进入回收站");
+    let still_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm_customer WHERE id = $1)")
+            .bind(customer_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(still_exists, "进入回收站不物理删除");
+
+    // 线索合并：保留原咨询与来源，合并后退出分配
+    let src_lead = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/leads",
+            Some(json!({"title": "待合并线索", "source": "展会", "phone": "13200132000"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    let src_id = Uuid::parse_str(src_lead.body["data"]["lead_id"].as_str().unwrap()).unwrap();
+    let tgt_lead = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/leads",
+            Some(json!({"title": "主线索", "source": "官网表单", "phone": "13200132001"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    let tgt_id = Uuid::parse_str(tgt_lead.body["data"]["lead_id"].as_str().unwrap()).unwrap();
+    let merge = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/leads/{src_id}/merge"),
+            Some(json!({"target_lead_id": tgt_id, "reason": "重复线索合并"})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(merge.status, 200, "{}", merge.body);
+    let src_after = sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "SELECT status, merged_to FROM crm_lead WHERE id = $1",
+    )
+    .bind(src_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(src_after.0, "invalid");
+    assert_eq!(src_after.1, Some(tgt_id));
+    let merge_again = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/leads/{src_id}/merge"),
+            Some(json!({"target_lead_id": tgt_id, "reason": "重复合并"})),
+            Some(&key()),
+            Some(2),
+        )
+        .await;
+    assert_eq!(merge_again.status, 422, "{}", merge_again.body);
+
+    // 销售角色规则存在性（缺陷修复：sales 不再无规则）与 me 权限点
+    let sales_rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'sales' AND ru.effect = 'allow'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(sales_rules > 0, "sales 角色必须有允许规则");
+    let me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    let perms = me.body["data"]["permissions"].as_array().unwrap();
+    assert!(perms.iter().any(|p| p["api_id"] == "API-02-002"));
+    assert!(perms.iter().any(|p| p["api_id"] == "API-15-013"));
     env.cleanup().await;
 }

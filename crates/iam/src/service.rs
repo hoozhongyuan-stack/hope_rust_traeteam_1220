@@ -338,6 +338,10 @@ pub async fn load_target(
         "crm_demo_participant" => "crm_demo_participant",
         "crm_quote_delivery" => "crm_quote_delivery",
         "desk_todo" => "desk_todo",
+        "sys_file" => "sys_file",
+        "sys_upload" => "sys_upload",
+        "pr_product" => "pr_product",
+        "pr_edition" => "pr_edition",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -1053,6 +1057,36 @@ pub async fn load_target(
                     .ok_or_else(ApiError::not_found)?;
             t.owner_account_id = Some(row.0);
         }
+        "sys_file" => {
+            let owner: Option<Uuid> =
+                sqlx::query_scalar("SELECT owner_id FROM sys_file WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            t.owner_account_id = owner;
+        }
+        "sys_upload" => {
+            let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM sys_upload WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.owner_account_id = Some(owner);
+        }
+        "pr_product" | "pr_edition" => {
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM {resource} WHERE id = $1)");
+            let exists: bool = sqlx::query_scalar(&sql)
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+        }
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
@@ -1240,6 +1274,10 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "crm_demo_participant" => "crm_demo_participant",
         "crm_quote_delivery" => "crm_quote_delivery",
         "desk_todo" => "desk_todo",
+        "pr_product" => "pr_product",
+        "pr_edition" => "pr_edition",
+        "sys_file" => "sys_file",
+        "sys_upload" => "sys_upload",
         _ => return None,
     })
 }

@@ -8,9 +8,9 @@ export interface PermissionSpec {
 }
 
 /**
- * 与 crates/core/src/permissions.rs 的 B1_PERMISSIONS 目录一致。
- * 目录内权限按 auth/me 返回的权限点精确判定；目录未登记但后端开放的操作（如 org-handover 列表）
- * 不在前端武断隐藏，交由服务端逐对象鉴权并处理 403。
+ * 与 crates/core/src/permissions.rs 的 B1_PERMISSIONS 目录一致（含 B2 模块 01/02/13/15 点位）。
+ * 权限判定 fail-closed：目录内按 auth/me 返回的权限点精确判定；目录外仅在 me.permissions
+ * 显式包含对应权限点或 resource/action 时放行，未登记一律隐藏/拒绝。
  */
 const RAW_CATALOG: Array<[string, string, string]> = [
   ['API-09-001', 'org_dept', 'create'],
@@ -106,6 +106,102 @@ const RAW_CATALOG: Array<[string, string, string]> = [
   ['API-01-083', 'cms_site', 'list'],
   ['API-01-107', 'cms_site', 'read'],
   ['API-01-139', 'cms_site', 'branding'],
+  ['API-09-025', 'portal', 'site_code'],
+  ['API-09-026', 'portal', 'site_code_exchange'],
+  ['API-01-001', 'cms_page', 'read'],
+  ['API-01-003', 'cms_form', 'read'],
+  ['API-01-004', 'cms_form', 'submit'],
+  ['API-01-011', 'cms_site', 'create'],
+  ['API-01-012', 'cms_domain', 'create'],
+  ['API-01-013', 'cms_page_version', 'create'],
+  ['API-01-016', 'cms_content_version', 'create'],
+  ['API-01-018', 'cms_form', 'create'],
+  ['API-01-022', 'cms_release', 'create'],
+  ['API-01-023', 'cms_release', 'restore'],
+  ['API-01-030', 'cms_page', 'create'],
+  ['API-01-035', 'cms_page', 'update'],
+  ['API-01-052', 'cms_page_version', 'sm0106-1-a01'],
+  ['API-01-055', 'cms_page_version', 'sm0106-1-a04'],
+  ['API-01-058', 'cms_content', 'sm0108-1-a01'],
+  ['API-01-059', 'cms_content', 'sm0108-1-a02'],
+  ['API-01-060', 'cms_content', 'sm0108-1-a03'],
+  ['API-01-063', 'cms_content_version', 'sm0110-1-a01'],
+  ['API-01-066', 'cms_content_version', 'sm0110-1-a04'],
+  ['API-01-070', 'cms_form', 'sm0116-1-a01'],
+  ['API-01-071', 'cms_form', 'sm0116-1-a03'],
+  ['API-01-074', 'cms_submission', 'sm0119-1-a03'],
+  ['API-01-075', 'cms_submission', 'sm0119-1-a04'],
+  ['API-01-084', 'cms_domain', 'list'],
+  ['API-01-085', 'cms_page', 'list'],
+  ['API-01-088', 'cms_page_version', 'list'],
+  ['API-01-090', 'cms_content', 'list'],
+  ['API-01-092', 'cms_content_version', 'list'],
+  ['API-01-094', 'cms_release', 'list'],
+  ['API-01-095', 'cms_release_item', 'list'],
+  ['API-01-098', 'cms_form', 'list'],
+  ['API-01-101', 'cms_submission', 'list'],
+  ['API-01-108', 'cms_domain', 'read'],
+  ['API-01-109', 'cms_page', 'read'],
+  ['API-01-112', 'cms_page_version', 'read'],
+  ['API-01-114', 'cms_content', 'read'],
+  ['API-01-116', 'cms_content_version', 'read'],
+  ['API-01-118', 'cms_release', 'read'],
+  ['API-01-119', 'cms_release_item', 'read'],
+  ['API-01-122', 'cms_form', 'read'],
+  ['API-01-125', 'cms_submission', 'read'],
+  ['API-02-002', 'crm_lead', 'create'],
+  ['API-02-003', 'crm_lead', 'assign'],
+  ['API-02-005', 'crm_pool', 'claim'],
+  ['API-02-006', 'crm_lead', 'convert'],
+  ['API-02-007', 'crm_customer', 'create'],
+  ['API-02-008', 'crm_customer', 'read'],
+  ['API-02-009', 'crm_customer', 'update'],
+  ['API-02-011', 'crm_customer', 'collaborator'],
+  ['API-02-012', 'crm_customer', 'update'],
+  ['API-02-013', 'crm_follow', 'create'],
+  ['API-02-014', 'crm_follow_plan', 'create'],
+  ['API-02-015', 'crm_opportunity', 'create'],
+  ['API-02-016', 'crm_opportunity', 'stage'],
+  ['API-02-018', 'crm_quote', 'create'],
+  ['API-02-022', 'crm_follow', 'update'],
+  ['API-02-023', 'crm_customer', 'transfer'],
+  ['API-02-026', 'crm_pool', 'create'],
+  ['API-02-030', 'crm_lead', 'update'],
+  ['API-02-031', 'crm_customer', 'update'],
+  ['API-02-033', 'crm_opportunity', 'update'],
+  ['API-02-038', 'crm_lead', 'sm0201-2-a03'],
+  ['API-02-054', 'crm_pool', 'sm0211-1-a01'],
+  ['API-02-055', 'crm_pool', 'sm0211-1-a02'],
+  ['API-02-063', 'crm_follow_plan', 'sm0220-1-a01'],
+  ['API-02-064', 'crm_follow_plan', 'sm0220-1-a02'],
+  ['API-02-067', 'crm_opportunity', 'sm0223-1-a01'],
+  ['API-02-068', 'crm_opportunity', 'sm0223-1-a02'],
+  ['API-02-069', 'crm_opportunity', 'sm0223-1-a06'],
+  ['API-02-075', 'crm_quote', 'sm0228-1-a01'],
+  ['API-02-076', 'crm_quote', 'sm0228-1-a02'],
+  ['API-02-077', 'crm_quote', 'sm0228-1-a09'],
+  ['API-02-078', 'crm_lead', 'list'],
+  ['API-02-079', 'crm_customer', 'list'],
+  ['API-02-095', 'crm_follow', 'list'],
+  ['API-02-100', 'crm_opportunity', 'list'],
+  ['API-02-105', 'crm_quote', 'list'],
+  ['API-02-106', 'crm_quote_line', 'list'],
+  ['API-02-109', 'crm_lead', 'read'],
+  ['API-02-110', 'crm_customer', 'read'],
+  ['API-02-136', 'crm_quote', 'read'],
+  ['API-13-003', 'desk_todo', 'list'],
+  ['API-13-004', 'desk_todo', 'read'],
+  ['API-02-019', 'crm_quote', 'deliver'],
+  ['API-02-020', 'crm_quote', 'read'],
+  ['API-02-021', 'crm_quote', 'confirm'],
+  ['API-02-060', 'crm_review', 'sm0216-1-a01'],
+  ['API-02-061', 'crm_review', 'sm0216-1-a02'],
+  ['API-02-062', 'crm_review', 'sm0216-1-a03'],
+  ['API-15-007', 'sys_upload', 'create'],
+  ['API-15-008', 'sys_upload', 'update'],
+  ['API-15-009', 'sys_file', 'content'],
+  ['API-15-013', 'sys_file', 'create'],
+  ['API-02-053', 'crm_inquiry', 'sm0209-1-a03'],
 ]
 
 export const PERMISSION_CATALOG: ReadonlyMap<string, PermissionSpec> = new Map(
@@ -127,17 +223,21 @@ export function hasPermission(me: MeInfo | null, apiIdOrCode: string): boolean {
   if (!me) return false
   const perms: PermissionItem[] = me.permissions || []
   const normalized = apiIdOrCode.trim()
-  if (PERMISSION_CATALOG.has(normalized.toUpperCase())) {
-    const id = normalized.toUpperCase()
-    return perms.some((p) => p.api_id === id || p.code === id.toLowerCase().replace(/-/g, '.'))
+  const upper = normalized.toUpperCase()
+  if (PERMISSION_CATALOG.has(upper)) {
+    return perms.some((p) => p.api_id === upper || p.code === upper.toLowerCase().replace(/-/g, '.'))
   }
   if (normalized.startsWith('api.')) {
     return perms.some((p) => p.code === normalized)
   }
-  return true
+  // fail-closed：目录未登记且未在 me.permissions 中显式出现时不得默认放行。
+  return perms.some((p) => p.api_id?.toUpperCase() === upper)
 }
 
-/** 目录外的后端资源/动作（如 org-handover:list）交由服务端鉴权；目录内的按 me.permissions 判定。 */
+/**
+ * 资源+动作权限判定：目录内按权限点判定；目录外必须由 me.permissions 显式包含该
+ * resource/action（后端目录已发布 B2 点位），否则 fail-closed（不默认放行）。
+ */
 export function hasResourceAction(
   me: MeInfo | null,
   resource: string,
@@ -146,7 +246,8 @@ export function hasResourceAction(
   if (!me) return false
   const apiId = PAIR_TO_API.get(`${resource}:${action}`)
   if (apiId) return hasPermission(me, apiId)
-  return true
+  const perms: PermissionItem[] = me.permissions || []
+  return perms.some((p) => p.resource === resource && (p.action === action || p.action === '*'))
 }
 
 export function permissionLabel(apiId: string): string {

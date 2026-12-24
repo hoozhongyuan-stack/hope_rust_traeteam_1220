@@ -4826,6 +4826,23 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B2 补充回退（须先于 B2 主回退，移除 pr_product/sys_upload/sys_file_blob 与补充外键）
+    let rollback_b2_sup = include_str!("../../../scripts/db/b2_supplement_rollback.sql");
+    sqlx::raw_sql(rollback_b2_sup)
+        .execute(&migrator)
+        .await
+        .expect("b2 supplement rollback script");
+    let sup_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name IN ('pr_product', 'sys_upload', 'sys_file_blob'))",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(
+        !sup_left,
+        "B2 补充回退后 pr_product/sys_upload/sys_file_blob 应移除"
+    );
+
     // B2 回退演练（须先于 B1 0003/0002 回退，因 wf_instance/sys_file 被 cms_*/crm_* 引用）
     let rollback_b2 = include_str!("../../../scripts/db/b2_cms_crm_rollback.sql");
     sqlx::raw_sql(rollback_b2)

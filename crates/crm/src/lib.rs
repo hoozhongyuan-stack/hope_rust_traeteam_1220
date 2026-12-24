@@ -1,5 +1,6 @@
 pub mod cms;
 pub mod crm;
+pub mod files;
 pub mod models;
 
 use chrono::{DateTime, Utc};
@@ -14,7 +15,7 @@ pub fn new_code(prefix: &str, now: DateTime<Utc>) -> String {
     format!(
         "{prefix}-{}-{}",
         beijing.format("%Y%m%d"),
-        &rand[..8].to_ascii_uppercase()
+        rand[..8].to_ascii_uppercase()
     )
 }
 

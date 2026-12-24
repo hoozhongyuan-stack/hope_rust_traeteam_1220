@@ -293,6 +293,44 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/staff/records/crm-opportunity/{id}",
             get(records::get_crm_opportunity).patch(b2::patch_opportunity),
         )
+        // P0 补充：受控上传/下载/导出、报价投递与确认、最小复核接口
+        .route("/api/v1/staff/uploads", post(b2::upload_init))
+        .route(
+            "/api/v1/staff/uploads/{id}/complete",
+            post(b2::upload_complete),
+        )
+        .route("/api/v1/staff/files/{id}/content", get(b2::download_file))
+        .route("/api/v1/staff/exports", post(b2::export_records))
+        .route(
+            "/api/v1/staff/quotes/{id}/deliveries",
+            post(b2::send_quote_delivery),
+        )
+        .route("/api/v1/portal/quotes/{id}", get(b2::portal_quote_view))
+        .route(
+            "/api/v1/portal/quotes/{id}/confirm",
+            post(b2::portal_quote_confirm),
+        )
+        .route(
+            "/api/v1/staff/collaboration-requests",
+            post(b2::create_collaboration_request),
+        )
+        .route(
+            "/api/v1/staff/ownership-appeals",
+            post(b2::create_ownership_appeal),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/delete-requests",
+            post(b2::create_customer_delete_request),
+        )
+        .route("/api/v1/staff/leads/{id}/merge", post(b2::merge_lead))
+        .route(
+            "/api/v1/staff/actions/crm-review/{id}/{action}",
+            post(b2::transition_review),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-inquiry/{id}/{action}",
+            post(b2::transition_inquiry),
+        )
         // 模块 13 工作台待办（B2 CRM 子集）
         .route("/api/v1/staff/desk/todos", get(b2::list_todos))
         .route("/api/v1/staff/desk/todos/{id}/target", get(b2::todo_target))

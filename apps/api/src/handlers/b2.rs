@@ -457,6 +457,13 @@ pub async fn restore_release(
     Ok(ApiOk::new(&req_id, data))
 }
 
+struct VersionAction {
+    resource: &'static str,
+    id: Uuid,
+    action_code: String,
+    body: CmsActionReq,
+}
+
 /// 版本/内容状态机动作（cms-page-version / cms-content-version / cms-content）。
 pub async fn transition_page_version(
     State(state): State<AppState>,
@@ -466,17 +473,13 @@ pub async fn transition_page_version(
     Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<CmsActionReq>,
 ) -> ApiResult {
-    transition_version_inner(
-        state,
-        ctx,
-        headers,
-        principal,
-        "cms_page_version",
+    let action = VersionAction {
+        resource: "cms_page_version",
         id,
         action_code,
         body,
-    )
-    .await
+    };
+    transition_version_inner(state, ctx, headers, principal, action).await
 }
 
 pub async fn transition_content_version(
@@ -487,17 +490,13 @@ pub async fn transition_content_version(
     Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<CmsActionReq>,
 ) -> ApiResult {
-    transition_version_inner(
-        state,
-        ctx,
-        headers,
-        principal,
-        "cms_content_version",
+    let action = VersionAction {
+        resource: "cms_content_version",
         id,
         action_code,
         body,
-    )
-    .await
+    };
+    transition_version_inner(state, ctx, headers, principal, action).await
 }
 
 pub async fn transition_content(
@@ -508,17 +507,13 @@ pub async fn transition_content(
     Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<CmsActionReq>,
 ) -> ApiResult {
-    transition_version_inner(
-        state,
-        ctx,
-        headers,
-        principal,
-        "cms_content",
+    let action = VersionAction {
+        resource: "cms_content",
         id,
         action_code,
         body,
-    )
-    .await
+    };
+    transition_version_inner(state, ctx, headers, principal, action).await
 }
 
 async fn transition_version_inner(
@@ -526,11 +521,14 @@ async fn transition_version_inner(
     ctx: RequestCtx,
     headers: HeaderMap,
     principal: Principal,
-    resource: &'static str,
-    id: Uuid,
-    action_code: String,
-    body: CmsActionReq,
+    action_req: VersionAction,
 ) -> ApiResult {
+    let VersionAction {
+        resource,
+        id,
+        action_code,
+        body,
+    } = action_req;
     let req_id = ctx.request_id;
     let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, resource, id, &act).await?;
@@ -1969,7 +1967,600 @@ pub async fn todo_target(
     Ok(ApiOk::new(&ctx.request_id, data))
 }
 
-#[allow(dead_code)]
-fn _unused(_: &HeaderMap, _: Value) -> impl IntoResponse {
-    ()
+// ---------------------------------------------------------------------------
+// P0 补充：受控上传/下载/导出、报价投递与接收人确认、最小复核接口
+// ---------------------------------------------------------------------------
+
+fn file_target(principal: &Principal, id: Uuid) -> TargetObject {
+    TargetObject {
+        resource: "sys_file",
+        id,
+        owner_account_id: Some(principal.account_id),
+        ..Default::default()
+    }
+}
+
+fn upload_target(principal: &Principal, id: Uuid) -> TargetObject {
+    TargetObject {
+        resource: "sys_upload",
+        id,
+        owner_account_id: Some(principal.account_id),
+        ..Default::default()
+    }
+}
+
+/// API-15-007 申请员工上传会话。
+pub async fn upload_init(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<hope_crm::models::UploadInit>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = upload_target(&principal, Uuid::nil());
+    authorize_target(&state, &req_id, &principal, &target, "sys_upload", "create").await?;
+    let action = "sys_upload.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::files::upload_init(&mut tx, &wctx, &body).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    let upload_id = data["id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "sys_upload",
+        upload_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-15-008 提交上传核验。
+pub async fn upload_complete(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(upload_id): Path<Uuid>,
+    ApiJson(body): ApiJson<hope_crm::models::UploadComplete>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "sys_upload",
+        upload_id,
+        "update",
+    )
+    .await?;
+    let action = "sys_upload.complete";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::files::upload_complete(&mut tx, &wctx, upload_id, &body).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    let file_id = data["file_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state, tx, &principal, action, &headers, "sys_file", file_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-15-009 员工读取受控文件内容（逐次重验权限与文件状态并写审计）。
+pub async fn download_file(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    Path(file_id): Path<Uuid>,
+) -> Result<axum::response::Response, ApiErr> {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "sys_file", file_id, "content").await?;
+    let now = state.now();
+    let (bytes, media_type, name) =
+        hope_crm::files::download_file(&state.pool, &req_id, &principal, file_id, now)
+            .await
+            .map_err(|e| api_err(&req_id, e))?;
+    let safe_name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header("content-type", media_type)
+        .header("content-length", bytes.len().to_string())
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{safe_name}\""),
+        )
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty())))
+}
+
+/// API-15-013 申请导出数据（A 版最小受控导出，按字段权限与数据范围生成）。
+pub async fn export_records(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<hope_crm::models::ExportReq>,
+) -> Result<axum::response::Response, ApiErr> {
+    let req_id = ctx.request_id;
+    let target = file_target(&principal, Uuid::nil());
+    authorize_target(&state, &req_id, &principal, &target, "sys_file", "create").await?;
+    let action = "sys_file.export";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v).into_response()),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::files::export_records(&state.pool, &mut tx, &wctx, &body).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    let file_id = data["file_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state, tx, &principal, action, &headers, "sys_file", file_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    let envelope = hope_core::response::accepted(&req_id, data);
+    Ok((axum::http::StatusCode::ACCEPTED, axum::Json(envelope)).into_response())
+}
+
+/// API-02-019 发送报价（服务端生成 delivery_id 并确定接收人成员，P0-2）。
+pub async fn send_quote_delivery(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(quote_id): Path<Uuid>,
+    ApiJson(body): ApiJson<hope_crm::models::QuoteDeliveryReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_quote",
+        quote_id,
+        "deliver",
+    )
+    .await?;
+    let action = "crm_quote.delivery";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_quote",
+        Some(quote_id),
+        hope_crm::crm::send_quote_delivery(&mut tx, &wctx, quote_id, if_match(&headers), &body)
+            .await
+    );
+    let delivery_id = data["delivery_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_quote_delivery",
+        delivery_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-020 客户查看收到的报价。
+pub async fn portal_quote_view(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    Path(quote_id): Path<Uuid>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = TargetObject {
+        resource: "crm_quote",
+        id: quote_id,
+        customer_id: principal.customer_id,
+        ..Default::default()
+    };
+    authorize_target(&state, &req_id, &principal, &target, "crm_quote", "read").await?;
+    let data = hope_crm::crm::portal_quote_view(&state.pool, &principal, quote_id, state.now())
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-021 客户确认报价（仅接收人；delivery_id 由服务端核对/缺省自动匹配）。
+pub async fn portal_quote_confirm(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(quote_id): Path<Uuid>,
+    ApiJson(body): ApiJson<hope_crm::models::QuoteConfirmReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = TargetObject {
+        resource: "crm_quote",
+        id: quote_id,
+        customer_id: principal.customer_id,
+        ..Default::default()
+    };
+    authorize_target(&state, &req_id, &principal, &target, "crm_quote", "confirm").await?;
+    let action = "crm_quote.confirm";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::crm::confirm_quote(&mut tx, &wctx, quote_id, &body).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_quote",
+        quote_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+// ---------------- P0-4 最小复核接口 ----------------
+
+fn review_target(principal: &Principal, id: Uuid) -> TargetObject {
+    TargetObject {
+        resource: "crm_review",
+        id,
+        owner_employee_id: principal.employee_id,
+        dept_id: principal.primary_dept_id,
+        ..Default::default()
+    }
+}
+
+async fn submit_review(
+    state: &AppState,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    principal: Principal,
+    action: &str,
+    input: hope_crm::crm::ReviewInput,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = review_target(&principal, Uuid::nil());
+    authorize_target(state, &req_id, &principal, &target, "crm_review", "create").await?;
+    let payload = json!({
+        "kind": input.kind,
+        "customer_id": input.customer_id,
+        "lead_id": input.lead_id,
+        "reason": input.reason,
+        "evidence": input.evidence
+    });
+    let mut tx = match start_write(state, &principal, action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::crm::create_review(&mut tx, &wctx, &input).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    let review_id = data["review_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_review",
+        review_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// 协作申请（A 版最小接口，进入 crm_review 待复核）。
+pub async fn create_collaboration_request(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<hope_crm::models::ReviewCreateReq>,
+) -> ApiResult {
+    let input = hope_crm::crm::ReviewInput {
+        kind: "collaboration",
+        customer_id: body.customer_id,
+        lead_id: body.lead_id,
+        target_customer_id: body.target_customer_id,
+        target_lead_id: body.target_lead_id,
+        evidence: json!({
+            "employee_id": body.proposed_employee_id,
+            "role": body.role,
+            "grants": body.grants
+        }),
+        reason: body.reason,
+    };
+    submit_review(
+        &state,
+        ctx,
+        headers,
+        principal,
+        "crm_review.create:collaboration",
+        input,
+    )
+    .await
+}
+
+/// 归属申诉（A 版最小接口）。
+pub async fn create_ownership_appeal(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<hope_crm::models::ReviewCreateReq>,
+) -> ApiResult {
+    let input = hope_crm::crm::ReviewInput {
+        kind: "ownership",
+        customer_id: body.customer_id,
+        lead_id: body.lead_id,
+        target_customer_id: body.target_customer_id,
+        target_lead_id: body.target_lead_id,
+        evidence: json!({
+            "proposed_employee_id": body.proposed_employee_id,
+            "object_id": body.object_id
+        }),
+        reason: body.reason,
+    };
+    submit_review(
+        &state,
+        ctx,
+        headers,
+        principal,
+        "crm_review.create:ownership",
+        input,
+    )
+    .await
+}
+
+/// 客户删除申请（通过后进入回收站，不物理删除）。
+pub async fn create_customer_delete_request(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(customer_id): Path<Uuid>,
+    ApiJson(body): ApiJson<ReasonOnly>,
+) -> ApiResult {
+    let req_id = ctx.request_id.clone();
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        customer_id,
+        "update",
+    )
+    .await?;
+    let input = hope_crm::crm::ReviewInput {
+        kind: "delete",
+        customer_id: Some(customer_id),
+        lead_id: None,
+        target_customer_id: None,
+        target_lead_id: None,
+        evidence: json!({}),
+        reason: body.reason,
+    };
+    submit_review(
+        &state,
+        ctx,
+        headers,
+        principal,
+        "crm_review.create:delete",
+        input,
+    )
+    .await
+}
+
+/// 线索合并（保留原咨询与来源，合并后退出分配）。
+pub async fn merge_lead(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(source_id): Path<Uuid>,
+    ApiJson(body): ApiJson<hope_crm::models::LeadMergeReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_lead", source_id, "update").await?;
+    let action = "crm_lead.merge";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_lead",
+        Some(source_id),
+        hope_crm::crm::merge_lead(
+            &mut tx,
+            &wctx,
+            source_id,
+            body.target_lead_id,
+            if_match(&headers),
+            &body.reason
+        )
+        .await
+    );
+    finish_write(
+        &state, tx, &principal, action, &headers, "crm_lead", source_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-060/061/062 复核裁定/拒绝/撤回。
+pub async fn transition_review(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<hope_crm::models::ReviewActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_review", id, &act).await?;
+    let action = format!("crm_review.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "crm_review",
+        Some(id),
+        hope_crm::crm::transition_review(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "crm_review", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-053 / SM0209-1 咨询交接结果人工核实（确认新建/确认追加/判无效，P0-4 A）。
+pub async fn transition_inquiry(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<hope_crm::models::InquiryActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_inquiry", id, &act).await?;
+    let action = format!("crm_inquiry.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = match hope_crm::crm::transition_inquiry(&mut tx, &wctx, id, &act, &body).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
+    finish_write(&state, tx, &principal, &action, &headers, "crm_inquiry", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
 }

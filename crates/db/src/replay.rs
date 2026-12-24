@@ -59,7 +59,10 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("crm_stage_event", "crm_stage_event", "event_id"),
     ("crm_quote", "crm_quote", "quote_id"),
     ("crm_quote_line", "crm_quote_line", "line_id"),
+    ("crm_quote_delivery", "crm_quote_delivery", "delivery_id"),
     ("desk_todo", "desk_todo", "todo_id"),
+    ("sys_file", "sys_file", "file_id"),
+    ("sys_upload", "sys_upload", "upload_id"),
 ];
 
 /// 幂等重放：按结果对象读取当前安全视图（不含凭据摘要），返回同一对象标识。

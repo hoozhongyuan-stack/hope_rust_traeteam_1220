@@ -372,3 +372,96 @@ pub struct PoolActionReq {
 pub struct ReasonOnly {
     pub reason: String,
 }
+
+// ---------------- P0 补充最小契约 ----------------
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadInit {
+    pub name: String,
+    pub size: i64,
+    pub mime: String,
+    pub purpose: String,
+    #[serde(default)]
+    pub object_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadComplete {
+    pub digest: String,
+    /// A 版最小流式上传：base64 内容随核验提交（生产替换为对象存储直传）。
+    pub content_base64: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportReq {
+    pub object_type: String,
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub filters: Value,
+    #[serde(default)]
+    pub approval_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteDeliveryReq {
+    pub contact_id: Uuid,
+    pub channel: String,
+    #[serde(default)]
+    pub expire_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteConfirmReq {
+    #[serde(default)]
+    pub delivery_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCreateReq {
+    #[serde(default)]
+    pub customer_id: Option<Uuid>,
+    #[serde(default)]
+    pub lead_id: Option<Uuid>,
+    #[serde(default)]
+    pub target_lead_id: Option<Uuid>,
+    #[serde(default)]
+    pub target_customer_id: Option<Uuid>,
+    #[serde(default)]
+    pub object_id: Option<Uuid>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<String>,
+    #[serde(default)]
+    pub proposed_employee_id: Option<Uuid>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadMergeReq {
+    pub target_lead_id: Uuid,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewActionReq {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InquiryActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub lead_id: Option<Uuid>,
+    #[serde(default)]
+    pub customer_id: Option<Uuid>,
+}

@@ -130,8 +130,8 @@ pub async fn create_entity(
     }
     let id: Uuid = sqlx::query_scalar(
         r#"
-        INSERT INTO sys_entity (code, name, legal_no, billing, active, created_at, updated_at)
-        VALUES ($1, $2, $3, '{}'::jsonb, true, $4, $4)
+        INSERT INTO sys_entity (code, name, legal_no, billing, active, disabled_at, created_at, updated_at)
+        VALUES ($1, $2, $3, '{}'::jsonb, false, $4, $4, $4)
         RETURNING id
         "#,
     )
@@ -150,7 +150,7 @@ pub async fn create_entity(
         "sys_entity",
         Some(id),
         None,
-        Some(json!({"code": input.code.trim(), "name": input.name.trim(), "active": true})),
+        Some(json!({"code": input.code.trim(), "name": input.name.trim(), "active": false})),
     )
     .await?;
     Ok(id)

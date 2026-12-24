@@ -106,7 +106,7 @@ pub async fn create_entity(
     let rv = row_version_of(&state, "sys_entity", id).await;
     Ok(ApiOk::new(
         &req_id,
-        json!({"id": id, "active": true, "row_version": rv}),
+        json!({"id": id, "active": false, "row_version": rv}),
     ))
 }
 

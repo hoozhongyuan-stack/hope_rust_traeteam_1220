@@ -35,6 +35,7 @@ rand = "0.8"
 http = "1"
 serde_urlencoded = "0.7"
 bigdecimal = { version = "0.4", default-features = false, features = ["std"] }
+base64 = "0.22"
 
 hope-core = { path = "crates/core" }
 hope-db = { path = "crates/db" }
