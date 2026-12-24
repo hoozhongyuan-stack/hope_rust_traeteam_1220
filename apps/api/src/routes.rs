@@ -16,6 +16,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/sessions/verify", post(auth::verify_mfa))
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/auth/csrf", get(auth::csrf))
         .route(
             "/api/v1/auth/password/complete",
             post(auth::complete_password),

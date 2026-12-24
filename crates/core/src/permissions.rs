@@ -269,6 +269,13 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "岗位列表",
     ),
     p(
+        "API-09-058",
+        "api.09.058",
+        "org_position",
+        "config_roles",
+        "岗位角色配置列表",
+    ),
+    p(
         "API-09-059",
         "api.09.059",
         "org_employee",

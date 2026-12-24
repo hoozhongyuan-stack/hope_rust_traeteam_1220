@@ -46,6 +46,7 @@ pub async fn create_site(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -85,6 +86,7 @@ pub async fn update_site(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -123,6 +125,7 @@ pub async fn branding(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -169,6 +172,7 @@ pub async fn transition_site(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, status, version, code, history_id) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,

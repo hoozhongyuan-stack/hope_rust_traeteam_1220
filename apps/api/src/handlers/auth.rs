@@ -224,15 +224,60 @@ pub async fn logout(
     Ok(ApiOk::new(&req_id, json!({"revoked": true})))
 }
 
+/// API-09-032 获取本站会话防伪值：仅当前有效会话可取，返回 `csrf` 与到期时间，不缓存（B1-FE-02）。
+pub async fn csrf(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+) -> Result<Response, ApiErr> {
+    let req_id = ctx.request_id;
+    let session_err = || map_err(&req_id, ApiError::new(401, "09_032_SESSION", "会话失效"));
+    let Some(token) = crate::extract::extract_token(&headers) else {
+        return Err(session_err());
+    };
+    let now = state.now();
+    let principal = match hope_iam::authenticate(&state.pool, &token, now).await {
+        Ok(p) => p,
+        Err(_) => return Err(session_err()),
+    };
+    let expires_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT expires_at FROM iam_session WHERE id = $1")
+            .bind(principal.session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| map_err(&req_id, ApiError::internal(e)))?;
+    let Some(expires_at) = expires_at else {
+        return Err(session_err());
+    };
+    let envelope = hope_core::response::ok(
+        &req_id,
+        json!({
+            "csrf": hope_iam::csrf_token_for(&token),
+            "expires_at": hope_core::format_beijing(expires_at),
+        }),
+    );
+    let mut resp = Json(envelope).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
 pub async fn me(
     State(state): State<AppState>,
     ctx: RequestCtx,
+    headers: HeaderMap,
     Auth(principal): Auth,
 ) -> ApiResult {
     let now = state.now();
-    let data = hope_iam::me_view(&state.pool, &principal, now)
+    let mut data = hope_iam::me_view(&state.pool, &principal, now)
         .await
         .map_err(|e| map_err(&ctx.request_id, e))?;
+    // API-09-028：返回当前会话防伪值（B1-FE-02），与 GET /auth/csrf 同源一致。
+    if let Some(token) = crate::extract::extract_token(&headers)
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("csrf".into(), json!(hope_iam::csrf_token_for(&token)));
+    }
     Ok(ApiOk::new(&ctx.request_id, data))
 }
 

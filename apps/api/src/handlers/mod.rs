@@ -227,12 +227,15 @@ pub async fn record_rejection(
 }
 
 /// 服务调用失败时记录拒绝审计并转换为 API 错误。
+/// B1-FE-01：先回滚业务事务释放行锁，再由独立连接写拒绝审计；避免持有
+/// `iam_account` 等行锁时插入 `sys_audit`（外键 FOR KEY SHARE）造成自锁/连锁阻塞。
 #[macro_export]
 macro_rules! svc_try {
-    ($state:expr, $req_id:expr, $principal:expr, $action:expr, $otype:expr, $oid:expr, $expr:expr) => {{
+    ($state:expr, $tx:expr, $req_id:expr, $principal:expr, $action:expr, $otype:expr, $oid:expr, $expr:expr) => {{
         match $expr {
             Ok(v) => v,
             Err(e) => {
+                let _ = $tx.rollback().await;
                 $crate::handlers::record_rejection(
                     &$state,
                     &$req_id,

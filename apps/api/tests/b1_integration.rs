@@ -1229,6 +1229,76 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         "logout 审计必须带实体范围"
     );
 
+    // B1-FE-02：GET /auth/csrf（API-09-032）与 auth/me.csrf（API-09-028）
+    let (csrf_cookie, status, _, login_csrf) = login_staff(
+        &env.app,
+        &format!("admin-{}", env.suffix),
+        "Admin#12345",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let csrf_get = Req::new(Method::GET, "/api/v1/auth/csrf")
+        .cookie(Some(&csrf_cookie))
+        .send(&env.app)
+        .await;
+    assert_eq!(csrf_get.status, 200, "{}", csrf_get.body);
+    let fetched_csrf = csrf_get.body["data"]["csrf"].as_str().unwrap().to_string();
+    assert_eq!(fetched_csrf, hope_iam::csrf_token_for(&csrf_cookie));
+    assert_eq!(fetched_csrf, login_csrf);
+    assert!(
+        csrf_get.body["data"]["expires_at"]
+            .as_str()
+            .unwrap()
+            .ends_with("+08:00")
+    );
+    assert_eq!(
+        csrf_get
+            .headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "防伪值接口不得缓存"
+    );
+    // 负向：无会话或失效会话不可取防伪值（401 09_032_SESSION）
+    let csrf_anon = Req::new(Method::GET, "/api/v1/auth/csrf")
+        .send(&env.app)
+        .await;
+    assert_eq!(csrf_anon.status, 401, "{}", csrf_anon.body);
+    assert_eq!(csrf_anon.body["code"], "09_032_SESSION");
+    let csrf_bad = Req::new(Method::GET, "/api/v1/auth/csrf")
+        .cookie(Some("invalid-session-token"))
+        .send(&env.app)
+        .await;
+    assert_eq!(csrf_bad.status, 401, "{}", csrf_bad.body);
+    assert_eq!(csrf_bad.body["code"], "09_032_SESSION");
+    // auth/me 返回同一 csrf（API-09-028）
+    let me_csrf = Req::new(Method::GET, "/api/v1/auth/me")
+        .cookie(Some(&csrf_cookie))
+        .send(&env.app)
+        .await;
+    assert_eq!(me_csrf.status, 200, "{}", me_csrf.body);
+    assert_eq!(me_csrf.body["data"]["csrf"], fetched_csrf);
+    // 负向：错误 CSRF 拒绝；正向：/auth/csrf 取得的 CSRF 可用于 Cookie 写操作
+    let k = key();
+    let wrong_csrf = Req::new(Method::POST, "/api/v1/auth/logout")
+        .cookie(Some(&csrf_cookie))
+        .csrf(Some("wrong-csrf"))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(wrong_csrf.status, 403, "{}", wrong_csrf.body);
+    assert_eq!(wrong_csrf.body["code"], "CSRF_FAILED");
+    let k = key();
+    let ok_csrf = Req::new(Method::POST, "/api/v1/auth/logout")
+        .cookie(Some(&csrf_cookie))
+        .csrf(Some(&fetched_csrf))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(ok_csrf.status, 200, "{}", ok_csrf.body);
+    assert_eq!(ok_csrf.body["data"]["revoked"], true);
+
     // ETag：单对象响应携带基于 row_version 的 ETag
     let emp_get = env
         .acall(
@@ -1960,6 +2030,10 @@ async fn it_09_02_permission_isolation_audit_fields() {
     let cust_login = login_customer(&env.app, &format!("ca-{}", env.suffix), "Admin#12345").await;
     assert_eq!(cust_login.status, 200, "{}", cust_login.body);
     let cust_token = cust_login.set_cookie_token();
+    let old_cust_csrf = cust_login.body["data"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let cust_ctx = Req::new(Method::GET, "/api/v1/portal/contexts")
         .bearer(Some(&cust_token))
         .send(&env.app)
@@ -2043,6 +2117,49 @@ async fn it_09_02_permission_isolation_audit_fields() {
         member_a.to_string()
     );
     assert_eq!(new_session_me.body["data"]["site_id"], site1.to_string());
+    // B1-FE-02：轮换 Cookie 后经响应头 X-CSRF-Token 返回新会话防伪值；旧 CSRF 失效、新 CSRF 可用
+    let rotated_csrf = own_switch
+        .headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(!rotated_csrf.is_empty(), "切换空间必须返回新会话 CSRF");
+    assert_eq!(rotated_csrf, hope_iam::csrf_token_for(&rotated_token));
+    assert_ne!(rotated_csrf, old_cust_csrf);
+    assert_eq!(
+        own_switch
+            .headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let member_a_rv: i64 = sqlx::query_scalar("SELECT row_version FROM iam_member WHERE id = $1")
+        .bind(member_a)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let k = key();
+    let stale_csrf_write = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .cookie(Some(&rotated_token))
+        .csrf(Some(&old_cust_csrf))
+        .body(json!({"display_name": "旧防伪值写入"}))
+        .idem(&k)
+        .if_match(member_a_rv)
+        .send(&env.app)
+        .await;
+    assert_eq!(stale_csrf_write.status, 403, "{}", stale_csrf_write.body);
+    assert_eq!(stale_csrf_write.body["code"], "CSRF_FAILED");
+    let k = key();
+    let fresh_csrf_write = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .cookie(Some(&rotated_token))
+        .csrf(Some(&rotated_csrf))
+        .body(json!({"display_name": "轮换后客户"}))
+        .idem(&k)
+        .if_match(member_a_rv)
+        .send(&env.app)
+        .await;
+    assert_eq!(fresh_csrf_write.status, 200, "{}", fresh_csrf_write.body);
     // 客户访问员工接口被拒
     let cust_staff = Req::new(
         Method::GET,
@@ -2870,6 +2987,42 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
         )
         .await;
     assert_eq!(sensitive_ok.status, 200, "{}", sensitive_ok.body);
+    // B1-FE-06：G05 岗位默认角色可回读（API-09-058 / org-position-role 列表）
+    let pos_roles_list = env
+        .acall(
+            Method::GET,
+            "/api/v1/staff/records/org-position-role",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(pos_roles_list.status, 200, "{}", pos_roles_list.body);
+    let pos_role_items = pos_roles_list.body["data"]["items"].as_array().unwrap();
+    let saved_pos_role = pos_role_items.iter().find(|i| {
+        i["dept_id"] == dept.to_string()
+            && i["position_id"] == pos_id.to_string()
+            && i["role_id"] == role_admin.to_string()
+    });
+    assert!(
+        saved_pos_role.is_some(),
+        "已保存的岗位默认角色必须可回读: {}",
+        pos_roles_list.body
+    );
+    assert_eq!(saved_pos_role.unwrap()["sensitive"], true);
+    let me_admin = env
+        .acall(Method::GET, "/api/v1/auth/me", None, None, None)
+        .await;
+    assert_eq!(me_admin.status, 200, "{}", me_admin.body);
+    assert!(
+        me_admin.body["data"]["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["api_id"] == "API-09-058"),
+        "权限目录须包含 API-09-058: {}",
+        me_admin.body
+    );
     let k = key();
     let disabled_pos = env
         .acall(
@@ -3279,6 +3432,61 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     .await
     .unwrap();
     assert_eq!(active_admins, 1, "至少保留一名有效管理员");
+
+    // B1-FE-01：最后管理员停用被拒（09_027_LAST_ADMIN）必须在超时内返回，不得因持行锁写拒绝审计自锁；
+    // 且拒绝后同一账号登录不得被遗留锁阻塞。
+    let survivor: Uuid = sqlx::query_scalar(
+        r#"
+        SELECT a.id FROM iam_binding b
+        JOIN iam_role r ON r.id = b.role_id JOIN iam_account a ON a.id = b.account_id
+        WHERE r.code = 'org_admin' AND r.active AND a.state = 'active' AND b.revoked_at IS NULL
+        LIMIT 1
+        "#,
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let survivor_token = if survivor == env.admin_account_id {
+        env.admin_token.clone()
+    } else {
+        env.second_admin_token.clone()
+    };
+    let survivor_login = if survivor == env.admin_account_id {
+        format!("admin-{}", env.suffix)
+    } else {
+        format!("admin2-{}", env.suffix)
+    };
+    let survivor_rv = account_rv(&env.pool, survivor).await;
+    let k = key();
+    let app = env.app.clone();
+    let token = survivor_token.clone();
+    let disable_self = async move {
+        Req::new(
+            Method::POST,
+            format!("/api/v1/staff/accounts/{survivor}/disable"),
+        )
+        .bearer(Some(&token))
+        .body(json!({"reason": "最后管理员自停用"}))
+        .idem(&k)
+        .if_match(survivor_rv)
+        .send(&app)
+        .await
+    };
+    let last_admin = tokio::time::timeout(std::time::Duration::from_secs(5), disable_self)
+        .await
+        .expect("最后管理员停用不得自锁阻塞（B1-FE-01）");
+    assert_eq!(last_admin.status, 409, "{}", last_admin.body);
+    assert_eq!(last_admin.body["code"], "09_027_LAST_ADMIN");
+    let app = env.app.clone();
+    let login_name = survivor_login.clone();
+    let relogin = async move {
+        let (_, status, body, _) = login_staff(&app, &login_name, "Admin#12345", None).await;
+        (status, body)
+    };
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), relogin)
+        .await
+        .expect("最后管理员停用被拒后登录不得阻塞（B1-FE-01）");
+    assert_eq!(status, 200, "{}", body);
 
     env.cleanup().await;
 }
@@ -4157,6 +4365,34 @@ async fn it_15_03_calendar_profile() {
         .await;
     assert_eq!(ex_ok.status, 200, "{}", ex_ok.body);
     let day_id = ex_ok.body["data"]["id"].as_str().unwrap().to_string();
+    // B1-FE-04：例外日写入 200 后列表与详情可读（sys-calendar-day 鉴权归 sys_calendar list_day/read_day）
+    let cal_day_list = env
+        .acall(
+            Method::GET,
+            "/api/v1/staff/records/sys-calendar-day",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(cal_day_list.status, 200, "{}", cal_day_list.body);
+    let day_items = cal_day_list.body["data"]["items"].as_array().unwrap();
+    assert!(
+        day_items.iter().any(|i| i["id"] == day_id),
+        "写入的例外日必须出现在列表中: {}",
+        cal_day_list.body
+    );
+    let cal_day_get = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/sys-calendar-day/{day_id}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(cal_day_get.status, 200, "{}", cal_day_get.body);
+    assert_eq!(cal_day_get.body["data"]["id"], day_id);
     // 更新例外日：审计 before 包含完整 shifts
     let k = key();
     let ex_rest = env

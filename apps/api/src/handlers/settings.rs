@@ -92,6 +92,7 @@ pub async fn create_entity(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -139,6 +140,7 @@ pub async fn transition_entity(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, active, version, code, history_id) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -224,6 +226,7 @@ pub async fn preview_setting(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -277,6 +280,7 @@ pub async fn submit_setting(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -346,6 +350,7 @@ pub async fn transition_setting(
     let data: Value = if act == "sm1505-1-a01" {
         svc_try!(
             state,
+            tx,
             req_id,
             principal,
             &action,
@@ -366,6 +371,7 @@ pub async fn transition_setting(
     } else {
         svc_try!(
             state,
+            tx,
             req_id,
             principal,
             &action,
@@ -425,6 +431,7 @@ pub async fn create_dict_item(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -471,6 +478,7 @@ pub async fn update_dict_item(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -525,6 +533,7 @@ pub async fn transition_dict_item(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, active, version, code, history_id) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -599,6 +608,7 @@ pub async fn create_calendar(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, revision) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -638,6 +648,7 @@ pub async fn calendar_exception(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -698,6 +709,7 @@ pub async fn company_profile(
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,

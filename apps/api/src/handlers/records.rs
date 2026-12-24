@@ -26,6 +26,8 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "org-dept" => ("org_dept", "list", "read"),
         "org-head" => ("org_head", "list", "read"),
         "org-position" => ("org_position", "list", "read"),
+        // B1-FE-06：岗位默认角色配置列表（API-09-058），鉴权资源归 org_position
+        "org-position-role" => ("org_position_role", "config_roles", "config_roles"),
         "org-assignment" => ("org_assignment", "list", "read"),
         "org-employee" => ("org_employee", "list", "read"),
         "org-handover" => ("org_handover", "list", "read"),

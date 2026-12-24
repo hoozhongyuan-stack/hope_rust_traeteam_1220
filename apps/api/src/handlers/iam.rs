@@ -63,6 +63,7 @@ pub async fn create_dept(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -102,6 +103,7 @@ pub async fn update_dept(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -140,6 +142,7 @@ pub async fn reparent_dept(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -178,6 +181,7 @@ pub async fn set_head(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let head_id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -233,6 +237,7 @@ pub async fn create_position(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -280,6 +285,7 @@ pub async fn position_roles(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -323,6 +329,7 @@ pub async fn transition_dept(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -366,6 +373,7 @@ pub async fn transition_position(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -428,6 +436,7 @@ pub async fn create_employee(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -467,6 +476,7 @@ pub async fn update_employee(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -513,6 +523,7 @@ pub async fn create_assignment(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -575,6 +586,7 @@ pub async fn create_handover(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -622,6 +634,7 @@ pub async fn transition_handover(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -683,6 +696,7 @@ pub async fn transition_handover_item(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -743,6 +757,7 @@ pub async fn transition_employee(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -799,6 +814,7 @@ pub async fn create_account(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -863,6 +879,7 @@ pub async fn reset_account(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -922,6 +939,7 @@ pub async fn disable_account(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (out, revoked) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -991,6 +1009,7 @@ pub async fn transition_account(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -1051,6 +1070,7 @@ pub async fn create_binding(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let binding_id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1104,6 +1124,7 @@ pub async fn create_role(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1143,6 +1164,7 @@ pub async fn update_role(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (id, version) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1189,6 +1211,7 @@ pub async fn transition_role(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let out = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         &action,
@@ -1230,6 +1253,7 @@ pub async fn create_rule(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let id = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1272,6 +1296,7 @@ pub async fn access_check(
     let now = state.now();
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1324,6 +1349,7 @@ pub async fn revoke_session(
     };
     let revoked_at = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1467,6 +1493,7 @@ pub async fn switch_context(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let (data, new_token) = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,
@@ -1485,8 +1512,17 @@ pub async fn switch_context(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    // 轮换后的新会话凭据只经安全 Cookie 下发（响应体不含令牌），旧会话令牌立即失效（B1-R07/R11）。
-    let resp = ApiOk::new(&req_id, data).into_response();
+    // 轮换后的新会话凭据只经安全 Cookie 下发（响应体不含令牌），旧会话令牌立即失效（B1-R07/R11）；
+    // 新会话防伪值经响应头 X-CSRF-Token 返回，供前端轮换后立即恢复写操作（B1-FE-02）。
+    let new_csrf = hope_iam::csrf_token_for(&new_token);
+    let mut resp = ApiOk::new(&req_id, data).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&new_csrf) {
+        resp.headers_mut().insert("x-csrf-token", value);
+    }
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     Ok(crate::handlers::auth::with_cookie(resp, Some(&new_token)))
 }
 
@@ -1519,6 +1555,7 @@ pub async fn me_profile(
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
     let data = svc_try!(
         state,
+        tx,
         req_id,
         principal,
         action,

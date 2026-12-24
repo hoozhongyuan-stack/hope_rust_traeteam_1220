@@ -279,6 +279,7 @@ pub async fn load_target(
         "sys_dict_item" => "sys_dict_item",
         "sys_calendar" => "sys_calendar",
         "sys_calendar_day" => "sys_calendar_day",
+        "org_position_role" => "org_position_role",
         "sys_profile" => "sys_profile",
         "sys_audit" => "sys_audit",
         _ => "unknown",
@@ -511,6 +512,25 @@ pub async fn load_target(
                 return Err(ApiError::not_found());
             }
         }
+        "org_position_role" => {
+            let dept: Uuid =
+                sqlx::query_scalar("SELECT dept_id FROM org_position_role WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            t.dept_id = Some(dept);
+            t.dept_ancestors = dept_ancestors(pool, dept).await?;
+            t.entity_id = sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT entity_id FROM org_dept WHERE id = $1",
+            )
+            .bind(dept)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .flatten();
+        }
         "sys_profile" => {
             let entity_id: Uuid =
                 sqlx::query_scalar("SELECT default_entity_id FROM sys_profile WHERE id = $1")
@@ -645,10 +665,20 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "sys_dict_item" => "sys_dict_item",
         "sys_calendar" => "sys_calendar",
         "sys_calendar_day" => "sys_calendar_day",
+        "org_position_role" => "org_position_role",
         "sys_profile" => "sys_profile",
         "sys_audit" => "sys_audit",
         _ => return None,
     })
+}
+
+/// 记录表的授权资源映射：日历例外日与岗位角色配置归属其主资源（B1-FE-04/06）。
+fn authz_resource_for(resource: &str) -> &str {
+    match resource {
+        "sys_calendar_day" => "sys_calendar",
+        "org_position_role" => "org_position",
+        other => other,
+    }
 }
 
 pub async fn list_records(
@@ -659,10 +689,11 @@ pub async fn list_records(
     now: DateTime<Utc>,
 ) -> AppResult<Vec<Value>> {
     let table = table_for_resource(resource).ok_or_else(ApiError::not_found)?;
+    let authz_resource = authz_resource_for(resource);
     let rules = load_rules(pool, principal.account_id, principal.member_id, now).await?;
     let has_any = rules.iter().any(|r| {
         r.effect == Effect::Allow
-            && (r.resource == "*" || r.resource == resource)
+            && (r.resource == "*" || r.resource == authz_resource)
             && (r.action == "*" || r.action == action)
             && r.starts_at <= now
             && r.ends_at.is_none_or(|e| e > now)
@@ -689,7 +720,7 @@ pub async fn list_records(
             Ok(t) => t,
             Err(_) => continue,
         };
-        let decision = evaluate(principal, &rules, &target, resource, action, now);
+        let decision = evaluate(principal, &rules, &target, authz_resource, action, now);
         if decision.allowed {
             hope_db::replay::scrub_public(&mut value);
             apply_field_modes(&mut value, &decision.fields);
@@ -709,9 +740,18 @@ pub async fn get_record(
     now: DateTime<Utc>,
 ) -> AppResult<Value> {
     let table = table_for_resource(resource).ok_or_else(ApiError::not_found)?;
+    let authz_resource = authz_resource_for(resource);
     let target = load_target(pool, resource, id, now).await?;
-    let decision =
-        authorize_or_deny(pool, trace_key, principal, &target, resource, action, now).await?;
+    let decision = authorize_or_deny(
+        pool,
+        trace_key,
+        principal,
+        &target,
+        authz_resource,
+        action,
+        now,
+    )
+    .await?;
     let sql = format!("SELECT to_jsonb(t) AS row FROM {table} t WHERE t.id = $1");
     let row = sqlx::query(&sql)
         .bind(id)
