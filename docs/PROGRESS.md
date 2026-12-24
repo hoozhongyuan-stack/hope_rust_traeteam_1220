@@ -1,6 +1,6 @@
 # 进度台账
 
-> 更新时间：2026-12-24 17:29（北京时间）
+> 更新时间：2026-12-24 18:48（北京时间）
 > 台账规则：状态仅允许「未开始 / 进行中 / 待验收 / 已验收 / 阻断」。B0 已验收，B1 起未开始，不得预填完成。证据须可核验；实现与验收、模拟与实测分开标注。每次更新须同步修改本表与文首北京时间。
 
 ## 进度表
@@ -15,8 +15,8 @@
 | B0 | 编写工程硬规则 `AGENTS.md` | 03 Rust 架构与数据库 | 已验收 | [AGENTS.md](../AGENTS.md)；整改提交 ac002ae、复验提交 651b657；CI 运行 51534888634/51534895245/51535277541/51535285864；[docs/QUALITY.md](QUALITY.md) 复验记录；验收人 05，验收日期 2026-12-24 | 2026-12-24 15:24 |
 | B0 | 建立 CI 骨架（文档检查常开，Rust / Node 任务按目录存在启用） | 03 Rust 架构与数据库 | 已验收 | [.github/workflows/ci.yml](../.github/workflows/ci.yml)、[scripts/ci/check_docs.py](../scripts/ci/check_docs.py)；整改提交 ac002ae、复验提交 651b657；CI 运行 51534888634/51534895245/51535277541/51535285864；[docs/QUALITY.md](QUALITY.md) 复验记录；验收人 05，验收日期 2026-12-24 | 2026-12-24 15:24 |
 | B0 | 提交并推送分支 `b0/baseline`，等待独立复核（不合并 main） | 03 Rust 架构与数据库 | 已验收 | 分支 `b0/baseline` 已推送；整改提交 ac002ae、复验提交 651b657；CI 运行 51534888634/51534895245/51535277541/51535285864；[docs/QUALITY.md](QUALITY.md) 复验记录；未合并 main、未打 tag、未发布；验收人 05，验收日期 2026-12-24 | 2026-12-24 15:24 |
-| B1 | 工程地基与身份权限：Cargo workspace、`api`/`worker` 入口、迁移基线与账号分离、Nuxt/后台工作区、认证会话、组织权限（模块 9）、设置基座（模块 15）与公共契约 | 03 Rust 架构与数据库 | 待验收 | 分支 `b1/platform`；平台实现提交 `3482bea`；05 验收不通过（[docs/QUALITY.md](QUALITY.md) §8.3 共 16 条阻断）后整改提交 `dbeb3d2`；CI 运行 `51555361285`（文档、Rust fmt/clippy -D warnings/build/迁移校验/账号分离/真实 PG18 测试全部通过）；同步修正 [docs/TECH.md](TECH.md) 与追踪矩阵已落地清单；追加迁移 [migrations/20261224000200_b1_remediation.sql](../migrations/20261224000200_b1_remediation.sql) 与回退脚本 [scripts/db/b1_remediation_rollback.sql](../scripts/db/b1_remediation_rollback.sql)；B1 仅后端与契约，Nuxt/后台工作区与前端页面不在本阶段范围；16 条阻断已整改，待 05 复验 | 2026-12-24 17:29 |
-| B1 | 公共契约与集成测试基座（幂等、错误码、审计、编号、日历） | 03 Rust 架构与数据库 | 待验收 | 分支 `b1/platform`；实现提交 `3482bea`、整改提交 `dbeb3d2`；CI 运行 `51555361285` 通过；统一响应/错误码、`If-Match`/`ETag` 版本、`Idempotency-Key` 幂等重放、CSRF、审计只追加与北京时间、Argon2id、日志脱敏、权限点目录与逐对象鉴权、字段级裁剪脱敏已落地；[apps/api/tests/b1_integration.rs](../apps/api/tests/b1_integration.rs) 8 项集成测试 + 16 项单元测试通过（覆盖越权/审计/状态机/Worker/迁移分离/并发/审批绕过/字段脱敏）；消除静默跳过与弱断言；未合并 main、未打 tag、未发布；待 05 复验 | 2026-12-24 17:29 |
+| B1 | 工程地基与身份权限：Cargo workspace、`api`/`worker` 入口、迁移基线与账号分离、Nuxt/后台工作区、认证会话、组织权限（模块 9）、设置基座（模块 15）与公共契约 | 03 Rust 架构与数据库 | 待验收 | 分支 `b1/platform`；平台实现提交 `3482bea`；首轮整改提交 `dbeb3d2`；第二轮复验残余阻断 B1-R01~R10（[docs/QUALITY.md](QUALITY.md) §9.3）后第三轮整改提交 `d735439`；CI 运行 `51568634249`（文档、Rust fmt/clippy -D warnings/build/迁移校验/账号分离/真实 PG18 测试 8 集成+16 单元=24 项全部通过）；追加迁移 [migrations/20261224000300_b1_round3.sql](../migrations/20261224000300_b1_round3.sql) 与回退脚本 [scripts/db/b1_round3_rollback.sql](../scripts/db/b1_round3_rollback.sql)；B1 仅后端与契约，Nuxt/后台工作区与前端页面不在本阶段范围；R01–R10 已整改（带外投递 outbox、审批绑定与一次性消费、org_admin 收敛、审计范围与脱敏、会话轮换等），待 05 复验 | 2026-12-24 18:48 |
+| B1 | 公共契约与集成测试基座（幂等、错误码、审计、编号、日历） | 03 Rust 架构与数据库 | 待验收 | 分支 `b1/platform`；实现提交 `3482bea`、首轮整改 `dbeb3d2`、第三轮整改 `d735439`；CI 运行 `51568634249` 通过（24 项测试 0 失败）；统一响应/错误码、`If-Match`/`ETag`（含创建类响应 row_version）、`Idempotency-Key` 幂等重放、CSRF、审计只追加与北京时间/范围过滤/脱敏、Argon2id、带外凭据投递适配器、日志脱敏、权限点目录与逐对象鉴权、字段级裁剪脱敏已落地；[apps/api/tests/b1_integration.rs](../apps/api/tests/b1_integration.rs) 8 项集成测试 + 16 项单元测试通过（新增 MFA/代设密码负向、审批复用/跨对象/版本不符、org_admin 自扩权拒绝、跨客户成员拒绝、无范围审计不可见、站点审计脱敏、会话轮换等）；未合并 main、未打 tag、未发布；待 05 复验 | 2026-12-24 18:48 |
 | B2 | 获客与销售：官网管理（1）、CRM 客户管理（2）、工作台待办联动（13）及 §18 联动验收 | 待派工 | 未开始 | — | 2026-12-24 14:46 |
 | B3 | 签约与履约：合同管理（3）、项目交付（4）、工单管理（5）及 §19 验收 | 待派工 | 未开始 | — | 2026-12-24 14:46 |
 | B4 | 财务与激励：财务与客户对账（6）、产品与软件资产管理（7）、业绩与销售提成（8）及数值复核 | 待派工 | 未开始 | — | 2026-12-24 14:46 |
