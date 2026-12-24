@@ -5541,3 +5541,321 @@ async fn it_b2_p2_crm_ops() {
     let _ = base;
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn it_b2_p3_search_audience_and_missing_contact_submission() {
+    let env = TestEnv::setup().await;
+    let site = create_active_site(&env, &format!("SA-{}", env.suffix)).await;
+    let host = format!("sa-{}.example.com", env.suffix);
+    let origin = format!("https://{host}");
+    let _ = publish_site_fixture(&env, site, &host).await;
+
+    // 1) 受限页：受众来自区块 props.audience（/api 新建页面 audience 默认 public）
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let restricted_block = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": null,
+                "title": "合作伙伴内部专刊",
+                "path": "/partner-only",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "伙伴专刊正文", "audience": "customer", "html": "<p>SECRET-PARTNER-BODY-9911</p>"}}],
+                "seo": {"title": "合作伙伴内部专刊", "description": "合作伙伴专刊（需客户登录）", "indexable": false}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(restricted_block.status, 200, "{}", restricted_block.body);
+    let pv_restricted = Uuid::parse_str(
+        restricted_block.body["data"]["version_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    // 受限页：受众来自 cms_page.audience（页面主档）
+    let page_aud = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/cms-page",
+            Some(json!({"site_id": site, "title": "伙伴政策页", "kind": "single", "path": "/partner-policy"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(page_aud.status, 200, "{}", page_aud.body);
+    let page_aud_id = Uuid::parse_str(page_aud.body["data"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE cms_page SET audience = 'customer' WHERE id = $1")
+        .bind(page_aud_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let pv_page_aud = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": page_aud_id,
+                "title": "伙伴政策页",
+                "path": "/partner-policy",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "伙伴政策", "html": "<p>SECRET-POLICY</p>"}}],
+                "seo": {"title": "伙伴政策页", "description": "内部政策", "indexable": false}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(pv_page_aud.status, 200, "{}", pv_page_aud.body);
+    let pv_page_aud_id =
+        Uuid::parse_str(pv_page_aud.body["data"]["version_id"].as_str().unwrap()).unwrap();
+    // 公开页
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let public_page = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/page-versions"),
+            Some(json!({
+                "page_id": null,
+                "title": "公开新闻样本",
+                "path": "/news/public-sample",
+                "kind": "single",
+                "layout": [{"component": "rich", "revision": 1, "props": {"title": "公开正文", "html": "<p>PUBLIC-BODY</p>"}}],
+                "seo": {"title": "公开新闻样本", "description": "公开描述", "indexable": true}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(public_page.status, 200, "{}", public_page.body);
+    let pv_public =
+        Uuid::parse_str(public_page.body["data"]["version_id"].as_str().unwrap()).unwrap();
+    for vid in [pv_restricted, pv_page_aud_id, pv_public] {
+        for act in ["sm0106-1-a01", "sm0106-1-a04"] {
+            let r = env
+                .acall(
+                    Method::POST,
+                    &format!("/api/v1/staff/actions/cms-page-version/{vid}/{act}"),
+                    Some(json!({"reason": "审核", "approval_id": null})),
+                    Some(&key()),
+                    None,
+                )
+                .await;
+            assert_eq!(r.status, 200, "{act}: {}", r.body);
+        }
+    }
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let rel = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/releases"),
+            Some(
+                json!({"versions": [pv_restricted, pv_page_aud_id, pv_public], "content_ids": []}),
+            ),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(rel.status, 200, "{}", rel.body);
+
+    // 发布批次顶层 audience 已按页面/区块受众写入
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT path, COALESCE(payload->>'audience','') FROM cms_release_item WHERE release_id = $1 ORDER BY path",
+    )
+    .bind(Uuid::parse_str(rel.body["data"]["release_id"].as_str().unwrap()).unwrap())
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/partner-only" && a == "customer"),
+        "区块受限受众应写入发布 payload: {stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/partner-policy" && a == "customer"),
+        "页面受限受众应写入发布 payload: {stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|(p, a)| p == "/news/public-sample" && a == "public")
+    );
+
+    // 匿名搜索：不得命中受限页（标题/路径/摘要），公开页可命中
+    for kw in ["合作伙伴", "伙伴政策", "专刊"] {
+        let s = Req::new(
+            Method::GET,
+            format!("/api/v1/public/search?keyword={}", urlencode(kw)),
+        )
+        .host(&host)
+        .send(&env.app)
+        .await;
+        assert_eq!(s.status, 200, "{}", s.body);
+        let items = s.body["data"]["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|i| {
+                let p = i["path"].as_str().unwrap_or("");
+                p != "/partner-only" && p != "/partner-policy"
+            }),
+            "匿名搜索命中受限页（{kw}）: {}",
+            s.body
+        );
+    }
+    let s_pub = Req::new(
+        Method::GET,
+        format!(
+            "/api/v1/public/search?keyword={}",
+            urlencode("公开新闻样本")
+        ),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(s_pub.status, 200, "{}", s_pub.body);
+    assert!(
+        s_pub.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["path"] == "/news/public-sample"),
+        "公开页应被匿名搜索命中: {}",
+        s_pub.body
+    );
+    // 兼容历史发布批次（payload 顶层无 audience）：去掉顶层 audience 后仍按区块/页面受众排除
+    sqlx::query(
+        "UPDATE cms_release_item SET payload = payload - 'audience' WHERE path = '/partner-only'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let s_legacy = Req::new(
+        Method::GET,
+        format!("/api/v1/public/search?keyword={}", urlencode("合作伙伴")),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(s_legacy.status, 200, "{}", s_legacy.body);
+    assert!(
+        s_legacy.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["path"] != "/partner-only"),
+        "历史 payload 无顶层 audience 时也不得泄露受限页: {}",
+        s_legacy.body
+    );
+
+    // 2) route_crm=true 且无 phone/email：按 01 正式需求 §1.7/§2.4 独立保存原始记录为 failed，不建线索
+    let site_rv = row_version(&env, "cms_site", site).await;
+    let form = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site}/forms"),
+            Some(json!({
+                "code": format!("LOOSE-{}", env.suffix),
+                "title": "合作意向预登记",
+                "kind": "cooperation",
+                "fields": [{"key": "company", "type": "text", "required": true, "mapping": "company"}],
+                "guard": {"limit": 100, "window_seconds": 60, "challenge": false},
+                "success_action": {"message": "已受理，稍后联系", "to_crm": true}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(form.status, 200, "{}", form.body);
+    let form_id = Uuid::parse_str(form.body["data"]["form_id"].as_str().unwrap()).unwrap();
+    let enable = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-form/{form_id}/sm0116-1-a01"),
+            Some(json!({"reason": "启用", "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(enable.status, 200, "{}", enable.body);
+    let submit = Req::new(
+        Method::POST,
+        format!("/api/v1/public/forms/{form_id}/submissions"),
+    )
+    .body(json!({"revision": 1, "payload": {"company": "缺联系方式合成企业"}, "consent": true}))
+    .idem(&key())
+    .host(&host)
+    .origin(&origin)
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        submit.status, 200,
+        "缺少联系方式应仅标受理: {}",
+        submit.body
+    );
+    let receipt = Uuid::parse_str(submit.body["data"]["receipt"].as_str().unwrap()).unwrap();
+    let row = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT process_state, error_text FROM cms_submission WHERE id = $1",
+    )
+    .bind(receipt)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "failed", "原始咨询保留为 failed 待处理: {row:?}");
+    assert!(
+        row.1
+            .clone()
+            .unwrap_or_default()
+            .contains("缺少有效联系方式"),
+        "failed 原因应记录缺少联系方式: {row:?}"
+    );
+    let lead_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_lead WHERE company = '缺联系方式合成企业'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let inq_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM crm_inquiry WHERE submission_id = $1")
+            .bind(receipt)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(lead_cnt, 0, "缺少有效联系方式不得建立线索");
+    assert_eq!(inq_cnt, 0);
+    // 重试仍缺联系方式：保持 failed 且不重复建档/保留同一条原始记录
+    let retry = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-submission/{receipt}/sm0119-1-a03"),
+            Some(json!({"reason": "重试", "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    assert_eq!(retry.body["data"]["process_state"], "failed");
+    let sub_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cms_submission WHERE payload->>'company' = '缺联系方式合成企业'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(sub_cnt, 1, "原始咨询仅保留一条");
+    env.cleanup().await;
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

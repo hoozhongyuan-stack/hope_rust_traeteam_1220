@@ -875,9 +875,9 @@ pub async fn create_release(
     let mut pages = Vec::new();
     let mut home_count = 0;
     for vid in &input.versions {
-        let row = sqlx::query_as::<_, (String, Uuid, String, String, String, Value, Value, Option<Value>, Value)>(
+        let row = sqlx::query_as::<_, (String, Uuid, String, String, String, Value, Value, Option<Value>, Value, String)>(
             r#"
-            SELECT v.state, v.page_id, p.title, p.path, p.kind, v.layout, v.seo, NULL::jsonb, v.layout
+            SELECT v.state, v.page_id, p.title, p.path, p.kind, v.layout, v.seo, NULL::jsonb, v.layout, p.audience
             FROM cms_page_version v JOIN cms_page p ON p.id = v.page_id
             WHERE v.id = $1 AND p.site_id = $2 AND p.status <> 'recycled'
             FOR UPDATE OF v
@@ -896,6 +896,24 @@ pub async fn create_release(
             home_count += 1;
         }
         let blocks: Vec<Value> = row.5.as_array().cloned().unwrap_or_default();
+        // 生效受众：页面受众非 public 时取页面受众；否则若存在区块 props.audience 非 public，
+        // 取该受限受众并写入 payload 顶层，供公开搜索按 audience 过滤（防止匿名搜索泄露受限页）。
+        let effective_audience = if !row.9.trim().is_empty() && row.9.trim() != "public" {
+            row.9.trim().to_string()
+        } else {
+            blocks
+                .iter()
+                .filter_map(|b| {
+                    b.get("props")
+                        .and_then(|p| p.get("audience"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty() && *a != "public")
+                })
+                .next()
+                .unwrap_or("public")
+                .to_string()
+        };
         pages.push((
             *vid,
             row.1,
@@ -906,6 +924,7 @@ pub async fn create_release(
                 "title": row.2,
                 "path": row.3,
                 "kind": row.4,
+                "audience": effective_audience,
                 "blocks": blocks,
                 "seo": row.6,
             }),
@@ -1569,7 +1588,10 @@ pub async fn route_submission_to_crm(
         email.filter(|s| !s.is_empty()),
     );
     if phone.is_none() && email.is_none() {
-        return Err(ApiError::invalid_field("payload", "缺少有效联系方式"));
+        return Err(ApiError::state_conflict(
+            "02_002_CONTACT",
+            "缺少有效联系方式",
+        ));
     }
     // 1) 匹配已有客户：信用代码（payload 显式）或联系人渠道匹配
     let credit_code = payload
@@ -1889,14 +1911,9 @@ pub async fn submit_form(
         return Err(ApiError::invalid_field("consent", "需同意授权"));
     }
     validate_submission(&form.2, &input.payload)?;
-    if form.3 {
-        let (phone, email, _wechat, _company, _person) = extract_contact(&input.payload, &form.2);
-        if phone.filter(|s| !s.trim().is_empty()).is_none()
-            && email.filter(|s| !s.trim().is_empty()).is_none()
-        {
-            return Err(ApiError::invalid_field("payload", "缺少有效联系方式"));
-        }
-    }
+    // 01 正式需求 §1.7/§2.4 + SRS §1.7/§2.3：通过字段/验证码/频率校验后先独立保存原始咨询；
+    // route_crm=true 但缺少有效 phone/email 时记录为 process_state=failed（不建普通线索、可重试），
+    // 由 route_submission_to_crm 返回 422 后在本函数内落 failed，不向访客泄露原因、不回滚原始记录。
     let guard_challenge = form
         .4
         .get("challenge")
