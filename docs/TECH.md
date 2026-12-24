@@ -163,11 +163,11 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 - 单元测试（16 项：hope-core 13、hope-iam 2、hope-settings 1）：权限判定（显式禁止优先、操作与范围不跨角色拼接、部门子树、主体/站点/客户隔离）、状态机边、权限点目录唯一性、日志与 JSON 脱敏、北京时间格式、固定时钟、配置脱敏。
 - 集成测试（`apps/api/tests/b1_integration.rs`，8 项，真实 PostgreSQL 18，运行账号连接，每用例独立隔离库；固定时钟 `2026-12-24T07:00:00Z`；合计 24 项）：
   - `it_15_01_health_and_readiness` 健康/就绪；
-  - `it_09_01_account_lifecycle_mfa_csrf_etag` 开通/激活/重置（凭据经 outbox 带外投递，管理员响应无 proof）、MFA 仅凭口令不可完成、CSRF/ETag、锁定失效会话、设备注销、审计范围；
-  - `it_09_02_permission_isolation_audit_fields` 权限矩阵与隔离、显式禁止、字段裁剪与脱敏（含 `legal_no/billing`）、审计范围与脱敏、org_admin 收敛与禁止重建越权规则、审批一次性消费/跨对象复用/版本不符、会话轮换（响应体仅 `customer_id/site_id`，令牌只经 Cookie 下发）；
-  - `it_09_03_grants_approval_state_machine_concurrency` 授权复核（含受限范围与任职过期复核人被拒、正控）、可授范围、状态机与幂等动作码、SM0905 休假/返岗分配池、离职/重开、并发最后管理员；
+  - `it_09_01_account_lifecycle_mfa_csrf_etag` 开通/激活/重置（凭据经 outbox 带外投递，管理员响应无 proof）、MFA 仅凭口令不可完成、CSRF/ETag、锁定失效会话、设备注销、审计范围；B1-FE-02：`GET /auth/csrf`（API-09-032）与 `auth/me.csrf`（API-09-028）同源一致、`expires_at` 带 `+08:00`、`Cache-Control: no-store`、匿名/无效会话 401 `09_032_SESSION`、错误 CSRF 写 403 `CSRF_FAILED`、取回的 CSRF 可完成 Cookie 写操作；
+  - `it_09_02_permission_isolation_audit_fields` 权限矩阵与隔离、显式禁止、字段裁剪与脱敏（含 `legal_no/billing`）、审计范围与脱敏、org_admin 收敛与禁止重建越权规则、审批一次性消费/跨对象复用/版本不符、会话轮换（响应体仅 `customer_id/site_id`，令牌只经 Cookie 下发）；B1-FE-02：空间切换响应头 `X-CSRF-Token` 等于新 Cookie 对应 CSRF、与旧值不同、`Cache-Control: no-store`，旧 CSRF 配新 Cookie 写 403 `CSRF_FAILED`，新 CSRF 写 200；
+  - `it_09_03_grants_approval_state_machine_concurrency` 授权复核（含受限范围与任职过期复核人被拒、正控）、可授范围、状态机与幂等动作码、SM0905 休假/返岗分配池、离职/重开、并发最后管理员；B1-FE-01：最后管理员停用被拒（409 `09_027_LAST_ADMIN`）与后续登录均在 5 秒超时内返回（防持行锁写拒绝审计自锁）；B1-FE-06：`GET /staff/records/org-position-role` 回读已配置岗位默认角色且敏感角色标记正确、`auth/me.permissions` 含 `API-09-058`；
   - `it_15_02_settings_preview_submit_worker` 参数登记/类型/预览绑定/重叠/审批一次性消费与复用拒绝、受限范围复核人被拒、证据归属与状态、Worker 到期与切换、字典；
-  - `it_15_03_calendar_profile` 日历班次/锁定/复制、初始化档案、默认主体停用保护；
+  - `it_15_03_calendar_profile` 日历班次/锁定/复制、初始化档案、默认主体停用保护；B1-FE-04：例外日写入 200 后 `GET /staff/records/sys-calendar-day` 列表含该例外日、详情 200；
   - `it_09_04_me_profile_g28` 客户本人展示资料（G28）；
   - `it_15_04_migration_separation_audit_rollback` 迁移/运行账号分离、审计只追加（含 TRUNCATE）、0003/0002 回退脚本演练与重新迁移。
 - 本地/CI 命令：
@@ -194,7 +194,8 @@ python3 scripts/ci/check_docs.py
 - 字段级加密与脱敏展示（成本、底价等业务字段）待 B2/B4 结合业务字段落地；B1 已保证日志/审计/响应视图不含凭据与联系方式/证件号/开票信息明文（站点 `contacts`、主体 `legal_no/billing` 纳入字段策略与审计脱敏）。
 - 幂等重放返回结果对象当前安全视图（`sys_request` 未新增响应快照列，保持数据库设计 V1.0 字段）；若对象在重放前被再次修改，重放视图以当前状态为准。
 - 状态流转响应的 `history_id`：授权类变更取 `iam_policy_event.id`，其余取同事务审计事件 `sys_audit.id`。
-- 选择客户空间（API-09-018，B1-R11）：响应体仅返回 `customer_id`/`site_id`，轮换后的新会话令牌只经 `HttpOnly; Secure` Cookie 下发，不进入响应体或日志。
+- 选择客户空间（API-09-018，B1-R11）：响应体仅返回 `customer_id`/`site_id`，轮换后的新会话令牌只经 `HttpOnly; Secure` Cookie 下发，不进入响应体或日志；轮换后的新会话防伪值经响应头 `X-CSRF-Token` 返回并附 `Cache-Control: no-store`（B1-FE-02，见 §10.3）。
+- 会话防伪值（B1-FE-02）：`GET /api/v1/auth/csrf`（API-09-032）返回 `data.csrf` 与 `data.expires_at`（北京时间 ISO 8601 含偏移），`Cache-Control: no-store`，无效/缺失会话统一 401 `09_032_SESSION`；`GET /api/v1/auth/me`（API-09-028）的 `data.csrf` 与之一致。CSRF 计算仍为 `SHA256(会话令牌 + ":csrf")`，令牌仅存于 HttpOnly Cookie。API 文档所述“`auth/csrf` 还允许访客会话”中访客会话不在 B1 范围，故匿名请求当前返回 401，待后续批次访客会话落地后再开放。
 - 本次未部署、未接生产库、未新增基础设施；CI 仅使用临时 PostgreSQL 18 服务容器执行迁移校验与测试。
 
 ### 10.1 已知边界与待办（B1-R13~R16、outbox 投递边界）
@@ -211,7 +212,7 @@ python3 scripts/ci/check_docs.py
 
 ### 10.2 前端联调发现的契约缺口、后端缺陷与文档差异（B1 前端实测，未修改契约）
 
-> 来源：04 在隔离本地环境以真实 `hope-api` + PostgreSQL 18.7 + Chromium（Vite 同源代理 `/api`，`hope_session` 为 `HttpOnly; Secure; SameSite=Lax`）联调并核对路由/模型源码发现。按负责人本轮要求，**不修改后端与契约**，按影响在界面做保守兜底并呈报助理/负责人。`B1-R13`–`B1-R16` 与 outbox 投递边界沿用 §10.1 原结论，不重复展开。
+> 来源：04 在隔离本地环境以真实 `hope-api` + PostgreSQL 18.7 + Chromium（Vite 同源代理 `/api`，`hope_session` 为 `HttpOnly; Secure; SameSite=Lax`）联调并核对路由/模型源码发现。按负责人当时要求，**未修改后端与契约**，按影响在界面做保守兜底并呈报助理/负责人。`B1-R13`–`B1-R16` 与 outbox 投递边界沿用 §10.1 原结论，不重复展开。**后续处置（负责人批准方案 A，仅修 B1-FE-01/02/04/06）见 §10.3。**
 
 | 编号 | 类别/级别 | 出处 | 事实与实测证据 | 影响与前端处理（不编造规则） | 建议处理 |
 |---|---|---|---|---|---|
@@ -228,6 +229,31 @@ python3 scripts/ci/check_docs.py
 | B1-FE-11 | 权限目录覆盖差异·低/中 | `crates/core/src/permissions.rs` `B1_PERMISSIONS` 与 `me_view`、`iam_rule` | `me.permissions` 只枚举目录内点，缺 `org-handover` 列表/详情与 `org-handover-item` 列表（UI 页列 `API-09-061/062/076/077`）以及 `cms_site` 的 `sm0101-1-a02/a03/a06/a08`（目录合并为 `API-01-036/038/039`），但后端 `authorize_existing` 按具体 `act` 鉴权且 `org_admin` 规则为资源 `*`。`site_operator` 目录含 `API-01-036` 但规则只授 `a01/a04/a05/a07/a09`。另外整改后 `org_admin` 规则不含 `sys_audit` 与 `iam_member`，因此 `org_admin` 通过 API 授予含 `sys_audit` 的 `auditor` 角色会被 `09_020_GRANT_EXCESS` 正确拒绝（不可转授超出自身权限）。 | 前端对目录内权限严格隐藏按钮；对目录未登记但后端存在的读动作交由服务端鉴权并优雅处理 403/404，避免因目录缺项误隐藏 `org_admin` 可用功能。权限测试预置审计员/管理员绑定使用明确标注的 SQL 夹具，未绕过非转授规则。 | 03 将已落地接口的权限目录与角色规则一次性对齐，避免目录并集表达多动作时产生误授权或误隐藏。 |
 
 > 本地工程环境说明（非契约问题、未改仓库工具链配置）：本沙箱本地 `node` 为 `v22.23.4`（前端依赖要求 `>=22.12`，同时满足 CI Node 24）；本地 rustup 默认源对 `rust-toolchain.toml` 精确版本 `1.100.1` 同步 404，但已安装 `stable` 即 `rustc 1.100.1`，本地 Rust 验证使用 `RUSTUP_TOOLCHAIN=stable` 执行（GitHub CI 本身设置 `RUSTUP_TOOLCHAIN: stable`，不受影响）；本地无系统 `/usr/bin/cc`，本地 Rust 构建使用临时 `/tmp` 下的 sysroot2 `gcc-14` 包装脚本，未写入仓库。
+
+### 10.3 B1 前端联调暴露项处置（负责人批准方案 A，2026-12-24）
+
+> 范围约束：本轮仅修复后端 B1-FE-01/02/04/06；B1-FE-03、B1-FE-05 及 B1-R13–R16、outbox 投递边界只登记不改。修复提交 `4f996ef662d178e32e51d503844b2a1c36da3155`（分支 `b1/platform`）；前端适配（改用 `auth/me.csrf`、`GET /auth/csrf`、读取切换响应头 `X-CSRF-Token`）交由 04 实施，本轮未改 `apps/admin-web`。
+
+| 编号 | 状态 | 修复位置 | 说明 |
+|---|---|---|---|
+| B1-FE-01 | 已修复（待 05 复验） | `apps/api/src/handlers/mod.rs` `svc_try!`（约 229–253 行）；调用点 `apps/api/src/handlers/iam.rs`（28 处）、`settings.rs`（12 处）、`sites.rs`（4 处） | 宏签名增加 `$tx`；Err 分支先 `$tx.rollback().await` 释放业务事务（含 `iam_account` 等行锁），再由独立连接写拒绝审计 `record_rejection`（仍为独立事务，不随业务回滚）。覆盖全部 409/412/422/428 拒绝路径。 |
+| B1-FE-02 | 已修复（待 05 复验；前端适配待 04） | `apps/api/src/routes.rs`（`/api/v1/auth/csrf`）；`apps/api/src/handlers/auth.rs` `csrf`（227–263 行）与 `me`（265–282 行）；`apps/api/src/handlers/iam.rs` `switch_context`（1515–1526 行） | `GET /auth/csrf` 返回 `data.csrf`/`data.expires_at`、`Cache-Control: no-store`、无效会话 401 `09_032_SESSION`；`auth/me` 增加 `data.csrf`；`switch_context` 响应体仍仅 `customer_id`/`site_id`（保持 B1-R11），新 CSRF 经响应头 `X-CSRF-Token` 返回并加 `no-store`。访客会话未在 B1 实现，匿名请求返回 401，待后续批次开放。 |
+| B1-FE-04 | 已修复（待 05 复验；前端适配待 04） | `crates/iam/src/service.rs` `authz_resource_for`（675–682 行）、`list_records`（684–731 行）、`get_record`（733–766 行）；`apps/api/src/handlers/records.rs` `map_resource`（43 行） | 表资源 `sys_calendar_day` 的规则匹配与逐对象鉴权映射到权限目录资源 `sys_calendar`（`list_day`/`read_day`，API-15-074/104），`table_for_resource`/`load_target` 仍按 `sys_calendar_day` 取数与取范围。 |
+| B1-FE-06 | 已修复（待 05 复验；前端适配待 04） | `apps/api/src/handlers/records.rs` `map_resource`（29–30 行）；`crates/core/src/permissions.rs`（API-09-058，约 270–277 行）；`crates/iam/src/service.rs` `load_target`（515–533 行）、`table_for_resource`（668 行）、`authz_resource_for`（679 行） | 开放 `GET /staff/records/org-position-role`（及详情），鉴权资源归 `org_position`/`config_roles`（API-09-058/085）；`load_target` 由 `dept_id` 推导部门子树与主体范围；权限目录补 `API-09-058`。 |
+
+新增/加强测试（`apps/api/tests/b1_integration.rs`，合计仍为 8 集成 + 16 单元 = 24 项）：
+
+- `it_09_03_grants_approval_state_machine_concurrency`：B1-FE-01 最后管理员停用被拒 409 `09_027_LAST_ADMIN` 与后续登录均在 5 秒 `tokio::time::timeout` 内返回（约 3436–3490 行）；B1-FE-06 `org-position-role` 列表回读与 `auth/me.permissions` 含 `API-09-058`（约 2990–3025 行）。
+- `it_09_01_account_lifecycle_mfa_csrf_etag`：B1-FE-02 `GET /auth/csrf`、`auth/me.csrf` 一致性、`expires_at` 偏移、`no-store`、匿名/无效会话 401、错误 CSRF 403 `CSRF_FAILED`、正确 CSRF 写 200（约 1232–1302 行）。
+- `it_09_02_permission_isolation_audit_fields`：B1-FE-02 空间切换响应头 `X-CSRF-Token` 与轮换后 Cookie 一致、不同于旧 CSRF、`no-store`；旧 CSRF + 新 Cookie 写 403，新 CSRF 写 200（约 2120–2163 行）。
+- `it_15_03_calendar_profile`：B1-FE-04 例外日写入 200 后 `GET /staff/records/sys-calendar-day` 列表含该例外日、详情 200（约 4368–4395 行）。
+
+范围外登记（本轮未改代码；`B1-R13`–`B1-R16` 与 outbox 投递边界保持 §10.1 原结论不变）：
+
+| 编号 | 登记与后续 |
+|---|---|
+| B1-FE-03 | `logout` 成功响应仍未补清除 Cookie（`Set-Cookie: hope_session=; ... Max-Age=0`）；服务端已撤销会话，旧 Cookie 访问 `/auth/me` 返回 401。待负责人/02 决定后随后续批次补，或由前端维持现有「注销未确认」提示与内存清理。 |
+| B1-FE-05 | 待 02 与 03 给结论（本轮不改代码）。**03 裁决建议**：主体既非租户也非单一隔离实例（SRS 15.1 一个实例可维护多签约主体），`sys_entity`/`sys_profile` 不宜继续以「`principal.entity_id == 目标自身 id`」作为员工隔离键。建议在正式需求/数据库设计中明确「可管理主体集合」语义，并按其一实现：①（推荐）将 `sys_entity`/`sys_profile` 定为组织管理类资源，目标隔离键不取主体自身 id（如取 `entity_id=None` 或主体所属管理范围），改由 `org_admin` 的 `sys_entity:*`/`sys_profile:save` 授权规则与数据范围（如新增主体范围规则字段或允许主体管理集合）控制；② 若维持「一会话一主体」硬隔离，则在需求中明确多主体登记仅可由平台/跨主体管理身份办理，并补齐对应身份与授权模型。无论哪种，均需 02 修订页面交互（UI-15-01 主体下拉与默认主体切换）与 03 补集成测试（新建其他主体后可见、可停用/启用、默认主体切换）。 |
 
 ## 11 B1 前端交付说明（PC 后台 `apps/admin-web`）
 
@@ -250,7 +276,7 @@ python3 scripts/ci/check_docs.py
 
 - **会话与空间清理**：`hope_session` 只由服务端 Cookie 管理。Pinia `stores/session.ts` 仅在内存保存 `csrfToken`、当前 `me`、会话到期时间与可选空间列表，不使用 `localStorage`/`sessionStorage`/JS Cookie 持久化令牌。路由守卫首次进入受保护页通过 `GET /auth/me` 用 Cookie 恢复身份。`contextEpoch` 在身份变更/空间切换时递增并作为路由视图 `key`，强制清空旧视图、筛选、选择与未关闭状态，满足“切换后清除旧数据”。401 回调清理会话回登录页（只接受以 `/` 开头的站内 `return_path`，防开放重定向）；403 `CSRF_FAILED` 作废内存 CSRF 并打开原地重验证对话框（支持口令与 MFA 两步，保留当前页表单状态）。
 - **写请求头**：所有 `POST/PUT/PATCH/DELETE` 统一发送 `Idempotency-Key`（`b1-<32 hex>`，35 字符 ≤96）与 `If-Match: "<version>"`；后端强制 `If-Match` 的接口由调用方传入精确 `row_version`（特别注意：`开通账号` 用员工 `row_version`；`授予角色/重置/停用` 用账号 `row_version`；`强制退出设备` 用会话 `row_version`；`例外日` 用**日历版本** `row_version` 且保存后刷新日历版本；`岗位默认角色` 用岗位 `row_version`；`企业档案` 同时传 body `expected_version`）。幂等键存储器按「作用域 + 载荷稳定序列化指纹」复用：网络失败重试载荷不变沿用原键，修改载荷自动换新键，成功后清理该作用域键。
-- **CSRF**：除 `/auth/sessions`、`/auth/sessions/verify`、`/auth/password/complete` 豁免路径外，写请求必须携带内存 `X-CSRF-Token`；内存缺失时在本地拦截并触发重验证，避免盲发无效请求。已知刷新/空间切换后 CSRF 获取缺口见 §10.2 B1-FE-02。
+- **CSRF**：除 `/auth/sessions`、`/auth/sessions/verify`、`/auth/password/complete` 豁免路径外，写请求必须携带内存 `X-CSRF-Token`；内存缺失时在本地拦截并触发重验证，避免盲发无效请求。后端已补齐 `GET /auth/csrf`、`auth/me.csrf` 与空间切换响应头 `X-CSRF-Token`（§10.3 B1-FE-02，提交 `4f996ef`），前端改用上述来源恢复 CSRF 的适配由 04 在后续提交完成。
 
 ### 11.2 字段掩码、权限裁剪、状态机与反馈
 
@@ -265,7 +291,7 @@ python3 scripts/ci/check_docs.py
 | UI-09-05 | 登录及多因素验证 `/login` | API-09-008、009、028（及客户端内 `/auth/me`）；OIDC 按钮禁用说明（API-09-033/034 未实现） |
 | UI-09-06 | 激活与密码重置 `/activate`（三步卡） | API-09-012（明确标注 API-09-029/030 未实现） |
 | UI-09-01 | 组织树与部门负责人 `/org/departments` | API-09-055、001、035、002、056、003、038、039 |
-| UI-09-02 | 岗位与默认角色 `/org/positions` | API-09-057、004、040、041、085（G05），API-09-058 缺口提示 |
+| UI-09-02 | 岗位与默认角色 `/org/positions` | API-09-057、004、040、041、085（G05），API-09-058（后端已开放回读，§10.3 B1-FE-06；前端适配待 04） |
 | UI-09-03 | 员工档案与任职 `/org/employees` | API-09-059、005、036、060、006、007、042、043、044、045 |
 | UI-09-04 | 账号处置与设备退出 `/org/accounts` | API-09-063、011、027、051、020、086（G06）、013 |
 | UI-09-14 | 角色与限时授权 `/org/roles` | API-09-067、019、037、068、053、054 |
@@ -274,7 +300,7 @@ python3 scripts/ci/check_docs.py
 | UI-09-12 | 切换企业与站点 `/portal/contexts`（顶栏亦可进入） | API-09-087（G08）、018；员工跨站走退出后带 `X-Site-ID` 重登录（B1-R15） |
 | UI-15-01 | 企业初始化与主体 `/settings/company` | API-15-069、068、001、042、043、128（G18） |
 | UI-15-04 | 参数版本与影响预览 `/settings/parameters` | API-15-003、004、046、047、072（路径按后端 `/staff/records/sys-setting`） |
-| UI-15-05 | 工作日历 `/settings/calendars` | API-15-006、073、074（受 B1-FE-04 影响）、129（G19） |
+| UI-15-05 | 工作日历 `/settings/calendars` | API-15-006、073、074（后端已修复资源映射，§10.3 B1-FE-04；前端适配待 04）、129（G19） |
 | UI-15-07 | 字典管理（仅字典项） `/settings/dictionaries` | API-15-077、034、041、050、051、107；不含自定义字段 `sys-field` |
 | UI-01-14 | 站点管理与品牌资料（B1 子集，入口在系统设置「站点配置」） `/settings/sites` | API-01-083、010、034、139（G29）、036–040 中后端 `SM0101-1` 支持的动作 |
 
