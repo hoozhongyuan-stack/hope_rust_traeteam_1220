@@ -1,0 +1,57 @@
+:root {
+  /* 系统 UI 视觉设计规范 V1.0 §02 色彩与主题 */
+  --brand-navy: #08162F;
+  --brand-cyan: #54E3ED;
+  --color-bg: #F3F6FB;
+  --color-surface: #FFFFFF;
+  --color-border: #DCE3ED;
+  --color-text: #17253D;
+  --color-text-secondary: #52617A;
+  --color-input-border: #7A879C;
+  --color-primary: #1553C7;
+  --color-primary-hover: #1046AC;
+  --color-primary-active: #0C398E;
+  --color-processing-fg: #164DB1;
+  --color-processing-bg: #EAF1FF;
+  --color-success-fg: #116341;
+  --color-success-bg: #E2F7ED;
+  --color-warning-fg: #824500;
+  --color-warning-bg: #FFF2D8;
+  --color-danger-fg: #A32032;
+  --color-danger-bg: #FFECEF;
+  --color-danger-btn: #B51F34;
+  --color-neutral-fg: #45536A;
+  --color-neutral-bg: #EDF1F6;
+
+  --radius-tag: 4px;
+  --radius-control: 6px;
+  --radius-panel: 12px;
+  --sidebar-width: 224px;
+  --sidebar-collapsed: 64px;
+  --topbar-height: 64px;
+  --page-padding: 24px;
+
+  --el-color-primary: #1553C7;
+  --el-color-primary-light-3: #5b89dc;
+  --el-color-primary-light-5: #8aaae8;
+  --el-color-primary-light-7: #b8cdf2;
+  --el-color-primary-light-8: #d1def7;
+  --el-color-primary-light-9: #e9effc;
+  --el-color-primary-dark-2: #1046ac;
+  --el-color-success: #116341;
+  --el-color-warning: #824500;
+  --el-color-danger: #A32032;
+  --el-color-error: #A32032;
+  --el-text-color-primary: #17253D;
+  --el-text-color-regular: #17253D;
+  --el-text-color-secondary: #52617A;
+  --el-border-color: #C6D0DE;
+  --el-border-color-light: #DCE3ED;
+  --el-border-color-lighter: #E7ECF4;
+  --el-bg-color-page: #F3F6FB;
+  --el-bg-color: #FFFFFF;
+  --el-fill-color-light: #F5F8FC;
+  --el-border-radius-base: 6px;
+  --el-font-size-base: 14px;
+  --el-font-family: "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Noto Sans CJK SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+}

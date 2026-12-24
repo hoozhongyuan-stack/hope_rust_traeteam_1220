@@ -208,3 +208,82 @@ python3 scripts/ci/check_docs.py
 | B1-R15 | `switch_context` 在会话已绑定站点时只能沿用原站点，跨站切换依赖重新登录，未实现 G08“跨站通过一次性码兑换”；切换响应无 `row_version`/ETag，幂等重放因旧令牌已撤销不可达（客户端丢响应需重新登录） | B2 站点/门户能力落地时实现跨站一次性码兑换与会话上下文幂等语义 |
 | B1-R16 | `redact_json` 敏感键表未包含 `legal_no/billing`；当前实体创建/流转审计未写这两字段，故未实际泄露，但后续若在审计/日志写入实体 `legal_no/billing` 存在回归风险 | B2 起在 `crates/core/src/redact.rs` 键表补齐 `legal_no/billing/tax_no` 等并补脱敏单测；新增实体审计字段前必须完成 |
 | 投递边界 | `sys_delivery_outbox` 以明文保存一次性凭据（`proof`）供本地/CI 核验；默认 `OutboxDelivery` 仅落库不实际发送短信/邮件/OTP | **部署前必须替换为真实带外投递适配器**（`AppState::with_delivery`），禁止生产使用默认 outbox 适配器；同时制定 outbox 表访问控制、保留期与清理策略（或改用不落明文的渠道适配器） |
+
+### 10.2 前端联调发现的契约缺口、后端缺陷与文档差异（B1 前端实测，未修改契约）
+
+> 来源：04 在隔离本地环境以真实 `hope-api` + PostgreSQL 18.7 + Chromium（Vite 同源代理 `/api`，`hope_session` 为 `HttpOnly; Secure; SameSite=Lax`）联调并核对路由/模型源码发现。按负责人本轮要求，**不修改后端与契约**，按影响在界面做保守兜底并呈报助理/负责人。`B1-R13`–`B1-R16` 与 outbox 投递边界沿用 §10.1 原结论，不重复展开。
+
+| 编号 | 类别/级别 | 出处 | 事实与实测证据 | 影响与前端处理（不编造规则） | 建议处理 |
+|---|---|---|---|---|---|
+| B1-FE-01 | 后端缺陷·高（实测死锁） | `apps/api/src/handlers/mod.rs` `svc_try!` 与 `record_rejection`；`crates/iam/src/org.rs` `disable_account`（约 2000–2055 行） | `svc_try!` 在业务写事务 `tx` 尚未回滚/释放时先 `await record_rejection(...)`（独立连接写 `sys_audit`）。`disable_account` 已对目标 `iam_account` 行执行 `SELECT ... FOR UPDATE`；随后 `record_rejection` 插入 `sys_audit`（`account_id` 外键引用 `iam_account.id`）需申请同一行 `FOR KEY SHARE` 锁，与未释放的 `FOR UPDATE` 冲突。实测 `pg_stat_activity`/`pg_locks`：pid 17556 `idle in transaction`（最后查询 `SELECT COUNT(DISTINCT b.account_id) ... FROM iam_binding`），pid 15608 `INSERT INTO sys_audit` `blockers={17556}`，后续 pid 16367/16364 `UPDATE iam_account`（登录清失败次数）连锁阻塞 `{17556}`/`{16367}`；终止 4 个本地死锁会话后 API 立即恢复。原始取证文件保存在交付证据目录 `deadlock-pg_stat_activity.txt` / `deadlock-pg_locks.txt`。 | 对最后管理员执行停用（`09_027_LAST_ADMIN`）等「先锁行再由 `svc_try!` 拒绝且写同一账号拒绝审计」路径，HTTP 请求不返回并阻塞后续登录。前端未改 Rust；最后管理员保护的 UI 提示与弹窗驻留一项在浏览器测试中以**明确标注的模拟 409 响应**验证，真实后端该子项暂停调用并呈报。 | 03 修复：`svc_try!` 在调用 `record_rejection` 前显式 `tx.rollback().await`（或将错误返回调用方，在 `tx` 释放后再写拒绝审计），排查所有持锁后走 `svc_try!` 的 409/412/422 路径；05 补带超时断言的最后管理员停用测试。 |
+| B1-FE-02 | 接口缺失/文档冲突·高 | UI-09-05、API-09-032 与 UI-09-05 展示字段 `data.csrf` / `data.csrf`（`auth/me`）；后端 `routes.rs`、`auth/me` `me_view` | 正式文档定义 `GET /api/v1/auth/csrf` 返回 `data.csrf` 且 `auth/me` 返回 `csrf`；后端未注册 `/api/v1/auth/csrf`（实测 404 空响应体），`me_view` 也不返回 `csrf`/`csrf_token`。CSRF 值为 `SHA256(会话令牌 + ":csrf")`，会话令牌在 HttpOnly Cookie 中前端不可读。同时 `POST /portal/context` 按 B1-R11 只返回 `customer_id/site_id` 并轮换 Cookie。 | 浏览器整页刷新后 Cookie 会话仍有效，但内存 CSRF 已丢失；客户空间切换后旧 Cookie 立即失效、新 CSRF 无法获取。前端 CSRF 只存内存、绝不落 localStorage/sessionStorage；缺 CSRF 时在本地拦截非豁免写请求并弹出「原地重新口令验证」对话框（重新口令/MFA 后新 Cookie 覆盖并恢复内存 CSRF），不伪造调用不存在的接口。 | 03/02 决定按 API-09-032 实现受控 `GET /auth/csrf` 或在 `auth/me` 增加当前会话 `csrf` 字段（并处理空间切换后的获取路径）。 |
+| B1-FE-03 | 契约差异·中 | `handlers/auth.rs` `logout` / `with_cookie` | `POST /auth/logout` 服务端撤销会话并写审计成功，但不发送 `Set-Cookie` 清除 `hope_session`。实测退出后旧 Cookie 值仍在浏览器，携带该 Cookie 请求 `/auth/me` 返回 401（服务端已失效）。 | 前端退出清理全部内存状态与上下文；若因缺少 CSRF 导致服务端注销未确认，跳转登录页并显示显式警告「服务端会话注销未确认」，不静默宣称已注销。 | 后端 `logout` 成功响应补 `Set-Cookie: hope_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`。 |
+| B1-FE-04 | 后端资源映射不一致·高 | `apps/api/src/handlers/records.rs` `map_resource` 与 `crates/core/src/permissions.rs`（API-15-074）、迁移 0001/0002 角色规则 | `API-15-074` 在目录与 `auth/me` 中为 `resource=sys_calendar, action=list_day`，`org_admin` 规则授 `sys_calendar` `*`；但 `map_resource("sys-calendar-day")` 返回 `("sys_calendar_day", "list_day", "read_day")`，`list_records` 按 `resource=sys_calendar_day` 检查权限。实测 `PUT /staff/calendars/{id}/exception` 返回 **200** 写入成功，而 `GET /staff/records/sys-calendar-day` 对 `org_admin` 返回 **403 无列表访问权限**。 | 例外日写入可用，但例外列表回显与月历例外标记无法读取。前端不再静默吞掉 403，显示常驻告警「例外日列表读取受限（写入接口可提交，回显因 B1-FE-04 受限）」，不伪造已回显的例外格。 | 03 统一 `sys-calendar-day` 列表鉴权的资源与动作映射（或将规则与目录对齐到 `sys_calendar_day`），补真实列表正向集成断言。 |
+| B1-FE-05 | 隔离规则冲突·高 | `crates/core/src/authz.rs` `isolation_ok`（Staff 分支 253–258 行）、`crates/iam/src/service.rs` `load_target`（`sys_entity` / `sys_profile`） | Staff 隔离规则强制 `principal.entity_id == target.entity_id`（在规则判定前执行，授权规则不能放宽）；`load_target("sys_entity")` 把 `entity_id` 设为主体自身的 `id`，`sys_profile` 设为 `default_entity_id`。实测以主岗部门属 E001 的 `org_admin` 调用 `POST /staff/entities` 创建新主体返回 200 后，`GET /records/sys-entity` 仍只返回 `E001`，对新主体执行停用动作返回 **403**。若企业档案 `default_entity_id` 改为其他主体，`sys_profile` 同样可能对当前管理员不可见。 | 多签约主体登记后的跨主体管理与默认主体切换无法在当前主体绑定会话中闭环。前端主体下拉仅使用后端可见的启用主体列表，并显示主体隔离说明，暂停「切换到另一主体作为默认主体后继续在原会话编排」的自动操作。 | 02/03 明确多签约主体档案的隔离键语义（主体不是租户也不是单一隔离实例；按 SRS 15.1 一个实例可维护多主体），调整 `sys_entity`/`sys_profile` 的目标范围判定或在授权规则中建模可管理主体集合。 |
+| B1-FE-06 | 接口/资源未开放·中 | UI-09-02、API-09-058 `/api/v1/staff/records/org-position-role`；`records.rs map_resource` | `org-position-role` 未加入 `map_resource`，权限目录亦无 `API-09-058`（权限表 `org_position_role` 已存在且 `update_position_roles` 写入）。实测 `GET /api/v1/staff/records/org-position-role` 返回 **404**。 | G05 配置抽屉无法从后端回读既有「部门+岗位」默认角色清单。前端显示缺口提示；差异对比使用本会话已成功保存的回执缓存，首次保存前提示用户核对拟选角色（保存接口 `PUT /positions/{id}/roles` 本身实测 200 并返回 `role_ids`/`sensitive_ids`/新 `row_version`）。 | 03 在 `map_resource` 开放 `org-position-role` 并补权限目录/规则与回读测试，或在正式文档调整回读契约。 |
+| B1-FE-07 | 接口未纳入 B1·中（已属批次边界） | UI-09-06 API-09-029/030 `/auth/challenges(/confirm)`；UI-09-05 `auth/me` 字段表 `actions/profile_etag/avatar_id` | 后端仅实现 `POST /auth/password/complete`（`challenge_id`+`proof`+`new_password`），无按联系方式在线申请/确认验证码接口；`auth/me` 返回 `permissions` 数组，不返回 `actions`/`profile_etag`/`avatar_id`/`login`/`entity_id`。另实测员工档案 `pending` 时即便账号已激活登录也返回 403 `员工当前状态不可登录`（合理跨对象约束）。 | UI-09-06 采用「输入带外收到的 challenge_id/proof → 设置新密码 → 完成」三步卡，明确告知不做在线发送验证码，客户端仅做 UUID 与密码策略预检；因 `me` 无登录名，原地重验证弹窗需用户输入登录名。员工激活提示引导确认已办理入职。 | 后续批次实现或修订正式文档字段表；考虑在 `auth/me` 补 `login`（非敏感）便于界面回显。 |
+| B1-FE-08 | 查询与分页差异·中 | API 文档通用列表 Query `state/active/dept_id/employee_id/cursor/limit` 与 `page.next_cursor/has_more` | `records.rs RecordQuery` 仅含 `account_id/object_type/object_id/action/result/limit`（无 `deny_unknown_fields`，多余参数被忽略），`list_records` 对组织/设置/站点资源不按 Query 过滤、不用 `limit`，直接返回全部可见 `{items}`，不返回 `page`。 | 前端拉取授权可见集后在客户端做关键字/状态/部门筛选、树构建与默认 20 条/页分页；筛选条件改变重置页码到第 1 页。当前数据量小可用；大组织数据量上来后需后端补服务端过滤与游标分页。 | 后续按 API 文档补通用 `RecordQuery` 过滤白名单与 `ok_page` 分页。 |
+| B1-FE-09 | 字段与路径细节差异·中 | 多处 | ① UI-15-04 写 `/api/v1/ops/records/sys-setting`，后端在 `/api/v1/staff/records/sys-setting`；② `ReparentDept`（`deny_unknown_fields`）只收 `{parent_id}`，文档写必填 `reason`（前端只传 `parent_id`）；③ `CompanyProfile` 只校验 body `expected_version`（新建 0/更新 `row_version`），不读 `If-Match`；`create_assignment`/`set_head` 服务层不校验 `If-Match`（前端所有写统一携带 `If-Match` 与 `Idempotency-Key`）；④ `field_modes.modes` 后端仅允许 `full/masked/hidden`（非「可见/编辑/导出」），`access-check` 返回 `fields:{fields,modes}`；⑤ `contexts` 员工项 `host` 实际为站点 `code`，客户项 `company` 取站点 `s.company` 而非客户企业名（`crm_customer` 属 B2）。 | 前端全部按后端真实 DTO/路径提交（避免 400），客户空间卡额外展示 `customer_id` 区分同站点下不同企业空间。 | 02/03 同步正式文档或在后端按文档补齐（以负责人裁决为准）。 |
+| B1-FE-10 | 状态机/动作差异·中 | UI-09-16、UI-15-04、UI-09-03 与 `org.rs`/`settings` 状态机 | ① `transition_handover` 的 `SM0907-1-A01` 只改状态，不按原归属自动生成明细（明细由 `POST /staff/handovers` `items` 创建）；② `API-09-024 POST /staff/handover-items/{id}/assign` 无路由；③ 明细状态码为 `pending/accepted/failed`（UI 写「异常」）；④ `SM1505-1-A02` 只支持 `scheduled→canceled`，草稿（`draft`）无作废接口；⑤ 任职只有新增接口，B1 无结束原主岗任职接口。 | 前端只在明细级提供合法边（未指定接收人禁接收并提示 `09_048_GUARD`；`failed` 显示「异常」并支持 A03 重派 `{receiver_id, reason}`）；参数页只对 `scheduled` 显示取消并对草稿给原因说明；员工登记任职在已有未结束主岗时预检提示改登兼职（避免主岗冲突）。 | 03/02 明确交接明细生成责任、草稿处置与任职结束/调岗接口归属批次。 |
+| B1-FE-11 | 权限目录覆盖差异·低/中 | `crates/core/src/permissions.rs` `B1_PERMISSIONS` 与 `me_view`、`iam_rule` | `me.permissions` 只枚举目录内点，缺 `org-handover` 列表/详情与 `org-handover-item` 列表（UI 页列 `API-09-061/062/076/077`）以及 `cms_site` 的 `sm0101-1-a02/a03/a06/a08`（目录合并为 `API-01-036/038/039`），但后端 `authorize_existing` 按具体 `act` 鉴权且 `org_admin` 规则为资源 `*`。`site_operator` 目录含 `API-01-036` 但规则只授 `a01/a04/a05/a07/a09`。另外整改后 `org_admin` 规则不含 `sys_audit` 与 `iam_member`，因此 `org_admin` 通过 API 授予含 `sys_audit` 的 `auditor` 角色会被 `09_020_GRANT_EXCESS` 正确拒绝（不可转授超出自身权限）。 | 前端对目录内权限严格隐藏按钮；对目录未登记但后端存在的读动作交由服务端鉴权并优雅处理 403/404，避免因目录缺项误隐藏 `org_admin` 可用功能。权限测试预置审计员/管理员绑定使用明确标注的 SQL 夹具，未绕过非转授规则。 | 03 将已落地接口的权限目录与角色规则一次性对齐，避免目录并集表达多动作时产生误授权或误隐藏。 |
+
+> 本地工程环境说明（非契约问题、未改仓库工具链配置）：本沙箱本地 `node` 为 `v22.23.4`（前端依赖要求 `>=22.12`，同时满足 CI Node 24）；本地 rustup 默认源对 `rust-toolchain.toml` 精确版本 `1.100.1` 同步 404，但已安装 `stable` 即 `rustc 1.100.1`，本地 Rust 验证使用 `RUSTUP_TOOLCHAIN=stable` 执行（GitHub CI 本身设置 `RUSTUP_TOOLCHAIN: stable`，不受影响）；本地无系统 `/usr/bin/cc`，本地 Rust 构建使用临时 `/tmp` 下的 sysroot2 `gcc-14` 包装脚本，未写入仓库。
+
+## 11 B1 前端交付说明（PC 后台 `apps/admin-web`）
+
+- **工作区与目录**：仓库新增根 [package.json](../package.json)、[pnpm-workspace.yaml](../pnpm-workspace.yaml) 与 [pnpm-lock.yaml](../pnpm-lock.yaml)，PC 后台应用位于 [apps/admin-web](../apps/admin-web/)（包名 `@hope/admin-web`）。栈：Vue 3 + Vite 6 + TypeScript（strict）+ Element Plus 2 + Pinia + Vue Router 4；Vitest 3 + `@vitest/coverage-v8` 单元/组件测试。不引入 ECharts（本轮无获批图表页），不引入外部字体或 CDN 请求。
+- **工具链与 CI**：`packageManager: pnpm@10.12.4`。[ci.yml](../.github/workflows/ci.yml) 原有 `node` 任务因根 `package.json`/`pnpm-workspace.yaml` 出现而自动启用，pnpm 固定为 `10.12.4`、Node `24`；执行 `pnpm install --frozen-lockfile` 与 `pnpm -r --if-present typecheck/test/build`。`apps/admin-web` 的 `test` 脚本即 `vitest run --coverage`，CI 强制执行核心模块覆盖率门槛（行/语句/函数/分支 ≥80%）。Rust 任务配置未改。
+- **命令（仓库根目录）**：
+
+  ```bash
+  pnpm install --frozen-lockfile
+  pnpm -r typecheck
+  pnpm -r test
+  pnpm -r build
+  # 本地联调（后端默认 8080，可用 VITE_API_PROXY_TARGET 覆盖；生产由 NGINX 同源反代 /api）
+  pnpm --filter @hope/admin-web dev
+  ```
+
+- **同源与 Cookie 约定**：后端 Cookie 为 `HttpOnly; Secure; SameSite=Lax; Path=/` 且后端未启用 CORS，故前端只发相对路径 `/api/...`（`fetch` `credentials: 'same-origin'`、`cache: 'no-store'`、绝不携带 `Authorization: Bearer`）。开发环境由 Vite `server.proxy['/api']` 转发到 `VITE_API_PROXY_TARGET`（默认 `http://127.0.0.1:8080`，`changeOrigin: false` 保持 Host）；生产须由统一入口 NGINX 将前端静态资源与 `/api` 同源路由（`localhost` 下 Chromium 认可 Secure Cookie，非 localhost 的纯 HTTP 主机浏览器会拒收 Secure Cookie，部署须 HTTPS）。
+
+### 11.1 会话、CSRF、幂等与版本控制实现
+
+- **会话与空间清理**：`hope_session` 只由服务端 Cookie 管理。Pinia `stores/session.ts` 仅在内存保存 `csrfToken`、当前 `me`、会话到期时间与可选空间列表，不使用 `localStorage`/`sessionStorage`/JS Cookie 持久化令牌。路由守卫首次进入受保护页通过 `GET /auth/me` 用 Cookie 恢复身份。`contextEpoch` 在身份变更/空间切换时递增并作为路由视图 `key`，强制清空旧视图、筛选、选择与未关闭状态，满足“切换后清除旧数据”。401 回调清理会话回登录页（只接受以 `/` 开头的站内 `return_path`，防开放重定向）；403 `CSRF_FAILED` 作废内存 CSRF 并打开原地重验证对话框（支持口令与 MFA 两步，保留当前页表单状态）。
+- **写请求头**：所有 `POST/PUT/PATCH/DELETE` 统一发送 `Idempotency-Key`（`b1-<32 hex>`，35 字符 ≤96）与 `If-Match: "<version>"`；后端强制 `If-Match` 的接口由调用方传入精确 `row_version`（特别注意：`开通账号` 用员工 `row_version`；`授予角色/重置/停用` 用账号 `row_version`；`强制退出设备` 用会话 `row_version`；`例外日` 用**日历版本** `row_version` 且保存后刷新日历版本；`岗位默认角色` 用岗位 `row_version`；`企业档案` 同时传 body `expected_version`）。幂等键存储器按「作用域 + 载荷稳定序列化指纹」复用：网络失败重试载荷不变沿用原键，修改载荷自动换新键，成功后清理该作用域键。
+- **CSRF**：除 `/auth/sessions`、`/auth/sessions/verify`、`/auth/password/complete` 豁免路径外，写请求必须携带内存 `X-CSRF-Token`；内存缺失时在本地拦截并触发重验证，避免盲发无效请求。已知刷新/空间切换后 CSRF 获取缺口见 §10.2 B1-FE-02。
+
+### 11.2 字段掩码、权限裁剪、状态机与反馈
+
+- **字段掩码**：后端敏感字段（`phone`/`email`/`contacts`/`legal_no`/`billing` 等）在无 `full` 字段策略时默认返回掩码文本，`hidden` 时移除键。组件 `MaskedText.vue` 以锁标识与提示展示掩码/隐藏，不回填到输入框；员工电话/邮箱、站点 `contacts.phone` 采用「新值输入留空不改」并只在用户显式输入新值时提交，站点 `contacts` 因后端整组替换而增加「掩码原值未输入新号时阻止静默丢号」校验。参数 `finance.bank_account`/`restore.source` 在预览外的前端列表展示再次掩码 `credential_ref`，不在输入框回填。
+- **权限裁剪**：`lib/permissions.ts` 内嵌与后端 `B1_PERMISSIONS` 一致的目录。目录内权限（菜单、按钮）按 `auth/me` `permissions` 严格判定（审计员只读菜单可见、新建/修改/启停按钮隐藏；无权限直接访问路由跳 `/403` 且零业务列表请求泄漏）。目录未登记但后端支持的动作交由服务端逐对象鉴权并处理 403。最后管理员保护提供页面常驻提示与 `09_027_LAST_ADMIN`/`09_053_GUARD` 等错误解释。
+- **状态机与交互状态**：`lib/stateMachine.ts` 与后端 `state.rs` 各机边一致（含员工休假点离职用 `SM0905-1-A04` 由后端映射 `A05` 的契约事实）。所有页面具备骨架/加载、空数据（带获权新建入口）、筛选无结果（清空条件）、403/404 失权态、按钮提交锁与幂等防重；状态机动作只按当前状态显示适用边，条件未满足禁用并显示原因；`412/428` 提供刷新重取与新旧对照，`409` 保留非敏感输入并提示原单冲突，`422` 显示 `errors[].field/message` 行级定位。关闭有未保存修改的抽屉/确认框均先确认。
+
+### 11.3 本轮页面清单（15 个，只实现获批范围）
+
+| 页面编号 | 页面名称与路由 | 主要接口编号 |
+|---|---|---|
+| UI-09-05 | 登录及多因素验证 `/login` | API-09-008、009、028（及客户端内 `/auth/me`）；OIDC 按钮禁用说明（API-09-033/034 未实现） |
+| UI-09-06 | 激活与密码重置 `/activate`（三步卡） | API-09-012（明确标注 API-09-029/030 未实现） |
+| UI-09-01 | 组织树与部门负责人 `/org/departments` | API-09-055、001、035、002、056、003、038、039 |
+| UI-09-02 | 岗位与默认角色 `/org/positions` | API-09-057、004、040、041、085（G05），API-09-058 缺口提示 |
+| UI-09-03 | 员工档案与任职 `/org/employees` | API-09-059、005、036、060、006、007、042、043、044、045 |
+| UI-09-04 | 账号处置与设备退出 `/org/accounts` | API-09-063、011、027、051、020、086（G06）、013 |
+| UI-09-14 | 角色与限时授权 `/org/roles` | API-09-067、019、037、068、053、054 |
+| UI-09-15 | 权限矩阵与实际核验 `/org/permissions` | API-09-069、021、022（权限矩阵表与记录级核验独立呈现） |
+| UI-09-16 | 调岗离职交接 `/org/handovers` | API-09-061、062、023、046、047、048、049（说明 API-09-024 未实现） |
+| UI-09-12 | 切换企业与站点 `/portal/contexts`（顶栏亦可进入） | API-09-087（G08）、018；员工跨站走退出后带 `X-Site-ID` 重登录（B1-R15） |
+| UI-15-01 | 企业初始化与主体 `/settings/company` | API-15-069、068、001、042、043、128（G18） |
+| UI-15-04 | 参数版本与影响预览 `/settings/parameters` | API-15-003、004、046、047、072（路径按后端 `/staff/records/sys-setting`） |
+| UI-15-05 | 工作日历 `/settings/calendars` | API-15-006、073、074（受 B1-FE-04 影响）、129（G19） |
+| UI-15-07 | 字典管理（仅字典项） `/settings/dictionaries` | API-15-077、034、041、050、051、107；不含自定义字段 `sys-field` |
+| UI-01-14 | 站点管理与品牌资料（B1 子集，入口在系统设置「站点配置」） `/settings/sites` | API-01-083、010、034、139（G29）、036–040 中后端 `SM0101-1` 支持的动作 |
+
+- 明确未做（获批范围外/后端未实现）：客户注册/邀请/审核全流程、UI-09-11/13/17、UI-15-02/03/06/08–23 其余页、模块 16、装修/发布/域名/素材上传、在线审批中心建单。`sys-audit` 虽后端可读，但本轮获批页面清单未列审计页（UI-15-20），故未单独新建审计菜单页，严守「只做获批页面」。
+
+### 11.4 前端本地验证结果摘要（提交前实测，待推送 CI 复核）
+
+- **静态与构建**：`vue-tsc --noEmit` 通过；`vite build` 通过（页面按路由懒加载分包，无 `@ts-ignore`、无降低检查级别）。
+- **单元与组件测试**：Vitest 3 共 8 个测试文件、**51 项测试全部通过**（涵盖 `http` CSRF/If-Match/幂等/错误码、幂等键存储、字段掩码与差异字段裁剪、状态机边、密码与十进制比例与班次与入口策略校验、时间与月历固定时钟纯函数、权限目录与参数值构建、`dialogs` 脏表单确认、`session` store 内存存储与上下文轮换、以及 `LoginView`/`ActivateView`/`ParametersView`/`CompanyView` 组件挂载测试）。测试命名引用 UI/API/SM 编号与 REQ 规则。
+- **覆盖率（强制门槛，CI 执行同一 `pnpm -r test`）**：`src/lib/**` 与 `src/stores/**`（排除类型聚合与领域封装 `api.ts`）合计行覆盖率 **98.03%**、分支 **90.24%**、函数 **98.68%**；各文件行覆盖率 93.68%–100%，分支 84.09%–100%，均高于 80%。
+- **真实浏览器端到端联调（非部署、本地隔离环境）**：Chromium（Playwright 驱动，`/opt/google/chrome/chrome`）+ Vite 同源代理 + 未修改的真实 `hope-api` + 本地 PostgreSQL 18.7（迁移与运行账号分离 `check-separation` 通过）。**46/46 检查项通过**（其中最后管理员 UI 提示一项因 §10.2 B1-FE-01 后端自锁使用明确标注的模拟 409，其余业务接口均为真实后端返回）。断言确认：`hope_session` 为 `HttpOnly; Secure` 且 `document.cookie` 读不到、localStorage/sessionStorage 为零；零 `Bearer` 请求头；捕获的全部写请求均带 `Idempotency-Key` 与 `If-Match`；已知 CSRF 会话内的非豁免写请求 `X-CSRF-Token` 与当前会话一致；MFA 挑战前不下发 Cookie；激活、入职、G05、密码重置、412 冲突、G18 档案、参数预览提交及审批一次性消费（审批单为明确标注的 SQL 夹具）、G19 例外写入与锁定、字典 CRUD、G29 入口策略冲突与保存、Cookie 刷新后原地重验证、客户空间切换 Cookie 轮换且响应体仅两字段、审计员按钮隐藏与手机号掩码、退出后旧会话 `/auth/me` 401、1920–390 六档响应式无页面横向溢出均实测符合预期。截图、结果 JSON 与死锁锁取证文件保存在工作区未提交目录 `artifacts/b1-frontend/`（同步 `/home/trae/b1-frontend-evidence/`），不将测试口令写入仓库。
+

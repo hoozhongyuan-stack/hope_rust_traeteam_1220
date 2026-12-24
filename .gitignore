@@ -4,3 +4,9 @@
 .env.*
 !.env.example
 *.log
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+artifacts/

@@ -1,0 +1,155 @@
+import type { MeInfo, PermissionItem } from '@/types/api'
+
+export interface PermissionSpec {
+  apiId: string
+  resource: string
+  action: string
+  label?: string
+}
+
+/**
+ * 与 crates/core/src/permissions.rs 的 B1_PERMISSIONS 目录一致。
+ * 目录内权限按 auth/me 返回的权限点精确判定；目录未登记但后端开放的操作（如 org-handover 列表）
+ * 不在前端武断隐藏，交由服务端逐对象鉴权并处理 403。
+ */
+const RAW_CATALOG: Array<[string, string, string]> = [
+  ['API-09-001', 'org_dept', 'create'],
+  ['API-09-002', 'org_dept', 'reparent'],
+  ['API-09-003', 'org_dept', 'head'],
+  ['API-09-004', 'org_position', 'create'],
+  ['API-09-005', 'org_employee', 'create'],
+  ['API-09-006', 'org_employee', 'assignment'],
+  ['API-09-007', 'org_employee', 'account'],
+  ['API-09-011', 'iam_account', 'reset'],
+  ['API-09-013', 'session', 'revoke'],
+  ['API-09-018', 'portal', 'context_switch'],
+  ['API-09-019', 'iam_role', 'create'],
+  ['API-09-020', 'iam_account', 'binding'],
+  ['API-09-021', 'iam_rule', 'create'],
+  ['API-09-022', 'access_check', 'execute'],
+  ['API-09-023', 'org_handover', 'create'],
+  ['API-09-027', 'iam_account', 'disable'],
+  ['API-09-035', 'org_dept', 'update'],
+  ['API-09-036', 'org_employee', 'update'],
+  ['API-09-037', 'iam_role', 'update'],
+  ['API-09-038', 'org_dept', 'sm0901-1-a01'],
+  ['API-09-039', 'org_dept', 'sm0901-1-a02'],
+  ['API-09-040', 'org_position', 'sm0903-1-a01'],
+  ['API-09-041', 'org_position', 'sm0903-1-a02'],
+  ['API-09-042', 'org_employee', 'sm0905-1-a01'],
+  ['API-09-043', 'org_employee', 'sm0905-1-a02'],
+  ['API-09-044', 'org_employee', 'sm0905-1-a03'],
+  ['API-09-045', 'org_employee', 'sm0905-1-a04'],
+  ['API-09-046', 'org_handover', 'sm0907-1-a01'],
+  ['API-09-047', 'org_handover', 'sm0907-1-a02'],
+  ['API-09-048', 'org_handover_item', 'sm0908-1-a01'],
+  ['API-09-049', 'org_handover_item', 'sm0908-1-a03'],
+  ['API-09-051', 'iam_account', 'sm0909-1-a07'],
+  ['API-09-053', 'iam_role', 'sm0916-1-a01'],
+  ['API-09-054', 'iam_role', 'sm0916-1-a02'],
+  ['API-09-055', 'org_dept', 'list'],
+  ['API-09-057', 'org_position', 'list'],
+  ['API-09-059', 'org_employee', 'list'],
+  ['API-09-063', 'iam_account', 'list'],
+  ['API-09-064', 'iam_member', 'list'],
+  ['API-09-067', 'iam_role', 'list'],
+  ['API-09-068', 'iam_binding', 'list'],
+  ['API-09-069', 'iam_rule', 'list'],
+  ['API-09-070', 'org_dept', 'read'],
+  ['API-09-072', 'org_position', 'read'],
+  ['API-09-074', 'org_employee', 'read'],
+  ['API-09-078', 'iam_account', 'read'],
+  ['API-09-079', 'iam_member', 'read'],
+  ['API-09-082', 'iam_role', 'read'],
+  ['API-09-083', 'iam_binding', 'read'],
+  ['API-09-084', 'iam_rule', 'read'],
+  ['API-09-085', 'org_position', 'config_roles'],
+  ['API-09-086', 'session', 'list'],
+  ['API-09-087', 'portal', 'contexts'],
+  ['API-09-088', 'portal', 'me_profile'],
+  ['API-15-001', 'sys_entity', 'create'],
+  ['API-15-003', 'sys_setting', 'preview'],
+  ['API-15-004', 'sys_setting', 'create'],
+  ['API-15-006', 'sys_calendar', 'create'],
+  ['API-15-020', 'ops', 'health'],
+  ['API-15-032', 'ops', 'readiness'],
+  ['API-15-034', 'sys_dict_item', 'create'],
+  ['API-15-041', 'sys_dict_item', 'update'],
+  ['API-15-042', 'sys_entity', 'sm1501-1-a01'],
+  ['API-15-043', 'sys_entity', 'sm1501-1-a02'],
+  ['API-15-046', 'sys_setting', 'sm1505-1-a01'],
+  ['API-15-047', 'sys_setting', 'sm1505-1-a02'],
+  ['API-15-050', 'sys_dict_item', 'sm1510-1-a01'],
+  ['API-15-051', 'sys_dict_item', 'sm1510-1-a02'],
+  ['API-15-068', 'sys_entity', 'list'],
+  ['API-15-072', 'sys_setting', 'list'],
+  ['API-15-073', 'sys_calendar', 'list'],
+  ['API-15-074', 'sys_calendar', 'list_day'],
+  ['API-15-077', 'sys_dict_item', 'list'],
+  ['API-15-091', 'sys_audit', 'list'],
+  ['API-15-098', 'sys_entity', 'read'],
+  ['API-15-102', 'sys_setting', 'read'],
+  ['API-15-103', 'sys_calendar', 'read'],
+  ['API-15-104', 'sys_calendar', 'read_day'],
+  ['API-15-107', 'sys_dict_item', 'read'],
+  ['API-15-121', 'sys_audit', 'read'],
+  ['API-15-128', 'sys_profile', 'save'],
+  ['API-15-129', 'sys_calendar', 'exception'],
+  ['API-01-010', 'cms_site', 'create'],
+  ['API-01-034', 'cms_site', 'update'],
+  ['API-01-036', 'cms_site', 'sm0101-1-a01'],
+  ['API-01-037', 'cms_site', 'sm0101-1-a04'],
+  ['API-01-038', 'cms_site', 'sm0101-1-a05'],
+  ['API-01-039', 'cms_site', 'sm0101-1-a07'],
+  ['API-01-040', 'cms_site', 'sm0101-1-a09'],
+  ['API-01-083', 'cms_site', 'list'],
+  ['API-01-107', 'cms_site', 'read'],
+  ['API-01-139', 'cms_site', 'branding'],
+]
+
+export const PERMISSION_CATALOG: ReadonlyMap<string, PermissionSpec> = new Map(
+  RAW_CATALOG.map(([apiId, resource, action]) => [
+    apiId,
+    {
+      apiId,
+      resource,
+      action,
+    },
+  ]),
+)
+
+const PAIR_TO_API = new Map(
+  RAW_CATALOG.map(([apiId, resource, action]) => [`${resource}:${action}`, apiId]),
+)
+
+export function hasPermission(me: MeInfo | null, apiIdOrCode: string): boolean {
+  if (!me) return false
+  const perms: PermissionItem[] = me.permissions || []
+  const normalized = apiIdOrCode.trim()
+  if (PERMISSION_CATALOG.has(normalized.toUpperCase())) {
+    const id = normalized.toUpperCase()
+    return perms.some((p) => p.api_id === id || p.code === id.toLowerCase().replace(/-/g, '.'))
+  }
+  if (normalized.startsWith('api.')) {
+    return perms.some((p) => p.code === normalized)
+  }
+  return true
+}
+
+/** 目录外的后端资源/动作（如 org-handover:list）交由服务端鉴权；目录内的按 me.permissions 判定。 */
+export function hasResourceAction(
+  me: MeInfo | null,
+  resource: string,
+  action: string,
+): boolean {
+  if (!me) return false
+  const apiId = PAIR_TO_API.get(`${resource}:${action}`)
+  if (apiId) return hasPermission(me, apiId)
+  return true
+}
+
+export function permissionLabel(apiId: string): string {
+  return PERMISSION_CATALOG.get(apiId)?.resource
+    ? `${PERMISSION_CATALOG.get(apiId)!.resource} · ${PERMISSION_CATALOG.get(apiId)!.action}`
+    : apiId
+}
