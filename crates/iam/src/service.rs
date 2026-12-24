@@ -826,10 +826,15 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             t.owner_employee_id = row.0;
             t.dept_id = row.1;
-            // G20：待分配或公海线索无个人归属，读/列表对已授权销售（self_and_collab）可见，
-            // 写操作仍按线索负责人/协作范围校验。
-            if row.0.is_none() && matches!(row.2.as_str(), "pending" | "pool") {
-                t.shared = true;
+            // B2-D-21：仅公海（pool）线索对已授权销售只读/列表共享（默认脱敏）；
+            // 待分配（pending）是主管分配队列（01 §2.5、SM0201-2），不向普通销售共享，
+            // 标记 unassigned 仅放行主管范围（self_and_subordinates）与管理员。
+            if row.0.is_none() {
+                match row.2.as_str() {
+                    "pool" => t.shared = true,
+                    "pending" => t.unassigned = true,
+                    _ => {}
+                }
             }
             if let Some(d) = row.1 {
                 t.dept_ancestors = dept_ancestors(pool, d).await?;
@@ -847,9 +852,12 @@ pub async fn load_target(
             t.owner_employee_id = row.0;
             t.dept_id = row.1;
             t.customer_id = Some(id);
-            // 公海客户同 G20：读/列表对已授权销售可见，写操作仍需领取/主管权限。
+            // 公海客户：读/列表对已授权销售可见；领取动作（sm0202-2-a01）允许销售认领，
+            // 主管范围可管理公海客户分配与回收。
             if row.0.is_none() && row.2 == "pool" {
                 t.shared = true;
+                t.unassigned = true;
+                t.claimable = true;
             }
             if let Some(d) = row.1 {
                 t.dept_ancestors = dept_ancestors(pool, d).await?;
@@ -1122,8 +1130,8 @@ pub async fn load_target(
             attach_customer_collab(pool, &mut t, row.1, now).await?;
         }
         "crm_inquiry" => {
-            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
-                "SELECT COALESCE(i.employee_id, c.owner_id, l.owner_id), i.customer_id, i.lead_id, COALESCE(c.dept_id, l.dept_id), i.employee_id
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, String)>(
+                "SELECT COALESCE(i.employee_id, c.owner_id, l.owner_id), i.customer_id, i.lead_id, COALESCE(c.dept_id, l.dept_id), i.employee_id, i.result
                  FROM crm_inquiry i
                  LEFT JOIN crm_customer c ON c.id = i.customer_id
                  LEFT JOIN crm_lead l ON l.id = i.lead_id
@@ -1137,6 +1145,10 @@ pub async fn load_target(
             t.owner_employee_id = row.0;
             t.customer_id = row.1;
             t.dept_id = row.3;
+            if row.0.is_none() || row.5 == "review" {
+                // 人工核实队列（review）为无主待处理事项，仅主管范围（self_and_subordinates）处理。
+                t.unassigned = true;
+            }
             if let Some(d) = row.3 {
                 t.dept_ancestors = dept_ancestors(pool, d).await?;
             }

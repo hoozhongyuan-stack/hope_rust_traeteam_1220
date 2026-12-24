@@ -165,6 +165,7 @@ pub async fn transition_domain(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -176,6 +177,7 @@ pub async fn transition_domain(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.4)?;
     let (site_id, state, old_primary, _released_at, rv) = row;
     let mut new_primary = old_primary;
     let mut released_at: Option<DateTime<Utc>> = None;
@@ -446,6 +448,7 @@ pub async fn transition_directory(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -457,6 +460,7 @@ pub async fn transition_directory(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (true, "sm0107-1-a01") => false,
@@ -503,6 +507,7 @@ pub async fn transition_page(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -514,6 +519,7 @@ pub async fn transition_page(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (site_id, kind, state, rv) = row;
     let site_status: String = sqlx::query_scalar("SELECT status FROM cms_site WHERE id = $1")
         .bind(site_id)
@@ -944,6 +950,7 @@ pub async fn transition_seo_rule(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -955,6 +962,7 @@ pub async fn transition_seo_rule(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (true, "sm0121-1-a01") => false,
@@ -998,6 +1006,7 @@ pub async fn transition_seo_issue(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1009,11 +1018,13 @@ pub async fn transition_seo_issue(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, state, rv) = row;
+    // B2-D-20：SM0122-1-A01（open→fixed 复检）仅系统在问题消失时执行（见 create_seo_scan），
+    // 运营手工仅可忽略（A02）或重开（A03 fixed / A04 ignored，同时兼容既有 a03 重开入口）。
     let to = match (state.as_str(), act) {
         ("open", "sm0122-1-a02") => "ignored",
-        ("fixed", "sm0122-1-a03") | ("ignored", "sm0122-1-a03") => "open",
-        ("open", "sm0122-1-a01") => "fixed",
+        ("fixed", "sm0122-1-a03") | ("ignored", "sm0122-1-a03" | "sm0122-1-a04") => "open",
         _ => {
             return Err(ApiError::state_conflict(
                 "01_078_STATE",
@@ -1099,6 +1110,7 @@ pub async fn create_seo_scan(
     .map_err(ApiError::internal)?;
     let mut scanned = 0i32;
     let mut issues = 0i32;
+    let mut hit_keys: Vec<(String, String)> = Vec::new();
     for (path, payload) in rows {
         if !paths.is_empty() && !paths.contains(&path) {
             continue;
@@ -1146,6 +1158,7 @@ pub async fn create_seo_scan(
         }
         for (kind, detail) in findings {
             issues += 1;
+            hit_keys.push((path.clone(), kind.to_string()));
             let existing: Option<(Uuid, String, i64)> = sqlx::query_as(
                 "SELECT id, state, row_version FROM cms_seo_issue WHERE site_id = $1 AND path = $2 AND kind = $3 ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
             )
@@ -1190,6 +1203,33 @@ pub async fn create_seo_scan(
             }
         }
     }
+    // B2-D-20：SM0122-1-A01 系统复检——本次巡检范围内未再命中的 open 问题视为已消失，
+    // 自动置 fixed（关闭告警）；ignored 保持忽略不自动关闭；指定路径巡检时不影响其他路径问题。
+    let open_issues = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id, path, kind FROM cms_seo_issue WHERE site_id = $1 AND state = 'open' ORDER BY created_at ASC, id ASC FOR UPDATE",
+    )
+    .bind(site_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let mut fixed = 0i32;
+    for (issue_id, path, kind) in open_issues {
+        if !paths.is_empty() && !paths.contains(&path) {
+            continue;
+        }
+        if hit_keys.iter().any(|(p, k)| p == &path && k == &kind) {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE cms_seo_issue SET state = 'fixed', updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND state = 'open'",
+        )
+        .bind(issue_id)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        fixed += 1;
+    }
     sqlx::query(
         "UPDATE cms_seo_scan SET state = 'succeeded', scanned = $2, issues = $3, updated_at = $4, row_version = row_version + 1 WHERE id = $1",
     )
@@ -1207,11 +1247,11 @@ pub async fn create_seo_scan(
         "cms_seo_scan",
         Some(scan_id),
         None,
-        Some(json!({"site_id": site_id, "scanned": scanned, "issues": issues, "paths": paths})),
+        Some(json!({"site_id": site_id, "scanned": scanned, "issues": issues, "fixed": fixed, "paths": paths})),
     )
     .await?;
     Ok(
-        json!({"job_id": scan_id, "id": scan_id, "state": "succeeded", "scanned": scanned, "issues": issues, "history_id": history_id}),
+        json!({"job_id": scan_id, "id": scan_id, "state": "succeeded", "scanned": scanned, "issues": issues, "fixed": fixed, "history_id": history_id}),
     )
 }
 
@@ -1246,6 +1286,7 @@ pub async fn transition_prompt(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1257,6 +1298,7 @@ pub async fn transition_prompt(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0118-1-a01") => true,
@@ -1303,6 +1345,7 @@ pub async fn transition_chat(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &ChatActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1314,6 +1357,7 @@ pub async fn transition_chat(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (site_id, state, owner, rv) = row;
     let emp = require_employee(ctx)?;
     let mut new_owner = owner;
@@ -1550,6 +1594,7 @@ pub async fn transition_customer(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CustomerActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1561,6 +1606,7 @@ pub async fn transition_customer(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.5)?;
     let (lifecycle, ownership, cooperation, risk, owner, rv) = row;
     let (dim, to): (&str, String) = match act {
         "sm0202-1-a03" if lifecycle == "won" => ("lifecycle", "lost".into()),
@@ -2022,6 +2068,7 @@ pub async fn transition_customer_contact(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &ContactEmploymentReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2033,6 +2080,7 @@ pub async fn transition_customer_contact(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (customer_id, employment, main_flag, rv) = row;
     let (to, left_on): (&str, Option<chrono::NaiveDate>) = match (employment.as_str(), act) {
         ("unknown", "sm0205-1-a01") => ("employed", None),
@@ -2101,6 +2149,7 @@ pub async fn transition_collaborator(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2112,6 +2161,7 @@ pub async fn transition_collaborator(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.5)?;
     let (customer_id, _opportunity_id, starts_at, ends_at, revoked_at, rv) = row;
     if !matches!(act, "sm0217-1-a04" | "sm0217-1-a05") {
         return Err(ApiError::state_conflict(
@@ -2467,6 +2517,7 @@ pub async fn transition_route_rule(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2478,6 +2529,7 @@ pub async fn transition_route_rule(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let (enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0212-1-a01") => {
@@ -2532,6 +2584,7 @@ pub async fn transition_route_member(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2543,6 +2596,7 @@ pub async fn transition_route_member(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (employee_id, accepting, rv) = row;
     let to = match (accepting, act) {
         (true, "sm0213-1-a01") => false,
@@ -2594,6 +2648,7 @@ pub async fn transition_pipeline(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2605,6 +2660,7 @@ pub async fn transition_pipeline(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let (enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0221-1-a01") => {
@@ -2899,18 +2955,20 @@ pub async fn transition_demo(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &DemoActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
-    let row = sqlx::query_as::<_, (Uuid, String, i64)>(
-        "SELECT customer_id, state, row_version FROM crm_demo WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (Option<Uuid>, Uuid, Option<Uuid>, Uuid, Value, String, i64)>(
+        "SELECT lead_id, customer_id, opportunity_id, presenter_id, attendees, state, row_version FROM crm_demo WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
-    let (customer_id, state, rv) = row;
+    hope_iam::check_if_match(true, if_match, row.6)?;
+    let (lead_id, customer_id, opportunity_id, presenter_id, attendees, state, rv) = row;
     let to = match (state.as_str(), act) {
         ("pending", "sm0227-1-a01") => "booked",
         ("booked", "sm0227-1-a02") => "running",
@@ -2924,18 +2982,69 @@ pub async fn transition_demo(
             ));
         }
     };
+    let conclusion = input
+        .conclusion
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let new_rv = rv + 1;
     sqlx::query(
         "UPDATE crm_demo SET state = $2, feedback = COALESCE($3, feedback), updated_at = $4, row_version = $5 WHERE id = $1",
     )
     .bind(id)
     .bind(to)
-    .bind(input.conclusion.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(conclusion)
     .bind(ctx.now)
     .bind(new_rv)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    // B2-D-19：SM0227-1-A03 办理结果「生成跟进」——演示完成时在同一事务生成 crm_follow，
+    // 以 demo_id 唯一去重（仅完成计次数），重复调用不重复生成。
+    let mut follow_id: Option<Uuid> = None;
+    if to == "completed" {
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM crm_follow WHERE demo_id = $1")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+        follow_id = match existing {
+            Some(fid) => Some(fid),
+            None => {
+                let contact_id = attendees
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let body = conclusion.unwrap_or("产品演示完成").to_string();
+                let fid: Uuid = sqlx::query_scalar(
+                    r#"
+                    INSERT INTO crm_follow
+                        (lead_id, customer_id, contact_id, opportunity_id, employee_id, method,
+                         happened_at, body, outcome, feedback, actual_attempt, is_valid, demo_id,
+                         created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, 'demo', $6, $7, 'completed', $8, true, true, $9, $6, $6)
+                    ON CONFLICT (demo_id) DO UPDATE SET demo_id = EXCLUDED.demo_id
+                    RETURNING id
+                    "#,
+                )
+                .bind(lead_id)
+                .bind(customer_id)
+                .bind(contact_id)
+                .bind(opportunity_id)
+                .bind(presenter_id)
+                .bind(ctx.now)
+                .bind(&body)
+                .bind(conclusion)
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                Some(fid)
+            }
+        };
+    }
     let history_id = hope_iam::write_audit(
         tx,
         &ctx.scoped_customer(customer_id),
@@ -2943,17 +3052,107 @@ pub async fn transition_demo(
         "crm_demo",
         Some(id),
         Some(json!({"state": state})),
-        Some(json!({"state": to, "action_code": act, "reason": input.reason.trim()})),
+        Some(json!({"state": to, "action_code": act, "reason": input.reason.trim(), "follow_id": follow_id})),
     )
     .await?;
     Ok(
-        json!({"id": id, "state": to, "row_version": new_rv, "action_code": act, "history_id": history_id}),
+        json!({"id": id, "state": to, "row_version": new_rv, "action_code": act, "follow_id": follow_id, "history_id": history_id}),
     )
 }
 
 // ---------------------------------------------------------------------------
 // 客户中心企业成员（API-01-132/133/134）：查询 / 编辑资料 / 停用（离职撤权）
 // ---------------------------------------------------------------------------
+
+/// 企业管理员判定（B2-D-18）：存在显式 admin（member_role='admin'）时仅显式管理员；
+/// 否则以最早生效成员（created_at, ctid 次序）为企业管理员，兼容存量/夹具未标注管理员的场景。
+async fn portal_is_admin_pool(
+    pool: &PgPool,
+    customer_id: Uuid,
+    member_id: Uuid,
+) -> AppResult<bool> {
+    sqlx::query_scalar(
+        r#"
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM iam_member WHERE customer_id = $1 AND state = 'active' AND member_role = 'admin')
+                THEN EXISTS (SELECT 1 FROM iam_member WHERE id = $2 AND customer_id = $1 AND state = 'active' AND member_role = 'admin')
+            ELSE COALESCE(
+                (SELECT id FROM iam_member WHERE customer_id = $1 AND state = 'active' ORDER BY created_at ASC, ctid ASC LIMIT 1) = $2,
+                false
+            )
+        END
+        "#,
+    )
+    .bind(customer_id)
+    .bind(member_id)
+    .fetch_one(pool)
+    .await
+    .map_err(ApiError::internal)
+}
+
+async fn portal_is_admin_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    customer_id: Uuid,
+    member_id: Uuid,
+) -> AppResult<bool> {
+    sqlx::query_scalar(
+        r#"
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM iam_member WHERE customer_id = $1 AND state = 'active' AND member_role = 'admin')
+                THEN EXISTS (SELECT 1 FROM iam_member WHERE id = $2 AND customer_id = $1 AND state = 'active' AND member_role = 'admin')
+            ELSE COALESCE(
+                (SELECT id FROM iam_member WHERE customer_id = $1 AND state = 'active' ORDER BY created_at ASC, ctid ASC LIMIT 1) = $2,
+                false
+            )
+        END
+        "#,
+    )
+    .bind(customer_id)
+    .bind(member_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)
+}
+
+async fn portal_admin_count_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    customer_id: Uuid,
+) -> AppResult<i64> {
+    sqlx::query_scalar(
+        r#"
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM iam_member WHERE customer_id = $1 AND state = 'active' AND member_role = 'admin')
+                THEN (SELECT COUNT(*) FROM iam_member WHERE customer_id = $1 AND state = 'active' AND member_role = 'admin')
+            ELSE 1
+        END
+        "#,
+    )
+    .bind(customer_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)
+}
+
+async fn ensure_portal_admin_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    forbid_code: &'static str,
+) -> AppResult<Uuid> {
+    let customer_id = principal
+        .customer_id
+        .ok_or_else(|| ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"))?;
+    let member_id = principal
+        .member_id
+        .ok_or_else(|| ApiError::new(403, forbid_code, "仅企业管理员可执行成员管理"))?;
+    if !portal_is_admin_tx(tx, customer_id, member_id).await? {
+        return Err(ApiError::new(
+            403,
+            forbid_code,
+            "仅企业管理员可执行成员管理",
+        ));
+    }
+    Ok(customer_id)
+}
 
 pub async fn portal_members(
     pool: &PgPool,
@@ -2967,6 +3166,16 @@ pub async fn portal_members(
     let customer_id = principal
         .customer_id
         .ok_or_else(|| ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"))?;
+    let member_id = principal
+        .member_id
+        .ok_or_else(|| ApiError::new(403, "01_132_FORBIDDEN", "仅企业管理员可执行成员管理"))?;
+    if !portal_is_admin_pool(pool, customer_id, member_id).await? {
+        return Err(ApiError::new(
+            403,
+            "01_132_FORBIDDEN",
+            "仅企业管理员可执行成员管理",
+        ));
+    }
     let limit = limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid_field("limit", "每页数量需在 1..=100"));
@@ -3033,9 +3242,7 @@ pub async fn patch_portal_member(
     if principal.realm != Realm::Customer {
         return Err(ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"));
     }
-    let customer_id = principal
-        .customer_id
-        .ok_or_else(|| ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"))?;
+    let customer_id = ensure_portal_admin_tx(tx, principal, "01_133_FORBIDDEN").await?;
     if input.department.is_none() && input.job_title.is_none() {
         return Err(ApiError::state_conflict("01_133_PROFILE_EMPTY", "修改为空"));
     }
@@ -3126,9 +3333,7 @@ pub async fn disable_portal_member(
     if principal.realm != Realm::Customer {
         return Err(ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"));
     }
-    let customer_id = principal
-        .customer_id
-        .ok_or_else(|| ApiError::new(403, "01_132_MEMBER_SCOPE", "企业授权无效"))?;
+    let customer_id = ensure_portal_admin_tx(tx, principal, "01_134_FORBIDDEN").await?;
     require_text("reason", reason, 1, 500)?;
     if principal.member_id == Some(member_id) {
         return Err(ApiError::conflict(
@@ -3153,17 +3358,13 @@ pub async fn disable_portal_member(
             "仅有效成员可停用",
         ));
     }
-    let active_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM iam_member WHERE customer_id = $1 AND state = 'active'",
-    )
-    .bind(customer_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?;
-    if active_count <= 1 {
+    // 不允许移除最后一名管理员：目标为生效管理员且企业仅剩 1 名管理员时拒绝。
+    let target_is_admin = portal_is_admin_tx(tx, customer_id, member_id).await?;
+    let admin_count = portal_admin_count_tx(tx, customer_id).await?;
+    if target_is_admin && admin_count <= 1 {
         return Err(ApiError::conflict(
             "01_134_MEMBER_PROTECTED",
-            "不允许移除最后一名有效成员",
+            "不允许移除最后一名管理员",
         ));
     }
     let new_rv = rv + 1;
@@ -3188,6 +3389,25 @@ pub async fn disable_portal_member(
     .await
     .map_err(ApiError::internal)?
     .rows_affected() as i64;
+    // 撤销该成员在本企业的角色绑定与未用邀请码（保留其他企业身份）。
+    let bindings_revoked: i64 = sqlx::query(
+        "UPDATE iam_binding SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE member_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(member_id)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .rows_affected() as i64;
+    let invites_revoked: i64 = sqlx::query(
+        "UPDATE iam_invite SET state = 'revoked', updated_at = $2, row_version = row_version + 1 WHERE member_id = $1 AND state = 'pending'",
+    )
+    .bind(member_id)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .rows_affected() as i64;
     let history_id = hope_iam::write_audit(
         tx,
         &ctx.scoped_customer(customer_id),
@@ -3195,7 +3415,7 @@ pub async fn disable_portal_member(
         "iam_member",
         Some(member_id),
         Some(json!({"state": state})),
-        Some(json!({"state": "disabled", "sessions_revoked": revoked, "reason": reason.trim()})),
+        Some(json!({"state": "disabled", "sessions_revoked": revoked, "bindings_revoked": bindings_revoked, "invites_revoked": invites_revoked, "reason": reason.trim()})),
     )
     .await?;
     Ok(

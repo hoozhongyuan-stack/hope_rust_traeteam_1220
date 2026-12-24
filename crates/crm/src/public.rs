@@ -104,9 +104,15 @@ pub async fn verify_public_request(
     let Some(host_raw) = host_raw else {
         return Err(ApiError::new(403, "ORIGIN_FORBIDDEN", "缺少 Host 来源"));
     };
+    if host_raw.trim().is_empty() {
+        return Err(ApiError::new(403, "ORIGIN_FORBIDDEN", "Host 来源非法"));
+    }
     let Some((host, host_port)) = normalize_authority(host_raw) else {
         return Err(ApiError::new(403, "ORIGIN_FORBIDDEN", "Host 来源非法"));
     };
+    // B2-QA-02：空值等同缺失（空 Origin/Referer 不得视为已提供来源），全部公开写接口统一拒绝。
+    let origin = origin.map(str::trim).filter(|s| !s.is_empty());
+    let referer = referer.map(str::trim).filter(|s| !s.is_empty());
     if require_origin && origin.is_none() && referer.is_none() {
         return Err(ApiError::new(
             403,
@@ -115,7 +121,7 @@ pub async fn verify_public_request(
         ));
     }
     for candidate in [origin, referer].into_iter().flatten() {
-        if !candidate.trim().is_empty() && !origin_matches(&host, host_port, candidate) {
+        if !origin_matches(&host, host_port, candidate) {
             return Err(ApiError::new(
                 403,
                 "ORIGIN_FORBIDDEN",

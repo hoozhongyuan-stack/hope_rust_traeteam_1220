@@ -64,6 +64,37 @@ fn id_from(data: &serde_json::Value, key: &str) -> Uuid {
         .unwrap_or(Uuid::nil())
 }
 
+/// 客户中心成员管理入口：先校验身份域（API-01-132/133/134 的 01_xxx_MEMBER_SCOPE 错误码），
+/// 再做 RBAC 权限点（portal.member_list/update/disable）校验；逐对象管理员校验在服务层完成。
+async fn authorize_portal_member(
+    state: &AppState,
+    req_id: &str,
+    principal: &Principal,
+    action: &str,
+    scope_code: &'static str,
+) -> Result<(), ApiErr> {
+    let Some(customer_id) = principal.customer_id else {
+        return Err(api_err(
+            req_id,
+            hope_core::ApiError::new(403, scope_code, "企业授权无效"),
+        ));
+    };
+    if principal.realm != hope_core::Realm::Customer {
+        return Err(api_err(
+            req_id,
+            hope_core::ApiError::new(403, scope_code, "企业授权无效"),
+        ));
+    }
+    let target = TargetObject {
+        resource: "portal",
+        id: customer_id,
+        customer_id: Some(customer_id),
+        ..Default::default()
+    };
+    authorize_target(state, req_id, principal, &target, "portal", action).await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 域名 / 栏目 / 页面 / 素材
 // ---------------------------------------------------------------------------
@@ -141,7 +172,7 @@ pub async fn transition_domain(
         &action,
         "cms_domain",
         Some(id),
-        hope_crm::ops::transition_domain(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_domain(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -284,7 +315,8 @@ pub async fn transition_directory(
         &action,
         "cms_directory",
         Some(id),
-        hope_crm::ops::transition_directory(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_directory(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -329,7 +361,7 @@ pub async fn transition_page(
         &action,
         "cms_page",
         Some(id),
-        hope_crm::ops::transition_page(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_page(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -583,7 +615,8 @@ pub async fn transition_seo_rule(
         &action,
         "cms_seo_rule",
         Some(id),
-        hope_crm::ops::transition_seo_rule(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_seo_rule(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -628,7 +661,8 @@ pub async fn transition_seo_issue(
         &action,
         "cms_seo_issue",
         Some(id),
-        hope_crm::ops::transition_seo_issue(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_seo_issue(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -754,7 +788,7 @@ pub async fn transition_prompt(
         &action,
         "cms_prompt",
         Some(id),
-        hope_crm::ops::transition_prompt(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_prompt(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -803,7 +837,7 @@ pub async fn transition_chat(
         &action,
         "cms_chat",
         Some(id),
-        hope_crm::ops::transition_chat(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_chat(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -929,7 +963,8 @@ pub async fn transition_customer(
         &action,
         "crm_customer",
         Some(id),
-        hope_crm::ops::transition_customer(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_customer(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1079,7 +1114,15 @@ pub async fn transition_customer_contact(
         &action,
         "crm_customer_contact",
         Some(id),
-        hope_crm::ops::transition_customer_contact(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_customer_contact(
+            &mut tx,
+            &wctx,
+            id,
+            &act,
+            if_match(&headers),
+            &body
+        )
+        .await
     );
     finish_write_snapshot(
         &state,
@@ -1124,7 +1167,8 @@ pub async fn transition_collaborator(
         &action,
         "crm_collaborator",
         Some(id),
-        hope_crm::ops::transition_collaborator(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_collaborator(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1377,7 +1421,8 @@ pub async fn transition_route_rule(
         &action,
         "crm_route_rule",
         Some(id),
-        hope_crm::ops::transition_route_rule(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_route_rule(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1422,7 +1467,8 @@ pub async fn transition_route_member(
         &action,
         "crm_route_member",
         Some(id),
-        hope_crm::ops::transition_route_member(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_route_member(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1467,7 +1513,8 @@ pub async fn transition_pipeline(
         &action,
         "crm_pipeline",
         Some(id),
-        hope_crm::ops::transition_pipeline(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_pipeline(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1609,7 +1656,7 @@ pub async fn transition_demo(
         &action,
         "crm_demo",
         Some(id),
-        hope_crm::ops::transition_demo(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_demo(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -1642,6 +1689,14 @@ pub async fn portal_members(
     Auth(principal): Auth,
     ApiQuery(q): ApiQuery<PortalMembersQuery>,
 ) -> Result<axum::response::Response, ApiErr> {
+    authorize_portal_member(
+        &state,
+        &ctx.request_id,
+        &principal,
+        "member_list",
+        "01_132_MEMBER_SCOPE",
+    )
+    .await?;
     let (items, page) =
         hope_crm::ops::portal_members(&state.pool, &principal, q.cursor.as_deref(), q.limit)
             .await
@@ -1660,6 +1715,14 @@ pub async fn patch_portal_member(
     ApiJson(body): ApiJson<PortalMemberPatch>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    authorize_portal_member(
+        &state,
+        &req_id,
+        &principal,
+        "member_update",
+        "01_133_MEMBER_SCOPE",
+    )
+    .await?;
     let action = format!("portal.member.update:{id}");
     let payload =
         json!({"member_id": id, "department": body.department, "job_title": body.job_title});
@@ -1713,6 +1776,14 @@ pub async fn disable_portal_member(
     ApiJson(body): ApiJson<ReasonOnly>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    authorize_portal_member(
+        &state,
+        &req_id,
+        &principal,
+        "member_disable",
+        "01_134_MEMBER_SCOPE",
+    )
+    .await?;
     let action = format!("portal.member.disable:{id}");
     let payload = json!({"member_id": id, "reason": body.reason});
     let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
