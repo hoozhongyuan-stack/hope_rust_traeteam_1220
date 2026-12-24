@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::auth::{load_rules, load_rules_in, principal_for_account};
+use crate::auth::{load_rules, load_rules_in, principal_for_account, principal_for_account_in};
 use crate::models::{
     AccessCheck, ContextSwitch, CreateSite, MeProfile, UpdateSite, UpdateSiteBranding,
 };
@@ -168,6 +168,14 @@ pub fn check_if_match(required: bool, header: Option<&str>, current: i64) -> App
 }
 
 pub async fn dept_ancestors(pool: &PgPool, dept_id: Uuid) -> AppResult<Vec<Uuid>> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    dept_ancestors_in(&mut conn, dept_id).await
+}
+
+pub async fn dept_ancestors_in(
+    conn: &mut sqlx::PgConnection,
+    dept_id: Uuid,
+) -> AppResult<Vec<Uuid>> {
     sqlx::query_scalar(
         r#"
         WITH RECURSIVE anc AS (
@@ -179,7 +187,7 @@ pub async fn dept_ancestors(pool: &PgPool, dept_id: Uuid) -> AppResult<Vec<Uuid>
         "#,
     )
     .bind(dept_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(ApiError::internal)
 }
@@ -228,9 +236,17 @@ pub async fn employee_context(
 }
 
 async fn employee_of_account(pool: &PgPool, account_id: Uuid) -> AppResult<Option<Uuid>> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    employee_of_account_in(&mut conn, account_id).await
+}
+
+async fn employee_of_account_in(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+) -> AppResult<Option<Uuid>> {
     sqlx::query_scalar::<_, Option<Uuid>>("SELECT employee_id FROM iam_account WHERE id = $1")
         .bind(account_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(ApiError::internal)
         .map(|v| v.flatten())
@@ -1095,11 +1111,13 @@ pub async fn contexts(
 
 /// API-09-018 选择客户空间：按 member_id 校验本人有效成员关系与站点准入，
 /// 轮换会话（旧会话立即失效并签发新会话凭据）并清空旧上下文（B1-R07 / G08）。
+/// 返回 `(响应数据, 新会话令牌)`：响应数据仅含 `customer_id`/`site_id`（API-09-018），
+/// 会话令牌只经安全 Cookie 下发，不进入响应体（B1-R11）。
 pub async fn switch_context(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     input: &ContextSwitch,
-) -> AppResult<Value> {
+) -> AppResult<(Value, String)> {
     let principal = ctx.principal;
     if principal.realm != Realm::Customer {
         return Err(ApiError::conflict("09_018_CONTEXT_DENIED", "空间未授权"));
@@ -1235,15 +1253,14 @@ pub async fn switch_context(
         })),
     )
     .await?;
-    Ok(json!({
-        "member_id": member_id,
-        "customer_id": customer_id,
-        "site_id": site_id,
-        "session_id": new_session_id,
-        "session_token": token,
-        "csrf_token": crate::auth::csrf_token_for(&token),
-        "expires_at": hope_core::format_beijing(expires_at)
-    }))
+    // API-09-018 仅返回 customer_id/site_id；会话令牌只经 Cookie 下发（B1-R11）。
+    Ok((
+        json!({
+            "customer_id": customer_id,
+            "site_id": site_id
+        }),
+        token,
+    ))
 }
 
 /// G28/API-09-088：当前客户本人维护 extra.display_name / extra.avatar_id，不改实名与登录凭据。
@@ -1339,13 +1356,169 @@ pub async fn update_me_profile(
 // 审批复核与可授范围校验（B1-QA-05）
 // ---------------------------------------------------------------------------
 
+/// 填充员工目标的部门/主体/任职范围（B1-R12）。
+async fn fill_employee_target(
+    tx: &mut Transaction<'_, Postgres>,
+    target: &mut TargetObject,
+    employee_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let dept: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT dept_id FROM org_assignment
+        WHERE employee_id = $1 AND primary_job
+          AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
+        ORDER BY starts_at DESC LIMIT 1
+        "#,
+    )
+    .bind(employee_id)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    target.owner_employee_id = Some(employee_id);
+    target.dept_id = dept;
+    if let Some(d) = dept {
+        target.dept_ancestors = dept_ancestors_in(tx, d).await?;
+        target.entity_id =
+            sqlx::query_scalar::<_, Option<Uuid>>("SELECT entity_id FROM org_dept WHERE id = $1")
+                .bind(d)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?
+                .flatten();
+    }
+    Ok(())
+}
+
+/// 构造部门目标对象（含祖先链与主体），供审批目标与复核范围校验复用（B1-R12）。
+pub async fn dept_target(
+    tx: &mut Transaction<'_, Postgres>,
+    dept_id: Uuid,
+) -> AppResult<TargetObject> {
+    let entity_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT entity_id FROM org_dept WHERE id = $1")
+            .bind(dept_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?
+            .flatten();
+    let ancestors = dept_ancestors_in(tx, dept_id).await?;
+    Ok(TargetObject {
+        resource: "org_dept",
+        id: dept_id,
+        dept_id: Some(dept_id),
+        dept_ancestors: ancestors,
+        entity_id,
+        ..Default::default()
+    })
+}
+
+/// 按审批资源与对象编号推导目标对象的范围属性（B1-R12）。
+async fn approval_target(
+    tx: &mut Transaction<'_, Postgres>,
+    resource: &str,
+    object_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<TargetObject> {
+    let mut t = TargetObject::default();
+    match resource {
+        "iam_binding" => {
+            // 目标账号：员工任职 → 部门/主体
+            t.owner_account_id = Some(object_id);
+            if let Some(emp) = employee_of_account_in(tx, object_id).await? {
+                fill_employee_target(tx, &mut t, emp, now).await?;
+            }
+        }
+        "iam_rule" => {
+            // 主体可能是角色（全局）、账号或客户成员
+            let is_role: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM iam_role WHERE id = $1)")
+                    .bind(object_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            if !is_role {
+                if let Some(emp) = employee_of_account_in(tx, object_id).await? {
+                    t.owner_account_id = Some(object_id);
+                    fill_employee_target(tx, &mut t, emp, now).await?;
+                } else {
+                    t.customer_id =
+                        sqlx::query_scalar("SELECT customer_id FROM iam_member WHERE id = $1")
+                            .bind(object_id)
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(t)
+}
+
+/// 复核人是否具备复核该目标事项的资格与数据范围（B1-R12）：
+/// 账号为启用员工域、员工在职/休假、绑定与任职在有效期内（复用 `load_rules_in`），
+/// 且有效规则在目标对象的主体/站点/客户/部门范围内允许对应资源与动作（显式禁止优先）。
+pub async fn reviewer_can_review(
+    tx: &mut Transaction<'_, Postgres>,
+    reviewer_account_id: Uuid,
+    resource: &str,
+    target: &TargetObject,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let acc: Option<(String, String, Option<Uuid>)> =
+        sqlx::query_as("SELECT realm, state, employee_id FROM iam_account WHERE id = $1")
+            .bind(reviewer_account_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    let Some((realm, state, employee_id)) = acc else {
+        return Ok(false);
+    };
+    if realm != "staff" || state != "active" {
+        return Ok(false);
+    }
+    let Some(emp_id) = employee_id else {
+        return Ok(false);
+    };
+    let emp_state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM org_employee WHERE id = $1")
+            .bind(emp_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    if !matches!(emp_state.as_deref(), Some("active") | Some("leave")) {
+        return Ok(false);
+    }
+    let reviewer = match principal_for_account_in(tx, reviewer_account_id, None, now).await {
+        Ok(p) => p,
+        Err(_) => return Ok(false),
+    };
+    let rules = load_rules_in(tx, reviewer_account_id, None, now).await?;
+    for action in [
+        "binding",
+        "create",
+        "update",
+        "config_roles",
+        "sm1505-1-a01",
+    ] {
+        if hope_core::evaluate(&reviewer, &rules, target, resource, action, now).allowed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 审批消费绑定：审批单必须与目标对象、业务动作、送审原单版本一致（§10.3/§10.6，B1-R03）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ApprovalBinding<'a> {
     pub resource: &'a str,
     pub object_id: Uuid,
     pub action: &'a str,
     pub source_version: i64,
+    /// 目标对象范围属性；为空时按 resource/object_id 推导（B1-R12）。
+    pub target: Option<TargetObject>,
 }
 
 /// 校验并一次性消费复核审批单：真实存在、已通过、绑定目标对象/动作/原版本、
@@ -1421,39 +1594,12 @@ pub async fn validate_approval(
     if decided_by == applicant || decided_by == principal.account_id {
         return Err(ApiError::state_conflict(invalid_code, "复核人不得为提交人"));
     }
-    let reviewer: Option<(String, String)> =
-        sqlx::query_as("SELECT realm, state FROM iam_account WHERE id = $1")
-            .bind(decided_by)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    if reviewer.as_ref().map(|(r, s)| (r.as_str(), s.as_str())) != Some(("staff", "active")) {
-        return Err(ApiError::state_conflict(invalid_code, "复核人无效"));
-    }
-    let authorized: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM iam_binding b
-            JOIN iam_role r ON r.id = b.role_id
-            JOIN iam_rule ru ON ru.role_id = r.id
-            WHERE b.account_id = $1
-              AND b.revoked_at IS NULL AND b.starts_at <= $2
-              AND (b.ends_at IS NULL OR b.ends_at > $2)
-              AND r.active AND ru.effect = 'allow'
-              AND ru.starts_at <= $2 AND (ru.ends_at IS NULL OR ru.ends_at > $2)
-              AND (ru.resource = $3 OR ru.resource = '*')
-              AND ru.action IN ('*', 'binding', 'create', 'update', 'config_roles', 'sm1505-1-a01')
-        )
-        "#,
-    )
-    .bind(decided_by)
-    .bind(now)
-    .bind(res)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?;
-    if !authorized {
+    // B1-R12：复核人须为在职员工、绑定/任职有效，且有效规则范围覆盖审批目标
+    let target = match &binding.target {
+        Some(t) => t.clone(),
+        None => approval_target(tx, binding.resource, binding.object_id, now).await?,
+    };
+    if !reviewer_can_review(tx, decided_by, binding.resource, &target, now).await? {
         return Err(ApiError::state_conflict(
             invalid_code,
             "复核人无权复核该事项",

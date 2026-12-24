@@ -487,6 +487,40 @@ fn approval_error(code: &str, message: &str) -> ApiError {
     }
 }
 
+/// 参数版本审批目标范围：按参数作用域（站点/主体/部门）构造，供复核人范围校验（B1-R12）。
+async fn setting_approval_target(
+    tx: &mut Transaction<'_, Postgres>,
+    setting_id: Uuid,
+) -> AppResult<hope_core::TargetObject> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT scope_type, scope_key FROM sys_setting WHERE id = $1")
+            .bind(setting_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    let mut target = hope_core::TargetObject {
+        resource: "sys_setting",
+        id: setting_id,
+        ..Default::default()
+    };
+    if let Some((scope_type, scope_key)) = row {
+        match scope_type.as_str() {
+            "site" => target.site_id = scope_key.parse().ok(),
+            "entity" => target.entity_id = scope_key.parse().ok(),
+            "dept" => {
+                if let Ok(dept) = scope_key.parse::<Uuid>() {
+                    let dt = hope_iam::dept_target(tx, dept).await?;
+                    target.dept_id = dt.dept_id;
+                    target.dept_ancestors = dt.dept_ancestors;
+                    target.entity_id = dt.entity_id;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(target)
+}
+
 /// 校验并一次性消费复核审批单（与 iam 同口径，B1-R03）：
 /// 真实存在、已通过、类型/目标对象/动作/送审原版本一致、提交人本人、复核人非提交人且有权；
 /// 消费标记与业务变更同事务提交，重复使用与跨对象复用一律拒绝。
@@ -557,38 +591,9 @@ async fn validate_setting_approval(
     if decided_by == applicant || decided_by == ctx.principal.account_id {
         return Err(approval_error(invalid_code, "复核人不得为提交人"));
     }
-    let reviewer: Option<(String, String)> =
-        sqlx::query_as("SELECT realm, state FROM iam_account WHERE id = $1")
-            .bind(decided_by)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    if reviewer.as_ref().map(|(r, s)| (r.as_str(), s.as_str())) != Some(("staff", "active")) {
-        return Err(approval_error(invalid_code, "复核人无效"));
-    }
-    let authorized: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM iam_binding b
-            JOIN iam_role r ON r.id = b.role_id
-            JOIN iam_rule ru ON ru.role_id = r.id
-            WHERE b.account_id = $1
-              AND b.revoked_at IS NULL AND b.starts_at <= $2
-              AND (b.ends_at IS NULL OR b.ends_at > $2)
-              AND r.active AND ru.effect = 'allow'
-              AND ru.starts_at <= $2 AND (ru.ends_at IS NULL OR ru.ends_at > $2)
-              AND (ru.resource = 'sys_setting' OR ru.resource = '*')
-              AND ru.action IN ('*', 'sm1505-1-a01', 'create')
-        )
-        "#,
-    )
-    .bind(decided_by)
-    .bind(ctx.now)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?;
-    if !authorized {
+    // B1-R12：复核人须为在职员工、绑定/任职有效，且有效规则范围覆盖参数作用域目标
+    let target = setting_approval_target(tx, object_id).await?;
+    if !hope_iam::reviewer_can_review(tx, decided_by, "sys_setting", &target, ctx.now).await? {
         return Err(approval_error(invalid_code, "复核人无权复核该事项"));
     }
     let consumed = sqlx::query(

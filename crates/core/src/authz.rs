@@ -286,6 +286,10 @@ fn scope_filters_ok(spec: &ScopeSpec, target: &TargetObject) -> bool {
     {
         return false;
     }
+    // 部门范围过滤：显式指定部门时目标须落在其中（B1-R12，适用于全部范围类型）。
+    if !spec.dept_ids.is_empty() && !target.dept_id.is_some_and(|v| contains(&spec.dept_ids, &v)) {
+        return false;
+    }
     true
 }
 

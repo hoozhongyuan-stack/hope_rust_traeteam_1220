@@ -1052,7 +1052,11 @@ async fn dept_ancestors(pool: &PgPool, dept_id: Option<Uuid>) -> Vec<Uuid> {
     .unwrap_or_default()
 }
 
-async fn subordinate_employees(pool: &PgPool, employee_id: Uuid, now: DateTime<Utc>) -> Vec<Uuid> {
+async fn subordinate_employees(
+    conn: &mut sqlx::PgConnection,
+    employee_id: Uuid,
+    now: DateTime<Utc>,
+) -> Vec<Uuid> {
     sqlx::query_scalar(
         r#"
         WITH RECURSIVE sub AS (
@@ -1070,13 +1074,13 @@ async fn subordinate_employees(pool: &PgPool, employee_id: Uuid, now: DateTime<U
     )
     .bind(employee_id)
     .bind(now)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .unwrap_or_default()
 }
 
 async fn staff_primary_scope(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     employee_id: Uuid,
     now: DateTime<Utc>,
 ) -> AppResult<(Option<Uuid>, Option<Uuid>)> {
@@ -1090,14 +1094,14 @@ async fn staff_primary_scope(
     )
     .bind(employee_id)
     .bind(now)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(ApiError::internal)?;
     let entity: Option<Uuid> = match dept {
         Some(d) => {
             sqlx::query_scalar::<_, Option<Uuid>>("SELECT entity_id FROM org_dept WHERE id = $1")
                 .bind(d)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(ApiError::internal)?
                 .flatten()
@@ -1174,10 +1178,12 @@ pub async fn authenticate(pool: &PgPool, token: &str, now: DateTime<Utc>) -> App
                 return Err(ApiError::unauthenticated());
             }
             principal.display_name = name;
-            let (dept, entity) = staff_primary_scope(pool, emp_id, now).await?;
+            let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+            let (dept, entity) = staff_primary_scope(&mut conn, emp_id, now).await?;
             principal.primary_dept_id = dept;
             principal.entity_id = entity;
-            principal.subordinate_employee_ids = subordinate_employees(pool, emp_id, now).await;
+            principal.subordinate_employee_ids =
+                subordinate_employees(&mut conn, emp_id, now).await;
         }
         Realm::Customer => {
             let member: Option<(Uuid, Uuid)> = match row.member_id {
@@ -1234,6 +1240,17 @@ pub async fn principal_for_account(
     member_id: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> AppResult<Principal> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    principal_for_account_in(&mut conn, account_id, member_id, now).await
+}
+
+/// 连接/事务内版本：按账号构造 Principal（审批复核人范围判定复用统一规则加载，B1-R12）。
+pub async fn principal_for_account_in(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    member_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> AppResult<Principal> {
     #[derive(FromRow)]
     struct AccRow {
         realm: String,
@@ -1245,7 +1262,7 @@ pub async fn principal_for_account(
         "SELECT realm, employee_id, login, state FROM iam_account WHERE id = $1",
     )
     .bind(account_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
@@ -1278,7 +1295,7 @@ pub async fn principal_for_account(
                     "SELECT name, state FROM org_employee WHERE id = $1",
                 )
                 .bind(emp_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(ApiError::internal)?
                 {
@@ -1287,10 +1304,10 @@ pub async fn principal_for_account(
                     }
                     principal.display_name = name;
                 }
-                let (dept, entity) = staff_primary_scope(pool, emp_id, now).await?;
+                let (dept, entity) = staff_primary_scope(conn, emp_id, now).await?;
                 principal.primary_dept_id = dept;
                 principal.entity_id = entity;
-                principal.subordinate_employee_ids = subordinate_employees(pool, emp_id, now).await;
+                principal.subordinate_employee_ids = subordinate_employees(conn, emp_id, now).await;
             }
         }
         Realm::Customer => {
@@ -1300,7 +1317,7 @@ pub async fn principal_for_account(
                 )
                 .bind(mid)
                 .bind(now)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(ApiError::internal)?,
                 None => sqlx::query_as(
@@ -1308,7 +1325,7 @@ pub async fn principal_for_account(
                 )
                 .bind(account_id)
                 .bind(now)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(ApiError::internal)?,
             };
@@ -1321,7 +1338,7 @@ pub async fn principal_for_account(
                 )
                 .bind(mid)
                 .bind(now)
-                .fetch_all(pool)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(ApiError::internal)?;
             }

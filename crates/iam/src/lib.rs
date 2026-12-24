@@ -8,8 +8,8 @@ pub mod state;
 pub use auth::{
     LoginAttempt, LoginResult, VerifyResult, account_scope, account_scope_pool, authenticate,
     csrf_token_for, generate_token, hash_password, hash_token, issue_challenge_token, load_rules,
-    load_rules_in, login, logout, principal_for_account, revoke_session, verify_mfa,
-    verify_password,
+    load_rules_in, login, logout, principal_for_account, principal_for_account_in, revoke_session,
+    verify_mfa, verify_password,
 };
 pub use delivery::{DeliveryAdapter, DeliveryMessage, OutboxDelivery};
 pub use org::{
@@ -22,7 +22,7 @@ pub use org::{
 pub use service::{
     WriteCtx, access_check, audit_event, authorize, authorize_or_deny, caller_can_grant_role,
     caller_can_manage_dept, check_if_match, check_rule_grant, contexts, create_site,
-    dept_ancestors, employee_context, get_record, list_records, load_target, me_view, require_len,
-    switch_context, transition_site, update_me_profile, update_site, update_site_branding,
-    validate_approval, write_audit, write_policy_event,
+    dept_ancestors, dept_target, employee_context, get_record, list_records, load_target, me_view,
+    require_len, reviewer_can_review, switch_context, transition_site, update_me_profile,
+    update_site, update_site_branding, validate_approval, write_audit, write_policy_event,
 };

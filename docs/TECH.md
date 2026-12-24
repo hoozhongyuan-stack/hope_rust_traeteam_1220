@@ -164,9 +164,9 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 - 集成测试（`apps/api/tests/b1_integration.rs`，8 项，真实 PostgreSQL 18，运行账号连接，每用例独立隔离库；固定时钟 `2026-12-24T07:00:00Z`；合计 24 项）：
   - `it_15_01_health_and_readiness` 健康/就绪；
   - `it_09_01_account_lifecycle_mfa_csrf_etag` 开通/激活/重置（凭据经 outbox 带外投递，管理员响应无 proof）、MFA 仅凭口令不可完成、CSRF/ETag、锁定失效会话、设备注销、审计范围；
-  - `it_09_02_permission_isolation_audit_fields` 权限矩阵与隔离、显式禁止、字段裁剪与脱敏（含 `legal_no/billing`）、审计范围与脱敏、org_admin 收敛与禁止重建越权规则、审批一次性消费/跨对象复用/版本不符、会话轮换；
-  - `it_09_03_grants_approval_state_machine_concurrency` 授权复核、可授范围、状态机与幂等动作码、SM0905 休假/返岗分配池、离职/重开、并发最后管理员；
-  - `it_15_02_settings_preview_submit_worker` 参数登记/类型/预览绑定/重叠/审批一次性消费与复用拒绝、证据归属与状态、Worker 到期与切换、字典；
+  - `it_09_02_permission_isolation_audit_fields` 权限矩阵与隔离、显式禁止、字段裁剪与脱敏（含 `legal_no/billing`）、审计范围与脱敏、org_admin 收敛与禁止重建越权规则、审批一次性消费/跨对象复用/版本不符、会话轮换（响应体仅 `customer_id/site_id`，令牌只经 Cookie 下发）；
+  - `it_09_03_grants_approval_state_machine_concurrency` 授权复核（含受限范围与任职过期复核人被拒、正控）、可授范围、状态机与幂等动作码、SM0905 休假/返岗分配池、离职/重开、并发最后管理员；
+  - `it_15_02_settings_preview_submit_worker` 参数登记/类型/预览绑定/重叠/审批一次性消费与复用拒绝、受限范围复核人被拒、证据归属与状态、Worker 到期与切换、字典；
   - `it_15_03_calendar_profile` 日历班次/锁定/复制、初始化档案、默认主体停用保护；
   - `it_09_04_me_profile_g28` 客户本人展示资料（G28）；
   - `it_15_04_migration_separation_audit_rollback` 迁移/运行账号分离、审计只追加（含 TRUNCATE）、0003/0002 回退脚本演练与重新迁移。
@@ -187,11 +187,24 @@ python3 scripts/ci/check_docs.py
 
 - B1 未实现：全部 88/135 接口中的其余接口（客户注册/邀请/审核全流程、OIDC/短信网关等外部认证渠道、员工批量导入、模块开关与收款账户版本、扩展字段、打印模板、导入导出、连接与存储、任务中心与备份恢复等）；将在 B2–B6 按批准批次补充。
 - 多因素（API-09-008/009）已实现：`mfa_required` 账号登录仅返回 `challenge_id`，一次性凭据经 `DeliveryAdapter` 带外投递送达本人；本地/CI 使用 `OutboxDelivery` 写入 `sys_delivery_outbox` 以便核验，生产替换为短信/邮件/OTP 适配器（`AppState::with_delivery`）。挑战完成前不建立可用会话。
-- 审批消费侧（B1-R03）：B1 不提供模块 10 的审批创建/决定接口（属 B4）；`validate_approval`/`validate_setting_approval` 校验审批单绑定 `object_id`、`action`、`source_version` 且一次性消费（`consumed_at/consumed_by`）。B1 集成测试以 SQL 造数模拟已通过审批单，已在测试中以 `fixture_approval` 明确标注为夹具，不代表审批模块已验收。
+- 审批消费侧（B1-R03/R12）：B1 不提供模块 10 的审批创建/决定接口（属 B4）；`validate_approval`/`validate_setting_approval` 校验审批单绑定 `object_id`、`action`、`source_version` 且一次性消费（`consumed_at/consumed_by`）。复核人须为启用员工域账号、员工在职/休假、绑定及关联任职在有效期内（复用 `load_rules_in`），且其有效规则的数据范围（主体/站点/客户/部门）覆盖审批目标对象（`reviewer_can_review`）。B1 集成测试以 SQL 造数模拟已通过审批单，已在测试中以 `fixture_approval` 明确标注为夹具，不代表审批模块已验收。
 - `cms_site` 的 `contacts`、`sys_entity` 的 `legal_no/billing` 等敏感字段：响应默认掩码（仅显式 full 字段策略返回明文），审计写入前脱敏，日志同样脱敏。
 - 客户企业表 `crm_customer` 属模块 02（B2）；B1 的 `iam_member.customer_id` 暂为无物理外键的 UUID，B2 建表后以追加迁移补外键。
 - `cms_site` 的 `logo_id/dark_logo_id/icon_id/published_id` 暂未建物理外键（对应 `sys_file`/`cms_release` 属 B2/B6）；站点装修、域名、发布在 B2。
 - 字段级加密与脱敏展示（成本、底价等业务字段）待 B2/B4 结合业务字段落地；B1 已保证日志/审计/响应视图不含凭据与联系方式/证件号/开票信息明文（站点 `contacts`、主体 `legal_no/billing` 纳入字段策略与审计脱敏）。
 - 幂等重放返回结果对象当前安全视图（`sys_request` 未新增响应快照列，保持数据库设计 V1.0 字段）；若对象在重放前被再次修改，重放视图以当前状态为准。
 - 状态流转响应的 `history_id`：授权类变更取 `iam_policy_event.id`，其余取同事务审计事件 `sys_audit.id`。
+- 选择客户空间（API-09-018，B1-R11）：响应体仅返回 `customer_id`/`site_id`，轮换后的新会话令牌只经 `HttpOnly; Secure` Cookie 下发，不进入响应体或日志。
 - 本次未部署、未接生产库、未新增基础设施；CI 仅使用临时 PostgreSQL 18 服务容器执行迁移校验与测试。
+
+### 10.1 已知边界与待办（B1-R13~R16、outbox 投递边界）
+
+> 以下为第三轮复验确认的非阻断边界，已登记待后续批次或部署前处理；不影响 B1 已关闭项结论。
+
+| 编号 | 边界/限制 | 处理批次或要求 |
+|---|---|---|
+| B1-R13 | 员工 `Principal.allowed_customer_ids` 当前未填充，导致任何员工（含显式授予客户范围规则者）对 `iam_member` 等客户归属对象一律被拒；属过度收紧的功能限制（安全方向保守，不构成越权） | B2/B4 客户成员管理时按有效规则/客户授权填充员工可访问客户清单，并补显式客户范围规则的正向测试 |
+| B1-R14 | 未知账号登录失败（`account_id=NULL`）与客户事件（`entity_id=NULL`、`account_id=客户`）不满足审计谓词 `account_id=$9`，对审计员不可见；属可见性不足，不构成越权泄露 | B2/B4 审计查询按身份域补充可见性规则（如站点/主体或客户域审计员范围），并补审计 API 可见性测试 |
+| B1-R15 | `switch_context` 在会话已绑定站点时只能沿用原站点，跨站切换依赖重新登录，未实现 G08“跨站通过一次性码兑换”；切换响应无 `row_version`/ETag，幂等重放因旧令牌已撤销不可达（客户端丢响应需重新登录） | B2 站点/门户能力落地时实现跨站一次性码兑换与会话上下文幂等语义 |
+| B1-R16 | `redact_json` 敏感键表未包含 `legal_no/billing`；当前实体创建/流转审计未写这两字段，故未实际泄露，但后续若在审计/日志写入实体 `legal_no/billing` 存在回归风险 | B2 起在 `crates/core/src/redact.rs` 键表补齐 `legal_no/billing/tax_no` 等并补脱敏单测；新增实体审计字段前必须完成 |
+| 投递边界 | `sys_delivery_outbox` 以明文保存一次性凭据（`proof`）供本地/CI 核验；默认 `OutboxDelivery` 仅落库不实际发送短信/邮件/OTP | **部署前必须替换为真实带外投递适配器**（`AppState::with_delivery`），禁止生产使用默认 outbox 适配器；同时制定 outbox 表访问控制、保留期与清理策略（或改用不落明文的渠道适配器） |

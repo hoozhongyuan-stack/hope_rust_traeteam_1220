@@ -525,6 +525,8 @@ pub async fn update_position_roles(
             object_id: position_id,
             action: "org_position.config_roles",
             source_version: pos.0,
+            // 目标为本次配置的部门：复核人规则须覆盖该部门（含主体/祖先）
+            target: Some(crate::service::dept_target(tx, input.dept_id).await?),
         };
         validate_approval(
             tx,
@@ -2444,6 +2446,7 @@ pub async fn create_binding(
         object_id: account_id,
         action: "iam_account.binding",
         source_version: acc.2,
+        target: None,
     };
     let mut approval_id = input.approval_id;
     if role_sensitive {
@@ -2637,6 +2640,7 @@ pub async fn create_rule(
         object_id: input.subject_id,
         action: "iam_rule.create",
         source_version: subject_version,
+        target: None,
     };
     let mut approval_id = input.approval_id;
     if sensitive {

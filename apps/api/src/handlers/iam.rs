@@ -1465,7 +1465,7 @@ pub async fn switch_context(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = svc_try!(
+    let (data, new_token) = svc_try!(
         state,
         req_id,
         principal,
@@ -1474,10 +1474,6 @@ pub async fn switch_context(
         Some(body.member_id),
         hope_iam::switch_context(&mut tx, &wctx, &body).await
     );
-    let new_token = data
-        .get("session_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
     finish_write(
         &state,
         tx,
@@ -1489,12 +1485,9 @@ pub async fn switch_context(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    // 轮换后的新会话凭据经安全 Cookie 下发，旧会话令牌立即失效（B1-R07）。
+    // 轮换后的新会话凭据只经安全 Cookie 下发（响应体不含令牌），旧会话令牌立即失效（B1-R07/R11）。
     let resp = ApiOk::new(&req_id, data).into_response();
-    Ok(crate::handlers::auth::with_cookie(
-        resp,
-        new_token.as_deref(),
-    ))
+    Ok(crate::handlers::auth::with_cookie(resp, Some(&new_token)))
 }
 
 pub async fn me_profile(

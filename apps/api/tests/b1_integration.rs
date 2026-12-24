@@ -1999,6 +1999,35 @@ async fn it_09_02_permission_isolation_audit_fields() {
     );
     assert_ne!(rotated_token, cust_token);
     assert!(own_switch.set_cookie_raw().contains("Secure"));
+    // R11/API-09-018：响应体仅含 customer_id/site_id，不得出现任何会话令牌/凭据
+    let switch_data = own_switch.body["data"].as_object().unwrap();
+    assert_eq!(
+        switch_data.len(),
+        2,
+        "选择空间响应仅允许 customer_id/site_id: {}",
+        own_switch.body
+    );
+    for forbidden in [
+        "session_token",
+        "csrf_token",
+        "session_id",
+        "member_id",
+        "expires_at",
+    ] {
+        assert!(
+            switch_data.get(forbidden).is_none(),
+            "响应体不得包含 {forbidden}: {}",
+            own_switch.body
+        );
+    }
+    assert!(
+        !own_switch.body.to_string().contains(&rotated_token),
+        "响应体不得包含新会话令牌"
+    );
+    assert!(
+        !own_switch.body.to_string().contains(&cust_token),
+        "响应体不得包含旧会话令牌"
+    );
     let old_session_me = Req::new(Method::GET, "/api/v1/auth/me")
         .bearer(Some(&cust_token))
         .send(&env.app)
@@ -2457,6 +2486,185 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     let stale = bind_role(&env, acc1, role_admin, None, Some(stale_approval)).await;
     assert_eq!(stale.status, 422, "{}", stale.body);
     assert_eq!(stale.body["code"], "09_020_GRANT_EXCESS");
+
+    // R12：受限范围复核人被拒（规则审批）——复核人仅持有其他主体范围，目标账号在 E1
+    let other_entity = Uuid::new_v4();
+    let rev_role = create_role(&env, &format!("revlim-{}", env.suffix)).await;
+    let r = add_rule(
+        &env,
+        rev_role,
+        "iam_rule",
+        "create",
+        "allow",
+        "all_authorized",
+        json!({"entity_ids": [other_entity]}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (emp_rev, _) = create_employee_with_assignment(&env, "REVLIM", dept).await;
+    activate_employee(&env, emp_rev).await;
+    let (rev_acc, _) = create_activated_account(
+        &env,
+        emp_rev,
+        &format!("revlim-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
+    let b = bind_role(&env, rev_acc, rev_role, None, None).await;
+    assert_eq!(b.status, 200, "{}", b.body);
+    let subj_rv = account_rv(&env.pool, acc1).await;
+    let restricted_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        acc1,
+        "iam_rule.create",
+        subj_rv,
+        env.admin_account_id,
+        Some(rev_acc),
+        "approved",
+    )
+    .await;
+    let rule_body = json!({
+        "subject_kind": "account",
+        "subject_id": acc1,
+        "resource": "org_employee",
+        "action": "read",
+        "effect": "allow",
+        "scope_kind": "all_authorized",
+        "scope_spec": {},
+        "field_modes": {"fields": [], "modes": []},
+        "starts_at": "2026-12-01T00:00:00Z",
+        "ends_at": null,
+        "approval_id": restricted_approval
+    });
+    let k = key();
+    let restricted_rule = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/access-rules",
+            Some(rule_body.clone()),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(restricted_rule.status, 422, "{}", restricted_rule.body);
+    assert_eq!(restricted_rule.body["code"], "09_021_RULE_SCOPE");
+    let restricted_consumed: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(restricted_approval)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(restricted_consumed.is_none(), "被拒的复核不得消费审批单");
+    // 正控：无范围限制的复核人（另一管理员）可通过同一请求
+    let ok_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        acc1,
+        "iam_rule.create",
+        subj_rv,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let mut ok_body = rule_body.clone();
+    ok_body["approval_id"] = json!(ok_approval);
+    let k = key();
+    let ok_rule = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/access-rules",
+            Some(ok_body),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(ok_rule.status, 200, "{}", ok_rule.body);
+
+    // R12：绑定任职已结束的复核人被拒（规则审批）——绑定时间窗已过期，规则不生效
+    let exp_rev_role = create_role(&env, &format!("rev-exp-{}", env.suffix)).await;
+    let r = add_rule(
+        &env,
+        exp_rev_role,
+        "iam_rule",
+        "create",
+        "allow",
+        "all_authorized",
+        json!({}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (emp_exp, _) = create_employee_with_assignment(&env, "REVEXP", dept).await;
+    activate_employee(&env, emp_exp).await;
+    let (exp_rev_acc, _) = create_activated_account(
+        &env,
+        emp_exp,
+        &format!("rev-exp-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
+    let expired_asg: Uuid = sqlx::query_scalar(
+        "INSERT INTO org_assignment (employee_id, dept_id, position_id, primary_job, starts_at, ends_at) VALUES ($1, $2, $3, false, $4, $5) RETURNING id",
+    )
+    .bind(emp_exp)
+    .bind(dept)
+    .bind(env.position_id)
+    .bind(env.now - Duration::hours(3))
+    .bind(env.now - Duration::hours(1))
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let exp_rv = account_rv(&env.pool, exp_rev_acc).await;
+    let k = key();
+    let exp_bind = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/accounts/{exp_rev_acc}/bindings"),
+            Some(json!({
+                "role_id": exp_rev_role,
+                "assignment_id": expired_asg,
+                "member_id": null,
+                "starts_at": "2026-12-24T04:00:00Z",
+                "ends_at": "2026-12-24T06:00:00Z",
+                "approval_id": null
+            })),
+            Some(&k),
+            Some(exp_rv),
+        )
+        .await;
+    assert_eq!(exp_bind.status, 200, "{}", exp_bind.body);
+    let expired_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        acc1,
+        "iam_rule.create",
+        subj_rv,
+        env.admin_account_id,
+        Some(exp_rev_acc),
+        "approved",
+    )
+    .await;
+    let mut exp_body = rule_body.clone();
+    exp_body["approval_id"] = json!(expired_approval);
+    let k = key();
+    let expired_review = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/access-rules",
+            Some(exp_body),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(expired_review.status, 422, "{}", expired_review.body);
+    assert_eq!(expired_review.body["code"], "09_021_RULE_SCOPE");
 
     // 可授范围：有限权限用户不得授予超出自身范围的角色（org_admin）
     let binder_role = create_role(&env, &format!("binder-{}", env.suffix)).await;
@@ -3398,6 +3606,107 @@ async fn it_15_02_settings_preview_submit_worker() {
         .await;
     assert_eq!(stale_submit.status, 409, "{}", stale_submit.body);
     assert_eq!(stale_submit.body["code"], "15_004_APPROVAL");
+
+    // R12：受限范围复核人被拒（参数审批）——复核人仅持有其他站点范围，目标参数作用于本站点
+    let rev_dept = create_dept(&env, &format!("RVD-{}", env.suffix), None).await;
+    let (emp_rv, _) = create_employee_with_assignment(&env, "RVSET", rev_dept).await;
+    activate_employee(&env, emp_rv).await;
+    let (rev_acc, _) = create_activated_account(
+        &env,
+        emp_rv,
+        &format!("revset-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
+    let rev_role = create_role(&env, &format!("revset-{}", env.suffix)).await;
+    let other_site = Uuid::new_v4();
+    let r = add_rule(
+        &env,
+        rev_role,
+        "sys_setting",
+        "sm1505-1-a01",
+        "allow",
+        "all_authorized",
+        json!({"site_ids": [other_site]}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let b = bind_role(&env, rev_acc, rev_role, None, None).await;
+    assert_eq!(b.status, 200, "{}", b.body);
+    let k = key();
+    let p_rev = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "security.login_methods",
+                "scope_key": env.site_id.to_string(),
+                "value": {"methods": ["password", "mfa"]},
+                "starts_at": "2026-12-24T09:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p_rev.status, 200, "{}", p_rev.body);
+    let p_rev_id = Uuid::parse_str(p_rev.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let restricted_setting_approval = fixture_approval(
+        &env.pool,
+        "sys_setting",
+        p_rev_id,
+        "sys_setting.submit",
+        1,
+        env.admin_account_id,
+        Some(rev_acc),
+        "approved",
+    )
+    .await;
+    let k = key();
+    let restricted_submit = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p_rev_id, "approval_id": restricted_setting_approval})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(restricted_submit.status, 409, "{}", restricted_submit.body);
+    assert_eq!(restricted_submit.body["code"], "15_004_APPROVAL");
+    let restricted_consumed: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(restricted_setting_approval)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(restricted_consumed.is_none(), "被拒的复核不得消费审批单");
+    // 正控：无范围限制的复核人（另一管理员）可通过同一预览
+    let ok_setting_approval = fixture_approval(
+        &env.pool,
+        "sys_setting",
+        p_rev_id,
+        "sys_setting.submit",
+        1,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let k = key();
+    let ok_setting = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p_rev_id, "approval_id": ok_setting_approval})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(ok_setting.status, 200, "{}", ok_setting.body);
+    assert_eq!(ok_setting.body["data"]["state"], "scheduled");
 
     // API-15-046 动作提交：If-Match、reason、evidence_ids、审批
     let k = key();

@@ -627,6 +627,7 @@ dependencies = [
  "chrono",
  "hope-core",
  "hope-db",
+ "hope-iam",
  "serde",
  "serde_json",
  "sqlx",
