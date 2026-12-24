@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiErr, ApiOk, map_err};
 use crate::extract::{ApiJson, ApiQuery, RequestCtx, extract_cookie, header_str};
-use crate::handlers::{WriteStart, finish_write, if_match, start_write};
+use crate::handlers::{WriteStart, finish_write, finish_write_snapshot, if_match, start_write};
 use crate::state::AppState;
 
 fn api_err(req_id: &str, e: ApiError) -> ApiErr {
@@ -231,18 +231,7 @@ pub async fn create_chat(
     let action = "public.chat_create";
     let mut tx = match start_write(&state, &principal, action, &headers, &body).await {
         Ok(WriteStart::Tx(tx)) => tx,
-        Ok(WriteStart::Replay(v)) => {
-            let id = v
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let mode = if v.get("state").and_then(Value::as_str) == Some("closed") {
-                "closed"
-            } else {
-                "human"
-            };
-            return ApiOk::new(&req_id, json!({"chat_id": id, "mode": mode})).into_response();
-        }
+        Ok(WriteStart::Replay(v)) => return ApiOk::new(&req_id, v).into_response(),
         Err(e) => return ApiErr::new(&req_id, e).into_response(),
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "public");
@@ -254,14 +243,21 @@ pub async fn create_chat(
                 return ApiErr::new(&req_id, e).into_response();
             }
         };
-    if let Err(e) = finish_write(
-        &state, tx, &principal, action, &headers, "cms_chat", chat_id,
+    let data = json!({"chat_id": chat_id, "mode": mode});
+    if let Err(e) = finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_chat", chat_id),
+        Some(&data),
     )
     .await
     {
         return ApiErr::new(&req_id, e).into_response();
     }
-    ApiOk::new(&req_id, json!({"chat_id": chat_id, "mode": mode})).into_response()
+    ApiOk::new(&req_id, data).into_response()
 }
 
 pub async fn chat_message(
@@ -284,22 +280,7 @@ pub async fn chat_message(
     let action = format!("public.chat_message:{chat_id}");
     let mut tx = match start_write(&state, &principal, &action, &headers, &body).await {
         Ok(WriteStart::Tx(tx)) => tx,
-        Ok(WriteStart::Replay(v)) => {
-            let seq = v.get("seq").cloned().unwrap_or(json!(0));
-            let state_now: Option<String> =
-                sqlx::query_scalar("SELECT state FROM cms_chat WHERE id = $1")
-                    .bind(chat_id)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .ok()
-                    .flatten();
-            let mode = if state_now.as_deref() == Some("closed") {
-                "closed"
-            } else {
-                "human"
-            };
-            return ApiOk::new(&req_id, json!({"seq": seq, "mode": mode})).into_response();
-        }
+        Ok(WriteStart::Replay(v)) => return ApiOk::new(&req_id, v).into_response(),
         Err(e) => return ApiErr::new(&req_id, e).into_response(),
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "public");
@@ -319,20 +300,21 @@ pub async fn chat_message(
             return ApiErr::new(&req_id, e).into_response();
         }
     };
-    if let Err(e) = finish_write(
+    let data = json!({"seq": seq, "mode": mode});
+    if let Err(e) = finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "cms_chat_line",
-        line_id,
+        ("cms_chat_line", line_id),
+        Some(&data),
     )
     .await
     {
         return ApiErr::new(&req_id, e).into_response();
     }
-    ApiOk::new(&req_id, json!({"seq": seq, "mode": mode})).into_response()
+    ApiOk::new(&req_id, data).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -477,34 +459,7 @@ pub async fn upload_init(
     let action = "public.upload_init";
     let mut tx = match start_write(&state, &principal, action, &headers, &body).await {
         Ok(WriteStart::Tx(tx)) => tx,
-        Ok(WriteStart::Replay(v)) => {
-            let id = v
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let expires = match id {
-                Some(id) => sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
-                    "SELECT expires_at FROM sys_upload WHERE id = $1",
-                )
-                .bind(id)
-                .fetch_optional(&state.pool)
-                .await
-                .ok()
-                .flatten()
-                .map(hope_core::format_beijing)
-                .unwrap_or_default(),
-                None => String::new(),
-            };
-            return ApiOk::new(
-                &req_id,
-                json!({
-                    "id": id,
-                    "url": id.map(|i| format!("/api/v1/public/uploads/{i}/complete")),
-                    "expires_at": expires
-                }),
-            )
-            .into_response();
-        }
+        Ok(WriteStart::Replay(v)) => return ApiOk::new(&req_id, v).into_response(),
         Err(e) => return ApiErr::new(&req_id, e).into_response(),
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "public");
@@ -518,24 +473,25 @@ pub async fn upload_init(
                 return ApiErr::new(&req_id, e).into_response();
             }
         };
-    if let Err(e) = finish_write(
+    let data = json!({
+        "id": upload_id,
+        "url": url,
+        "expires_at": hope_core::format_beijing(expires_at)
+    });
+    if let Err(e) = finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_upload",
-        upload_id,
+        ("sys_upload", upload_id),
+        Some(&data),
     )
     .await
     {
         return ApiErr::new(&req_id, e).into_response();
     }
-    ApiOk::new(
-        &req_id,
-        json!({"id": upload_id, "url": url, "expires_at": hope_core::format_beijing(expires_at)}),
-    )
-    .into_response()
+    ApiOk::new(&req_id, data).into_response()
 }
 
 pub async fn upload_complete(
@@ -558,14 +514,7 @@ pub async fn upload_complete(
     let action = "public.upload_complete";
     let mut tx = match start_write(&state, &principal, action, &headers, &body).await {
         Ok(WriteStart::Tx(tx)) => tx,
-        Ok(WriteStart::Replay(v)) => {
-            let file_id = v
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            return ApiOk::new(&req_id, json!({"file_id": file_id, "status": "ready"}))
-                .into_response();
-        }
+        Ok(WriteStart::Replay(v)) => return ApiOk::new(&req_id, v).into_response(),
         Err(e) => return ApiErr::new(&req_id, e).into_response(),
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "public");
@@ -586,14 +535,21 @@ pub async fn upload_complete(
             return ApiErr::new(&req_id, e).into_response();
         }
     };
-    if let Err(e) = finish_write(
-        &state, tx, &principal, action, &headers, "sys_file", file_id,
+    let data = json!({"file_id": file_id, "status": status});
+    if let Err(e) = finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_file", file_id),
+        Some(&data),
     )
     .await
     {
         return ApiErr::new(&req_id, e).into_response();
     }
-    ApiOk::new(&req_id, json!({"file_id": file_id, "status": status})).into_response()
+    ApiOk::new(&req_id, data).into_response()
 }
 
 pub async fn upload_result(

@@ -64,26 +64,19 @@ pub async fn create_domain(
     if exists {
         return Err(ApiError::conflict("01_012_DOMAIN", "域名已被绑定"));
     }
-    let primary = input.primary_flag.unwrap_or(false);
-    if primary {
-        sqlx::query("UPDATE cms_domain SET primary_flag = false, updated_at = $2, row_version = row_version + 1 WHERE site_id = $1 AND primary_flag AND released_at IS NULL")
-            .bind(site_id)
-            .bind(ctx.now)
-            .execute(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    }
+    // 主域名仅在验证完成后切换：新绑定域名初态 pending，不直接成为主域，也不取消同站既有主域；
+    // 待核验通过后由域名“设/切主域”动作（sm0102-1-a08）原子切换。
+    let primary_requested = input.primary_flag.unwrap_or(false);
     let id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO cms_domain
             (site_id, host, primary_flag, redirect_main, verify_state, certificate_ref, bound_at, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, 'pending', $5, $6, $6, $6)
+        VALUES ($1, $2, false, $3, 'pending', $4, $5, $5, $5)
         RETURNING id
         "#,
     )
     .bind(site_id)
     .bind(&host)
-    .bind(primary)
     .bind(input.redirect_main.unwrap_or(true))
     .bind(input.certificate_ref.as_deref())
     .bind(ctx.now)
@@ -98,7 +91,7 @@ pub async fn create_domain(
         "cms_domain",
         Some(id),
         None,
-        Some(json!({"site_id": site_id, "host": host, "primary_flag": primary, "verify_state": "pending"})),
+        Some(json!({"site_id": site_id, "host": host, "primary_flag": false, "primary_requested": primary_requested, "verify_state": "pending"})),
     )
     .await?;
     Ok((id, 1))

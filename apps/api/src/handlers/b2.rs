@@ -11,13 +11,13 @@ use hope_crm::models::{
     SavePageVersion, TransferCustomer, UpdatePage,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx, header_str};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write_snapshot, if_match, start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -107,13 +107,19 @@ pub async fn copy_site(
         Some(id),
         hope_crm::cms::copy_site(&mut tx, &wctx, id, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_site", new_id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"site_id": new_id, "id": new_id, "status": "draft"}),
-    ))
+    let response_data = json!({"site_id": new_id, "id": new_id, "status": "draft"});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_site", new_id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-01-012 申请域名绑定。
@@ -147,13 +153,19 @@ pub async fn create_domain(
         Some(site_id),
         hope_crm::cms::create_domain(&mut tx, &wctx, site_id, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_domain", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "domain_id": id, "row_version": rv}),
-    ))
+    let response_data = json!({"id": id, "domain_id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_domain", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-01-030 新建页面。
@@ -186,13 +198,19 @@ pub async fn create_page(
         None,
         hope_crm::cms::create_page(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_page", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "page_id": id, "row_version": rv}),
-    ))
+    let response_data = json!({"id": id, "page_id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_page", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-01-035 修改页面基础资料。
@@ -225,10 +243,19 @@ pub async fn update_page(
         Some(id),
         hope_crm::cms::update_page(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_page", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+    let response_data = json!({"id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_page", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-01-013 保存装修草稿。
@@ -274,14 +301,14 @@ pub async fn save_page_version(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "cms_page_version",
-        version_id,
+        ("cms_page_version", version_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -330,14 +357,14 @@ pub async fn create_content_version(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "cms_content_version",
-        version_id,
+        ("cms_content_version", version_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -387,14 +414,14 @@ pub async fn create_release(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "cms_release",
-        release_id,
+        ("cms_release", release_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -443,14 +470,14 @@ pub async fn restore_release(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "cms_release",
-        new_id,
+        ("cms_release", new_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -551,9 +578,17 @@ async fn transition_version_inner(
         Some(id),
         hope_crm::cms::transition_version(&mut tx, &wctx, resource, id, &act, &body).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, resource, id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        (resource, id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -594,8 +629,14 @@ pub async fn create_form(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
-        &state, tx, &principal, action, &headers, "cms_form", form_id,
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_form", form_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -633,9 +674,17 @@ pub async fn transition_form(
         Some(id),
         hope_crm::cms::transition_form(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "cms_form", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("cms_form", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -703,18 +752,7 @@ pub async fn public_submit(
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
-        WriteStart::Replay(v) => {
-            let id = v
-                .get("id")
-                .or_else(|| v.get("submission_id"))
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or(Uuid::nil());
-            let receipt = hope_crm::cms::submission_receipt(&state.pool, id)
-                .await
-                .map_err(|e| api_err(&req_id, e))?;
-            return Ok(ApiOk::new(&req_id, receipt));
-        }
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let key = header_str(&headers, "Idempotency-Key")
@@ -749,14 +787,14 @@ pub async fn public_submit(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &public_principal,
         action,
         &headers,
-        "cms_submission",
-        submission_id,
+        ("cms_submission", submission_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -794,14 +832,14 @@ pub async fn transition_submission(
         Some(id),
         hope_crm::cms::transition_submission(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "cms_submission",
-        id,
+        ("cms_submission", id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -840,13 +878,19 @@ pub async fn create_lead(
         None,
         hope_crm::crm::create_lead(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"lead_id": id, "assignment": assignment, "row_version": rv}),
-    ))
+    let response_data = json!({"lead_id": id, "assignment": assignment, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_lead", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-003 批量分配/转交线索。
@@ -880,9 +924,17 @@ pub async fn batch_assign_leads(
         hope_crm::crm::batch_assign_leads(&mut tx, &wctx, &body).await
     );
     let first = body.items.first().map(|i| i.lead_id).unwrap_or(Uuid::nil());
-    finish_write(&state, tx, &principal, action, &headers, "crm_lead", first)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_lead", first),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -916,10 +968,19 @@ pub async fn patch_lead(
         Some(id),
         hope_crm::crm::patch_lead(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+    let response_data = json!({"id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_lead", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-006 转化线索。
@@ -952,9 +1013,17 @@ pub async fn convert_lead(
         Some(id),
         hope_crm::crm::convert_lead(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_lead", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1006,9 +1075,17 @@ pub async fn lead_pool_action(
                 .await
         )
     };
-    finish_write(&state, tx, &principal, &action, &headers, "crm_lead", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("crm_lead", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1050,13 +1127,19 @@ pub async fn create_customer(
         None,
         hope_crm::crm::create_customer(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_customer", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"customer_id": id, "id": id, "row_version": rv}),
-    ))
+    let response_data = json!({"customer_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_customer", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-031 修改客户档案。
@@ -1089,10 +1172,19 @@ pub async fn patch_customer(
         Some(id),
         hope_crm::crm::patch_customer(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_customer", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+    let response_data = json!({"id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_customer", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-008 客户全景。
@@ -1159,14 +1251,14 @@ pub async fn add_contact(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_contact",
-        contact_id,
+        ("crm_contact", contact_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1215,14 +1307,14 @@ pub async fn create_protection(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_protection",
-        pid,
+        ("crm_protection", pid),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1271,14 +1363,14 @@ pub async fn create_collaborator(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_collaborator",
-        cid,
+        ("crm_collaborator", cid),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1324,14 +1416,14 @@ pub async fn transfer_customer(
         hope_crm::crm::transfer_customer(&mut tx, &wctx, customer_id, if_match(&headers), &body)
             .await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_customer",
-        customer_id,
+        ("crm_customer", customer_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1386,9 +1478,17 @@ pub async fn create_follow(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(&state, tx, &principal, action, &headers, "crm_follow", fid)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_follow", fid),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1430,14 +1530,14 @@ pub async fn revise_follow(
         Some(follow_id),
         hope_crm::crm::revise_follow(&mut tx, &wctx, follow_id, if_match(&headers), &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_follow",
-        follow_id,
+        ("crm_follow", follow_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1490,14 +1590,14 @@ pub async fn create_follow_plan(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_follow_plan",
-        pid,
+        ("crm_follow_plan", pid),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1535,14 +1635,14 @@ pub async fn transition_follow_plan(
         Some(id),
         hope_crm::crm::transition_follow_plan(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "crm_follow_plan",
-        id,
+        ("crm_follow_plan", id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1590,14 +1690,14 @@ pub async fn create_opportunity(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_opportunity",
-        oid,
+        ("crm_opportunity", oid),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1634,18 +1734,19 @@ pub async fn patch_opportunity(
         Some(id),
         hope_crm::crm::patch_opportunity(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(
+    let response_data = json!({"id": id, "row_version": rv});
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_opportunity",
-        id,
+        ("crm_opportunity", id),
+        Some(&response_data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-016 推进销售阶段。
@@ -1678,14 +1779,14 @@ pub async fn advance_stage(
         Some(id),
         hope_crm::crm::advance_stage(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_opportunity",
-        id,
+        ("crm_opportunity", id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1723,14 +1824,14 @@ pub async fn transition_opportunity(
         Some(id),
         hope_crm::crm::transition_opportunity(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         &action,
         &headers,
-        "crm_opportunity",
-        id,
+        ("crm_opportunity", id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1780,9 +1881,17 @@ pub async fn create_quote(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(&state, tx, &principal, action, &headers, "crm_quote", qid)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_quote", qid),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1817,9 +1926,17 @@ pub async fn transition_quote(
         Some(id),
         hope_crm::crm::transition_quote(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "crm_quote", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("crm_quote", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1853,13 +1970,19 @@ pub async fn create_pool(
         None,
         hope_crm::crm::create_pool(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "crm_pool", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "pool_id": id, "row_version": rv}),
-    ))
+    let response_data = json!({"id": id, "pool_id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_pool", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 /// API-02-005 领取公海记录。
@@ -1898,14 +2021,14 @@ pub async fn claim_pool(
     } else {
         "crm_customer"
     };
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        object_type,
-        body.object_id,
+        (object_type, body.object_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -1943,9 +2066,17 @@ pub async fn transition_pool(
         Some(id),
         hope_crm::crm::transition_pool(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "crm_pool", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("crm_pool", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -2050,14 +2181,14 @@ pub async fn upload_init(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "sys_upload",
-        upload_id,
+        ("sys_upload", upload_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2103,8 +2234,14 @@ pub async fn upload_complete(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
-        &state, tx, &principal, action, &headers, "sys_file", file_id,
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_file", file_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2179,8 +2316,14 @@ pub async fn export_records(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
-        &state, tx, &principal, action, &headers, "sys_file", file_id,
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("sys_file", file_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2231,14 +2374,14 @@ pub async fn send_quote_delivery(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_quote_delivery",
-        delivery_id,
+        ("crm_quote_delivery", delivery_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2299,14 +2442,14 @@ pub async fn portal_quote_confirm(
             return Err(api_err(&req_id, e));
         }
     };
-    finish_write(
+    finish_write_snapshot(
         &state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_quote",
-        quote_id,
+        ("crm_quote", quote_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2362,14 +2505,14 @@ async fn submit_review(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or(Uuid::nil());
-    finish_write(
+    finish_write_snapshot(
         state,
         tx,
         &principal,
         action,
         &headers,
-        "crm_review",
-        review_id,
+        ("crm_review", review_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2516,8 +2659,14 @@ pub async fn merge_lead(
         )
         .await
     );
-    finish_write(
-        &state, tx, &principal, action, &headers, "crm_lead", source_id,
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("crm_lead", source_id),
+        Some(&data),
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -2555,9 +2704,17 @@ pub async fn transition_review(
         Some(id),
         hope_crm::crm::transition_review(&mut tx, &wctx, id, &act, &body).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "crm_review", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("crm_review", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -2589,8 +2746,16 @@ pub async fn transition_inquiry(
             return Err(api_err(&req_id, e));
         }
     };
-    finish_write(&state, tx, &principal, &action, &headers, "crm_inquiry", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("crm_inquiry", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
