@@ -1,0 +1,51 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use hope_core::{Clock, Config, SystemClock};
+
+#[tokio::main]
+async fn main() {
+    let config = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("配置加载失败: {e}");
+            std::process::exit(2);
+        }
+    };
+    hope_core::logging::init_tracing(&config.log_level, config.log_json);
+    let pool = match hope_db::connect(&config.database_url).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "数据库连接失败");
+            std::process::exit(3);
+        }
+    };
+    let interval_secs = config.worker_interval_secs.max(1);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    tracing::info!(interval_secs, "hope-worker started");
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutdown signal received");
+                break;
+            }
+            _ = ticker.tick() => {
+                let now = clock.now();
+                match hope_settings::run_due_setting_transitions(&pool, now).await {
+                    Ok(changed) => {
+                        if !changed.is_empty() {
+                            tracing::info!(count = changed.len(), "setting transitions applied");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "setting transitions failed");
+                    }
+                }
+            }
+        }
+    }
+    let _ = Utc::now();
+}

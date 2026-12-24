@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/db",
+    "crates/iam",
+    "crates/settings",
+    "apps/api",
+    "apps/worker",
+    "apps/migrate",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
+tower = { version = "0.5", features = ["util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+uuid = { version = "1", features = ["v7", "v4", "serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "ansi"] }
+argon2 = "0.5"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+http = "1"
+serde_urlencoded = "0.7"
+
+hope-core = { path = "crates/core" }
+hope-db = { path = "crates/db" }
+hope-iam = { path = "crates/iam" }
+hope-settings = { path = "crates/settings" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

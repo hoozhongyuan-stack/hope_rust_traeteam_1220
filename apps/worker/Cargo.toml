@@ -1,0 +1,18 @@
+[package]
+name = "hope-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hope-worker"
+path = "src/main.rs"
+
+[dependencies]
+hope-core.workspace = true
+hope-db.workspace = true
+hope-settings.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tracing.workspace = true

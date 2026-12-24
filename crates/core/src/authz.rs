@@ -1,0 +1,620 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Realm {
+    Staff,
+    Customer,
+}
+
+impl Realm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Realm::Staff => "staff",
+            Realm::Customer => "customer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+impl Effect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effect::Allow => "allow",
+            Effect::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    #[serde(rename = "self")]
+    SelfOnly,
+    SelfAndCollab,
+    SelfAndSubordinates,
+    AllSubordinates,
+    Dept,
+    DeptAndChildren,
+    Specified,
+    AllAuthorized,
+}
+
+impl ScopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScopeKind::SelfOnly => "self",
+            ScopeKind::SelfAndCollab => "self_and_collab",
+            ScopeKind::SelfAndSubordinates => "self_and_subordinates",
+            ScopeKind::AllSubordinates => "all_subordinates",
+            ScopeKind::Dept => "dept",
+            ScopeKind::DeptAndChildren => "dept_and_children",
+            ScopeKind::Specified => "specified",
+            ScopeKind::AllAuthorized => "all_authorized",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "self" => Some(ScopeKind::SelfOnly),
+            "self_and_collab" => Some(ScopeKind::SelfAndCollab),
+            "self_and_subordinates" => Some(ScopeKind::SelfAndSubordinates),
+            "all_subordinates" => Some(ScopeKind::AllSubordinates),
+            "dept" => Some(ScopeKind::Dept),
+            "dept_and_children" => Some(ScopeKind::DeptAndChildren),
+            "specified" => Some(ScopeKind::Specified),
+            "all_authorized" => Some(ScopeKind::AllAuthorized),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopeSpec {
+    #[serde(default)]
+    pub entity_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub dept_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub employee_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub site_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub customer_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FieldModes {
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub modes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub account_id: Uuid,
+    pub realm: Realm,
+    pub employee_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub member_id: Option<Uuid>,
+    pub session_id: Uuid,
+    pub site_id: Option<Uuid>,
+    pub display_name: String,
+    pub primary_dept_id: Option<Uuid>,
+    pub subordinate_employee_ids: Vec<Uuid>,
+    pub allowed_site_ids: Vec<Uuid>,
+    pub allowed_customer_ids: Vec<Uuid>,
+}
+
+impl Principal {
+    pub fn principal_key(&self) -> String {
+        match self.realm {
+            Realm::Staff => format!("staff:{}", self.account_id),
+            Realm::Customer => format!("customer:{}", self.account_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TargetObject {
+    pub resource: &'static str,
+    pub id: Uuid,
+    pub owner_account_id: Option<Uuid>,
+    pub owner_employee_id: Option<Uuid>,
+    pub dept_id: Option<Uuid>,
+    /// 目标所属部门到根的祖先链（含自身部门），用于 dept_and_children。
+    pub dept_ancestors: Vec<Uuid>,
+    pub entity_id: Option<Uuid>,
+    pub site_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub collaborator_account_ids: Vec<Uuid>,
+    pub collaborator_employee_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveRule {
+    pub rule_id: Uuid,
+    pub role_id: Option<Uuid>,
+    pub subject_account_id: Option<Uuid>,
+    pub subject_member_id: Option<Uuid>,
+    pub effect: Effect,
+    pub resource: String,
+    pub action: String,
+    pub scope_kind: ScopeKind,
+    pub scope_spec: ScopeSpec,
+    pub field_modes: FieldModes,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Decision {
+    pub allowed: bool,
+    pub matched: Vec<Uuid>,
+    pub deny_matched: Vec<Uuid>,
+    pub fields: FieldModes,
+    pub reason: &'static str,
+}
+
+fn contains<T: PartialEq>(items: &[T], value: &T) -> bool {
+    items.iter().any(|i| i == value)
+}
+
+fn rule_applies_to_principal(principal: &Principal, rule: &EffectiveRule) -> bool {
+    if let Some(acc) = rule.subject_account_id
+        && acc != principal.account_id
+    {
+        return false;
+    }
+    if let Some(mem) = rule.subject_member_id
+        && Some(mem) != principal.member_id
+    {
+        return false;
+    }
+    true
+}
+
+fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
+    match principal.realm {
+        Realm::Customer => {
+            if let Some(cid) = target.customer_id {
+                if Some(cid) != principal.customer_id {
+                    return false;
+                }
+            } else if target.owner_account_id != Some(principal.account_id)
+                && target.id != principal.account_id
+            {
+                return false;
+            }
+            if let Some(sid) = target.site_id
+                && !contains(&principal.allowed_site_ids, &sid)
+            {
+                return false;
+            }
+            if let Some(session_site) = principal.site_id
+                && let Some(target_site) = target.site_id
+                && session_site != target_site
+            {
+                return false;
+            }
+            true
+        }
+        Realm::Staff => {
+            if let Some(session_site) = principal.site_id
+                && let Some(target_site) = target.site_id
+                && session_site != target_site
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn scope_filters_ok(spec: &ScopeSpec, target: &TargetObject) -> bool {
+    if !spec.entity_ids.is_empty()
+        && !target
+            .entity_id
+            .is_some_and(|v| contains(&spec.entity_ids, &v))
+    {
+        return false;
+    }
+    if !spec.site_ids.is_empty() && !target.site_id.is_some_and(|v| contains(&spec.site_ids, &v)) {
+        return false;
+    }
+    if !spec.customer_ids.is_empty()
+        && !target
+            .customer_id
+            .is_some_and(|v| contains(&spec.customer_ids, &v))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_self(principal: &Principal, target: &TargetObject) -> bool {
+    target.owner_account_id == Some(principal.account_id)
+        || (principal.employee_id.is_some() && target.owner_employee_id == principal.employee_id)
+        || target.id == principal.account_id
+        || principal.employee_id.is_some_and(|e| target.id == e)
+}
+
+fn scope_matches(principal: &Principal, rule: &EffectiveRule, target: &TargetObject) -> bool {
+    if !scope_filters_ok(&rule.scope_spec, target) {
+        return false;
+    }
+    let spec = &rule.scope_spec;
+    match rule.scope_kind {
+        ScopeKind::SelfOnly => is_self(principal, target),
+        ScopeKind::SelfAndCollab => {
+            is_self(principal, target)
+                || contains(&target.collaborator_account_ids, &principal.account_id)
+                || principal
+                    .employee_id
+                    .is_some_and(|e| contains(&target.collaborator_employee_ids, &e))
+        }
+        ScopeKind::SelfAndSubordinates => {
+            is_self(principal, target)
+                || target
+                    .owner_employee_id
+                    .is_some_and(|e| contains(&principal.subordinate_employee_ids, &e))
+        }
+        ScopeKind::AllSubordinates => target
+            .owner_employee_id
+            .is_some_and(|e| contains(&principal.subordinate_employee_ids, &e)),
+        ScopeKind::Dept => {
+            principal.primary_dept_id.is_some() && target.dept_id == principal.primary_dept_id
+        }
+        ScopeKind::DeptAndChildren => principal.primary_dept_id.is_some_and(|dept| {
+            target.dept_id == Some(dept) || contains(&target.dept_ancestors, &dept)
+        }),
+        ScopeKind::Specified => {
+            let mut matched = contains(&spec.employee_ids, &target.id);
+            if let Some(acc) = target.owner_account_id {
+                matched |= contains(&spec.employee_ids, &acc);
+            }
+            if let Some(emp) = target.owner_employee_id {
+                matched |= contains(&spec.employee_ids, &emp);
+            }
+            if let Some(dept) = target.dept_id {
+                matched |= contains(&spec.dept_ids, &dept);
+            }
+            if !spec.entity_ids.is_empty()
+                || !spec.site_ids.is_empty()
+                || !spec.customer_ids.is_empty()
+            {
+                // 仅指定主体/站点/客户且已通过 scope_filters_ok 时，视为命中指定范围。
+                matched |= target.entity_id.is_some()
+                    || target.site_id.is_some()
+                    || target.customer_id.is_some();
+            }
+            matched
+        }
+        ScopeKind::AllAuthorized => true,
+    }
+}
+
+fn rule_matches(
+    principal: &Principal,
+    rule: &EffectiveRule,
+    target: &TargetObject,
+    resource: &str,
+    action: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    if rule.starts_at > now {
+        return false;
+    }
+    if let Some(end) = rule.ends_at
+        && end <= now
+    {
+        return false;
+    }
+    if !(rule.resource == "*" || rule.resource == resource) {
+        return false;
+    }
+    if !(rule.action == "*" || rule.action == action) {
+        return false;
+    }
+    if !rule_applies_to_principal(principal, rule) {
+        return false;
+    }
+    if !isolation_ok(principal, target) {
+        return false;
+    }
+    scope_matches(principal, rule, target)
+}
+
+/// 权限判定：显式禁止优先；每条规则的资源操作与数据范围成组判定，禁止跨角色拼接范围。
+pub fn evaluate(
+    principal: &Principal,
+    rules: &[EffectiveRule],
+    target: &TargetObject,
+    resource: &str,
+    action: &str,
+    now: DateTime<Utc>,
+) -> Decision {
+    let mut allowed_rules = Vec::new();
+    let mut deny_rules = Vec::new();
+    let mut fields = FieldModes::default();
+
+    if !isolation_ok(principal, target) {
+        return Decision {
+            allowed: false,
+            matched: Vec::new(),
+            deny_matched: Vec::new(),
+            fields,
+            reason: "isolation",
+        };
+    }
+
+    for rule in rules {
+        if !rule_matches(principal, rule, target, resource, action, now) {
+            continue;
+        }
+        match rule.effect {
+            Effect::Deny => deny_rules.push(rule.rule_id),
+            Effect::Allow => {
+                if allowed_rules.is_empty() {
+                    fields = rule.field_modes.clone();
+                }
+                allowed_rules.push(rule.rule_id);
+            }
+        }
+    }
+
+    if !deny_rules.is_empty() {
+        return Decision {
+            allowed: false,
+            matched: allowed_rules,
+            deny_matched: deny_rules,
+            fields: FieldModes::default(),
+            reason: "explicit_deny",
+        };
+    }
+    if allowed_rules.is_empty() {
+        return Decision {
+            allowed: false,
+            matched: Vec::new(),
+            deny_matched: Vec::new(),
+            fields: FieldModes::default(),
+            reason: "no_matching_rule",
+        };
+    }
+    Decision {
+        allowed: true,
+        matched: allowed_rules,
+        deny_matched: Vec::new(),
+        fields,
+        reason: "allow",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn principal() -> Principal {
+        Principal {
+            account_id: Uuid::from_u128(1),
+            realm: Realm::Staff,
+            employee_id: Some(Uuid::from_u128(11)),
+            customer_id: None,
+            member_id: None,
+            session_id: Uuid::from_u128(100),
+            site_id: None,
+            display_name: "tester".into(),
+            primary_dept_id: Some(Uuid::from_u128(20)),
+            subordinate_employee_ids: vec![Uuid::from_u128(12)],
+            allowed_site_ids: Vec::new(),
+            allowed_customer_ids: Vec::new(),
+        }
+    }
+
+    fn rule(
+        resource: &str,
+        action: &str,
+        effect: Effect,
+        scope_kind: ScopeKind,
+        spec: ScopeSpec,
+    ) -> EffectiveRule {
+        EffectiveRule {
+            rule_id: Uuid::new_v4(),
+            role_id: Some(Uuid::new_v4()),
+            subject_account_id: None,
+            subject_member_id: None,
+            effect,
+            resource: resource.into(),
+            action: action.into(),
+            scope_kind,
+            scope_spec: spec,
+            field_modes: FieldModes::default(),
+            starts_at: Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap(),
+            ends_at: None,
+        }
+    }
+
+    fn target_owned_by(emp: u128, dept: u128) -> TargetObject {
+        TargetObject {
+            resource: "org_employee",
+            id: Uuid::from_u128(emp),
+            owner_employee_id: Some(Uuid::from_u128(emp)),
+            dept_id: Some(Uuid::from_u128(dept)),
+            dept_ancestors: vec![Uuid::from_u128(dept)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn explicit_deny_overrides_allow_in_same_scope() {
+        let p = principal();
+        let now = Utc::now();
+        let spec = ScopeSpec {
+            employee_ids: vec![Uuid::from_u128(11)],
+            ..Default::default()
+        };
+        let rules = vec![
+            rule(
+                "org_employee",
+                "export",
+                Effect::Allow,
+                ScopeKind::Dept,
+                ScopeSpec::default(),
+            ),
+            rule(
+                "org_employee",
+                "export",
+                Effect::Deny,
+                ScopeKind::Specified,
+                spec,
+            ),
+        ];
+        let decision = evaluate(
+            &p,
+            &rules,
+            &target_owned_by(11, 20),
+            "org_employee",
+            "export",
+            now,
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, "explicit_deny");
+    }
+
+    #[test]
+    fn operation_and_scope_do_not_mix_across_roles() {
+        let p = principal();
+        let now = Utc::now();
+        let rules = vec![
+            rule(
+                "org_employee",
+                "export",
+                Effect::Allow,
+                ScopeKind::SelfOnly,
+                ScopeSpec::default(),
+            ),
+            rule(
+                "org_employee",
+                "read",
+                Effect::Allow,
+                ScopeKind::AllAuthorized,
+                ScopeSpec::default(),
+            ),
+        ];
+        // 可查看同事，但不能导出同事
+        assert!(
+            evaluate(
+                &p,
+                &rules,
+                &target_owned_by(12, 20),
+                "org_employee",
+                "read",
+                now
+            )
+            .allowed
+        );
+        assert!(
+            !evaluate(
+                &p,
+                &rules,
+                &target_owned_by(12, 20),
+                "org_employee",
+                "export",
+                now
+            )
+            .allowed
+        );
+    }
+
+    #[test]
+    fn dept_and_children_matches_descendant_ancestor_chain() {
+        let p = principal();
+        let now = Utc::now();
+        let rules = vec![rule(
+            "org_employee",
+            "read",
+            Effect::Allow,
+            ScopeKind::DeptAndChildren,
+            ScopeSpec::default(),
+        )];
+        let mut t = target_owned_by(13, 21);
+        t.dept_ancestors = vec![Uuid::from_u128(21), Uuid::from_u128(20)];
+        assert!(evaluate(&p, &rules, &t, "org_employee", "read", now).allowed);
+    }
+
+    #[test]
+    fn entity_and_site_scope_isolate() {
+        let p = principal();
+        let now = Utc::now();
+        let spec = ScopeSpec {
+            entity_ids: vec![Uuid::from_u128(50)],
+            site_ids: vec![Uuid::from_u128(60)],
+            ..Default::default()
+        };
+        let rules = vec![rule(
+            "org_employee",
+            "read",
+            Effect::Allow,
+            ScopeKind::AllAuthorized,
+            spec,
+        )];
+        let mut ok = target_owned_by(13, 21);
+        ok.entity_id = Some(Uuid::from_u128(50));
+        ok.site_id = Some(Uuid::from_u128(60));
+        assert!(evaluate(&p, &rules, &ok, "org_employee", "read", now).allowed);
+        let mut cross_entity = ok.clone();
+        cross_entity.entity_id = Some(Uuid::from_u128(51));
+        assert!(!evaluate(&p, &rules, &cross_entity, "org_employee", "read", now).allowed);
+        let mut cross_site = ok.clone();
+        cross_site.site_id = Some(Uuid::from_u128(61));
+        assert!(!evaluate(&p, &rules, &cross_site, "org_employee", "read", now).allowed);
+    }
+
+    #[test]
+    fn customer_principal_cannot_cross_customer_or_site() {
+        let p = Principal {
+            account_id: Uuid::from_u128(2),
+            realm: Realm::Customer,
+            employee_id: None,
+            customer_id: Some(Uuid::from_u128(70)),
+            member_id: Some(Uuid::from_u128(71)),
+            session_id: Uuid::from_u128(101),
+            site_id: Some(Uuid::from_u128(60)),
+            display_name: "customer".into(),
+            primary_dept_id: None,
+            subordinate_employee_ids: Vec::new(),
+            allowed_site_ids: vec![Uuid::from_u128(60)],
+            allowed_customer_ids: vec![Uuid::from_u128(70)],
+        };
+        let now = Utc::now();
+        let rules = vec![rule(
+            "portal",
+            "contexts",
+            Effect::Allow,
+            ScopeKind::AllAuthorized,
+            ScopeSpec::default(),
+        )];
+        let own = TargetObject {
+            customer_id: Some(Uuid::from_u128(70)),
+            site_id: Some(Uuid::from_u128(60)),
+            ..Default::default()
+        };
+        assert!(evaluate(&p, &rules, &own, "portal", "contexts", now).allowed);
+        let mut other_customer = own.clone();
+        other_customer.customer_id = Some(Uuid::from_u128(72));
+        assert!(!evaluate(&p, &rules, &other_customer, "portal", "contexts", now).allowed);
+        let mut other_site = own.clone();
+        other_site.site_id = Some(Uuid::from_u128(61));
+        assert!(!evaluate(&p, &rules, &other_site, "portal", "contexts", now).allowed);
+    }
+}

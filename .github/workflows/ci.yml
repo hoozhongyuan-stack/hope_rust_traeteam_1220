@@ -48,10 +48,28 @@ jobs:
           echo "Cargo.toml: $rust; Node workspace: $node"
 
   rust:
-    name: Rust（格式、静态检查、构建、测试）
+    name: Rust（格式、静态检查、构建、迁移校验、测试）
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hope
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hope"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      DATABASE_URL: postgres://hope_runtime:runtime_ci_pw@localhost:5432/hope
+      MIGRATE_DATABASE_URL: postgres://hope_migrator:migrator_ci_pw@localhost:5432/hope
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +78,29 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: 创建迁移账号与运行账号（权限分离）
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d hope -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE hope_migrator LOGIN PASSWORD 'migrator_ci_pw';
+          CREATE ROLE hope_runtime LOGIN PASSWORD 'runtime_ci_pw';
+          ALTER DATABASE hope OWNER TO hope_migrator;
+          ALTER SCHEMA public OWNER TO hope_migrator;
+          GRANT CONNECT ON DATABASE hope TO hope_runtime;
+          GRANT USAGE ON SCHEMA public TO hope_runtime;
+          ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO hope_runtime;
+          SQL
+
+      - name: 迁移校验（迁移账号执行，重复执行幂等）
+        run: |
+          cargo run --quiet -p hope-migrate -- migrate
+          cargo run --quiet -p hope-migrate -- migrate
+
+      - name: 迁移账号与运行账号分离校验
+        run: cargo run --quiet -p hope-migrate -- check-separation
 
       - name: 格式检查
         run: cargo fmt --all -- --check
@@ -70,7 +111,7 @@ jobs:
       - name: 构建
         run: cargo build --workspace --all-targets
 
-      - name: 测试
+      - name: 测试（真实 PostgreSQL 18）
         run: cargo test --workspace
 
   node:
