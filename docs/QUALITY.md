@@ -599,3 +599,83 @@ $ gh run view 51578382876 --json headSha,headBranch,conclusion,event
 $ python3 scripts/ci/check_docs.py   # 通过
 $ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
 ```
+
+---
+
+## 12 B1 前后端修复与前端适配独立验收（后端 4f996ef / 文档 7de9fc3 / 前端 8fea3a0 / 台账 f5e95f8）
+
+> 验收日期：2026-12-24（北京时间）
+> 验收人：05 独立质量与安全
+> 验收对象：`b1/platform` 分支；后端四项修复 `4f996ef`（文档 `7de9fc3`，CI `51591889012`）；前端适配 `8fea3a0`（台账 `f5e95f8`，CI `51594957812`、`51595339603`）；父提交 `86ae85f`（第四轮后端复验记录）。`origin/main=d8f85aa` 未变，未合并 `main`、无 tag。
+> 依据：`docs/requirements/` 13 份 V1.0 文档、`AGENTS.md`、`docs/TECH.md` §10.2/§10.3/§11.4、`docs/PROGRESS.md`、负责人批准方案 A（本轮仅修 B1-FE-01/02/04/06；B1-FE-03、B1-FE-05、B1-R13–R16、outbox 适配器范围外只登记）。
+> 方式：只读复核代码/测试/迁移/文档；核对 CI 运行与日志；读取本地共享证据 `/home/trae/b1-frontend-evidence/`（`e2e-results.json`、`run-e2e.mjs`、`seed.mjs`、35 张截图）；本地执行文档/基线校验。未修改实现代码，仅追加本记录并单独提交。
+> 环境：同 §8–§11；本地无 PostgreSQL/Docker/`cc`，后端实测以 CI 真实 PostgreSQL 18 日志为准；前端 50/50 以 04 提供的真实浏览器证据与脚本核对为准。
+
+### 12.1 结论
+
+**有条件通过（代码与功能回归通过；文档存在 2 处需更正的失实表述，更正后方可转「已验收」）。**
+
+- **后端四项修复全部通过**：B1-FE-01 死锁消除（`svc_try!` 全部 44 处先回滚再写拒绝审计，超时断言与真实浏览器 409 证据一致）；B1-FE-02 CSRF 三来源恢复与 Cookie 一致（`GET /auth/csrf`、`auth/me.csrf`、切换响应头 `X-CSRF-Token`；错误值 403、无会话 401、响应体仍不带令牌）；B1-FE-04 日历例外映射到 `sys_calendar.list_day/read_day`，写入后列表/详情可读；B1-FE-06 岗位默认角色映射到 `org_position.config_roles` 并补 `API-09-058`，回读与权限目录正常；越权路径仍由服务端鉴权拒绝。
+- **前端适配通过**：全部写请求统一经 `apiRequest` 携带 `Idempotency-Key` 与 `If-Match`；CSRF 只驻内存；零 Bearer；掩码渲染；路由权限守卫与菜单/按钮裁剪；`e2e-results.json` 为 50/50、`simulatedHttpResponses: 0`，脚本无 HTTP mock，outbox 取凭据与审批 SQL 夹具已如实标注；35 张截图与 JSON 在 `/home/trae/b1-frontend-evidence/` 可核验。
+- **范围外边界如实登记**：B1-FE-03、B1-FE-05 仍登记未关闭；R13–R16 与 outbox 投递边界保持 §10.1 原结论；未发现范围外代码改动。
+- **需更正的文档失实（非代码阻断）**：① `docs/TECH.md:312` 与 `docs/PROGRESS.md:19` 写“Rust 测试累计 **252** 通过/252 项测试全过”，CI 日志实测为 **24 项**（8 集成 + 16 单元），属明显数字错误；② `TECH.md:322` 与 `PROGRESS.md:19` 称截图/JSON 保存在“工作区 `artifacts/b1-frontend/` 并同步 `/home/trae/b1-frontend-evidence/`”，当前仓库工作区无该目录（脚本实际写入另一工作区路径 `/workspace/hope_rust_traeteam_1220-kuwh7zqb/artifacts/b1-frontend`），可核验证据为 `/home/trae/b1-frontend-evidence/`（35 张截图 + JSON + 脚本）。另 `e2e-results.json` 的 `simulatedHttpResponses: 0` 为脚本硬编码常量（非自动计数），但脚本未发现 `page.route/fulfill` 等 API mock，结论与证据不矛盾。
+
+### 12.2 重点核验结果
+
+| # | 核验项 | 结果 | 证据与说明 |
+|---|---|---|---|
+| 1 | 死锁消除（svc_try! 回滚顺序、44 处、超时/并发） | **通过** | `apps/api/src/handlers/mod.rs:229-253` 宏签名增加 `$tx`，Err 分支先 `$tx.rollback().await` 再调用 `record_rejection`（独立连接写 `sys_audit`）；全仓 `svc_try!` 调用点 **44 处**（`iam.rs` 28、`settings.rs` 12、`sites.rs` 4）全部传入 `tx`，编译与测试通过；`record_rejection` 仅由该宏调用，无其他持锁写审计路径。`b1_integration.rs` `it_09_03` 新增 5 秒 `tokio::time::timeout`：最后管理员自停用返回 409 `09_027_LAST_ADMIN`，随后同账号登录 200，均未超时；04 真实浏览器实测 392ms 返回 409、`afterMe=200`、拒绝审计落库。说明：为超时断言+真实浏览器实测，非双连接并发压测，但已覆盖原自锁/残留锁场景。 |
+| 2 | CSRF（GET /auth/csrf、me.csrf、切换头、Cookie 一致；403/401；R11 不回退） | **通过** | `routes.rs` 注册 `GET /api/v1/auth/csrf`；`handlers/auth.rs:227-263` 校验有效会话，返回 `data.csrf`/`data.expires_at`、`Cache-Control: no-store`，无/无效会话 401 `09_032_SESSION`；`me` 返回同源 `data.csrf`（`:265-282`）；`switch_context` 响应头 `X-CSRF-Token` 等于 `csrf_token_for(新令牌)` 且 `no-store`，响应体仍仅 `customer_id/site_id`（`handlers/iam.rs:1515-1526`，保持 B1-R11）。中间件 Cookie 写操作校验 `X-CSRF-Token`，错误值 403 `CSRF_FAILED`（`middleware.rs:53-77`）；测试覆盖 `it_09_01`（取回/me 一致、匿名/无效 401、错误 CSRF 403、正确 CSRF 写 200）与 `it_09_02`（切换后旧 CSRF 403、新 CSRF 200、旧令牌 401）。 |
+| 3 | 日历例外/岗位角色资源映射、读写与越权 | **通过（有保留）** | `map_resource`：`sys-calendar-day` → `("sys_calendar_day","list_day","read_day")`，`org-position-role` → `("org_position_role","config_roles","config_roles")`（`handlers/records.rs:29-30/43`）；`authz_resource_for` 将前者鉴权资源归 `sys_calendar`、后者归 `org_position`（`service.rs:676-682`），`list_records`/`get_record` 均用映射后资源与动作（`:684-766`）；权限目录 API-15-074/104（`sys_calendar.list_day/read_day`）与 API-09-058（`org_position.config_roles`）已存在（`permissions.rs:270-277/506/548`）；`load_target("org_position_role")` 由 `dept_id` 推导部门子树/主体（`service.rs:515-533`），`sys_calendar_day` 走存在性校验与主资源鉴权。测试 `it_15_03` 验证例外写入 200 后列表含该行、详情 200；`it_09_03` 验证 `org-position-role` 列表回读与 `auth/me` 含 `API-09-058`。保留：未为这两个资源单列“普通员工/受限范围越权 403”负向用例，但 `list_records` 的 `has_any` 与 `evaluate` 仍按资源/动作/范围强制鉴权，代码路径无放行；建议后续补负向断言。 |
+| 4 | 前端（写请求幂等/版本、CSRF 内存、零 Bearer、掩码、无越权直访；50/50 与夹具标注） | **通过** | 前端唯一网络出口 `apps/admin-web/src/lib/http.ts` 对全部写方法统一加 `Idempotency-Key` 与 `If-Match`（`:173-195`）；全仓 `fetch` 仅此一处，`api.ts` 48 处均经 `apiRequest`；CSRF 仅存 Pinia 内存（`session.ts:13-14`），无 `localStorage/sessionStorage/document.cookie` 写入（源码检索与单测）；无 `Authorization`/`Bearer`（源码检索与 e2e `globalInvariants.bearerRequests=[]`）；`MaskedText`/`maskSensitiveParamValue` 掩码渲染；路由 `beforeEach` 校验 `meta.permission`（`router/index.ts:143-175`），菜单/按钮按权限裁剪，e2e 覆盖审计员权限隐藏（第 44/45 项）与零权限账号进入 403（第 14 项）。证据：`/home/trae/b1-frontend-evidence/e2e-results.json` 为 `total=50, pass=50, fail=0, simulatedHttpResponses=0`，`globalInvariants` 四数组均为空；`run-e2e.mjs` 未使用 `page.route/fulfill` 等 API mock，第 556 行 SQL 审批夹具与第 29 行 outbox 取凭据均有明确注释，JSON `note` 与 `TECH.md:322` 如实标注“夹具/outbox 模拟带外渠道，不代表审批模块或短信邮件通道已验收”；35 张截图齐全。保留：`simulatedHttpResponses: 0` 为脚本常量（无自动计数），且未单列“受限账号直接输入 URL 访问受限路由”的 e2e 项（路由守卫已实现，服务端仍逐对象鉴权）。 |
+| 5 | 回归、文档与范围外登记 | **有条件通过** | 回归：CI `51591889012`、`51594957812`、`51595339603` 四任务全 `success`；Rust 实测 8 集成 + 13 core + 2 iam + 1 settings = 24 项通过、0 失败/0 忽略；Node 9 测试文件 58 项通过、typecheck/vite build 通过；前 15 页面由 50 项 e2e 覆盖（13 个后台路由 + 登录/激活）。范围外：B1-FE-03（logout 不清 Cookie）、B1-FE-05（主体隔离，PROGRESS B1-FE-B03 待 02 结论）、R13–R16、outbox 边界均如实登记且本轮未改代码。文档问题：`TECH.md:312`/`PROGRESS.md:19` 的“252 项测试”与实际 24 项不符；`TECH.md:322`/`PROGRESS.md:19` 的“工作区 artifacts/b1-frontend/”路径在当前工作区不存在，证据实际在 `/home/trae/b1-frontend-evidence/`。 |
+
+### 12.3 残余问题与影响
+
+| 编号 | 等级 | 位置 | 说明 |
+|---|---|---|---|
+| B1-ACC-01 | 中（文档失实） | `docs/TECH.md:312`；`docs/PROGRESS.md:19` | 写“Rust 测试累计 252 通过 / 252 项测试全过”，CI 日志实测为 24 项（8 集成 + 16 单元）。属验收证据数字错误，需更正为 24（或说明 252 的统计口径并附证据），否则构成虚报。 |
+| B1-ACC-02 | 低（证据路径） | `docs/TECH.md:322`；`docs/PROGRESS.md:19` | 称 35 张截图与 JSON 保存在“工作区 `artifacts/b1-frontend/`”，当前仓库工作区无该目录（`artifacts/` 被 `.gitignore` 忽略，脚本实际写入另一工作区 `/workspace/hope_rust_traeteam_1220-kuwh7zqb/artifacts/b1-frontend`）；可核验证据为 `/home/trae/b1-frontend-evidence/`（35 张截图 + `e2e-results.json` + 脚本）。建议修正路径表述。 |
+| B1-ACC-03 | 低（测试缺口） | `apps/api/tests/b1_integration.rs`；`run-e2e.mjs` | 新增日历例外/岗位角色两个资源未单列越权 403 负向集成用例（代码鉴权路径正确）；e2e 未单列受限账号直接输入受限 URL 的 403 项；`simulatedHttpResponses: 0` 为常量而非自动计数。均为非阻断，建议后续补强。 |
+
+### 12.4 是否可转「已验收」的依据
+
+**完成 B1-ACC-01/02 文档更正后，可转「已验收」；当前为有条件通过，建议先更正再转。** 依据：
+
+1. 后端四项修复（B1-FE-01/02/04/06）经代码、集成测试（24 项）与 CI 真实 PostgreSQL 18 验证通过，未发现新的安全/授权/审计阻断；CSRF 与 B1-R11 契约未回退。
+2. 前端适配与 50/50 真实浏览器证据一致（`simulatedHttpResponses: 0`，脚本无 API mock；outbox/SQL 夹具已如实标注），写请求幂等/版本、CSRF 内存、零 Bearer、掩码与权限守卫均有代码与证据支撑；前 15 页面无回归。
+3. 范围外 B1-FE-03/05、R13–R16、outbox 边界如实登记且未改动，不因未修判阻断。
+4. 唯一需先处理的是文档失实：将 `TECH.md:312` 与 `PROGRESS.md:19` 的“252 项测试”更正为 24 项（并同步证据口径），修正“工作区 artifacts/b1-frontend/”路径表述为实际可核验位置（或补入可访问证据）；更正后由负责人将 B1 前端与后端修复行由「待验收」转「已验收」，B1 批次整体再按计划收口。
+
+### 12.5 未测项与限制
+
+1. 本地无 PostgreSQL/Docker/`cc`，未本地复跑 24 项 Rust 测试与 50 项浏览器回归；后端实测以 CI 日志、前端以 04 提供的 `/home/trae/b1-frontend-evidence/` 脚本/JSON/截图核对为准。
+2. 未做动态渗透、XSS 验证、性能压测、备份恢复与离线安装演练；未对全部 88/135 接口逐项验收。
+3. 死锁修复以 5 秒超时断言 + 真实浏览器 409 实测验证，未做双连接并发压测；`simulatedHttpResponses` 为脚本常量，未自动统计 mock 调用次数。
+
+### 12.6 证据命令摘要
+
+```text
+# 提交与分支
+$ git log --oneline -5 origin/b1/platform
+# f5e95f8 B1 前端：进度台账与 TECH 回填适配提交 8fea3a0 与 CI 51594957812（保持待验收）
+# 8fea3a0 B1 前端：适配 4f996ef 四项后端修复并完成真实浏览器回归（B1-FE-01/02/04/06）
+# 7de9fc3 docs(b1): 登记 B1-FE-01/02/04/06 修复与范围外边界、B1-FE-05 裁决建议
+# 4f996ef fix(b1): 修复 B1-FE-01/02/04/06 四项后端问题
+$ git merge-base --is-ancestor origin/main HEAD && echo ok   # ok；origin/main=d8f85aa
+$ git ls-remote --tags origin                                # 空
+
+# CI（三组均 success）
+$ gh run view 51591889012 --json headSha,headBranch,conclusion,event
+# headSha=7de9fc343a659c5fea86b7c2f1baec95c51c75bb, conclusion=success
+$ gh run view 51594957812 --json headSha,headBranch,conclusion,event
+# headSha=8fea3a068ffaaf138889885b1511996ccf0d9c96, conclusion=success
+$ gh run view 51595339603 --json headSha,headBranch,conclusion,event
+# headSha=f5e95f89613b4438c3fd9ccee4a3738b9d3a346c, conclusion=success
+# 日志：Rust 24 项通过（8+13+2+1）；Node 9 文件 58 项通过、typecheck/build 通过；迁移两次/账号分离 violations=0
+# 证据：/home/trae/b1-frontend-evidence/e2e-results.json total=50 pass=50 fail=0 simulatedHttpResponses=0；35 张 PNG；run-e2e.mjs/seed.mjs
+
+# 文档与基线（本地）
+$ python3 scripts/ci/check_docs.py   # 通过
+$ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
+```
