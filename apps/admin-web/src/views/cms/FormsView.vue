@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import SiteSelect from '@/components/b2/SiteSelect.vue'
 import TransitionActionGroup from '@/components/b2/TransitionActionGroup.vue'
@@ -309,13 +310,16 @@ async function submitAction() {
     ? () => crmB2Api.inquiryAction(str(row, 'id'), opt.act, body as { reason: string; lead_id?: string; customer_id?: string }, Number(row.row_version || 1))
     : () => cmsB2Api.cmsAction(slug, str(row, 'id'), opt.act, body, Number(row.row_version || 1))
 
-  await ctx.runAction(opt.ruleId, task, {
-    successText: `${opt.label}已完成`,
-    onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: (kind === 'inquiry' ? 'crm-inquiry' : slug),
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => kind === 'inquiry' ? crmB2Api.inquiryAction(str(row, 'id'), opt.act, body as { reason: string; lead_id?: string; customer_id?: string }, v) : cmsB2Api.cmsAction(slug, str(row, 'id'), opt.act, body, v),
+  onSuccess: async () => {
       actionOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 </script>
 
@@ -538,6 +542,8 @@ async function submitAction() {
     </el-drawer>
 
     <el-dialog v-model="actionOpen" :title="`操作确认 · ${actionTarget?.opt.label || ''}`" width="520px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <p class="muted" style="font-size: 13px">
         目标：{{ str(actionTarget?.row, 'title') || str(actionTarget?.row, 'id').slice(0, 8) }} · 动作码 <code class="mono">{{ actionTarget?.opt.act }}</code>
       </p>

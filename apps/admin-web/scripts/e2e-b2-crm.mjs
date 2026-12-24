@@ -51,6 +51,21 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
       body: { dept_id: deptId, position_id: posId, primary_job: true, starts_at: startsAt },
     })
   }
+  // 迁移 0010（B2-QA-01）权限收敛适配夹具：
+  // 汇报链 admin → mgr → salesA/salesB（org_assignment.manager_id）；bootstrap admin 显式加绑 sales_manager 并显式授予 crm_sensitive/customer_transfer。
+  const adminEmpId = sql(`SELECT employee_id FROM iam_account WHERE login='${ENV.adminLogin}'`)
+  sql(`UPDATE org_assignment SET manager_id='${mgr.employeeId}', row_version=row_version+1 WHERE employee_id IN ('${salesA.employeeId}','${salesB.employeeId}') AND primary_job=true`)
+  sql(`UPDATE org_assignment SET manager_id='${adminEmpId}', row_version=row_version+1 WHERE employee_id='${mgr.employeeId}' AND primary_job=true`)
+  sql(`INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ('${adminAcc}', '${ROLE_SALES_MGR}', now() - interval '1 hour', '${adminAcc}')`)
+  sql(`INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ('${adminAcc}', 'crm_sensitive', 'customer_transfer', 'allow', 'all_authorized', '{}', '{}', now() - interval '1 hour')`)
+  fixtures.push({
+    type: '组织汇报关系与显式角色授权夹具（迁移 0010 权限收敛后）',
+    reason: 'org_admin 默认已移除 crm_* 规则、sales_manager 业务数据收敛 self_and_subordinates；为测试团队与显式授权路径，按 03 测试夹具模式给 bootstrap admin 显式加绑 sales_manager 角色与 crm_sensitive/customer_transfer 授权，并以 manager_id 建立 admin→mgr→salesA/B 汇报链；另建纯 org_admin 对照账号实测默认 403',
+  })
+  const pureAdmin = insertStaff(`b2poa_${rs}`, 'B2纯组织管理员对照', '01900000-0000-7000-8000-000000000001')
+  const siteOp = insertStaff(`b2sop_${rs}`, 'B2官网运营最小权限员', '01900000-0000-7000-8000-000000000002')
+  state.pureOrgAdmin = pureAdmin
+  state.siteOp = siteOp
   fixtures[fixtures.length - 1].type = 'org_employee + iam_account + iam_binding（测试员工身份，主岗任职走真实 HTTP API-09-006）'
 
   // 窄权限角色：拥有 crm_lead list/read/update（触发前端代理权限点显示「核实有效」），但无 sm0201-1-a02 权限
@@ -74,7 +89,8 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
   const mgrUI = await uiLogin(browser, { login: mgr.login, password: mgr.password })
   const saUI = await uiLogin(browser, { login: salesA.login, password: salesA.password })
   const sbUI = await uiLogin(browser, { login: salesB.login, password: salesB.password })
-  Object.assign(state, { mgrUI, saUI, sbUI })
+  const pureAdminUI = await uiLogin(browser, { login: pureAdmin.login, password: pureAdmin.password })
+  Object.assign(state, { mgrUI, saUI, sbUI, pureAdminUI })
 
   // 流程与阶段已由后端 fe33f80 提供真实 HTTP 写接口（API-02-028/029/sm0221-1），不再使用 SQL 夹具
   fixtures.push({
@@ -414,7 +430,6 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
       const d = await apiOrThrow(adminContext, 'POST', '/api/v1/staff/leads', { body: { title: `公海领取${tag}-${S.rs}`, source: '公海测试', phone: ph } })
       const lid = d.lead_id
       await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/crm-lead/${lid}/sm0201-2-a03`, {
-        version: 1,
         body: { reason: '释放进公海供领取', pool_id: pool.id },
       })
       return getRecordById(adminContext, 'crm-lead', lid)
@@ -579,9 +594,9 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     c.check('手工推进 won 结局被服务端拒绝（02_016_WON）且阶段不变', wonAttempt.status >= 400 && wonAttempt.status < 500 && wonAttempt.json?.code === '02_016_WON', `HTTP=${wonAttempt.status}（后端 state_conflict 用 422 承载 02_016_WON）, code=${wonAttempt.json?.code}`)
 
     // 暂停 -> 激活
-    await apiOrThrow(saCtx, 'POST', `/api/v1/staff/actions/crm-opportunity/${opp.id}/sm0223-1-a01`, { version: 1, body: { reason: '计划恢复日期：2026-12-30；客户内部预算复核暂停' } })
+    await apiOrThrow(saCtx, 'POST', `/api/v1/staff/actions/crm-opportunity/${opp.id}/sm0223-1-a01`, { body: { reason: '计划恢复日期：2026-12-30；客户内部预算复核暂停' } })
     const pausedRow = await getRecordById(saCtx, 'crm-opportunity', opp.id)
-    await apiOrThrow(saCtx, 'POST', `/api/v1/staff/actions/crm-opportunity/${opp.id}/sm0223-1-a02`, { version: 1, body: { reason: '客户预算确认通过，恢复推进' } })
+    await apiOrThrow(saCtx, 'POST', `/api/v1/staff/actions/crm-opportunity/${opp.id}/sm0223-1-a02`, { body: { reason: '客户预算确认通过，恢复推进' } })
     const resumedRow = await getRecordById(saCtx, 'crm-opportunity', opp.id)
     c.check('商机暂停 open→paused 与激活 paused→open 状态机正常', pausedRow.state === 'paused' && resumedRow.state === 'open')
     await saPage.reload({ waitUntil: 'networkidle' })

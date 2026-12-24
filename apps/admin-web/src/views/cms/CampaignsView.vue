@@ -6,6 +6,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import SiteSelect from '@/components/b2/SiteSelect.vue'
 import { listRecords, cmsB2Api } from '@/lib/apiB2'
@@ -234,13 +235,16 @@ function startPromptTransition(row: Row) {
 async function submitPromptTransition() {
   if (!promptActTarget.value || !promptActReason.value.trim()) return
   const { row, act, ruleId, label } = promptActTarget.value
-  await ctx.runAction(ruleId, () => cmsB2Api.promptAction(str(row, 'id'), act, promptActReason.value.trim(), Number(row.row_version || 1)), {
-    successText: `${label}成功`,
-    onSuccess: async () => {
+  await ctx.runTransition(ruleId, {
+  resource: 'cms-prompt',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.promptAction(str(row, 'id'), act, promptActReason.value.trim(), v),
+  onSuccess: async () => {
       promptActOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 </script>
 
@@ -393,6 +397,8 @@ async function submitPromptTransition() {
 
     <!-- 弹窗启停确认 -->
     <el-dialog v-model="promptActOpen" :title="`营销弹窗${promptActTarget?.label || ''}`" width="480px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-input v-model="promptActReason" type="textarea" :rows="3" maxlength="500" data-test="prompt-act-reason" />
       <template #footer>
         <el-button @click="promptActOpen = false">取消</el-button>

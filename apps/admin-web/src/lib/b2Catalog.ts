@@ -382,8 +382,8 @@ export const DEFERRED_SCOPE_ITEMS: DeferredScopeItem[] = [
   {
     key: 'approval-center',
     title: '自定义审批中心（模块 10）',
-    uiHint: '报价 pending→active（sm0228-1-a03）保持禁用不绕过审批（后端 a03 未校验 approval_id）；送审草稿可编制但提示审批中心未开放',
-    reason: '审批创建/决定/模板属模块 10 B5 全量；报价 a03 在 ops/crm 中仍未验审批凭据',
+    uiHint: '报价 pending→active（sm0228-1-a03）保持禁用不绕过审批（后端已强制校验真实一次性审批单 wf_instance，无依据返回 422 02_078_APPROVAL）；送审草稿可编制但提示审批中心未开放',
+    reason: '审批创建/决定/模板属模块 10 B5 全量、B2 无审批单创建接口；后端 328fef7 已补齐 A03 审批单绑定与一次性消费守卫',
     batch: 'B5',
   },
   {
@@ -577,7 +577,7 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '权限目录投影与 handler 鉴权动作不一致（me_view 只遍历 B1_PERMISSIONS）',
     uiCodes: ['全部 B2 页面'],
     formalRef: 'PRODUCT DIFF-B1-07、TBD-19/20；TECH §14.3 权限说明',
-    evidence: 'service.rs me_view 仅遍历 B1_PERMISSIONS；目录未收录 P2 新增的域名/栏目/页面主档动作码、客户五维尾码、SEO 尾码、坐席尾码及 crm_route_rule 等 config action，亦缺 crm_lead:sm0201-1-a02 等既有动作与 crm_opportunity:quote（目录写 crm_quote:create，handler 校验 crm_opportunity:quote）。',
+    evidence: 'service.rs me_view 仅遍历 B1_PERMISSIONS；目录未收录 目录已新增 portal API-01-132/133/134；其余 P2 动作码、客户五维尾码、SEO 尾码、坐席尾码及 crm_route_rule 等 config action，亦缺 crm_lead:sm0201-1-a02 等既有动作与 crm_opportunity:quote（目录写 crm_quote:create，handler 校验 crm_opportunity:quote）。',
     handling: 'me.permissions 显式目录点匹配为 exact（如 crmMerge.submit、demo.create）；目录盲区动作绑定声明的同域目录权限点 proxy（配置 all_authorized 写用 sales 被 deny 的 API-02-003 裁剪），服务端一旦 403 立即写内存拒绝集合隐藏/锁定该动作绝不重发。直输无权限 URL 由路由守卫到 /403 且零业务请求。',
   },
   {
@@ -586,8 +586,8 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '部分状态机尾码与正式矩阵存在差异（含审批/复检边保护）',
     uiCodes: ['UI-01-16', 'UI-01-20', 'UI-01-22', 'UI-02-02', 'UI-02-10', 'UI-02-12'],
     formalRef: '状态机矩阵 SM0103-1/SM0116-1/SM0119-1/SM0122-1/SM0205-1/SM0223-1/SM0228-1',
-    evidence: '表单启停均 a01（draft/disabled→active，无 a02）；咨询判无效 pending/failed 均 a04（无 a05）；商机 paused 输单用 a06（无 a07）且 lost→open(a03) 未实现；报价支持 a01/a02/a03/a09/a10，a11(confirmed 作废)与 a04 未实现，且 a03(pending→active) 未校验 approval_id；SEO 问题经 484013b 已禁止人工 a01（422 01_078_STATE），重开为 a03(fixed)/a04 或 a03(ignored)；巡检自动把范围内消失 open 问题置 fixed（ignored 不自动关闭）；SM0205-1 left 终态无复职边。',
-    handling: '按钮严格按后端真实边与正式权限边界构造：未实现边禁用说明；quote pending→active a03 不开放绕过审批按钮（审批中心 B5）；SEO 问题不提供人工「标已修复」（a01 留系统复检），仅放开运营忽略 a02 与重开 a03；所有写请求统一带 If-Match 真实行版本与幂等键、CSRF。',
+    evidence: '表单启停均 a01（draft/disabled→active，无 a02）；咨询判无效 pending/failed 均 a04（无 a05）；商机 paused 输单用 a06（无 a07）且 lost→open(a03) 未实现；报价支持 a01/a02/a09/a10（a11 与 a04 未实现）；a03(pending→active) 经 328fef7 已强制校验一次性审批单 wf_instance（缺审批依据返回 422 02_078_APPROVAL），B2 无审批创建接口故前端保持禁用；SEO 问题经 484013b 已禁止人工 a01（422 01_078_STATE），重开为 a03(fixed)/a04 或 a03(ignored)；巡检自动把范围内消失 open 问题置 fixed（ignored 不自动关闭）；SM0205-1 left 终态无复职边。',
+    handling: '按钮严格按后端真实边与正式权限边界构造：未实现边禁用说明；quote pending→active a03 不开放绕过审批按钮（后端现强制校验真实审批单 wf_instance，无依据 422 02_078_APPROVAL，且 B2 无审批创建接口）；SEO 问题不提供人工「标已修复」（a01 留系统复检），仅放开运营忽略 a02 与重开 a03；所有写请求统一带 If-Match 真实行版本与幂等键、CSRF。',
   },
   {
     code: 'B2-FE-G11',

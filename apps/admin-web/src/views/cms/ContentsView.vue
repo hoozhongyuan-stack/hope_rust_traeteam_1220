@@ -201,12 +201,12 @@ async function submitTransition() {
   if (!transTarget.value || !transReason.value.trim()) return
   const { row, kind, opt } = transTarget.value
   const slug = kind === 'content' ? 'cms-content' : 'cms-content-version'
-  await ctx.runAction(
-    opt.ruleId,
-    () => cmsB2Api.cmsAction(slug, str(row, 'id'), opt.act, { reason: transReason.value.trim() }, Number(row.row_version || 1)),
-    {
-      successText: `${opt.label}成功`,
-      onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: (kind === 'content' ? 'cms-content' : 'cms-content-version'),
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.cmsAction(slug, str(row, 'id'), opt.act, { reason: transReason.value.trim() }, v),
+  onSuccess: async () => {
         transOpen.value = false
         await loadAll()
         if (detailMaster.value) {
@@ -214,8 +214,7 @@ async function submitTransition() {
           if (m) detailMaster.value = m
         }
       },
-    },
-  )
+})
 }
 
 function versionBodyOf(v: Row | null): Row {
@@ -392,6 +391,8 @@ function versionBodyOf(v: Row | null): Row {
     </el-dialog>
 
     <el-dialog v-model="transOpen" :title="`状态流转 · ${transTarget?.opt.label || ''}`" width="480px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <p class="muted" style="font-size: 13px">动作码：<code class="mono">{{ transTarget?.opt.act }}</code></p>
       <el-form label-position="top" @submit.prevent="submitTransition">
         <el-form-item label="操作原因 / 审核依据（1~500 字）" required>

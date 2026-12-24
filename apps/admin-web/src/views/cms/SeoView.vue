@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import SiteSelect from '@/components/b2/SiteSelect.vue'
 import { listRecords, cmsB2Api } from '@/lib/apiB2'
@@ -181,13 +182,16 @@ async function submitStateAction() {
     const task = actionDlg.kind === 'rule'
       ? () => cmsB2Api.seoRuleAction(str(row, 'id'), actionDlg.act, actionDlg.reason.trim(), Number(row.row_version || 1))
       : () => cmsB2Api.seoIssueAction(str(row, 'id'), actionDlg.act, actionDlg.reason.trim(), Number(row.row_version || 1))
-    await ctx.runAction(actionDlg.ruleId, task, {
-      successText: `${actionDlg.label}成功`,
-      onSuccess: async () => {
+    await ctx.runTransition(actionDlg.ruleId, {
+  resource: (actionDlg.kind === 'rule' ? 'cms-seo-rule' : 'cms-seo-issue'),
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => actionDlg.kind === 'rule' ? cmsB2Api.seoRuleAction(str(row, 'id'), actionDlg.act, actionDlg.reason.trim(), v) : cmsB2Api.seoIssueAction(str(row, 'id'), actionDlg.act, actionDlg.reason.trim(), v),
+  onSuccess: async () => {
         actionDlg.open = false
         await loadAll()
       },
-    })
+})
   } finally {
     actionDlg.saving = false
   }
@@ -474,6 +478,8 @@ async function submitScan() {
 
     <!-- 通用启停/忽略/重开原因弹窗 -->
     <el-dialog v-model="actionDlg.open" :title="`${actionDlg.label}（${actionDlg.act}）`" width="480px" data-test="seo-action-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-form label-position="top" @submit.prevent="submitStateAction">
         <el-form-item label="操作原因（1~500 字）" required>
           <el-input v-model="actionDlg.reason" type="textarea" :rows="3" maxlength="500" data-test="seo-action-reason" />

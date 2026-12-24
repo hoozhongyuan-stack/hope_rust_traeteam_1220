@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import RecordField from '@/components/b2/RecordField.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
@@ -285,24 +286,18 @@ async function submitStageAdvance() {
       .split(/[,，\s]+/)
       .map((x) => x.trim())
       .filter(Boolean)
-    await ctx.runAction('opp.stage', () =>
-      crmB2Api.advanceStage(
-        str(opp, 'id'),
-        {
-          stage_id: targetId,
-          evidence_ids: evidenceIds,
-          ...(stageReason.value.trim() ? { reason: stageReason.value.trim() } : {}),
-        },
-        Number(opp.row_version || 1),
-      ), {
-        throwOnError: true,
-        onSuccess: async () => {
+    await ctx.runTransition('opp.stage', {
+  resource: 'crm-opportunity',
+  id: str(opp, 'id'),
+  row: opp,
+  send: (v: number) => crmB2Api.advanceStage(str(opp, 'id'), { stage_id: targetId, evidence_ids: evidenceIds, ...(stageReason.value.trim() ? { reason: stageReason.value.trim() } : {}) }, v),
+  onSuccess: async () => {
           stageOpen.value = false
           ElMessage.success('阶段推进成功，已写入 crm_stage_event 阶段轨迹')
           await loadAll()
         },
-      },
-    )
+  throwOnError: true,
+})
   } catch (err) {
     // 卡片从未乐观移动，数据只在成功后重读 -> 天然归位原阶段
     stageError.value = `${err instanceof Error ? err.message : String(err)}（卡片保持/归位原阶段，未发生部分迁移）`
@@ -355,13 +350,16 @@ async function submitOppAction() {
     }
     reason = `计划恢复日期：${actResumeDate.value}；${reason || '暂停推进等待客户窗口'}`
   }
-  await ctx.runAction(ruleId, () => crmB2Api.oppAction(str(row, 'id'), act, reason, Number(row.row_version || 1)), {
-    successText: `${label}成功（本动作仅作用于当前商机，不影响同客户其他商机或主档）`,
-    onSuccess: async () => {
+  await ctx.runTransition(ruleId, {
+  resource: 'crm-opportunity',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.oppAction(str(row, 'id'), act, reason, v),
+  onSuccess: async () => {
       actOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 
 function openDetail(opp: Row) {
@@ -508,6 +506,8 @@ function openDetail(opp: Row) {
 
     <!-- 阶段推进确认抽屉 -->
     <el-drawer v-model="stageOpen" title="阶段推进确认（本地预览未落库）" size="560px" data-test="stage-advance-drawer">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <template v-if="stageOpp">
         <div v-if="!stages.length" style="margin-bottom: 12px">
           <el-input v-model="stageTargetId" class="mono" placeholder="输入目标 stage_id UUID（阶段字典为空时兜底）" data-test="stage-target-id-input" />
@@ -547,6 +547,8 @@ function openDetail(opp: Row) {
 
     <!-- 暂停/激活/输单 -->
     <el-dialog v-model="actOpen" :title="actTarget?.label || ''" width="520px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-form label-position="top" @submit.prevent="submitOppAction">
         <el-form-item v-if="actTarget?.act === 'sm0223-1-a01'" label="计划恢复日期 resume_on（并入 reason 文本）" required>
           <el-date-picker v-model="actResumeDate" type="date" value-format="YYYY-MM-DD" style="width: 100%" placeholder="选择恢复日期" />

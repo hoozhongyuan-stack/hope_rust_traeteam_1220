@@ -189,13 +189,16 @@ async function submitAction() {
   }
   actSaving.value = true
   try {
-    await ctx.runAction(opt.ruleId, () => cmsB2Api.domainAction(str(row, 'id'), opt.act, actReason.value.trim(), Number(row.row_version || 1)), {
-      successText: `${opt.label}成功`,
-      onSuccess: async () => {
+    await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-domain',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.domainAction(str(row, 'id'), opt.act, actReason.value.trim(), v),
+  onSuccess: async () => {
         actOpen.value = false
         await loadAll()
       },
-    })
+})
   } finally {
     actSaving.value = false
   }
@@ -375,6 +378,8 @@ async function runPreview() {
     </el-dialog>
 
     <el-dialog v-model="actOpen" :title="`域名操作 · ${actTarget?.opt.label || ''}`" width="500px" data-test="domain-action-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-alert
         v-if="actTarget?.opt.ruleId === 'domain.unbind'"
         type="warning"

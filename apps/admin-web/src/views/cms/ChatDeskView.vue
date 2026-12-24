@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import SiteSelect from '@/components/b2/SiteSelect.vue'
 import { listRecords, cmsB2Api } from '@/lib/apiB2'
@@ -150,25 +151,19 @@ async function submitChatAction() {
   const { row, opt } = chatActTarget.value
   chatActSaving.value = true
   try {
-    await ctx.runAction(opt.ruleId, () =>
-      cmsB2Api.chatAction(
-        str(row, 'id'),
-        opt.act,
-        {
-          reason: chatActReason.value.trim(),
-          ...(chatActReceiver.value.trim() ? { receiver_id: chatActReceiver.value.trim() } : {}),
-        },
-        Number(row.row_version || 1),
-      ), {
-        successText: `${opt.label}成功（已回写会话状态）`,
-        onSuccess: async () => {
+    await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-chat',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.chatAction(str(row, 'id'), opt.act, { reason: chatActReason.value.trim(), ...(chatActReceiver.value.trim() ? { receiver_id: chatActReceiver.value.trim() } : {}) }, v),
+  onSuccess: async () => {
           chatActOpen.value = false
           const keepId = selectedChatId.value
           await loadAll()
           selectedChatId.value = keepId
           await loadTranscript()
         },
-      })
+})
   } finally {
     chatActSaving.value = false
   }
@@ -365,6 +360,8 @@ onMounted(loadAll)
 
     <!-- 会话动作确认弹窗 -->
     <el-dialog v-model="chatActOpen" :title="`坐席操作 · ${chatActTarget?.opt.label || ''}`" width="520px" data-test="chat-action-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-alert type="info" :closable="false" show-icon :title="`动作码 ${chatActTarget?.opt.act}`" description="接入会话（a02）为独占承接：若 routing 会话已被其他坐席指定/承接，服务端返回 409 01_081_GUARD。回复与动作完成后自动重读会话队列与正文。" style="margin-bottom: 12px" />
       <el-form label-position="top" @submit.prevent="submitChatAction">
         <el-form-item v-if="chatActTarget?.opt.needsReceiver" label="指定承接坐席 employee_id（默认本人，可改派其他在职员工 UUID）">

@@ -430,7 +430,7 @@ python3 scripts/ci/check_docs.py
 ### 12.9 PC 后台（apps/admin-web）B2 前端实现、交互契约与收口记录（04 多端前端工程师）
 
 > 状态：实现与隔离库自测/联调证据，**非 05 独立验收结论**（主进度表状态保持「待验收」）。  
-> 分支：`b2/admin`（首版基点 `origin/b2/backend` `f391f67`，合并 `origin/b2/product` 生成 `549cd4c`；随后合并 `fe33f80` 生成 `1ebe469` 并经 `a308c94`/`ae727d0` 完成首轮 P2 放开；05 首轮验收「不通过，6 项阻断」提交 `7ff8311` 在案（报告原文见 `docs/QUALITY.md` §13，04 未改动该报告）；本轮再合并 `origin/b2/backend` `a1e817d`（含 `484013b` 终验五项修复、迁移 `0009` 与 `410a024` TECH §14.7）生成 merge 提交 `b4b6b02`）。**未合并 main、未打 tag、未部署，未改动后端代码与契约，未改动 `apps/web`（Nuxt 官网/客户中心）目录**。  
+> 分支：`b2/admin`（首版基点 `origin/b2/backend` `f391f67`，合并 `origin/b2/product` 生成 `549cd4c`；随后合并 `fe33f80` 生成 `1ebe469` 并经 `a308c94`/`ae727d0` 完成首轮 P2 放开；05 首轮验收「不通过，6 项阻断」提交 `7ff8311` 在案（报告原文见 `docs/QUALITY.md` §13，04 未改动该报告）；随后合并 `a1e817d`（含 `484013b` 与迁移 `0009`）生成 `b4b6b02`，最后合并 `origin/b2/backend` `612e24a`（实现 `328fef7`，含迁移 `0010`、权限收敛/同源校验/报价 A03 审批单/强制 If-Match 与 TECH §14.8）生成 merge 提交 `9617338`）。**未合并 main、未打 tag、未部署，未改动后端代码与契约，未改动 `apps/web`（Nuxt 官网/客户中心）目录**。  
 > 合并冲突处理：仅 `docs/PROGRESS.md` 与 `docs/TECH.md` 文档冲突，采用并存保留后端行/§13、§14 与本行/§12.9 处理，代码零冲突。
 
 #### 12.9.1 正式页面与本轮放开写入口对照（全部接真实后端路由）
@@ -515,25 +515,43 @@ python3 scripts/ci/check_docs.py
 - 05 报告中的 `B2-QA-01`（内置角色默认权限过度授予）、`B2-QA-02`（空 Origin/Referer 绕过）、`B2-QA-03`（报价 A03 审批凭据）、`B2-QA-04`（状态动作 If-Match 缺失 428/412）、`B2-QA-05`（B2 回退脚本误删 B1 `cms_site` 规则）归 03 修复；`B2-QA-07`（`PROJECT.md` D-006 引用了已取消的 CI 运行号）归 03 更正。
 - 本轮已做前端侧兼容准备：①E2E `api()` 对 `/staff/actions/...` 在未显式指定 `version` 时自动读取目标最新 `row_version` 写入 `If-Match`（03 开启强制 If-Match 后正向动作不触发 428/412，显式传 `version` 的负向测试不受影响）；前端所有放开动作按钮本身已携带真实行 `row_version` 的 If-Match。②公开调用不传空头。③若 03 按 `B2-QA-01` 收紧 `org_admin`/`site_operator` 默认权限，则下一轮合并后 E2E 需将依赖 CRM/发布权限的测试操作从默认 `admin` 切换为显式授权的测试角色夹具（届时合并 03 新提交后一并适配与复跑）。
 
-#### 12.9.4 测试、构建、证据可复现与共享证据目录（04 自测/联调，非 05 独立验收）
+#### 12.9.4 强制 If-Match、审批单与角色权限收敛适配（328fef7 / 迁移 0010，TECH §14.8）与测试证据
 
-- **路径与依赖去硬编码（B2-QA-06 可复现性整改）**：
-  - 仓库根目录 `REPO_ROOT` 由 `import.meta.url` 推导（`apps/admin-web/scripts` 上溯三级），或环境变量 `B2_REPO_ROOT` 覆盖；结果 JSON 默认写当前运行仓库的 `artifacts/b2-admin/e2e-results.json`（可用 `B2_OUT_DIR` 覆盖），截图在 `artifacts/b2-admin/screenshots/`。**已清除全部 `/workspace/...e22167td/...` 硬编码**（含原 `e2e-b2-p2.mjs` 第 615/775/932 行三处截图路径），也不写死 `$HOME/.npm/_npx/<固定哈希>`。
-  - `playwright-core` 解析顺序：`B2_PLAYWRIGHT_CORE` 环境变量 → `require.resolve('playwright-core')` → `os.homedir()/.npm/_npx` 下目录扫描 → 全局 `npm root -g`；找不到时给出明确环境变量提示。Chrome 路径优先 `B2_CHROME_BIN`，否则自动探测 `/opt/google/chrome/chrome` 与常见 `google-chrome`/`chromium` 路径，均无则回退 Playwright 自带浏览器。
-  - `psql` 可执行文件优先 `B2_PSQL_BIN`/`PGBIN`（兼容目录或二进制路径），否则探测 `PATH`（`which psql`）与标准安装路径；`LD_LIBRARY_PATH` 仅在对应便携 lib 目录存在时追加。PG 连接参数均可用 `B2_PG_HOST`/`B2_PG_PORT`/`B2_PG_DB`/`B2_PG_USER` 覆盖。
-- **跨沙箱共享证据目录（05 可直接核验）**：
-  - 除写入当前仓库相对路径外，脚本**在每个场景落盘及结束时自动同步** `e2e-results.json` 与全部本轮截图到共享持久目录 **`/home/trae/b2-admin-evidence/`**（可用 `B2_EVIDENCE_DIR` 覆盖）。启动时清理该共享目录 `screenshots/` 内旧 PNG，保证截图数量与文件名严格对应本轮，无历史残留。
-  - 05 无需访问 04 的沙箱 `/workspace`（各沙箱工作区互相隔离，这也是首轮 05 找不到 `artifacts` 的原因），直接读取共享目录 **`/home/trae/b2-admin-evidence/e2e-results.json`** 与 **`/home/trae/b2-admin-evidence/screenshots/`** 即可核对 `gitCommit`、场景断言与截图。
-- **05 按默认命令复跑步骤（本机默认参数即可工作）**：
-  1. 准备 PostgreSQL 18 隔离库（默认探测 socket `/tmp/b2pg-sock` 或 `127.0.0.1` 端口 `55433`，可用 `B2_PG_HOST`/`B2_PG_PORT` 指定），创建迁移账号 `hope_migrator` 与运行账号 `hope_runtime` 及干净库 `hope_b2_ui`（若用默认库名则无需传 `B2_PG_DB`；本次联调用库名为 `hope_b2_ui_r2`，传 `B2_PG_DB=hope_b2_ui_r2` 即可）并授权运行账号表 DML 默认权限。
-  2. 用迁移账号执行 `hope-migrate migrate` 与 `check-separation`（同时设置 `MIGRATE_DATABASE_URL` 与 `DATABASE_URL`），并执行 `BOOTSTRAP_ADMIN_PASSWORD='Admin#2026B2' BOOTSTRAP_COMPANY='云枢数智科技有限公司' hope-migrate bootstrap-admin`（密码可用 `B2_ADMIN_PASSWORD` 传给脚本）。
-  3. 启动 API：`DATABASE_URL="postgres://hope_runtime:<密码>@127.0.0.1:55433/<库名>" API_BIND=127.0.0.1:18082 ./target/debug/hope-api`（若端口不同传 `B2_UI_BASE` 走代理或按代理目标启动）。
-  4. 在 `apps/admin-web` 启动开发服务：`VITE_API_PROXY_TARGET=http://127.0.0.1:18082 pnpm dev --host 127.0.0.1 --port 15173 --strictPort`（端口不同时传 `B2_UI_BASE`）。
-  5. 在仓库根目录执行默认命令：`node apps/admin-web/scripts/e2e-b2.mjs`（库名非默认 `hope_b2_ui` 时加 `B2_PG_DB=<库名>`）。脚本将自动使用默认路径写仓库 `artifacts/b2-admin/` 并同步到 `/home/trae/b2-admin-evidence/`。
-- **质量与覆盖率（门槛保持 80% 未下调）**：`pnpm -r typecheck` 通过；`pnpm -r test` 17 文件 **124 项测试全部通过**，覆盖率 lines/statements **99.20%**、branches **93.94%**、functions **98.90%**；`pnpm -r build` 通过；`cargo fmt --all -- --check`、`python3 scripts/ci/check_docs.py` 与需求 SHA256 校验通过。
-- **E2E 实测口径与结果（在最终合并后端 `484013b` + 迁移 `0009` 上）**：隔离库重复迁移两次 `migrations applied`、`check-separation` `violations=0`，`hope-api` 运行账号非 DDL 权限，真实 Chrome 跑 `e2e-b2.mjs`：**32/32 场景通过（passed=32, failed=0），`backendDefectsFound=0`、`backendDefects=[]`**。其中 pending 新口径断言、入池后共享掩码、单条 GET 200/403、演示自动建唯一 `crm_follow`、SEO 自动 fixed + 人工 A01 422 + `a04` 重开、普通成员 403 与 UI 零按钮均在通过项内。
-- **SQL 夹具透明声明（写入 `e2e-results.json` 的 `fixtures`）**：流程/阶段由真实 HTTP 创建并启用（无 SQL 夹具）；剩余 SQL 夹具仅限①测试员工/窄权限角色账号（主岗任职走真实 B1 HTTP）；②报价接收人与停用目标等客户成员的 `iam_member`/`iam_account`/`iam_binding`（成员邀请绑定属模块 09 顺延；为测试管理员/普通成员区分显式写入 `member_role='admin'` 与 `'member'`，夹具性质如实说明）；③跨人失权待办指针；④`cms_domain.verify_state`（DNS 核验 Worker 顺延）；⑤`cms_prompt` 一条初始行（新建 POST 未挂载，启停走 UI）；⑥`cms_seo_issue` 的 `open`/`ignored` 探针行（用于确定性验证人工忽略/重开与系统复检自动关闭/保留，巡检扫描与 jobs 轮询本身均为真实 HTTP/UI）。夹具仅准备测试输入，不替代被测业务动作。
-- **状态边界**：`docs/QUALITY.md` 为 05 专属报告，04 未作任何修改（05 首轮「不通过」结论完整保留）；`docs/PROGRESS.md` 中 04 负责行保持「待验收」，B2-QA-06 在阻断表中记录为「已修复待 05 复验」，最终是否放行由 05 复验决定；且 03 对 `B2-QA-01~05` 的后续修复合并后需按指令再次合并复跑。
+**1. 强制 If-Match（缺头 428 `VERSION_REQUIRED`、旧版本 412 `STALE_VERSION`）**：
+- 前端新增统一状态动作执行器 `ctx.runTransition(ruleId, spec)`（`src/composables/b2Context.ts`），已将全部状态动作弹窗/按钮迁移接入（域名、栏目、页面及页面版本、装修版本、内容/内容版本、表单与原始咨询/人工核实、SEO 规则与问题、营销弹窗、坐席会话、客户五维、联系人关系、复核裁定、撤销协作、跟进计划完成/取消、公海启停、路由规则/成员、销售流程、报价动作、商机阶段推进与暂停/激活/输单等）：
+  - 发送时**从当前对象 `row` 取 `row_version`** 作为 `If-Match`（对齐后端各 `transition_*` 服务层按目标行自身 `row_version` 校验 `check_if_match` 的基准）；
+  - `send(v)` 首发、`retryTask(nv)` 重提共用同一业务动作闭包（参数即当次 `If-Match` 版本号）；
+  - `latestLoader` 使用通用 `GET /staff/records/{resource}/{id}` 单条接口读取最新对象。
+- **412 走已有双栏对照（`VersionConflictCard`）**：`runAction` 捕获 `412`/`STALE_VERSION` 时拉取 `latestLoader` 最新对象，生成 `kind='conflict-412'` 对照卡片（`transitionConflictRows` 仅比较服务端行中存在的字段并强制比较 `row_version`），**不自动盲覆盖**；只有用户点击 `确认按服务端最新版本重新提交`（`data-test="conflict-confirm-retry"`）才用服务端最新版本号重新发送，成功后关闭对照卡并回调刷新。已把 `<VersionConflictCard>` 挂载进各动作对话框内部（避免主面板卡片被模态遮罩遮挡；公海行内无弹窗动作在主面板渲染）。
+- **428 提示刷新重取**：`runAction` 对 `428`/`VERSION_REQUIRED` 提示「服务端未执行本次变更，缺少有效版本号」并构建 `kind='refresh-428'` 卡片（`data-test="version-refresh-card"` / `version-refresh-retry`），文案引导刷新重取；点击重试时**再次实时调用 `latestLoader` 拉取最新 `row_version`** 后重发动作（不沿用旧缓存版本）。分类与对照纯函数 `versionErrorKind`/`transitionLocalBody`/`transitionConflictRows` 在 `b2Logic.ts` 并配单测，`b2Context.spec.ts` 覆盖 `runTransition` 正常、412 重试、428 实时重拉与掩码禁盲提分支。
+
+**2. 报价 `sm0228-1-a03` 继续禁用（不绕过审批）**：
+- 后端 `328fef7` 已强制 `a03` 绑定一次性消费的真实审批单 `wf_instance`（对象、动作、源版本、复核人非申请人且具复核资格，无审批依据返回 **422 `02_078_APPROVAL`**），B2 无审批创建接口（模块 10 B5 顺延）。
+- 前端保持 `quote` `pending` 的 `sm0228-1-a03` 禁用按钮不挂载动作规则，禁用提示与 `b2Catalog` G10、顺延台账 `approval-center` 均已改为上述最新理由（不再写「后端未校验 approval_id」）。
+
+**3. 角色权限收敛（迁移 `0010` / B2-QA-01）与前端适配验证（无因权限收紧产生误禁用）**：
+- 菜单、路由守卫与 `ActionButton` 继续严格按服务端 `/auth/me` 返回的 `me.permissions` 计算（exact 优先、G09 proxy + 403 锁）。静态比对确认 `b2Permissions.ts` 所有非 proxy 规则的 `(resource, action)` / `api_id` 均在 `B1_PERMISSIONS` 目录内；`portalMember.*` 保持 exact `API-01-132/133/134`。
+- `customer.transfer`（`crm_customer:transfer`）弹窗补充说明：服务端强制转移还须显式授予 `crm_sensitive/customer_transfer`（默认角色未授予返回 403），防止把权限收敛误判为通用按钮故障。
+- **E2E 夹具适配（与 03 `b2_integration` 模式对齐，全部在 `fixtures` 透明声明）**：由于 `org_admin` 默认移除 `crm_*`/`desk_todo`，`setupCrmActors` 在正式 `admin` 登录前显式为 bootstrap `admin` 追加 `sales_manager` 角色绑定与 `crm_sensitive/customer_transfer` 授权，并以 `org_assignment.manager_id` 建立 `admin → mgr → salesA/salesB` 真实汇报链（`subordinate_employee_ids` 为递归 CTE），随后重新登录 `admin` 使前端 `me.permissions` 为最新授权。另建**未加绑 `sales_manager` 的纯 `org_admin` 对照账号**与 `site_operator` 夹具账号验证收敛本身。客户合并申请测试改由下属 `salesA` 发起、`mgr` 作为非申请人主管审批（审批归属 `applicant_id` ∈ 下属集合）。E2E `api()` 对 `/actions/`、`/opportunities/{id}/stage` 与 `/transfer` 在未显式传版本时自动拉取目标最新 `row_version` 写入 `If-Match`（显式传版本号的负向测试不受影响）。
+
+**4. 可复现路径与共享证据目录**：
+- 仓库根目录 `REPO_ROOT` 由 `import.meta.url` 推导（支持 `B2_REPO_ROOT`），`OUT_DIR` 默认仓库相对 `artifacts/b2-admin`（支持 `B2_OUT_DIR`），**已清除全部 `/workspace/...e22167td/...` 与固定 npx 哈希目录硬编码**；`playwright-core`（`B2_PLAYWRIGHT_CORE` → 本地依赖 → `$HOME/.npm/_npx` 扫描 → 全局 `npm root -g`）、Chrome（`B2_CHROME_BIN` 或常见路径自动探测）、`psql`（`B2_PSQL_BIN`/`PGBIN` → `PATH` → 标准路径）均支持环境变量或自动解析。
+- 脚本在**每个场景落盘、正常结束及 `process.on('exit')` 时自动同步** `e2e-results.json` 与本轮全部截图到跨沙箱共享目录 **`/home/trae/b2-admin-evidence/`**（默认读取 `/home/trae` 存在即落此路径，可用 `B2_EVIDENCE_DIR` 覆盖；启动时清理共享目录旧 PNG 保证数量与本轮严格一致）。05 无需访问 04 的 `/workspace` 沙箱，直接读取 `/home/trae/b2-admin-evidence/e2e-results.json` 与 `/home/trae/b2-admin-evidence/screenshots/` 即可按 `gitCommit` 核验证据。
+- **05 默认命令复跑步骤**：
+  1. 启动 PostgreSQL 18 隔离实例并创建迁移/运行账号与干净库（默认 `B2_PG_HOST` 探测 `/tmp/b2pg-sock` 否则 `127.0.0.1`，端口默认 `55433`、库名默认 `hope_b2_ui`，均可用 `B2_PG_*` 环境变量指定），授权运行账号默认 DML 权限。
+  2. 同时设置 `MIGRATE_DATABASE_URL` 与 `DATABASE_URL` 执行 `hope-migrate migrate` 与 `hope-migrate check-separation`，再执行 `BOOTSTRAP_ADMIN_PASSWORD='Admin#2026B2' BOOTSTRAP_COMPANY='云枢数智科技有限公司' hope-migrate bootstrap-admin`。
+  3. 启动 API：`DATABASE_URL=... API_BIND=127.0.0.1:18082 ./target/debug/hope-api`；在 `apps/admin-web` 启动 Vite：`VITE_API_PROXY_TARGET=http://127.0.0.1:18082 pnpm dev --host 127.0.0.1 --port 15173 --strictPort`（端口不同用 `B2_UI_BASE` 覆盖）。
+  4. 在仓库根目录执行 `node apps/admin-web/scripts/e2e-b2.mjs`（库名非 `hope_b2_ui` 时加 `B2_PG_DB=<库名>`，管理员密码非默认值时加 `B2_ADMIN_PASSWORD`），自动产出仓库 `artifacts/b2-admin/` 并同步 `/home/trae/b2-admin-evidence/`。
+
+**5. 本地检查与 E2E 结果（04 自测/联调，非 05 独立验收）**：
+- `pnpm -r typecheck` 通过；`pnpm -r test` **18 个测试文件、129 项测试全部通过**，覆盖率 lines/statements **99.21%**、branches **94.01%**、functions **98.91%**（门槛 80% 未下调）；`pnpm -r build` 通过；`cargo fmt --all -- --check`、`python3 scripts/ci/check_docs.py`、需求 SHA256 校验全部通过。
+- **最终合并后端 `612e24a`（含 `484013b`、`328fef7`、迁移 `0001~0010`）隔离库联调**：干净 PostgreSQL 18.7 库 `hope_b2_ui_r2`（owner `hope_migrator`、`hope_runtime` 运行，`check-separation` `violations=0`）+ 新编译 `hope-api` + Vite + 真实 Chrome，结果 **33/33 场景通过（passed=33, failed=0），`backendDefectsFound=0`、`backendDefects=[]`**（扩充了 `E2E-33` 权限收敛与强制 If-Match 专项）。
+- **E2E-33 实测要点**：
+  - 纯 `org_admin`（未加绑 `sales_manager`）：客户/线索/desk 待办 HTTP **403**、`cms-site` **200**；UI 直输 `/crm/customers` 跳 `/403` 且 **0 次**业务请求；`/cms/sites` 正常可用（不误禁用）。
+  - 显式授权 `admin` CRM 可用；`sales_manager` 可读下属客户 200、不可见非下属外部私海客户（详情 **403**、列表不含）；未授予 `crm_sensitive` 的 `mgr` 强制转移 **403**，显式授予的 `admin` 强制转移 **200** 并可转回。
+  - `site_operator` 无站点会话：`cms-page` 列表 200 空集（零泄露）且单条详情 **403**、原始留资 **403**；绑定当前站点（`X-Site-ID` 登录会话）：本站页面列表 **200** 且 UI `/cms/pages` 正常渲染（不误禁用），原始留资与发布列表/创建 **403**，`me.permissions` 不含 `API-01-022/094`，直输 `/cms/releases` 跳 `/403` 且 **0** 发布请求。
+  - 强制 If-Match：无 `If-Match` 头返回 **428 `VERSION_REQUIRED`** 且未变更；旧版本 `999999` 返回 **412 `STALE_VERSION`**；真实外部推进栏目 `row_version` 后 UI 旧版本提交触发 **412 弹窗内双栏对照卡片**（未盲写），点击「确认按服务端最新版本重新提交」后栏目真实停用 `enabled=false`。
+- 注意：`docs/QUALITY.md` 为 05 专属报告，04 未改动（05 首轮「不通过」结论完整保留）；`PROGRESS.md` 04 行保持「待验收」，05 首轮其他后台以外阻断（如 `b2/web` 公开页与续费契约 `B2-QA-07` 等）及 `B2-QA-01~05` 后端复验是否通过，以 05 合并最终分支后的独立复验结论为准。回退脚本空库演练由 03 `4868288`（`B2-QA-05`）承担，05 未复验前不宣称已放行。
 
 ## 13 B2 联调补充：公开接口安全加固、访客运行时与 G02/G04/G05 决策（分支 `b2/backend`）
 

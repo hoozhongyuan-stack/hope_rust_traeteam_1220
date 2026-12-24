@@ -254,27 +254,19 @@ async function submitEmpAction() {
   const relId = str(row, 'id')
   empSaving.value = true
   try {
-    await ctx.runAction(opt.ruleId, async () => {
-      const freshList = await listRecords('crm-customer-contact')
-      const fresh = freshList.find((x) => str(x, 'id') === relId)
-      return crmB2Api.contactEmploymentAction(
-        relId,
-        opt.act,
-        {
-          reason: empReason.value.trim(),
-          ...(empLeftOn.value ? { left_on: empLeftOn.value } : {}),
-        },
-        Number(fresh?.row_version || row.row_version || 1),
-      )
-    }, {
-      throwOnError: true,
-      onSuccess: async (res) => {
+    await ctx.runTransition(opt.ruleId, {
+  resource: 'crm-customer-contact',
+  id: relId,
+  row: row,
+  send: (v: number) => crmB2Api.contactEmploymentAction(relId, opt.act, { reason: empReason.value.trim(), ...(empLeftOn.value ? { left_on: empLeftOn.value } : {}) }, v),
+  onSuccess: async (res) => {
         empOpen.value = false
         const extra = res.revoke_hint ? '（revoke_hint=true：该离职关系已取消主联系人标记，门户成员撤权请在企业成员/账号管理中另行停用）' : ''
         ElMessage.success(`SM0205-1 关系状态已更新为 ${str(res, 'employment')}${extra}`)
         await loadAll()
       },
-    })
+  throwOnError: true,
+})
   } catch (err) {
     empError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -437,6 +429,8 @@ async function submitEmpAction() {
 
     <!-- SM0205-1 在职核实 / 离职 -->
     <el-dialog v-model="empOpen" :title="`企业联系人关系 · ${empTarget?.opt.label || ''}`" width="520px" data-test="contact-emp-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <div v-if="empError" class="field-error-msg" role="alert">{{ empError }}</div>
       <el-alert type="warning" :closable="false" show-icon title="离职状态不可逆（SM0205-1）" description="登记离职后 employment=left 终态、left_on 写入、main_flag 自动置为 false（取消主联系人标记）。left 终态后端不提供复职动作；门户账号撤权请按 revoke_hint 另行停用成员。" style="margin-bottom: 12px" />
       <el-form label-position="top" @submit.prevent="submitEmpAction">

@@ -209,13 +209,38 @@ export async function api(context, method, path, options = {}) {
     headers['Idempotency-Key'] = options.idemKey || `e2e-${crypto.randomUUID()}`
     let ifMatchVersion = options.version
     if (ifMatchVersion === undefined && !options.headers?.['If-Match']) {
+      let targetResource = null
+      let targetId = null
       const actMatch = path.match(/\/api\/v1\/staff\/actions\/([^/]+)\/([^/]+)\//)
       if (actMatch) {
+        targetResource = actMatch[1]
+        targetId = actMatch[2]
+      } else {
+        const stageMatch = path.match(/\/api\/v1\/staff\/opportunities\/([^/]+)\/stage$/)
+        if (stageMatch) {
+          targetResource = 'crm-opportunity'
+          targetId = stageMatch[1]
+        }
+        const transferMatch = path.match(/\/api\/v1\/staff\/customers\/([^/]+)\/transfer$/)
+        if (transferMatch) {
+          targetResource = 'crm-customer'
+          targetId = transferMatch[1]
+        }
+      }
+      if (targetResource && targetId) {
         try {
-          const gr = await context.request.get(`${ENV.uiBase}/api/v1/staff/records/${encodeURIComponent(actMatch[1])}/${encodeURIComponent(actMatch[2])}`, { headers: { Accept: 'application/json' } })
+          const gr = await context.request.get(`${ENV.uiBase}/api/v1/staff/records/${encodeURIComponent(targetResource)}/${encodeURIComponent(targetId)}`, { headers: { Accept: 'application/json' } })
           if (gr.status() === 200) {
             const gj = await gr.json().catch(() => null)
             if (typeof gj?.data?.row_version === 'number') ifMatchVersion = gj.data.row_version
+          }
+          if (ifMatchVersion === undefined) {
+            const lr = await context.request.get(`${ENV.uiBase}/api/v1/staff/records/${encodeURIComponent(targetResource)}`, { headers: { Accept: 'application/json' } })
+            if (lr.status() === 200) {
+              const lj = await lr.json().catch(() => null)
+              const found = (lj?.data?.items || []).find((x) => x.id === targetId)
+              if (found && typeof found.row_version === 'number') ifMatchVersion = found.row_version
+            }
           }
         } catch {
           // 回退默认 1
@@ -281,6 +306,27 @@ export async function uiLogin(browser, { realm = 'staff', login, password = ENV.
 }
 
 /** Element Plus el-input / el-textarea 填充：兼容 data-test 落在外层 div 或原生 input 上。 */
+/** 通过 HTTP 登录时携带 X-Site-ID 绑定会话站点（用于 site_operator require_site 范围测试），随后由浏览器真实恢复会话拉取 /auth/me。 */
+export async function loginWithSite(browser, { login, password = ENV.adminPassword, siteId, realm = 'staff' }) {
+  const context = await browser.newContext({ baseURL: ENV.uiBase, viewport: { width: 1440, height: 960 }, locale: 'zh-CN' })
+  const res = await context.request.post(`${ENV.uiBase}/api/v1/auth/sessions`, {
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(siteId ? { 'X-Site-ID': siteId } : {}) },
+    data: { realm, login, password },
+  })
+  if (res.status() < 200 || res.status() >= 300) {
+    const t = await res.text()
+    throw new Error(`loginWithSite 登录失败 HTTP ${res.status()}: ${t.slice(0, 200)}`)
+  }
+  const cr = await context.request.get(`${ENV.uiBase}/api/v1/auth/csrf`, { headers: { Accept: 'application/json' } })
+  if (cr.status() === 200) {
+    const cj = await cr.json().catch(() => ({}))
+    context.__csrfToken = cj?.data?.csrf || cj?.data?.csrf_token || ''
+  }
+  const page = await context.newPage()
+  await page.goto(`${ENV.uiBase}/`, { waitUntil: 'networkidle' })
+  return { context, page }
+}
+
 export async function fillByTest(scope, testId, value) {
   const loc = scope.locator(`[data-test="${testId}"]`).first()
   await loc.waitFor({ state: 'visible', timeout: 10000 })

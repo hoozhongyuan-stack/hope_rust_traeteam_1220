@@ -523,7 +523,7 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     await shot(page, '49-chat-desk-human-replies.png')
 
     // 越权负向：无 cms_chat 权限的销售甲调回复接口与 transcript -> 403
-    const saReply = await api(S.saUI.context, 'POST', `/api/v1/staff/chats/${chatId}/replies`, { body: { body: '越权回复测试' }, version: 1 })
+    const saReply = await api(S.saUI.context, 'POST', `/api/v1/staff/chats/${chatId}/replies`, { body: { body: '越权回复测试' } })
     const saTranscript = await api(S.saUI.context, 'GET', `/api/v1/staff/chats/${chatId}/transcript`)
     c.check('无 cms_chat 权限的销售绕过 UI 调用回复与正文接口被服务端 403 拒绝', saReply.status === 403 && saTranscript.status === 403, `replyHTTP=${saReply.status}, transcriptHTTP=${saTranscript.status}`)
 
@@ -622,8 +622,9 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     // 客户合并：UI 提交申请（admin 申请人）→ 自批禁止（前端禁用+服务端 403）→ 主管 UI 裁定通过 → 同事务合并迁移
     const mName = `合并主档客户-${S.rs}`
     const dName = `合并重复档客户-${S.rs}`
-    const mRes = await apiOrThrow(adminContext, 'POST', '/api/v1/staff/customers', { body: { name: mName, kind: 'enterprise', source: '合并主档' } })
-    const dRes = await apiOrThrow(adminContext, 'POST', '/api/v1/staff/customers', { body: { name: dName, kind: 'enterprise', source: '合并重复档' } })
+    // 由 salesA（mgr 的直属下属）创建并作为申请人，满足 sales_manager(self_and_subordinates) 由 mgr 非申请人审批的范围与权限
+    const mRes = await apiOrThrow(S.saUI.context, 'POST', '/api/v1/staff/customers', { body: { name: mName, kind: 'enterprise', source: '合并主档' } })
+    const dRes = await apiOrThrow(S.saUI.context, 'POST', '/api/v1/staff/customers', { body: { name: dName, kind: 'enterprise', source: '合并重复档' } })
     const M2 = mRes.customer_id || mRes.id
     const D2 = dRes.customer_id || dRes.id
     const dupContact = await apiOrThrow(adminContext, 'POST', `/api/v1/staff/customers/${D2}/contacts`, {
@@ -631,10 +632,11 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     })
     const dupContactId = dupContact.contact_id
 
-    await page.goto(`/crm/ownership?action=merge&customer=${M2}`, { waitUntil: 'networkidle' })
-    await page.locator('[data-test="merge-request-dialog"]').waitFor({ state: 'visible', timeout: 10000 })
-    await selectOption(page, page.locator('[data-test="merge-request-dialog"]'), '[data-test="merge-duplicate-select"]', dName)
-    await clickByTest(page, 'submit-merge-request-btn')
+    const saPage = S.saUI.page
+    await saPage.goto(`/crm/ownership?action=merge&customer=${M2}`, { waitUntil: 'networkidle' })
+    await saPage.locator('[data-test="merge-request-dialog"]').waitFor({ state: 'visible', timeout: 10000 })
+    await selectOption(saPage, saPage.locator('[data-test="merge-request-dialog"]'), '[data-test="merge-duplicate-select"]', dName)
+    await clickByTest(saPage, 'submit-merge-request-btn')
     const mergeReview = await pollUntil(async () => {
       const rows = await listRecordsAny(adminContext, 'crm-review')
       return rows.find((r) => r.kind === 'merge' && r.customer_id === M2 && r.state === 'pending')
@@ -642,10 +644,10 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     const dupBeforeApprove = await getRecordAny(adminContext, 'crm-customer', D2)
     c.check('UI 提交 merge-requests 生成 kind=merge 的 pending 复核单，审批前重复档 merged_to 仍为空（不提前迁移）', Boolean(mergeReview) && !dupBeforeApprove.merged_to, `review=${mergeReview.id}, merged_to=${dupBeforeApprove.merged_to}`)
 
-    // 自批拦截：admin 本人是申请人，UI 裁定按钮禁用且 HTTP 直调也 403
-    await page.reload({ waitUntil: 'networkidle' })
-    await shot(page, '51-merge-review-pending-self-disabled.png')
-    const selfApproveHttp = await api(adminContext, 'POST', `/api/v1/staff/actions/crm-review/${mergeReview.id}/sm0216-1-a01`, { body: { reason: '申请人尝试自批合并申请（应拒绝）' } })
+    // 自批拦截：salesA 本人是申请人，HTTP 直调也返回 403
+    await saPage.reload({ waitUntil: 'networkidle' })
+    await shot(saPage, '51-merge-review-pending-self-disabled.png')
+    const selfApproveHttp = await api(S.saUI.context, 'POST', `/api/v1/staff/actions/crm-review/${mergeReview.id}/sm0216-1-a01`, { body: { reason: '申请人尝试自批合并申请（应拒绝）' } })
     const stillPending = await getRecordAny(adminContext, 'crm-review', mergeReview.id)
     c.check('申请人自批被服务端拒绝（403 申请人不得裁定本人申请），合并复核单保持 pending', selfApproveHttp.status === 403 && stillPending.state === 'pending', `HTTP=${selfApproveHttp.status}, state=${stillPending.state}`)
 

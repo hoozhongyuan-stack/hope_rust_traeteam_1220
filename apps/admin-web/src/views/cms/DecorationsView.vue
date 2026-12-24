@@ -362,17 +362,16 @@ function startVersionTransition(row: Row, opt: TransitionOption) {
 async function submitVersionTransition() {
   if (!transTarget.value || !transReason.value.trim()) return
   const { row, opt } = transTarget.value
-  await ctx.runAction(
-    opt.ruleId,
-    () => cmsB2Api.cmsAction('cms-page-version', str(row, 'id'), opt.act, { reason: transReason.value.trim() }, Number(row.row_version || 1)),
-    {
-      successText: `${opt.label}已完成`,
-      onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-page-version',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.cmsAction('cms-page-version', str(row, 'id'), opt.act, { reason: transReason.value.trim() }, v),
+  onSuccess: async () => {
         transOpen.value = false
         await loadAll()
       },
-    },
-  )
+})
 }
 
 function openOnlinePreview() {
@@ -579,6 +578,8 @@ async function runOnlinePreview() {
     <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
 
     <el-dialog v-model="transOpen" :title="`页面版本状态操作 · ${transTarget?.opt.label || ''}`" width="480px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <p class="muted" style="font-size: 13px">动作码：<code class="mono">{{ transTarget?.opt.act }}</code>；发布上线统一走「发布与恢复」批次快照。</p>
       <el-form label-position="top" @submit.prevent="submitVersionTransition">
         <el-form-item label="操作原因 / 审核依据（1~500 字）" required>

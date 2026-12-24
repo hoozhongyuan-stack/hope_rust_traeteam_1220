@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import TransitionActionGroup from '@/components/b2/TransitionActionGroup.vue'
 import RecordField from '@/components/b2/RecordField.vue'
@@ -365,10 +366,12 @@ function openQuoteTransition(row: Row, opt: TransitionOption) {
 async function submitQuoteTransition() {
   if (!quoteActTarget.value || !quoteActReason.value.trim()) return
   const { row, opt } = quoteActTarget.value
-  await ctx.runAction(opt.ruleId, () =>
-    crmB2Api.quoteAction(str(row, 'id'), opt.act, quoteActReason.value.trim(), Number(row.row_version || 1)), {
-      successText: `${opt.label}已完成（服务端已回写状态与 current_flag）`,
-      onSuccess: async (res) => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'crm-quote',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.quoteAction(str(row, 'id'), opt.act, quoteActReason.value.trim(), v),
+  onSuccess: async (res) => {
         quoteActOpen.value = false
         await loadAll()
         if (detailQuote.value && str(detailQuote.value, 'id') === str(row, 'id')) {
@@ -377,8 +380,7 @@ async function submitQuoteTransition() {
           else detailQuote.value = { ...detailQuote.value, status: res.status, row_version: res.row_version }
         }
       },
-    },
-  )
+})
 }
 
 function openDeliver() {
@@ -662,6 +664,8 @@ function computeDiff() {
 
     <!-- 流转原因 -->
     <el-dialog v-model="quoteActOpen" :title="`报价操作 · ${quoteActTarget?.opt.label || ''}`" width="500px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <p class="muted" style="font-size: 13px">动作码 <code class="mono">{{ quoteActTarget?.opt.act }}</code> · 目标报价 {{ quoteActTarget?.row.code }} V{{ quoteActTarget?.row.revision }}</p>
       <el-alert v-if="quoteActTarget?.opt.act === 'sm0228-1-a01'" type="warning" :closable="false" show-icon title="送审分支说明（模块 10 B5）" description="提交送审后报价进入 pending；完整审批中心属 B5。B2 免审主路径建议使用草稿「直接出具（免审）」。" style="margin-bottom: 12px" />
       <el-input v-model="quoteActReason" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="操作原因（1~500 字）" data-test="quote-act-reason" />

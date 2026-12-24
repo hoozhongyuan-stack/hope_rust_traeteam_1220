@@ -6,6 +6,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
@@ -102,13 +103,16 @@ async function submitPipeAction() {
   if (!selectedPipelineRow.value || !pipeActOpt.value || !pipeActReason.value.trim()) return
   const row = selectedPipelineRow.value
   const opt = pipeActOpt.value
-  await ctx.runAction(opt.ruleId, () => crmB2Api.pipelineAction(str(row, 'id'), opt.act, pipeActReason.value.trim(), Number(row.row_version || 1)), {
-    successText: `${opt.label}成功`,
-    onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'crm-pipeline',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.pipelineAction(str(row, 'id'), opt.act, pipeActReason.value.trim(), v),
+  onSuccess: async () => {
       pipeActOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 
 // ---------------- 阶段新建（API-02-029） ----------------
@@ -308,6 +312,8 @@ async function submitStageCreate() {
 
     <!-- 流程启停原因弹窗 -->
     <el-dialog v-model="pipeActOpen" :title="`流程${pipeActOpt?.label || ''}（${pipeActOpt?.act || ''}）`" width="480px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-input v-model="pipeActReason" type="textarea" :rows="3" maxlength="500" data-test="pipe-act-reason" />
       <template #footer>
         <el-button @click="pipeActOpen = false">取消</el-button>

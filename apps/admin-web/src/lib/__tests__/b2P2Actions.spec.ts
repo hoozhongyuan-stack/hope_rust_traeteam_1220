@@ -20,6 +20,9 @@ import {
   seoRuleTransitionActions,
   validateCostAmount,
   validateStageProbability,
+  versionErrorKind,
+  transitionLocalBody,
+  transitionConflictRows,
 } from '@/lib/b2Logic'
 import { apiRequest } from '@/lib/http'
 import { ENUM_LABELS, enumLabel, maskSensitiveByDefault } from '@/lib/b2Types'
@@ -29,6 +32,28 @@ afterEach(() => {
 })
 
 describe('B2 P2 放开动作与校验纯函数（REQ-01/REQ-02，TECH §14.3）', () => {
+  it('If-Match 412/428 分类与双栏对照行构造（对齐 328fef7 强制 If-Match）', () => {
+    expect(versionErrorKind(412, 'STALE_VERSION')).toBe('conflict-412')
+    expect(versionErrorKind(428, 'VERSION_REQUIRED')).toBe('refresh-428')
+    expect(versionErrorKind(200, 'STALE_VERSION')).toBe('conflict-412')
+    expect(versionErrorKind(undefined, 'VERSION_REQUIRED')).toBe('refresh-428')
+    expect(versionErrorKind(422, '02_078_APPROVAL')).toBeNull()
+    expect(versionErrorKind(undefined)).toBeNull()
+
+    const local = transitionLocalBody(3, { state: 'booked', internalNote: '仅本地' })
+    expect(local).toEqual({ row_version: 3, state: 'booked', internalNote: '仅本地' })
+    const rows = transitionConflictRows(local, { row_version: 4, state: 'cancelled' }, { state: '目标状态' })
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({ key: 'row_version', mine: '3', server: '4', differs: true })
+    expect(rows[1]).toMatchObject({ key: 'state', label: '目标状态', mine: 'booked', server: 'cancelled' })
+    // 本地未传 row_version 且其他键不在 latest 中时的兜底
+    const rows2 = transitionConflictRows({ foo: 1 }, { row_version: 7 })
+    expect(rows2.length).toBe(1)
+    expect(rows2[0].key).toBe('row_version')
+    const rows3 = transitionConflictRows({}, { row_version: 9 })
+    expect(rows3[0].server).toBe('9')
+  })
+
   it('域名动作尾码：a04 仅 failed 可复验，a08 仅 verified 非主域，a05~a07 按状态解绑，released 空', () => {
     const failed = domainTransitionActions({ verify_state: 'failed' })
     expect(failed.map((o) => o.act)).toEqual(['sm0102-1-a04', 'sm0102-1-a07'])

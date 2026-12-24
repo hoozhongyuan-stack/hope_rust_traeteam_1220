@@ -198,9 +198,9 @@ export async function runCmsScenarios({ runScenario, adminPage, adminContext, br
       },
     })
     let row = await apiOrThrow(adminContext, 'GET', `/api/v1/staff/records/cms-page-version/${pv2.version_id}`)
-    await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/cms-page-version/${pv2.version_id}/sm0106-1-a01`, { body: { reason: '第二版提审' }, version: row.row_version })
+    await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/cms-page-version/${pv2.version_id}/sm0106-1-a01`, { body: { reason: '第二版提审' } })
     row = await apiOrThrow(adminContext, 'GET', `/api/v1/staff/records/cms-page-version/${pv2.version_id}`)
-    await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/cms-page-version/${pv2.version_id}/sm0106-1-a04`, { body: { reason: '第二版审核通过' }, version: row.row_version })
+    await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/cms-page-version/${pv2.version_id}/sm0106-1-a04`, { body: { reason: '第二版审核通过' } })
 
     const site2 = await apiOrThrow(adminContext, 'GET', `/api/v1/staff/records/cms-site/${S.siteId}`)
     const rel2 = await apiOrThrow(adminContext, 'POST', `/api/v1/staff/sites/${S.siteId}/releases`, {

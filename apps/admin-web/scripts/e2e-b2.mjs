@@ -28,6 +28,7 @@ import { runCmsScenarios } from './e2e-b2-cms.mjs'
 import { setupCrmActors, runCrmScenarios } from './e2e-b2-crm.mjs'
 import { runVerifyScenarios } from './e2e-b2-verify.mjs'
 import { runP2Scenarios } from './e2e-b2-p2.mjs'
+import { runPermissionAndIfMatchScenario } from './e2e-b2-perm.mjs'
 
 const outJson = path.join(OUT_DIR, 'e2e-results.json')
 fs.mkdirSync(SHOT_DIR, { recursive: true })
@@ -68,16 +69,21 @@ const browser = await chromium.launch({
 globalThis.__b2Browser = browser
 
 try {
-  const admin = await uiLogin(browser, { login: ENV.adminLogin, password: ENV.adminPassword })
+  // 先准备测试角色/组织汇报关系/显式最小权限夹具（迁移 0010 后 org_admin 默认无 CRM 权限，admin 显式绑 sales_manager 并设为测试员工上级）
+  const setupAdmin = await uiLogin(browser, { login: ENV.adminLogin, password: ENV.adminPassword })
   const state = {}
   const fixtures = []
+  const actors = await setupCrmActors(browser, setupAdmin.context, state, fixtures)
+  await setupAdmin.context.close()
+  // 夹具就绪后重新登录管理员，保证前端 me.permissions 与最新授权一致（不因旧快照造成误禁用）
+  const admin = await uiLogin(browser, { login: ENV.adminLogin, password: ENV.adminPassword })
   await runCmsScenarios({ runScenario, adminPage: admin.page, adminContext: admin.context, browser, state, fixtures })
-  const actors = await setupCrmActors(browser, admin.context, state, fixtures)
   await runCrmScenarios({ runScenario, state, actors, adminContext: admin.context, browser, fixtures })
   await runVerifyScenarios({ runScenario, adminContext: admin.context, adminPage: admin.page, state, fixtures })
   await runP2Scenarios({ runScenario, adminContext: admin.context, adminPage: admin.page, browser, state, fixtures })
+  await runPermissionAndIfMatchScenario({ runScenario, adminContext: admin.context, adminPage: admin.page, browser, state, fixtures })
   report.fixtures = fixtures
-  report.summaryNote = '合并后端 fe33f80 后重跑：原流程/阶段 SQL 夹具已改为真实 HTTP 创建并启用；剩余 SQL 夹具仅用于未挂载 HTTP 写入口的测试身份凭据、模块09顺延的客户成员绑定、域名 DNS 核验状态 Worker 顺延、cms_prompt 新建未挂载行、cms_seo_issue 确定性行与跨归属失权待办指针，均已逐项登记于 fixtures；所有放开业务写接口均经真实 HTTP/Chrome UI 执行。'
+  report.summaryNote = '合并后端 612e24a（含 484013b 与 328fef7、迁移 0010）后重跑：原流程/阶段 SQL 夹具已改为真实 HTTP 创建并启用；剩余 SQL 夹具仅用于未挂载 HTTP 写入口的测试身份凭据、模块09顺延的客户成员绑定、域名 DNS 核验状态 Worker 顺延、cms_prompt 新建未挂载行、cms_seo_issue 确定性行与跨归属失权待办指针，均已逐项登记于 fixtures；所有放开业务写接口均经真实 HTTP/Chrome UI 执行。'
   report.finishedAt = new Date().toISOString()
   fs.writeFileSync(outJson, JSON.stringify(report, null, 2))
   console.log(`\nFINAL SUMMARY: scenarios=${report.summary.total} passed=${report.summary.passed} failed=${report.summary.failed}; backendDefectsFound=${report.backendDefects.length}`)

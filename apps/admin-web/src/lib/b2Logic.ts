@@ -360,7 +360,7 @@ export function transitionsForRow(kind: string, row: Row): TransitionOption[] {
       }
       if (status === 'pending') {
         return [
-          { label: '批准（后端未验审批凭据）', act: 'sm0228-1-a03', ruleId: '', reasonDefault: '', disabledReason: '服务端 a03 分支未校验审批凭据（缺口 TBD-03，审批中心属 B5），前端不开放绕过审批的按钮；建议草稿走免审直出具。' },
+          { label: '审批通过（需审批单，禁用）', act: 'sm0228-1-a03', ruleId: '', reasonDefault: '', disabledReason: '服务端 328fef7 起 a03 强制绑定一次性审批单 wf_instance（对象/动作/源版本/复核人非申请人且具复核资格，无依据返回 422 02_078_APPROVAL）；B2 无审批单创建接口（模块 10 B5 顺延），故按钮继续禁用不绕过。' },
           { label: '驳回', act: 'sm0228-1-a04', ruleId: '', reasonDefault: '', disabledReason: '服务端报价状态机未实现 a04 驳回边（仅支持 a01/a02/a03/a09/a10），请新建草稿版本替代。' },
         ]
       }
@@ -589,6 +589,34 @@ export function buildConflictRows(localBody: Row, latest: Row, labels: Record<st
       server: formatFieldText(k, latest[k]),
       differs: JSON.stringify(localBody[k]) !== JSON.stringify(latest[k]),
     }))
+}
+
+export type VersionErrorKind = 'conflict-412' | 'refresh-428'
+
+/** 状态动作 If-Match 错误分类（后端 328fef7 统一校验）：412/STALE_VERSION 走双栏对照，428/VERSION_REQUIRED 提示刷新重取。 */
+export function versionErrorKind(status: number | undefined, code?: string): VersionErrorKind | null {
+  if (status === 412 || code === 'STALE_VERSION') return 'conflict-412'
+  if (status === 428 || code === 'VERSION_REQUIRED') return 'refresh-428'
+  return null
+}
+
+/** 构造动作对照本地对象（baseVersion 为当前对象 row_version，extraLocal 可传期望 state/status 等目标字段用于对照）。 */
+export function transitionLocalBody(baseVersion: number, extraLocal?: Row): Row {
+  return { row_version: baseVersion, ...(extraLocal || {}) }
+}
+
+/** 过滤出服务端最新行中真实存在的字段做双栏对照（row_version 始终保留），避免动作专用参数在服务端列显示无意义空值。 */
+export function transitionConflictRows(
+  localBody: Row,
+  latest: Row,
+  labels: Record<string, string> = { row_version: '版本号 row_version' },
+): ConflictDiffRow[] {
+  const clean: Row = {}
+  for (const k of Object.keys(localBody)) {
+    if (localBody[k] !== undefined && (k === 'row_version' || k in latest)) clean[k] = localBody[k]
+  }
+  if (clean.row_version === undefined && typeof latest.row_version === 'number') clean.row_version = 0
+  return buildConflictRows(clean, latest, { row_version: '版本号 row_version', ...labels })
 }
 
 export function buildPatchBody(

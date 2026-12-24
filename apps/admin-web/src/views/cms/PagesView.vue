@@ -276,18 +276,16 @@ async function submitTransition() {
     return
   }
   const { row, opt } = transTarget.value
-  await ctx.runAction(
-    opt.ruleId,
-    () => cmsB2Api.cmsAction('cms-page-version', str(row, 'id'), opt.act, { reason: transReason.value.trim() }, Number(row.row_version || 1)),
-    {
-      successText: `${opt.label}成功`,
-      throwOnError: false,
-      onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-page-version',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.cmsAction('cms-page-version', str(row, 'id'), opt.act, { reason: transReason.value.trim() }, v),
+  onSuccess: async () => {
         transOpen.value = false
         await loadAll()
       },
-    },
-  )
+})
 }
 
 function goDecor(row: Row) {
@@ -421,13 +419,16 @@ function startDirTransition(row: Row) {
 async function submitDirTransition() {
   if (!dirActTarget.value || !dirActReason.value.trim()) return
   const { row, opt } = dirActTarget.value
-  await ctx.runAction(opt.ruleId, () => cmsB2Api.directoryAction(str(row, 'id'), opt.act, dirActReason.value.trim(), Number(row.row_version || 1)), {
-    successText: `${opt.label}成功`,
-    onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-directory',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.directoryAction(str(row, 'id'), opt.act, dirActReason.value.trim(), v),
+  onSuccess: async () => {
       dirActOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 
 // ---------------- 页面 SM0103-1 手工上下架/回收/恢复 ----------------
@@ -456,13 +457,16 @@ function startPageAction(row: Row, opt: TransitionOption) {
 async function submitPageAction() {
   if (!pageActTarget.value || !pageActReason.value.trim()) return
   const { row, opt } = pageActTarget.value
-  await ctx.runAction(opt.ruleId, () => cmsB2Api.pageAction(str(row, 'id'), opt.act, pageActReason.value.trim(), Number(row.row_version || 1)), {
-    successText: `页面「${opt.label}」已提交成功`,
-    onSuccess: async () => {
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'cms-page',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cmsB2Api.pageAction(str(row, 'id'), opt.act, pageActReason.value.trim(), v),
+  onSuccess: async () => {
       pageActOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 </script>
 
@@ -676,6 +680,8 @@ async function submitPageAction() {
     </el-drawer>
 
     <el-dialog v-model="transOpen" :title="`页面版本操作 · ${transTarget?.opt.label || ''}`" width="480px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <p class="muted" style="font-size: 13px">动作码：<code class="mono">{{ transTarget?.opt.act }}</code>（服务端按当前状态精确匹配流转边）</p>
       <el-form label-position="top" @submit.prevent="submitTransition">
         <el-form-item label="操作原因 / 审核依据（1~500 字）" required>
@@ -720,6 +726,8 @@ async function submitPageAction() {
     </el-dialog>
 
     <el-dialog v-model="dirActOpen" :title="`栏目${dirActTarget?.opt.label || ''}（SM0107-1）`" width="480px" data-test="dir-act-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-form label-position="top" @submit.prevent="submitDirTransition">
         <el-form-item label="操作原因（1~500 字）" required>
           <el-input v-model="dirActReason" type="textarea" :rows="3" maxlength="500" data-test="dir-act-reason" />
@@ -732,6 +740,8 @@ async function submitPageAction() {
     </el-dialog>
 
     <el-dialog v-model="pageActOpen" :title="`页面${pageActTarget?.opt.label || ''}（SM0103-1）`" width="500px" data-test="page-action-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-alert type="info" :closable="false" show-icon :title="`动作码 ${pageActTarget?.opt.act}：${pageActTarget?.opt.label}`" description="上线要求站点已有发布批次（01_043_GUARD）；首页下架要求存在其他 live 替代首页（01_044_GUARD）；恢复草稿校验路径未被占用（01_046_DUPLICATE）。" style="margin-bottom: 12px" />
       <el-form label-position="top" @submit.prevent="submitPageAction">
         <el-form-item label="操作原因（1~500 字）" required>

@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
 import { provideB2Context } from '@/composables/b2Context'
@@ -207,9 +208,12 @@ async function submitReviewDlg() {
   const actCode = reviewDlg.act === 'approve' ? 'sm0216-1-a01' : reviewDlg.act === 'reject' ? 'sm0216-1-a02' : 'sm0216-1-a03'
   reviewDlg.saving = true
   try {
-    await ctx.runAction(`review.${reviewDlg.act}`, () => crmB2Api.reviewAction(str(row, 'id'), actCode, reviewDlg.reason.trim(), Number(row.row_version || 1)), {
-      throwOnError: true,
-      onSuccess: async () => {
+    await ctx.runTransition(`review.${reviewDlg.act}`, {
+  resource: 'crm-review',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.reviewAction(str(row, 'id'), actCode, reviewDlg.reason.trim(), v),
+  onSuccess: async () => {
         reviewDlg.open = false
         if (reviewDlg.act === 'approve' && !['delete', 'collaboration', 'ownership', 'merge'].includes(str(row, 'kind'))) {
           ElMessage.warning('复核已置 approved；服务端对该 kind 未实现迁移执行器，不将 approved 冒充业务已完成。')
@@ -220,7 +224,8 @@ async function submitReviewDlg() {
         }
         await loadAll()
       },
-    })
+  throwOnError: true,
+})
   } catch (err) {
     reviewDlg.error = err instanceof Error ? err.message : String(err)
   } finally {
@@ -312,14 +317,18 @@ async function submitRevokeCollab() {
   const row = revokeDlg.row
   revokeDlg.saving = true
   try {
-    await ctx.runAction('collaborator.revoke', () => crmB2Api.collaboratorAction(str(row, 'id'), revokeDlg.act, revokeDlg.reason.trim(), Number(row.row_version || 1)), {
-      throwOnError: true,
-      onSuccess: async () => {
+    await ctx.runTransition('collaborator.revoke', {
+  resource: 'crm-collaborator',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.collaboratorAction(str(row, 'id'), revokeDlg.act, revokeDlg.reason.trim(), v),
+  onSuccess: async () => {
         revokeDlg.open = false
         ElMessage.success('协作关系已撤销（revoked_at 已写入，派生状态变为 revoked，立即失去协作访问）')
         await loadAll()
       },
-    })
+  throwOnError: true,
+})
   } catch (err) {
     revokeDlg.error = err instanceof Error ? err.message : String(err)
   } finally {
@@ -483,6 +492,8 @@ async function submitRevokeCollab() {
 
     <!-- 复核裁定原因弹窗 -->
     <el-dialog v-model="reviewDlg.open" :title="`复核${reviewDlg.act === 'approve' ? '裁定通过' : reviewDlg.act === 'reject' ? '裁定拒绝' : '撤回申请'}（SM0216-1）`" width="520px" data-test="review-decision-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-alert v-if="reviewDlg.act === 'approve'" type="info" :closable="false" show-icon title="裁定生效说明（申请人不可自批）" description="approve 对 kind=delete 写客户 deleted_at；对 collaboration 新增协作关系；对 ownership 变更负责人；对 merge 在同一事务执行客户关系迁移并将重复档写 merged_to。申请人不得裁定本人申请（服务端 403）；终态后按钮隐藏。" style="margin-bottom: 12px" />
       <div v-if="reviewDlg.error" class="field-error-msg" role="alert">{{ reviewDlg.error }}</div>
       <el-input v-model="reviewDlg.reason" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="填写决定依据 / 原因（1~500 字，写入 decision 与审计）" data-test="review-reason-input" />
@@ -530,6 +541,8 @@ async function submitRevokeCollab() {
 
     <!-- 撤销协作原因弹窗（SM0217-1） -->
     <el-dialog v-model="revokeDlg.open" title="撤销业务协作（SM0217-1）" width="500px" data-test="revoke-collab-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <div v-if="revokeDlg.error" class="field-error-msg" role="alert">{{ revokeDlg.error }}</div>
       <el-input v-model="revokeDlg.reason" type="textarea" :rows="3" maxlength="500" data-test="revoke-collab-reason" />
       <template #footer>

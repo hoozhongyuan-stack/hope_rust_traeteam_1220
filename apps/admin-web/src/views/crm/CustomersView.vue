@@ -392,13 +392,12 @@ async function submitCustTransition() {
   const cid = str(c, 'id')
   custTransSaving.value = true
   try {
-    await ctx.runAction(opt.ruleId, async () => {
-      const fresh = await listRecords('crm-customer')
-      const frow = fresh.find((x) => str(x, 'id') === cid)
-      return crmB2Api.customerAction(cid, opt.act, built.body as { reason: string; evidence_ids?: string[]; receiver_id?: string; until?: string }, Number(frow?.row_version || c.row_version || 1))
-    }, {
-      throwOnError: true,
-      onSuccess: async (res) => {
+    await ctx.runTransition(opt.ruleId, {
+  resource: 'crm-customer',
+  id: cid,
+  row: c,
+  send: (v: number) => crmB2Api.customerAction(cid, opt.act, built.body as { reason: string; evidence_ids?: string[]; receiver_id?: string; until?: string }, v),
+  onSuccess: async (res) => {
         custTransOpen.value = false
         ElMessage.success(`${opt.label}已完成：${str(res, 'dim') || opt.dim}=${str(res, 'state')}（审计 history_id=${str(res, 'history_id').slice(0, 8)}…）`)
         await loadAll()
@@ -410,7 +409,8 @@ async function submitCustTransition() {
           await loadTabData('overview')
         }
       },
-    })
+  throwOnError: true,
+})
   } catch (err) {
     custTransError.value = err instanceof Error ? err.message : String(err)
   } finally {

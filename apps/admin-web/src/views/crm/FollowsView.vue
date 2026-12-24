@@ -7,6 +7,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import TransitionActionGroup from '@/components/b2/TransitionActionGroup.vue'
 import { listRecords, crmB2Api } from '@/lib/apiB2'
@@ -233,13 +234,16 @@ async function submitPlanAction() {
   }
   const body: { reason?: string; follow_id?: string } = { reason: planActReason.value.trim() }
   if (bodyKind === 'planComplete') body.follow_id = planActFollowId.value
-  await ctx.runAction(ruleId, () => crmB2Api.planAction(str(row, 'id'), act, body, Number(row.row_version || 1)), {
-    successText: `${label}成功（对应工作台待办已同步为 done 或 void，绝不在计划页手工改待办）`,
-    onSuccess: async () => {
+  await ctx.runTransition(ruleId, {
+  resource: 'crm-follow-plan',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.planAction(str(row, 'id'), act, body, v),
+  onSuccess: async () => {
       planActOpen.value = false
       await loadAll()
     },
-  })
+})
 }
 
 function openRevise(row: Row) {
@@ -409,6 +413,8 @@ async function submitRevise() {
 
     <!-- 计划完成/取消 -->
     <el-dialog v-model="planActOpen" :title="`跟进计划 · ${planActTarget?.label || ''}`" width="520px">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-form label-position="top" @submit.prevent="submitPlanAction">
         <el-form-item v-if="planActTarget?.bodyKind === 'planComplete'" label="关联同对象跟进记录 result_id（必填）" required>
           <el-select v-model="planActFollowId" filterable style="width: 100%" placeholder="选择该计划对象的实际跟进记录" data-test="plan-follow-select">

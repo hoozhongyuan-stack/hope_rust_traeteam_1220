@@ -6,6 +6,7 @@ import StatusPill from '@/components/StatusPill.vue'
 import EmptyBlock from '@/components/EmptyBlock.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
 import ActionButton from '@/components/b2/ActionButton.vue'
+import VersionConflictCard from '@/components/b2/VersionConflictCard.vue'
 import ContractGapAlert from '@/components/b2/ContractGapAlert.vue'
 import TransitionActionGroup from '@/components/b2/TransitionActionGroup.vue'
 import RecordField from '@/components/b2/RecordField.vue'
@@ -219,10 +220,12 @@ async function submitClaim() {
 }
 
 async function poolAction(row: Row, opt: { act: string; ruleId: string; label: string; reasonDefault: string }) {
-  await ctx.runAction(opt.ruleId, () => crmB2Api.poolAction(str(row, 'id'), opt.act, opt.reasonDefault, Number(row.row_version || 1)), {
-    successText: `${opt.label}成功`,
-    onSuccess: loadAll,
-  })
+  await ctx.runTransition(opt.ruleId, {
+  resource: 'crm-pool',
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => crmB2Api.poolAction(str(row, 'id'), opt.act, opt.reasonDefault, v),
+})
 }
 
 // ---------------- 分配规则（API-02-004 / sm0212-1）与成员（API-02-027 / sm0213-1） ----------------
@@ -366,13 +369,16 @@ async function submitCfgAction() {
   const task = cfgActDlg.kind === 'rule'
     ? () => crmB2Api.routeRuleAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), Number(row.row_version || 1))
     : () => crmB2Api.routeMemberAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), Number(row.row_version || 1))
-  await ctx.runAction(cfgActDlg.ruleId, task, {
-    successText: `${cfgActDlg.label}成功`,
-    onSuccess: async () => {
+  await ctx.runTransition(cfgActDlg.ruleId, {
+  resource: (cfgActDlg.kind === 'rule' ? 'crm-route-rule' : 'crm-route-member'),
+  id: str(row, 'id'),
+  row: row,
+  send: (v: number) => cfgActDlg.kind === 'rule' ? crmB2Api.routeRuleAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), v) : crmB2Api.routeMemberAction(str(row, 'id'), cfgActDlg.act, cfgActDlg.reason.trim(), v),
+  onSuccess: async () => {
       cfgActDlg.open = false
       await loadAll()
     },
-  })
+})
 }
 </script>
 
@@ -637,6 +643,8 @@ async function submitCfgAction() {
 
     <!-- 规则/成员启停原因弹窗 -->
     <el-dialog v-model="cfgActDlg.open" :title="`${cfgActDlg.label}（${cfgActDlg.act}）`" width="480px" data-test="cfg-action-dialog">
+      <VersionConflictCard :info="ctx.conflict.value" @close="ctx.conflict.value = null" />
+
       <el-input v-model="cfgActDlg.reason" type="textarea" :rows="3" maxlength="500" data-test="cfg-action-reason" />
       <template #footer>
         <el-button @click="cfgActDlg.open = false">取消</el-button>
