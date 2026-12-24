@@ -458,6 +458,49 @@ pub struct ReviewActionReq {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct VisitorSessionReq {
+    #[serde(default)]
+    pub challenge: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateChatReq {
+    pub path: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageReq {
+    pub text: String,
+    #[serde(default)]
+    pub human: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicUploadInit {
+    #[serde(default)]
+    pub form_id: Option<Uuid>,
+    #[serde(default)]
+    pub conversation_id: Option<Uuid>,
+    pub name: String,
+    pub size: i64,
+    pub mime: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicUploadComplete {
+    pub digest: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InquiryActionReq {
     pub reason: String,
     #[serde(default)]

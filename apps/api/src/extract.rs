@@ -151,3 +151,20 @@ pub fn extract_token(headers: &axum::http::HeaderMap) -> Option<String> {
 pub fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
+
+/// 读取指定名称的 Cookie 值（按名称精确匹配，不与其他 Cookie 混用）。
+pub fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    let value = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim() == name
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}

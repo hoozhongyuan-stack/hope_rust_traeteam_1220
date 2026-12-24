@@ -149,9 +149,32 @@ pub async fn render_page(
     let Some((release_id, payload)) = row else {
         return Err(ApiError::state_conflict("01_001_PAGE", "页面不可公开"));
     };
-    let title = payload.get("title").cloned().unwrap_or(json!(""));
-    let seo = payload.get("seo").cloned().unwrap_or(json!({}));
-    let blocks = if terminal == "h5" {
+    let title: String = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let raw_seo = payload.get("seo").cloned().unwrap_or(json!({}));
+    let indexable = raw_seo.get("indexable").and_then(Value::as_bool);
+    let robots = raw_seo
+        .get("robots")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if indexable.unwrap_or(true) {
+                "index,follow".into()
+            } else {
+                "noindex,nofollow".into()
+            }
+        });
+    let seo = json!({
+        "description": raw_seo.get("description").and_then(Value::as_str).unwrap_or("").chars().take(500).collect::<String>(),
+        "canonical": raw_seo.get("canonical").or_else(|| raw_seo.get("canonical_url")).and_then(Value::as_str).unwrap_or("").chars().take(2048).collect::<String>(),
+        "robots": robots.chars().take(80).collect::<String>()
+    });
+    let raw_blocks = if terminal == "h5" {
         payload
             .get("h5_blocks")
             .cloned()
@@ -160,6 +183,24 @@ pub async fn render_page(
     } else {
         payload.get("blocks").cloned().unwrap_or(json!([]))
     };
+    // G02 对齐正式契约：每项 block 输出 code/revision/props。
+    let blocks: Vec<Value> = raw_blocks
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            let code = b
+                .get("code")
+                .or_else(|| b.get("component"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let revision = b.get("revision").and_then(Value::as_i64).unwrap_or(1);
+            let props = b.get("props").cloned().unwrap_or_else(|| json!({}));
+            json!({"code": code, "revision": revision, "props": props})
+        })
+        .collect();
     Ok(json!({
         "release_id": release_id,
         "title": title,
@@ -1187,17 +1228,15 @@ fn validate_form_fields(fields: &Value) -> AppResult<Vec<Value>> {
     Ok(out)
 }
 
+/// 公开写入运行态：仅 active 且已发布的站点可接收写入；维护/停用/未发布一律拒绝。
 async fn site_active(tx: &mut Transaction<'_, Postgres>, site_id: Uuid) -> AppResult<bool> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cms_site WHERE id = $1 FOR SHARE")
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT status, published_id FROM cms_site WHERE id = $1 FOR SHARE")
             .bind(site_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
-    Ok(matches!(
-        status.as_deref(),
-        Some("active") | Some("maintenance")
-    ))
+    Ok(matches!(row, Some((ref s, Some(_))) if s == "active"))
 }
 
 /// API-01-018 定义获客表单版本（草稿）。
@@ -1352,7 +1391,12 @@ pub async fn transition_form(
 }
 
 /// API-01-003 读取公开表单（仅启用且在有效期内）。
-pub async fn public_form(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> AppResult<Value> {
+pub async fn public_form(
+    pool: &PgPool,
+    id: Uuid,
+    site_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<Value> {
     let row =
         sqlx::query_as::<
             _,
@@ -1363,8 +1407,9 @@ pub async fn public_form(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> AppResu
                 Option<DateTime<Utc>>,
                 Option<DateTime<Utc>>,
             ),
-        >("SELECT revision, fields, status, starts_at, ends_at FROM cms_form WHERE id = $1")
+        >("SELECT revision, fields, status, starts_at, ends_at FROM cms_form WHERE id = $1 AND site_id = $2")
         .bind(id)
+        .bind(site_id)
         .fetch_optional(pool)
         .await
         .map_err(ApiError::internal)?
@@ -1808,6 +1853,7 @@ pub async fn submit_form(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     form_id: Uuid,
+    expected_site_id: Uuid,
     if_match: Option<&str>,
     request_key: &str,
     input: &PublicSubmit,
@@ -1821,8 +1867,15 @@ pub async fn submit_form(
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::conflict("01_003_FORM", "表单未开放"))?;
     let site_id = form.0;
+    if site_id != expected_site_id {
+        return Err(ApiError::new(
+            403,
+            "ORIGIN_FORBIDDEN",
+            "表单不属于当前站点来源",
+        ));
+    }
     if !site_active(tx, site_id).await? {
-        return Err(ApiError::conflict("01_003_FORM", "表单未开放"));
+        return Err(ApiError::conflict("SITE_UNAVAILABLE", "站点当前不可写入"));
     }
     let open = form.6 == "active"
         && form.7.is_none_or(|t| t <= ctx.now)
@@ -1843,6 +1896,14 @@ pub async fn submit_form(
         return Err(ApiError::invalid_field("consent", "需同意授权"));
     }
     validate_submission(&form.2, &input.payload)?;
+    if form.3 {
+        let (phone, email, _wechat, _company, _person) = extract_contact(&input.payload, &form.2);
+        if phone.filter(|s| !s.trim().is_empty()).is_none()
+            && email.filter(|s| !s.trim().is_empty()).is_none()
+        {
+            return Err(ApiError::invalid_field("payload", "缺少有效联系方式"));
+        }
+    }
     let guard_challenge = form
         .4
         .get("challenge")

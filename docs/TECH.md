@@ -426,3 +426,57 @@ python3 scripts/ci/check_docs.py
 | B2-D-11 | `first_response_at` 口径（TBD-33） | 正式需求存在首次响应/有效沟通表述歧义 | 按「首次有效双向响应」：首次有效跟进（含有效销售沟通或客户回复）写入；未接通、备注、计划、通知、AI 摘要不写；`first_attempt_at` 单记首次真实拨号尝试 | 02 PRODUCT.md TBD-33 建议口径，B2 跟进计时测试锁定 |
 | B2-D-12 | 转交待办标识（TBD-34） | CT-01 要求待办标识不变 vs DB U1 含 `account_id`/状态机转派 | B2 按负责人批准的 CT-01 语义：同一事项转交更新原待办责任人与标题，待办 id/时限不变、不新增第二条 open 待办；不采用 void+新行方案 | 本批任务说明「分配保护与公海/有效跟进计时」与 CT-01 |
 | B2-D-13 | 人工核实确认接口 | 正式文档缺 `crm_inquiry` A01/A02 HTTP API | 补 `POST /staff/actions/crm-inquiry/{id}/{action}`（承载 SM0209-1 A01/A02/A03）；原提交同步 `success/invalid`；权限点 API-02-053 登记 a03，A01/A02 待 02 补正式编号 | 02 P0-4 A 建议 |
+
+## 13 B2 联调补充：公开接口安全加固、访客运行时与 G02/G04/G05 决策（分支 `b2/backend`）
+
+> 背景：04 在 `b2/web`（提交 `c5ffd70`，CI `51620823044`）联调全新隔离库实测：`API-01-003/004` 未校验 Host/Origin，维护态仍可写入；`API-01-002/006/007/008/024/025/026~028` 404；另有 G02/G04/G05 粒度差异。本轮仅改后端（不动 `apps/web` 与 `apps/admin-web`），由 04 收口适配。
+
+### 13.1 必修安全修复（B2 内，已落地）
+
+- **服务端同源与来源校验**：新增 `crates/crm/src/public.rs::verify_public_request`，所有公开接口统一执行：
+  - `Host` 必须是目标站点在 `cms_domain` 中 `verify_state='verified'` 且 `released_at IS NULL` 的域名（去端口/小写归一化）；
+  - 写请求（表单提交、访客会话、咨询会话/消息、访客附件申请/完成）**必须携带 `Origin` 或 `Referer`**，其 scheme 仅 http/https、含 host/port 与 `Host` 完全同源且是绑定域名；无 Origin/Referer 直连、他站 Origin、伪造 Origin、伪造 Referer、他站 Host 全部 `403 ORIGIN_FORBIDDEN`；`Origin: null` 拒绝；
+  - 读请求（表单读取、搜索、消息拉取、会话版本、附件结果、跳转）必须 `Host` 命中绑定域名；若带 Origin/Referer 也做同源校验；
+  - 站点运行态：公开写要求 `cms_site.status='active'` 且 `published_id IS NOT NULL`（维护 `maintenance`、停用/草稿/回收、未发布一律 `409 SITE_UNAVAILABLE`）；`submit_form` 事务内再次核对表单归属站点、运行态与联系方式，双重防 TOCTOU/跨站插入；
+  - 原 `site_active()` 误放行 `maintenance` 已修正为仅 `active` 且已发布。
+- **部署要求（强制）**：`hope-api` **不得直接暴露公网**。生产必须由统一入口（NGINX/网关/BFF）对外提供同源站点，仅允许内网/回环访问后端；入口必须保留原始 `Host` 与 `Origin`/`Referer`（禁止改写为内部主机名或清空来源头），并在网关层拒绝未知 Host；`/api/v1/internal/site/render` 仅限受信任站点渲染服务内网调用。即使网关被绕过，后端仍按上述规则拒绝跨站/伪造来源/无来源写入。
+- **负向集成测试**（`it_01_public_origin_and_runtime_guard`）：他站 Origin、他站 Host+Origin 提交本站表单、伪造 Origin、无 Origin/Referer 直连、伪造 Referer、未绑定 Host、维护态提交、未发布站点提交均被拒，且每步断言 `cms_submission` 与 `crm_lead` 零落库；仅同源合法请求（Origin 或 Referer）可落库一次；公开表单跨站 Host 读取不泄露。
+
+### 13.2 公开能力补齐（B2 页面能力）
+
+- **API-01-002 站内搜索** `GET /api/v1/public/search`（Host 判站、仅当前生效 `cms_release` + `cms_release_item` 中未撤销未过期且公开 `audience=public` 页面；关键词转义 ILIKE 标题/正文，`kind` 过滤，`limit 1..=100` 默认 20，`o:<offset>` 游标；空/超长关键词 `422 01_002_KEYWORD`；返回 `data.items[{title,path,excerpt}]` 与顶层 `page{has_more,next_cursor}`）。
+- **API-01-025 创建访客会话** `POST /api/v1/public/visitor-sessions`（迁移 0006 `cms_visitor_session`，仅存 `token_hash`/`visitor_key`/站点/有效期 24h；下发 `hope_visitor` Cookie `HttpOnly; Secure; SameSite=Lax; Path=/`，Cookie 令牌不落库；同幂等键重放返回同会话并轮换令牌，不新增会话）。
+- **API-01-006/007/008/029 公开咨询会话与消息**：`POST /public/chats`（需有效本站访客 Cookie + 站点 `portal_policy.chat_enabled != false`，建 `cms_chat(channel=human,state=open)` 返回 `chat_id/mode`）；`POST /public/chats/{id}/messages`（校验访客归属，`human=true` 触发 `open→routing` 人工接管，闭合会话 `409 01_007_CLOSED`，行锁串行取 `seq`，幂等重放不重复落库）；`GET /public/chats/{id}/messages`（`after_seq`/游标分页，仅 `visitor/employee/system` 可见消息，`internal` 备注不返回，越权 `422 01_008_CHAT_SCOPE`）；`GET /public/chats/{id}`（`01_029_SESSION`）。
+- **API-01-024 人工客服双向会话（如实降级）**：`GET /public/chats/{id}/socket` 经访客鉴权后返回 `426 Upgrade Required` 与 `code=01_024_REST_POLLING`，提示使用 API-01-008 REST 轮询；**不升级 101、不伪造成功**；WebSocket 实时推送登记为降级项（见 §13.5）。
+- **API-01-026~028 访客附件**（迁移 0006 扩展 `sys_upload`：`owner_id` 可空 + `site_id/visitor_key/form_id/chat_id/digest`，约束匿名上传必须绑定站点/访客且表单与对话二选一；复用 `sys_file/sys_file_blob` 最小受控体系）：
+  - `POST /public/uploads`：仅表单（本站启用表单）或公开对话（原访客）二选一；默认允许 `png/jpeg/text/plain/pdf` 且 ≤2MB（可由 `cms_site.portal_policy.upload_mimes/upload_max_bytes` 收窄），拒绝 `422 01_026_FILE`；返回 `{id,url,expires_at}`（15 分钟）。
+  - `POST /public/uploads/{id}/complete`：仅原访客/本站/未过期；校验 `If-Match` 版本、字节数、SHA-256 摘要；A 版最小流式上传需随 `digest` 附带 `content_base64`（生产替换对象存储直传）；成功后创建 `sys_file(owner_id=NULL, security_class=private, status=ready)` 并绑定 `sys_upload.file_id`；失败 `422 01_027_FILE`。
+  - `GET /public/uploads/{id}/result`：仅原访客可查 `{ready,file_id?}`；未核验/越权/失效 `422 01_028_FILE`；匿名附件不提供任何按编号公开读取地址（受控下载仍走员工鉴权路径）。
+- **G05 301/302 执行**（补充 `GET /api/v1/public/redirects?path=`，Host 判站；读取启用 `cms_seo_rule` 的 `redirect/jump` 规则，仅允许 301/302、外链/站内链、最多 5 跳并阻断循环，返回 `Location`；非法码 `422 01_REDIRECT_CODE`，循环 `422 01_REDIRECT_LOOP`）。
+- **迁移与回退**：`migrations/20261224000600_b2_public_runtime.sql`（访客会话表 + `sys_upload` 匿名列/约束/索引），回退 `scripts/db/b2_public_runtime_rollback.sql`；回退顺序更新为 0006 → 0005 → 0004 → B1 0003/0002，`it_15_04` 已演练并断言表移除与恢复。
+- **新增权限目录点**：API-01-002/006/007/008/024/025/026/027/028/029（公开接口按来源与访客令牌鉴权，不依赖员工 RBAC；目录点供联调/前端权限说明）。
+
+### 13.3 G02/G04/G05 差异处理决定（决策记录）
+
+| 编号 | 差异 | 决定与依据 | 前端降级/适配 |
+|---|---|---|---|
+| G02-01 | `render_page` 字段少（blocks 为 `component`、seo 为 `title/description/indexable`） | **已对齐正式契约**：`API-01-001` 输出每块 `{code,revision,props}`；`seo` 固定返回 `{description(≤500), canonical(≤2048，兼容 canonical_url), robots(≤80，缺省按 indexable 推导 index,follow/noindex,nofollow)}`；`title≤200` | 04 可改为直接读取正式字段，原兼容降级可移除或保留兜底 |
+| G04-01 | 错误码合并/字段校验码不统一 | **按语义拆分公开错误码**：来源/同源 `403 ORIGIN_FORBIDDEN`、站点运行态 `409 SITE_UNAVAILABLE`；表单关闭 `409 01_003_FORM`、版本 `409 01_004_REVISION`、风控 `422 01_004_CHALLENGE`；字段级校验保持 `422 INVALID_FIELD`（正式契约未定义字段码，不把必填/格式错误合并成业务码）；搜索 `422 01_002_KEYWORD`；附件 `422 01_026/027/028_FILE`；跳转 `01_REDIRECT_LOOP/CODE` | 04 BFF 按 HTTP 状态 + code 分支；字段错误读取 `data.field` |
+| G05-01 | 表单版本换 id（新版本生成新 `cms_form.id`，启用新版停用旧版） | **保持数据库详细设计**（`cms_form` 以 id 标识版本、唯一 `(site_id,code,revision)`）；公开读取始终用当前启用版本 id，旧 id 返回 `409 01_003_FORM`；不改为按 code 解析以免旁路发布版本约束 | 04 从发布快照/后台获取当前启用表单 id；旧 id 409 时重新拉取表单配置（前端已诚实降级） |
+| G05-02 | 无 301/302 执行接口 | **已补最小公开跳转执行** `GET /api/v1/public/redirects?path=`（见 §13.2）；因正式 API 清单未列该路径，登记为 B2 补充接口 | 04 可接入该路径；未接入前保持静态跳转降级 |
+| G05-03 | `API-01-024` WebSocket 成本高 | **降级为 REST 轮询契约**：`426 01_024_REST_POLLING` + API-01-008；不返回 101 虚假成功；WebSocket 列后续批次（需连接管理/广播基础设施批准） | 04 BFF 已降级为轮询，可直接保留并依据 426 明确提示 |
+| G05-04 | 访客附件直传（正式为限时直传地址 + 仅 digest 完成） | A 版最小：`complete` 同时接受 `digest` 与可选 `content_base64`（缺失按 `422 01_027_FILE` 拒绝，不伪造成功）；对象存储真实直传后续替换 | 04 按最小契约附带 `content_base64`；待对象存储落地后切换直传 |
+
+### 13.4 测试与验证更新
+
+- 单元新增 `hope-crm::public` 同源/主机归一化用例；Rust 单元合计 23 项。
+- 集成：`b2_integration` 新增 `it_01_public_origin_and_runtime_guard`、`it_01_public_search_chat_upload_redirect`，合计 10 项；`b1_integration` 8 项（含 0006 回退演练）全部通过；Rust 集成合计 18 项、单元+集成 41 项，真实 PostgreSQL 18 隔离库全绿。
+- 前端未改动（遵守本轮不触碰 `apps/web` 与 `apps/admin-web`）。
+
+### 13.5 仍未补项与原因
+
+- `API-01-024` WebSocket 实时双向推送：按本轮口径降级为 REST 轮询（`426 01_024_REST_POLLING`），需后续批准连接/广播基础设施后实施。
+- `API-01-005 登记访问事件`、`API-01-009~023` 等其余公开接口本轮未在清单内，仍为后续批次；`cms_visit_event` 表已建。
+- 人工客服坐席端接入/回复/结束（模块 01 后台会话、SM0123-1 人工接入）与 AI 客服（B5）未在本批，公开会话当前 `mode=human/state=open→routing`，后台坐席能力顺延；不宣称 AI/坐席已可用。
+- 访客附件病毒扫描/隔离队列与对象存储直传、限时直传 URL 签名：A 版以 `sys_file_blob` 受控存储替代，生产替换与扫描队列登记部署前/后续批次。
+- 公开接口按来源细粒度限频（除表单 `guard` 外）未建分布式限流；当前依赖同源校验、表单 guard 与网关限流，登记部署要求。

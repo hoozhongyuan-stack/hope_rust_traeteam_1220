@@ -4826,6 +4826,20 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B2 公开运行时回退（须先于 B2 补充回退，移除访客会话与 sys_upload 匿名列）
+    let rollback_b2_public = include_str!("../../../scripts/db/b2_public_runtime_rollback.sql");
+    sqlx::raw_sql(rollback_b2_public)
+        .execute(&migrator)
+        .await
+        .expect("b2 public runtime rollback script");
+    let visitor_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'cms_visitor_session')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!visitor_left, "公开运行时回退后 cms_visitor_session 应移除");
+
     // B2 补充回退（须先于 B2 主回退，移除 pr_product/sys_upload/sys_file_blob 与补充外键）
     let rollback_b2_sup = include_str!("../../../scripts/db/b2_supplement_rollback.sql");
     sqlx::raw_sql(rollback_b2_sup)

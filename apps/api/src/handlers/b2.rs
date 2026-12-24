@@ -639,16 +639,28 @@ pub async fn transition_form(
     Ok(ApiOk::new(&req_id, data))
 }
 
-/// API-01-003 读取公开表单。
+/// API-01-003 读取公开表单（Host 绑定站点域名；Origin/Referer 若带必须同源）。
 pub async fn public_form(
     State(state): State<AppState>,
     ctx: RequestCtx,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let data = hope_crm::cms::public_form(&state.pool, id, state.now())
+    let req_id = ctx.request_id;
+    let site_id = hope_crm::public::verify_public_request(
+        &state.pool,
+        header_str(&headers, "host"),
+        header_str(&headers, "origin"),
+        header_str(&headers, "referer"),
+        false,
+        false,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    let data = hope_crm::cms::public_form(&state.pool, id, site_id, state.now())
         .await
-        .map_err(|e| api_err(&ctx.request_id, e))?;
-    Ok(ApiOk::new(&ctx.request_id, data))
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
 }
 
 /// API-01-004 提交咨询（公开访客，以表单编号作用域做幂等）。
@@ -660,6 +672,17 @@ pub async fn public_submit(
     ApiJson(body): ApiJson<PublicSubmit>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    // B2 安全修复：写请求必须 Host/Origin/Referer 同源且站点 active+已发布，防跨站/维护期写入。
+    let site_id = hope_crm::public::verify_public_request(
+        &state.pool,
+        header_str(&headers, "host"),
+        header_str(&headers, "origin"),
+        header_str(&headers, "referer"),
+        true,
+        true,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     let public_principal = Principal {
         account_id: form_id,
         realm: Realm::Staff,
@@ -705,16 +728,23 @@ pub async fn public_submit(
         })?
         .to_string();
     let wctx = hope_iam::WriteCtx::new(&req_id, &public_principal, state.now(), "api");
-    let data =
-        match hope_crm::cms::submit_form(&mut tx, &wctx, form_id, if_match(&headers), &key, &body)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(api_err(&req_id, e));
-            }
-        };
+    let data = match hope_crm::cms::submit_form(
+        &mut tx,
+        &wctx,
+        form_id,
+        site_id,
+        if_match(&headers),
+        &key,
+        &body,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(api_err(&req_id, e));
+        }
+    };
     let submission_id = data["receipt"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
