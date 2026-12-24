@@ -70,6 +70,10 @@ struct Req<'a> {
     idem: Option<&'a str>,
     if_match: Option<i64>,
     site: Option<Uuid>,
+    host: Option<&'a str>,
+    origin: Option<&'a str>,
+    referer: Option<&'a str>,
+    visitor: Option<&'a str>,
     headers: Vec<(String, String)>,
 }
 
@@ -85,6 +89,10 @@ impl<'a> Req<'a> {
             idem: None,
             if_match: None,
             site: None,
+            host: None,
+            origin: None,
+            referer: None,
+            visitor: None,
             headers: Vec::new(),
         }
     }
@@ -128,6 +136,22 @@ impl<'a> Req<'a> {
         self.site = Some(s);
         self
     }
+    fn host(mut self, h: &'a str) -> Self {
+        self.host = Some(h);
+        self
+    }
+    fn origin(mut self, o: &'a str) -> Self {
+        self.origin = Some(o);
+        self
+    }
+    fn referer(mut self, r: &'a str) -> Self {
+        self.referer = Some(r);
+        self
+    }
+    fn visitor(mut self, t: &'a str) -> Self {
+        self.visitor = Some(t);
+        self
+    }
     async fn send(self, app: &Router) -> Resp {
         let mut builder = Request::builder()
             .method(self.method)
@@ -142,6 +166,9 @@ impl<'a> Req<'a> {
         if let Some(t) = self.cookie {
             builder = builder.header("cookie", format!("hope_session={t}"));
         }
+        if let Some(t) = self.visitor {
+            builder = builder.header("cookie", format!("hope_visitor={t}"));
+        }
         if let Some(t) = self.csrf {
             builder = builder.header("x-csrf-token", t);
         }
@@ -153,6 +180,15 @@ impl<'a> Req<'a> {
         }
         if let Some(s) = self.site {
             builder = builder.header("x-site-id", s.to_string());
+        }
+        if let Some(h) = self.host {
+            builder = builder.header("host", h);
+        }
+        if let Some(o) = self.origin {
+            builder = builder.header("origin", o);
+        }
+        if let Some(r) = self.referer {
+            builder = builder.header("referer", r);
         }
         for (n, v) in &self.headers {
             builder = builder.header(n.as_str(), v.as_str());
@@ -476,6 +512,51 @@ async fn create_active_site(env: &TestEnv, code: &str) -> Uuid {
         .await;
     assert_eq!(up.status, 200, "activate site: {}", up.body);
     id
+}
+
+/// 测试夹具：为站点绑定已核验域名并生成当前生效发布批次（供公开接口功能/安全用例使用）。
+async fn publish_site_fixture(env: &TestEnv, site_id: Uuid, host: &str) -> Uuid {
+    sqlx::query(
+        "INSERT INTO cms_domain (site_id, host, primary_flag, redirect_main, verify_state, bound_at, created_at, updated_at) VALUES ($1, $2, true, true, 'verified', $3, $3, $3)",
+    )
+    .bind(site_id)
+    .bind(host)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .expect("bind verified domain");
+    let owner: Uuid = sqlx::query_scalar("SELECT employee_id FROM iam_account WHERE id = $1")
+        .bind(env.admin_account_id)
+        .fetch_one(&env.pool)
+        .await
+        .expect("admin employee");
+    let release_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO cms_release (site_id, sequence_no, snapshot, owner_id, status, published_at, created_at, updated_at) VALUES ($1, 1, '{}'::jsonb, $2, 'active', $3, $3, $3) RETURNING id",
+    )
+    .bind(site_id)
+    .bind(owner)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("release fixture");
+    sqlx::query("UPDATE cms_site SET published_id = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1")
+        .bind(site_id)
+        .bind(release_id)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .expect("site published fixture");
+    release_id
+}
+
+fn visitor_token_of(resp: &Resp) -> String {
+    resp.headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| c.split(';').next())
+        .and_then(|c| c.strip_prefix("hope_visitor="))
+        .unwrap_or("")
+        .to_string()
 }
 
 async fn create_customer_member(
@@ -1245,6 +1326,10 @@ async fn it_01_cms_release_snapshot_and_site_isolation() {
 async fn it_01_form_submission_crm_flow() {
     let env = TestEnv::setup().await;
     let site = create_active_site(&env, &format!("SF-{}", env.suffix)).await;
+    let host = format!("sf-{}.example.com", env.suffix);
+    let origin = format!("https://{host}");
+    publish_site_fixture(&env, site, &host).await;
+    let site_rv = row_version(&env, "cms_site", site).await;
     // 表单版本定义
     let fk = key();
     let form = env
@@ -1265,13 +1350,14 @@ async fn it_01_form_submission_crm_flow() {
                 "success_action": {"message": "已受理，稍后联系", "to_crm": true}
             })),
             Some(&fk),
-            Some(2),
+            Some(site_rv),
         )
         .await;
     assert_eq!(form.status, 200, "{}", form.body);
     let form_id = Uuid::parse_str(form.body["data"]["form_id"].as_str().unwrap()).unwrap();
     // 未启用公开读取 409
     let closed = Req::new(Method::GET, format!("/api/v1/public/forms/{form_id}"))
+        .host(&host)
         .send(&env.app)
         .await;
     assert_eq!(closed.status, 409);
@@ -1286,6 +1372,7 @@ async fn it_01_form_submission_crm_flow() {
         .await;
     assert_eq!(open.status, 200, "{}", open.body);
     let pub_form = Req::new(Method::GET, format!("/api/v1/public/forms/{form_id}"))
+        .host(&host)
         .send(&env.app)
         .await;
     assert_eq!(pub_form.status, 200, "{}", pub_form.body);
@@ -1299,6 +1386,8 @@ async fn it_01_form_submission_crm_flow() {
     )
     .body(json!({"revision": 1, "payload": {"person": "张三"}, "consent": true}))
     .idem(&key())
+    .host(&host)
+    .origin(&origin)
     .send(&env.app)
     .await;
     assert_eq!(bad.status, 422, "{}", bad.body);
@@ -1306,6 +1395,8 @@ async fn it_01_form_submission_crm_flow() {
     let stale = Req::new(Method::POST, format!("/api/v1/public/forms/{form_id}/submissions"))
         .body(json!({"revision": 2, "payload": {"person": "张三", "phone": "13800138000"}, "consent": true}))
         .idem(&key())
+        .host(&host)
+        .origin(&origin)
         .send(&env.app)
         .await;
     assert_eq!(stale.status, 409);
@@ -1320,6 +1411,8 @@ async fn it_01_form_submission_crm_flow() {
             "consent": true
         }))
         .idem(&pk)
+        .host(&host)
+        .origin(&origin)
         .send(&env.app)
         .await;
     assert_eq!(submit.status, 200, "{}", submit.body);
@@ -1358,6 +1451,8 @@ async fn it_01_form_submission_crm_flow() {
             "consent": true
         }))
         .idem(&pk)
+        .host(&host)
+        .origin(&origin)
         .send(&env.app)
         .await;
     assert_eq!(replay.status, 200, "{}", replay.body);
@@ -1376,6 +1471,8 @@ async fn it_01_form_submission_crm_flow() {
             "consent": true
         }))
         .idem(&key())
+        .host(&host)
+        .origin(&origin)
         .send(&env.app)
         .await;
     assert_eq!(submit2.status, 200, "{}", submit2.body);
@@ -1441,6 +1538,8 @@ async fn it_01_form_submission_crm_flow() {
         "consent": true
     }))
     .idem(&key())
+        .host(&host)
+        .origin(&origin)
     .send(&env.app)
     .await;
     assert_eq!(review_submit.status, 200, "{}", review_submit.body);
@@ -1576,6 +1675,7 @@ async fn it_01_form_submission_crm_flow() {
         .await;
     assert_eq!(off.status, 200, "{}", off.body);
     let after_off = Req::new(Method::GET, format!("/api/v1/public/forms/{form_id}"))
+        .host(&host)
         .send(&env.app)
         .await;
     assert_eq!(after_off.status, 409);
@@ -1594,7 +1694,6 @@ async fn row_version(env: &TestEnv, table: &str, id: Uuid) -> i64 {
         .await
         .unwrap()
 }
-
 #[tokio::test]
 async fn it_02_crm_assign_follow_timing_pool_protection_todo() {
     let env = TestEnv::setup().await;
@@ -3270,5 +3369,817 @@ async fn it_b2_p0_files_quote_confirm_review_product() {
     let perms = me.body["data"]["permissions"].as_array().unwrap();
     assert!(perms.iter().any(|p| p["api_id"] == "API-02-002"));
     assert!(perms.iter().any(|p| p["api_id"] == "API-15-013"));
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// B2 公开接口安全修复：Host/Origin/Referer 同源 + 站点运行态
+// ---------------------------------------------------------------------------
+
+async fn try_public_submit(
+    env: &TestEnv,
+    form_id: Uuid,
+    host: Option<&str>,
+    origin: Option<&str>,
+    referer: Option<&str>,
+    body: Value,
+) -> Resp {
+    let idem = key();
+    let mut r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/forms/{form_id}/submissions"),
+    )
+    .body(body)
+    .idem(&idem);
+    if let Some(h) = host {
+        r = r.host(h);
+    }
+    if let Some(o) = origin {
+        r = r.origin(o);
+    }
+    if let Some(rf) = referer {
+        r = r.referer(rf);
+    }
+    r.send(&env.app).await
+}
+
+#[tokio::test]
+async fn it_01_public_origin_and_runtime_guard() {
+    let env = TestEnv::setup().await;
+    let site_a = create_active_site(&env, &format!("SA-{}", env.suffix)).await;
+    let host_a = format!("sa-{}.example.com", env.suffix);
+    publish_site_fixture(&env, site_a, &host_a).await;
+    let origin_a = format!("https://{host_a}");
+    let site_b = create_active_site(&env, &format!("SB-{}", env.suffix)).await;
+    let host_b = format!("sb-{}.example.com", env.suffix);
+    publish_site_fixture(&env, site_b, &host_b).await;
+    let origin_b = format!("https://{host_b}");
+    // 表单（站点 A，已发布）
+    let site_rv = row_version(&env, "cms_site", site_a).await;
+    let form = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sites/{site_a}/forms"),
+            Some(json!({
+                "code": format!("SG-{}", env.suffix),
+                "title": "安全测试表单",
+                "kind": "consult",
+                "fields": [
+                    {"key": "person", "type": "text", "required": true, "mapping": "person"},
+                    {"key": "phone", "type": "mobile", "required": true, "mapping": "phone"}
+                ],
+                "guard": {"limit": 100, "window_seconds": 60, "challenge": false},
+                "success_action": {"message": "已受理", "to_crm": true}
+            })),
+            Some(&key()),
+            Some(site_rv),
+        )
+        .await;
+    assert_eq!(form.status, 200, "{}", form.body);
+    let form_id = Uuid::parse_str(form.body["data"]["form_id"].as_str().unwrap()).unwrap();
+    let open = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-form/{form_id}/sm0116-1-a01"),
+            Some(json!({"reason": "启用", "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(open.status, 200, "{}", open.body);
+    let body = json!({
+        "revision": 1,
+        "payload": {"person": "安全访客", "phone": "13800138999"},
+        "attribution": {"channel": "baidu"},
+        "consent": true
+    });
+    async fn zero_rows(env: &TestEnv, form_id: Uuid) -> (i64, i64) {
+        let subs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cms_submission WHERE form_id = $1")
+                .bind(form_id)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        let leads: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM crm_lead WHERE mobile = '13800138999'")
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        (subs, leads)
+    }
+    // 1) 他站 Origin（Host 与 Origin 不一致）
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        Some(&origin_b),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.body["code"], "ORIGIN_FORBIDDEN");
+    // 2) 他站 Host+Origin 提交本站表单（站点错配）
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_b),
+        Some(&origin_b),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.body["code"], "ORIGIN_FORBIDDEN");
+    // 3) 伪造 Origin
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        Some("https://evil.example.com"),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // 4) 无 Origin / Referer 直连
+    let r = try_public_submit(&env, form_id, Some(&host_a), None, None, body.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.body["code"], "ORIGIN_FORBIDDEN");
+    // 5) 伪造 Referer
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        None,
+        Some("https://evil.example.com/page"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // 6) Host 未绑定域名
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some("unknown.example.com"),
+        Some("https://unknown.example.com"),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(zero_rows(&env, form_id).await, (0, 0), "以上攻击均不得落库");
+
+    // 7) 维护态：即使同源也拒绝写入
+    sqlx::query("UPDATE cms_site SET status = 'maintenance' WHERE id = $1")
+        .bind(site_a)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        Some(&origin_a),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "SITE_UNAVAILABLE");
+    assert_eq!(zero_rows(&env, form_id).await, (0, 0), "维护态提交不得落库");
+    sqlx::query("UPDATE cms_site SET status = 'active' WHERE id = $1")
+        .bind(site_a)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // 8) 未发布站点：拒绝写入
+    let release_id: Uuid = sqlx::query_scalar("SELECT published_id FROM cms_site WHERE id = $1")
+        .bind(site_a)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE cms_site SET published_id = NULL WHERE id = $1")
+        .bind(site_a)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        Some(&origin_a),
+        None,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "SITE_UNAVAILABLE");
+    assert_eq!(
+        zero_rows(&env, form_id).await,
+        (0, 0),
+        "未发布站点提交不得落库"
+    );
+    sqlx::query("UPDATE cms_site SET published_id = $2 WHERE id = $1")
+        .bind(site_a)
+        .bind(release_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // 9) 同源合法请求（Referer 也可）才允许落库一次
+    let r = try_public_submit(
+        &env,
+        form_id,
+        Some(&host_a),
+        None,
+        Some(&format!("{origin_a}/form")),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(zero_rows(&env, form_id).await, (1, 1));
+    // 公开表单读取也要求 Host 绑定且跨站不泄露
+    let get_cross = Req::new(Method::GET, format!("/api/v1/public/forms/{form_id}"))
+        .host(&host_b)
+        .send(&env.app)
+        .await;
+    assert_eq!(get_cross.status, 409, "{}", get_cross.body);
+    let get_ok = Req::new(Method::GET, format!("/api/v1/public/forms/{form_id}"))
+        .host(&host_a)
+        .send(&env.app)
+        .await;
+    assert_eq!(get_ok.status, 200, "{}", get_ok.body);
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// B2 公开能力补齐：搜索、访客会话、公开咨询会话/消息、附件、跳转、024 降级
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_01_public_search_chat_upload_redirect() {
+    let env = TestEnv::setup().await;
+    let base = env.now;
+    let site = create_active_site(&env, &format!("SP-{}", env.suffix)).await;
+    let host = format!("sp-{}.example.com", env.suffix);
+    let origin = format!("https://{host}");
+    let release_id = publish_site_fixture(&env, site, &host).await;
+    let owner: Uuid = sqlx::query_scalar("SELECT employee_id FROM iam_account WHERE id = $1")
+        .bind(env.admin_account_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    // 发布快照中的公开页面 + 撤权/过期/私密条目（搜索必须排除后三者）
+    let public_pages = [
+        (
+            "/crm",
+            "CRM 标准版介绍",
+            true,
+            false,
+            None,
+            json!({"audience": "public"}),
+        ),
+        (
+            "/crm-compare",
+            "CRM 标准版对比",
+            false,
+            false,
+            None,
+            json!({"audience": "public"}),
+        ),
+        (
+            "/old",
+            "CRM 旧页面",
+            false,
+            true,
+            None,
+            json!({"audience": "public"}),
+        ),
+        (
+            "/expired",
+            "CRM 过期页面",
+            false,
+            false,
+            Some(base - Duration::hours(1)),
+            json!({"audience": "public"}),
+        ),
+        (
+            "/private",
+            "CRM 内部页面",
+            false,
+            false,
+            None,
+            json!({"audience": "private"}),
+        ),
+    ];
+    for (path, title, is_home, revoked, expires, extra) in public_pages {
+        let page_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO cms_page (site_id, title, kind, path, audience, status, created_at, updated_at) VALUES ($1, $2, 'single', $3, 'public', 'live', $4, $4) RETURNING id",
+        )
+        .bind(site)
+        .bind(title)
+        .bind(path)
+        .bind(base)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let layout = json!([{"component": "hero", "revision": 1, "props": {"text": format!("{title} 公开正文")}}]);
+        let seo = json!({"description": format!("{title} 摘要"), "indexable": true});
+        let version_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO cms_page_version (page_id, revision, author_id, layout, seo, state, created_at, updated_at) VALUES ($1, 1, $2, $3, $4, 'published', $5, $5) RETURNING id",
+        )
+        .bind(page_id)
+        .bind(owner)
+        .bind(&layout)
+        .bind(&seo)
+        .bind(base)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let mut payload = json!({
+            "title": title,
+            "path": path,
+            "kind": "single",
+            "blocks": layout,
+            "seo": seo
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                payload[k] = v.clone();
+            }
+        }
+        sqlx::query(
+            "INSERT INTO cms_release_item (release_id, path, page_version_id, payload, is_home, revoked_at, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+        )
+        .bind(release_id)
+        .bind(path)
+        .bind(version_id)
+        .bind(&payload)
+        .bind(is_home)
+        .bind(revoked.then_some(base))
+        .bind(expires)
+        .bind(base)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    // API-01-001 渲染字段对齐 G02（code/revision/props + seo.robots/canonical/description）
+    let render = Req::new(
+        Method::GET,
+        format!("/api/v1/internal/site/render?host={host}&path=/crm&terminal=pc"),
+    )
+    .send(&env.app)
+    .await;
+    assert_eq!(render.status, 200, "{}", render.body);
+    assert_eq!(render.body["data"]["blocks"][0]["code"], "hero");
+    assert_eq!(render.body["data"]["blocks"][0]["revision"], 1);
+    assert_eq!(
+        render.body["data"]["seo"]["description"],
+        "CRM 标准版介绍 摘要"
+    );
+    assert_eq!(render.body["data"]["seo"]["robots"], "index,follow");
+    assert_eq!(render.body["data"]["seo"]["canonical"], "");
+
+    // API-01-002 搜索：仅公开有效条目，分页游标
+    let search1 = Req::new(Method::GET, "/api/v1/public/search?keyword=CRM&limit=1")
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(search1.status, 200, "{}", search1.body);
+    assert_eq!(search1.body["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(search1.body["page"]["has_more"], true);
+    let cursor = search1.body["page"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let search2 = Req::new(
+        Method::GET,
+        format!("/api/v1/public/search?keyword=CRM&limit=10&cursor={cursor}"),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(search2.status, 200, "{}", search2.body);
+    let all_paths: Vec<String> = search1.body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(search2.body["data"]["items"].as_array().unwrap().iter())
+        .filter_map(|i| i["path"].as_str().map(str::to_string))
+        .collect();
+    assert!(all_paths.contains(&"/crm".to_string()));
+    assert!(all_paths.contains(&"/crm-compare".to_string()));
+    assert!(
+        !all_paths
+            .iter()
+            .any(|p| ["/old", "/expired", "/private"].contains(&p.as_str()))
+    );
+    let empty_kw = Req::new(Method::GET, "/api/v1/public/search?keyword=")
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(empty_kw.status, 422);
+    assert_eq!(empty_kw.body["code"], "01_002_KEYWORD");
+    let bad_host = Req::new(Method::GET, "/api/v1/public/search?keyword=CRM")
+        .host("evil.example.com")
+        .send(&env.app)
+        .await;
+    assert_eq!(bad_host.status, 403);
+
+    // API-01-025 访客会话：必须同源写；Cookie 只含令牌
+    let vs_bad = Req::new(Method::POST, "/api/v1/public/visitor-sessions")
+        .host(&host)
+        .body(json!({}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(vs_bad.status, 403, "{}", vs_bad.body);
+    let vk = key();
+    let vs = Req::new(Method::POST, "/api/v1/public/visitor-sessions")
+        .host(&host)
+        .origin(&origin)
+        .body(json!({}))
+        .idem(&vk)
+        .send(&env.app)
+        .await;
+    assert_eq!(vs.status, 200, "{}", vs.body);
+    assert!(
+        vs.body["data"]["expires_at"]
+            .as_str()
+            .unwrap()
+            .contains("+08:00")
+    );
+    let vtoken = visitor_token_of(&vs);
+    assert!(vtoken.len() >= 32);
+    let token_plain_stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM cms_visitor_session WHERE token_hash = $1")
+            .bind(&vtoken)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(token_plain_stored, 0, "访客 Cookie 令牌不得明文落库");
+    // 同键重放返回同会话并轮换可用 Cookie，不新增会话
+    let vs_replay = Req::new(Method::POST, "/api/v1/public/visitor-sessions")
+        .host(&host)
+        .origin(&origin)
+        .body(json!({}))
+        .idem(&vk)
+        .send(&env.app)
+        .await;
+    assert_eq!(vs_replay.status, 200, "{}", vs_replay.body);
+    let vtoken2 = visitor_token_of(&vs_replay);
+    assert!(!vtoken2.is_empty() && vtoken2 != vtoken);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM cms_visitor_session WHERE site_id = $1")
+            .bind(site)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, 1, "访客会话重放不得新增记录");
+    let vtoken = vtoken2;
+    // 第二个访客（用于越权隔离）
+    let vs_other = Req::new(Method::POST, "/api/v1/public/visitor-sessions")
+        .host(&host)
+        .origin(&origin)
+        .body(json!({}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(vs_other.status, 200, "{}", vs_other.body);
+    let other_vtoken = visitor_token_of(&vs_other);
+
+    // API-01-006 创建咨询会话：无访客 Cookie 拒绝；跨站 Origin 拒绝
+    let chat_no_cookie = Req::new(Method::POST, "/api/v1/public/chats")
+        .host(&host)
+        .origin(&origin)
+        .body(json!({"path": "/crm"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(chat_no_cookie.status, 401, "{}", chat_no_cookie.body);
+    let chat_bad_origin = Req::new(Method::POST, "/api/v1/public/chats")
+        .visitor(&vtoken)
+        .host(&host)
+        .origin("https://evil.example.com")
+        .body(json!({"path": "/crm"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(chat_bad_origin.status, 403, "{}", chat_bad_origin.body);
+    let chat = Req::new(Method::POST, "/api/v1/public/chats")
+        .visitor(&vtoken)
+        .host(&host)
+        .origin(&origin)
+        .body(json!({"path": "/crm", "contact": "微信 abc"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(chat.status, 200, "{}", chat.body);
+    assert_eq!(chat.body["data"]["mode"], "human");
+    let chat_id = Uuid::parse_str(chat.body["data"]["chat_id"].as_str().unwrap()).unwrap();
+
+    // API-01-007 提交访客消息：幂等、申请人工接管 -> routing
+    let mk = key();
+    let msg_body = json!({"text": "想了解 CRM 报价", "human": true});
+    let msg = Req::new(
+        Method::POST,
+        format!("/api/v1/public/chats/{chat_id}/messages"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(msg_body.clone())
+    .idem(&mk)
+    .send(&env.app)
+    .await;
+    assert_eq!(msg.status, 200, "{}", msg.body);
+    assert_eq!(msg.body["data"]["seq"], 1);
+    assert_eq!(msg.body["data"]["mode"], "human");
+    let msg_replay = Req::new(
+        Method::POST,
+        format!("/api/v1/public/chats/{chat_id}/messages"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(msg_body)
+    .idem(&mk)
+    .send(&env.app)
+    .await;
+    assert_eq!(msg_replay.status, 200, "{}", msg_replay.body);
+    assert_eq!(msg_replay.body["data"]["seq"], 1);
+    let line_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM cms_chat_line WHERE chat_id = $1")
+            .bind(chat_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(line_count, 1, "消息幂等重放不重复落库");
+    let chat_state: String = sqlx::query_scalar("SELECT state FROM cms_chat WHERE id = $1")
+        .bind(chat_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(chat_state, "routing");
+    // 其他访客不可读写该会话
+    let other_send = Req::new(
+        Method::POST,
+        format!("/api/v1/public/chats/{chat_id}/messages"),
+    )
+    .visitor(&other_vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(json!({"text": "冒充"}))
+    .idem(&key())
+    .send(&env.app)
+    .await;
+    assert_eq!(other_send.status, 422, "{}", other_send.body);
+    assert_eq!(other_send.body["code"], "01_008_CHAT_SCOPE");
+    let other_read = Req::new(
+        Method::GET,
+        format!("/api/v1/public/chats/{chat_id}/messages"),
+    )
+    .visitor(&other_vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(other_read.status, 422, "{}", other_read.body);
+
+    // API-01-008 拉取消息：仅展示可见消息，内部备注不泄露；游标分页
+    sqlx::query("INSERT INTO cms_chat_line (chat_id, seq, sender, body, sent_at, created_at, updated_at) VALUES ($1, 2, 'employee', '您好，人工接入', $2, $2, $2), ($1, 3, 'internal', '内部备注：客户价值高', $2, $2, $2), ($1, 4, 'employee', '请留电话', $2, $2, $2)")
+        .bind(chat_id)
+        .bind(base)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let msgs = Req::new(
+        Method::GET,
+        format!("/api/v1/public/chats/{chat_id}/messages?limit=2"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(msgs.status, 200, "{}", msgs.body);
+    let items = msgs.body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["seq"], 1);
+    assert_eq!(items[0]["sender"], "visitor");
+    assert_eq!(items[1]["text"], "您好，人工接入");
+    assert_eq!(msgs.body["page"]["has_more"], true);
+    assert!(!msgs.body.to_string().contains("内部备注"));
+    let cursor = msgs.body["page"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let msgs2 = Req::new(
+        Method::GET,
+        format!("/api/v1/public/chats/{chat_id}/messages?limit=10&cursor={cursor}"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(msgs2.status, 200, "{}", msgs2.body);
+    let items2 = msgs2.body["data"]["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["seq"], 4);
+    assert!(!msgs2.body.to_string().contains("内部备注"));
+    // API-01-029 会话版本
+    let ver = Req::new(Method::GET, format!("/api/v1/public/chats/{chat_id}"))
+        .visitor(&vtoken)
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    assert_eq!(ver.body["data"]["last_seq"], 4);
+    assert_eq!(ver.body["data"]["mode"], "human");
+    let other_ver = Req::new(Method::GET, format!("/api/v1/public/chats/{chat_id}"))
+        .visitor(&other_vtoken)
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(other_ver.status, 401);
+    assert_eq!(other_ver.body["code"], "01_029_SESSION");
+    // API-01-024 WebSocket：诚实降级为 426 REST 轮询
+    let sock = Req::new(
+        Method::GET,
+        format!("/api/v1/public/chats/{chat_id}/socket"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(sock.status, 426, "{}", sock.body);
+    assert_eq!(sock.body["code"], "01_024_REST_POLLING");
+    let sock_unauth = Req::new(
+        Method::GET,
+        format!("/api/v1/public/chats/{chat_id}/socket"),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(sock_unauth.status, 401);
+    assert_eq!(sock_unauth.body["code"], "01_024_SESSION");
+
+    // API-01-026~028 访客附件：复用 sys_upload；仅原访客与指定业务可用
+    let content = b"demo attachment";
+    let up_bad_mime = Req::new(Method::POST, "/api/v1/public/uploads")
+        .visitor(&vtoken)
+        .host(&host)
+        .origin(&origin)
+        .body(json!({"form_id": Uuid::new_v4(), "name": "x.exe", "size": 10, "mime": "application/x-msdownload"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(up_bad_mime.status, 422, "{}", up_bad_mime.body);
+    assert_eq!(up_bad_mime.body["code"], "01_026_FILE");
+    let up = Req::new(Method::POST, "/api/v1/public/uploads")
+        .visitor(&vtoken)
+        .host(&host)
+        .origin(&origin)
+        .body(json!({"conversation_id": chat_id, "name": "note.txt", "size": content.len(), "mime": "text/plain"}))
+        .idem(&key())
+        .send(&env.app)
+        .await;
+    assert_eq!(up.status, 200, "{}", up.body);
+    let upload_id = Uuid::parse_str(up.body["data"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        up.body["data"]["url"],
+        format!("/api/v1/public/uploads/{upload_id}/complete")
+    );
+    let up_owner: (Option<Uuid>, Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT owner_id, site_id, visitor_key FROM sys_upload WHERE id = $1")
+            .bind(upload_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(up_owner.0.is_none());
+    assert_eq!(up_owner.1, Some(site));
+    assert!(up_owner.2.is_some());
+    // 其他访客不能完成/查询
+    let steal = Req::new(
+        Method::POST,
+        format!("/api/v1/public/uploads/{upload_id}/complete"),
+    )
+    .visitor(&other_vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(json!({"digest": sha256_hex(content), "content_base64": b64(content)}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(steal.status, 422, "{}", steal.body);
+    assert_eq!(steal.body["code"], "01_027_FILE");
+    let bad_digest = Req::new(
+        Method::POST,
+        format!("/api/v1/public/uploads/{upload_id}/complete"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(json!({"digest": "deadbeef", "content_base64": b64(content)}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(bad_digest.status, 422, "{}", bad_digest.body);
+    assert_eq!(bad_digest.body["code"], "01_027_FILE");
+    let result_pending = Req::new(
+        Method::GET,
+        format!("/api/v1/public/uploads/{upload_id}/result"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(result_pending.status, 200, "{}", result_pending.body);
+    assert_eq!(result_pending.body["data"]["ready"], false);
+    let complete = Req::new(
+        Method::POST,
+        format!("/api/v1/public/uploads/{upload_id}/complete"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .origin(&origin)
+    .body(json!({"digest": sha256_hex(content), "content_base64": b64(content)}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(complete.status, 200, "{}", complete.body);
+    assert_eq!(complete.body["data"]["status"], "ready");
+    let file_id = Uuid::parse_str(complete.body["data"]["file_id"].as_str().unwrap()).unwrap();
+    let file_row: (Option<Uuid>, String, String) =
+        sqlx::query_as("SELECT owner_id, status, security_class FROM sys_file WHERE id = $1")
+            .bind(file_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(file_row.0.is_none());
+    assert_eq!(file_row.1, "ready");
+    assert_eq!(file_row.2, "private");
+    let result_ready = Req::new(
+        Method::GET,
+        format!("/api/v1/public/uploads/{upload_id}/result"),
+    )
+    .visitor(&vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(result_ready.status, 200, "{}", result_ready.body);
+    assert_eq!(result_ready.body["data"]["ready"], true);
+    assert_eq!(result_ready.body["data"]["file_id"], file_id.to_string());
+    let result_other = Req::new(
+        Method::GET,
+        format!("/api/v1/public/uploads/{upload_id}/result"),
+    )
+    .visitor(&other_vtoken)
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(result_other.status, 422, "{}", result_other.body);
+    assert_eq!(result_other.body["code"], "01_028_FILE");
+    // 匿名附件不得经公开文件地址直接读取
+    let public_read = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/files/{file_id}/content"),
+    )
+    .host(&host)
+    .send(&env.app)
+    .await;
+    assert_eq!(public_read.status, 401, "{}", public_read.body);
+
+    // G05：301/302 跳转执行与循环拦截
+    sqlx::query("INSERT INTO cms_seo_rule (site_id, kind, rule_key, target, http_code, enabled, created_at, updated_at) VALUES ($1, 'redirect', '/old-crm', '/crm', 301, true, $2, $2), ($1, 'redirect', '/loop-a', '/loop-b', 301, true, $2, $2), ($1, 'redirect', '/loop-b', '/loop-a', 302, true, $2, $2), ($1, 'redirect', '/bad-code', '/crm', 307, true, $2, $2)")
+        .bind(site)
+        .bind(base)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let red = Req::new(Method::GET, "/api/v1/public/redirects?path=/old-crm")
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(red.status, 301);
+    assert_eq!(
+        red.headers.get("location").and_then(|v| v.to_str().ok()),
+        Some("/crm")
+    );
+    let looped = Req::new(Method::GET, "/api/v1/public/redirects?path=/loop-a")
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(looped.status, 422, "{}", looped.body);
+    assert_eq!(looped.body["code"], "01_REDIRECT_LOOP");
+    let bad_code = Req::new(Method::GET, "/api/v1/public/redirects?path=/bad-code")
+        .host(&host)
+        .send(&env.app)
+        .await;
+    assert_eq!(bad_code.status, 422, "{}", bad_code.body);
+    assert_eq!(bad_code.body["code"], "01_REDIRECT_CODE");
     env.cleanup().await;
 }

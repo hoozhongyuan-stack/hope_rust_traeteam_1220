@@ -427,9 +427,63 @@ python3 scripts/ci/check_docs.py
 | B2-D-12 | 转交待办标识（TBD-34） | CT-01 要求待办标识不变 vs DB U1 含 `account_id`/状态机转派 | B2 按负责人批准的 CT-01 语义：同一事项转交更新原待办责任人与标题，待办 id/时限不变、不新增第二条 open 待办；不采用 void+新行方案 | 本批任务说明「分配保护与公海/有效跟进计时」与 CT-01 |
 | B2-D-13 | 人工核实确认接口 | 正式文档缺 `crm_inquiry` A01/A02 HTTP API | 补 `POST /staff/actions/crm-inquiry/{id}/{action}`（承载 SM0209-1 A01/A02/A03）；原提交同步 `success/invalid`；权限点 API-02-053 登记 a03，A01/A02 待 02 补正式编号 | 02 P0-4 A 建议 |
 
-## 13 B2 官网公开端前端交付与契约缺口（分支 `b2/web`，04 多端前端工程师）
+## 13 B2 联调补充：公开接口安全加固、访客运行时与 G02/G04/G05 决策（分支 `b2/backend`）
 
-### 13.1 范围与工程结构
+> 背景：04 在 `b2/web`（提交 `c5ffd70`，CI `51620823044`）联调全新隔离库实测：`API-01-003/004` 未校验 Host/Origin，维护态仍可写入；`API-01-002/006/007/008/024/025/026~028` 404；另有 G02/G04/G05 粒度差异。本轮仅改后端（不动 `apps/web` 与 `apps/admin-web`），由 04 收口适配。
+
+### 13.1 必修安全修复（B2 内，已落地）
+
+- **服务端同源与来源校验**：新增 `crates/crm/src/public.rs::verify_public_request`，所有公开接口统一执行：
+  - `Host` 必须是目标站点在 `cms_domain` 中 `verify_state='verified'` 且 `released_at IS NULL` 的域名（去端口/小写归一化）；
+  - 写请求（表单提交、访客会话、咨询会话/消息、访客附件申请/完成）**必须携带 `Origin` 或 `Referer`**，其 scheme 仅 http/https、含 host/port 与 `Host` 完全同源且是绑定域名；无 Origin/Referer 直连、他站 Origin、伪造 Origin、伪造 Referer、他站 Host 全部 `403 ORIGIN_FORBIDDEN`；`Origin: null` 拒绝；
+  - 读请求（表单读取、搜索、消息拉取、会话版本、附件结果、跳转）必须 `Host` 命中绑定域名；若带 Origin/Referer 也做同源校验；
+  - 站点运行态：公开写要求 `cms_site.status='active'` 且 `published_id IS NOT NULL`（维护 `maintenance`、停用/草稿/回收、未发布一律 `409 SITE_UNAVAILABLE`）；`submit_form` 事务内再次核对表单归属站点、运行态与联系方式，双重防 TOCTOU/跨站插入；
+  - 原 `site_active()` 误放行 `maintenance` 已修正为仅 `active` 且已发布。
+- **部署要求（强制）**：`hope-api` **不得直接暴露公网**。生产必须由统一入口（NGINX/网关/BFF）对外提供同源站点，仅允许内网/回环访问后端；入口必须保留原始 `Host` 与 `Origin`/`Referer`（禁止改写为内部主机名或清空来源头），并在网关层拒绝未知 Host；`/api/v1/internal/site/render` 仅限受信任站点渲染服务内网调用。即使网关被绕过，后端仍按上述规则拒绝跨站/伪造来源/无来源写入。
+- **负向集成测试**（`it_01_public_origin_and_runtime_guard`）：他站 Origin、他站 Host+Origin 提交本站表单、伪造 Origin、无 Origin/Referer 直连、伪造 Referer、未绑定 Host、维护态提交、未发布站点提交均被拒，且每步断言 `cms_submission` 与 `crm_lead` 零落库；仅同源合法请求（Origin 或 Referer）可落库一次；公开表单跨站 Host 读取不泄露。
+
+### 13.2 公开能力补齐（B2 页面能力）
+
+- **API-01-002 站内搜索** `GET /api/v1/public/search`（Host 判站、仅当前生效 `cms_release` + `cms_release_item` 中未撤销未过期且公开 `audience=public` 页面；关键词转义 ILIKE 标题/正文，`kind` 过滤，`limit 1..=100` 默认 20，`o:<offset>` 游标；空/超长关键词 `422 01_002_KEYWORD`；返回 `data.items[{title,path,excerpt}]` 与顶层 `page{has_more,next_cursor}`）。
+- **API-01-025 创建访客会话** `POST /api/v1/public/visitor-sessions`（迁移 0006 `cms_visitor_session`，仅存 `token_hash`/`visitor_key`/站点/有效期 24h；下发 `hope_visitor` Cookie `HttpOnly; Secure; SameSite=Lax; Path=/`，Cookie 令牌不落库；同幂等键重放返回同会话并轮换令牌，不新增会话）。
+- **API-01-006/007/008/029 公开咨询会话与消息**：`POST /public/chats`（需有效本站访客 Cookie + 站点 `portal_policy.chat_enabled != false`，建 `cms_chat(channel=human,state=open)` 返回 `chat_id/mode`）；`POST /public/chats/{id}/messages`（校验访客归属，`human=true` 触发 `open→routing` 人工接管，闭合会话 `409 01_007_CLOSED`，行锁串行取 `seq`，幂等重放不重复落库）；`GET /public/chats/{id}/messages`（`after_seq`/游标分页，仅 `visitor/employee/system` 可见消息，`internal` 备注不返回，越权 `422 01_008_CHAT_SCOPE`）；`GET /public/chats/{id}`（`01_029_SESSION`）。
+- **API-01-024 人工客服双向会话（如实降级）**：`GET /public/chats/{id}/socket` 经访客鉴权后返回 `426 Upgrade Required` 与 `code=01_024_REST_POLLING`，提示使用 API-01-008 REST 轮询；**不升级 101、不伪造成功**；WebSocket 实时推送登记为降级项（见 §13.5）。
+- **API-01-026~028 访客附件**（迁移 0006 扩展 `sys_upload`：`owner_id` 可空 + `site_id/visitor_key/form_id/chat_id/digest`，约束匿名上传必须绑定站点/访客且表单与对话二选一；复用 `sys_file/sys_file_blob` 最小受控体系）：
+  - `POST /public/uploads`：仅表单（本站启用表单）或公开对话（原访客）二选一；默认允许 `png/jpeg/text/plain/pdf` 且 ≤2MB（可由 `cms_site.portal_policy.upload_mimes/upload_max_bytes` 收窄），拒绝 `422 01_026_FILE`；返回 `{id,url,expires_at}`（15 分钟）。
+  - `POST /public/uploads/{id}/complete`：仅原访客/本站/未过期；校验 `If-Match` 版本、字节数、SHA-256 摘要；A 版最小流式上传需随 `digest` 附带 `content_base64`（生产替换对象存储直传）；成功后创建 `sys_file(owner_id=NULL, security_class=private, status=ready)` 并绑定 `sys_upload.file_id`；失败 `422 01_027_FILE`。
+  - `GET /public/uploads/{id}/result`：仅原访客可查 `{ready,file_id?}`；未核验/越权/失效 `422 01_028_FILE`；匿名附件不提供任何按编号公开读取地址（受控下载仍走员工鉴权路径）。
+- **G05 301/302 执行**（补充 `GET /api/v1/public/redirects?path=`，Host 判站；读取启用 `cms_seo_rule` 的 `redirect/jump` 规则，仅允许 301/302、外链/站内链、最多 5 跳并阻断循环，返回 `Location`；非法码 `422 01_REDIRECT_CODE`，循环 `422 01_REDIRECT_LOOP`）。
+- **迁移与回退**：`migrations/20261224000600_b2_public_runtime.sql`（访客会话表 + `sys_upload` 匿名列/约束/索引），回退 `scripts/db/b2_public_runtime_rollback.sql`；回退顺序更新为 0006 → 0005 → 0004 → B1 0003/0002，`it_15_04` 已演练并断言表移除与恢复。
+- **新增权限目录点**：API-01-002/006/007/008/024/025/026/027/028/029（公开接口按来源与访客令牌鉴权，不依赖员工 RBAC；目录点供联调/前端权限说明）。
+
+### 13.3 G02/G04/G05 差异处理决定（决策记录）
+
+| 编号 | 差异 | 决定与依据 | 前端降级/适配 |
+|---|---|---|---|
+| G02-01 | `render_page` 字段少（blocks 为 `component`、seo 为 `title/description/indexable`） | **已对齐正式契约**：`API-01-001` 输出每块 `{code,revision,props}`；`seo` 固定返回 `{description(≤500), canonical(≤2048，兼容 canonical_url), robots(≤80，缺省按 indexable 推导 index,follow/noindex,nofollow)}`；`title≤200` | 04 可改为直接读取正式字段，原兼容降级可移除或保留兜底 |
+| G04-01 | 错误码合并/字段校验码不统一 | **按语义拆分公开错误码**：来源/同源 `403 ORIGIN_FORBIDDEN`、站点运行态 `409 SITE_UNAVAILABLE`；表单关闭 `409 01_003_FORM`、版本 `409 01_004_REVISION`、风控 `422 01_004_CHALLENGE`；字段级校验保持 `422 INVALID_FIELD`（正式契约未定义字段码，不把必填/格式错误合并成业务码）；搜索 `422 01_002_KEYWORD`；附件 `422 01_026/027/028_FILE`；跳转 `01_REDIRECT_LOOP/CODE` | 04 BFF 按 HTTP 状态 + code 分支；字段错误读取 `data.field` |
+| G05-01 | 表单版本换 id（新版本生成新 `cms_form.id`，启用新版停用旧版） | **保持数据库详细设计**（`cms_form` 以 id 标识版本、唯一 `(site_id,code,revision)`）；公开读取始终用当前启用版本 id，旧 id 返回 `409 01_003_FORM`；不改为按 code 解析以免旁路发布版本约束 | 04 从发布快照/后台获取当前启用表单 id；旧 id 409 时重新拉取表单配置（前端已诚实降级） |
+| G05-02 | 无 301/302 执行接口 | **已补最小公开跳转执行** `GET /api/v1/public/redirects?path=`（见 §13.2）；因正式 API 清单未列该路径，登记为 B2 补充接口 | 04 可接入该路径；未接入前保持静态跳转降级 |
+| G05-03 | `API-01-024` WebSocket 成本高 | **降级为 REST 轮询契约**：`426 01_024_REST_POLLING` + API-01-008；不返回 101 虚假成功；WebSocket 列后续批次（需连接管理/广播基础设施批准） | 04 BFF 已降级为轮询，可直接保留并依据 426 明确提示 |
+| G05-04 | 访客附件直传（正式为限时直传地址 + 仅 digest 完成） | A 版最小：`complete` 同时接受 `digest` 与可选 `content_base64`（缺失按 `422 01_027_FILE` 拒绝，不伪造成功）；对象存储真实直传后续替换 | 04 按最小契约附带 `content_base64`；待对象存储落地后切换直传 |
+
+### 13.4 测试与验证更新
+
+- 单元新增 `hope-crm::public` 同源/主机归一化用例；Rust 单元合计 23 项。
+- 集成：`b2_integration` 新增 `it_01_public_origin_and_runtime_guard`、`it_01_public_search_chat_upload_redirect`，合计 10 项；`b1_integration` 8 项（含 0006 回退演练）全部通过；Rust 集成合计 18 项、单元+集成 41 项，真实 PostgreSQL 18 隔离库全绿。
+- 前端未改动（遵守本轮不触碰 `apps/web` 与 `apps/admin-web`）。
+
+### 13.5 仍未补项与原因
+
+- `API-01-024` WebSocket 实时双向推送：按本轮口径降级为 REST 轮询（`426 01_024_REST_POLLING`），需后续批准连接/广播基础设施后实施。
+- `API-01-005 登记访问事件`、`API-01-009~023` 等其余公开接口本轮未在清单内，仍为后续批次；`cms_visit_event` 表已建。
+- 人工客服坐席端接入/回复/结束（模块 01 后台会话、SM0123-1 人工接入）与 AI 客服（B5）未在本批，公开会话当前 `mode=human/state=open→routing`，后台坐席能力顺延；不宣称 AI/坐席已可用。
+- 访客附件病毒扫描/隔离队列与对象存储直传、限时直传 URL 签名：A 版以 `sys_file_blob` 受控存储替代，生产替换与扫描队列登记部署前/后续批次。
+- 公开接口按来源细粒度限频（除表单 `guard` 外）未建分布式限流；当前依赖同源校验、表单 guard 与网关限流，登记部署要求。
+
+## 14 B2 官网公开端前端交付与契约缺口（分支 `b2/web`，04 多端前端工程师）
+
+### 14.1 范围与工程结构
 
 - 分支：从 `origin/b2/backend`（`f391f67`）新建 `b2/web`，合并 `origin/b2/product` 取 `docs/PRODUCT.md`；未合并 `main`、未打 tag、未部署。依据：[01 正式需求](requirements/01-官网管理与CRM客户管理-正式需求-V1.0.md)、[系统页面及交互详细设计](requirements/系统页面及交互详细设计-V1.0.md) UI-01-01～12、[系统 UI 视觉设计规范](requirements/系统UI视觉设计规范-V1.0.md)、本文 §12 契约与 `docs/PRODUCT.md` §18。原型目录本地不存在，未依赖。
 - 新增 `apps/web`（`@hope/web`）：Nuxt `4.3.1` + Vue `3.5.27` + TypeScript + Node 24，SSR（`srcDir: app/`），根 `pnpm-workspace.yaml` 纳入 `apps/web` 以复用既有 CI Node 任务（未修改 `.github/workflows`）。未改动后端、`migrations/`、`apps/admin-web/`、`docs/PRODUCT.md` 与 `docs/requirements/`。
@@ -444,13 +498,13 @@ python3 scripts/ci/check_docs.py
   - `ConsultService.vue` / `ConsultToolbar.vue`：PC 悬浮栏与 H5 底部 64px（含 `safe-area-inset-bottom`）栏、焦点陷阱与 Esc 关闭返回触发按钮；`UI-01-11` 按 `API-01-025`→`API-01-006/007/008` 实现真实会话/消息调用代码路径（内部备注过滤、消息重试沿用幂等键、closed 会话提示发起新会话），在后端未开放这些路由时如实降级到 `API-01-003/004` 坐席留言留资（`attribution.entry_source='agent_message'`），不伪造机器人气泡或会话号；AI 属模块 12 本批未启用。
 - 客户中心占位（范围第 4 项）：`app/pages/portal/index.vue`、`login.vue`、`[...slug].vue` + `app/middleware/portal-guard.ts`；服务端逐次调 `API-09-028` 核验 `hope_session` 且 `realm='customer'`，匿名或员工会话 302 到 `/portal/login`（`return_path` 仅允许站内 `/` 开头），`Cache-Control: no-store, private`、`noindex`。页面明确标注客户中心业务页面不在本任务范围。
 
-### 13.2 本地门禁与真实联调证据摘要
+### 14.2 本地门禁与真实联调证据摘要
 
 - 门禁（Node `v24.24.0`、pnpm `10.12.4`，与 CI Node job 同命令）：`pnpm install --frozen-lockfile`、`pnpm -r --if-present typecheck`、`pnpm -r --if-present test`（本包 13 文件 **129** 项测试通过，`shared/utils` 行覆盖 **97.23%**、分支 **86.31%**、函数 100%，门槛 ≥80%；`admin-web` 9 文件 58 项原样通过）、`pnpm -r --if-present build`（Nuxt `.output` 与 `admin-web` `dist` 均成功）；`check_docs.py` 与 `SHA256SUMS.txt` 通过；Rust 代码 diff 为空且 `cargo fmt --all -- --check` 通过。
 - 真实联调：`seed-local.mjs` + `e2e-local.mjs`（`apps/web/scripts/`，复现脚本在仓库中，密码仅由环境变量注入）。在全新干净 PostgreSQL 18.7 库执行两次迁移幂等、`check-separation` 账号分离通过、真实 `bootstrap-admin`、真实 `hope-api`（未改后端二进制），页面/装修版本/提审/待发布/发布批次/表单启用/站点启停均通过真实 staff API 完成。**仅以下夹具使用 SQL 并已显式登记**：① `cms_domain.verify_state='verified'`（DNS 外部核验动作后端未提供路由，与 `b2_integration.rs` 一致）；② 客户守卫验证用 `iam_account`/`iam_member` 前置关系（客户注册接口 TBD-05 顺延，登录本身走真实 `POST /auth/sessions`）。
 - E2E（Chromium `157`，Playwright 驱动，零 `page.route`/`context.route` 拦截，`simulatedHttpResponses` 取 `mockedResponses.length` 自动计数为 **0**）**47/47 项通过**，hydration 错误 0、未捕获 `pageerror` 0；覆盖 12 个 UI 编号 PC/H5 截图 34 张、无 JS 可读性、UTM/来源入 DB、幂等重放与 `KEY_CONFLICT`、线索追加不重复建档、`to_crm=false` 不建线索、缺联系方式 `process_state='failed'` 不建普通线索（`B2-D-09`）、风控票据、跨站提交拦截、客户守卫与 `no-store`、`S18-08` 草稿/发布/维护/停用/恢复与 CRM 历史行逐行保留。证据目录（不入库，gitignored）：仓库内 `artifacts/b2-web-evidence/`（`e2e-results.json`、`screenshots/`、`ssr-html/`），并同步至共享目录 `/home/trae/b2-web-frontend-evidence/`。
 
-### 13.3 后端/契约缺口清单（未自行扩字段、未改后端，随结果返回）
+### 14.3 后端/契约缺口清单（未自行扩字段、未改后端，随结果返回）
 
 > 均已在全新隔离库实测确认；前端已在 Nuxt 同源 BFF 边缘做安全拦截与诚实降级，但以下后端契约缺口需 03/02 知悉并对齐（尤其部署隔离要求）。
 
@@ -461,4 +515,3 @@ python3 scripts/ci/check_docs.py
 | B2-WEB-G03 | **后端 `API-01-003/004` 不校验请求 Host/Origin 与表单 `site_id` 的归属关系；维护态后端仍接受提交**。隔离库探针实测：绕过 Nuxt 直连后端，带 `Host: b.example.test`、`Origin: https://b.example.test` 提交 A 站表单返回 **HTTP 200** 并在 A 站 `cms_submission` 插入 **1** 行；`cms.rs` `site_active()` 放行 `Some("maintenance")`，维护期直连后端提交同样 **HTTP 200 插入 1 行**，与 `UI-01-12`「维护态服务端同样拒绝写入」冲突。另 `public_form`/`submit_form` 不校验访客 Cookie/会话绑定。 | Nuxt 同源 BFF 强制：① 同域 `Origin`/`Referer` 校验（伪造 Origin → 403 `01_025_ORIGIN`）；② `render_page` 200 校验站点处于公开运行态（维护/停用/未发布/未知域直接 409 `01_003_FORM` 且零后端写入）；③ `form_id` 必须出现在本站已发布快照（本页/页头页脚/本站其他已发布公开页）的 `form_id` 集合内（跨站表单 → 403 `01_004_SITE`）。E2E 验证上述拦截全部零落库。**残余风险**：若生产部署将 `hope-api` 端口直接暴露给公网或绕过 Nuxt 的直连入口，上述后端边界可被绕过——**部署前必须确保后端仅内网可达（由 06/网关隔离）并由 03 补齐后端 Host/Origin/维护态校验**。 |
 | B2-WEB-G04 | **表单版本模型与 `S18-F02` 文档口径不同**：`API-01-018` 每次创建新 `form_id` 行，`sm0116-1-a01` 启用新行时把同 `code` 旧 `form_id` 置 `disabled`；`submit_form` 先判 `status` 再比 `revision`，因此旧页面提交实际返回 **409 `01_003_FORM`** 而非文档 `01_004_REVISION`（同 `id` 的 `revision` 不会经 API 变更，`01_004_REVISION` 在真实 API 下不可达）。`API-01-003` 仅返回 `{revision, fields:[key,type,required,options]}`，不含 `title`/`kind`/`consent`/`guard.challenge`/`success_action.message`；`guard.challenge=true` 后端仅校验 `challenge` 字符串非空，无真实验证码/票据签发与验真接口。 | 前端两种分支均实现：真实命中的 `01_003_FORM` 已在 E2E 验证（显示停止受理、公开电话、刷新入口、零落库）；`01_004_REVISION` 由组件测试覆盖（重取同 id 版本、保留输入、不自动重发）。`challenge` 在收到 422 `01_004_CHALLENGE` 后展示票据输入（后端非空即过，已如实说明不作「已通过实名/滑块风控」宣传）。 |
 | B2-WEB-G05 | **公开访问事件/重定向/资料下载凭证**：`cms_seo_rule`（301/302/友链等）在 `routes.rs` 仅有员工读路由，无公开读取或公开执行接口；`API-01-004` 资料表单只返回 `{receipt, message}`，不返回受控下载凭证或临时下载链接；`API-01-005` 访问事件未开放。 | `robots.txt`/`sitemap.xml` 由 Nuxt SSR 边缘生成（仅收录当前 host 经 `API-01-001` 返回 200 且非 `noindex`、非受限的路径，客户中心与私密页排除）；资料下载项跳本站 `form_id` 表单，提交成功后展示受理编号并说明审核授权，不伪造下载 URL；访问事件代码按 `API-01-005` 请求失败不影响阅读。301/302 重定向表无法生效（需后端或网关读取 `cms_seo_rule`）。 |
-

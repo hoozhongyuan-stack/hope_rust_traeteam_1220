@@ -32,6 +32,13 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("cms_release_item", "cms_release_item", "item_id"),
     ("cms_form", "cms_form", "form_id"),
     ("cms_submission", "cms_submission", "submission_id"),
+    (
+        "cms_visitor_session",
+        "cms_visitor_session",
+        "visitor_session_id",
+    ),
+    ("cms_chat", "cms_chat", "chat_id"),
+    ("cms_chat_line", "cms_chat_line", "line_id"),
     ("crm_lead", "crm_lead", "lead_id"),
     ("crm_customer", "crm_customer", "customer_id"),
     ("crm_contact", "crm_contact", "contact_id"),

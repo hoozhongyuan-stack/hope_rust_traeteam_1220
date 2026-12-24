@@ -2,7 +2,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, b2, iam, records, settings, sites};
+use crate::handlers::{auth, b2, iam, public, records, settings, sites};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -169,6 +169,28 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/public/forms/{id}/submissions",
             post(b2::public_submit),
         )
+        .route("/api/v1/public/search", get(public::search))
+        .route(
+            "/api/v1/public/visitor-sessions",
+            post(public::visitor_session),
+        )
+        .route("/api/v1/public/chats", post(public::create_chat))
+        .route(
+            "/api/v1/public/chats/{id}/messages",
+            get(public::chat_messages).post(public::chat_message),
+        )
+        .route("/api/v1/public/chats/{id}", get(public::chat_version))
+        .route("/api/v1/public/chats/{id}/socket", get(public::chat_socket))
+        .route("/api/v1/public/uploads", post(public::upload_init))
+        .route(
+            "/api/v1/public/uploads/{id}/complete",
+            post(public::upload_complete),
+        )
+        .route(
+            "/api/v1/public/uploads/{id}/result",
+            get(public::upload_result),
+        )
+        .route("/api/v1/public/redirects", get(public::redirect))
         .route("/api/v1/staff/sites/{id}/copies", post(b2::copy_site))
         .route("/api/v1/staff/sites/{id}/domains", post(b2::create_domain))
         .route(
