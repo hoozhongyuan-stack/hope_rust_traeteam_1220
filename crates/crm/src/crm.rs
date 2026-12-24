@@ -11,10 +11,10 @@ use uuid::Uuid;
 
 use crate::cms::{staff_account_of, upsert_todo};
 use crate::models::{
-    AddContact, AdvanceStage, BatchAssign, ConvertLead, CreateCollaborator, CreateCustomer,
-    CreateFollow, CreateFollowPlan, CreateLead, CreateOpportunity, CreatePool, CreateQuote,
-    FollowRevisionReq, PatchCustomer, PatchLead, PatchOpportunity, PlanActionReq, PoolActionReq,
-    PoolClaim, ProtectionReq, QuoteLineInput, ReasonOnly, TransferCustomer,
+    AddContact, AdvanceStage, BatchAssign, CmsActionReq, ConvertLead, CreateCollaborator,
+    CreateCustomer, CreateFollow, CreateFollowPlan, CreateLead, CreateOpportunity, CreatePool,
+    CreateQuote, FollowRevisionReq, PatchCustomer, PatchLead, PatchOpportunity, PlanActionReq,
+    PoolActionReq, PoolClaim, ProtectionReq, QuoteLineInput, ReasonOnly, TransferCustomer,
 };
 use crate::{new_code, redacted_value, require_text};
 
@@ -1873,6 +1873,7 @@ pub async fn transition_follow_plan(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &PlanActionReq,
 ) -> AppResult<Value> {
     let act = action_code.to_ascii_lowercase();
@@ -1884,6 +1885,7 @@ pub async fn transition_follow_plan(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let to = match (row.0.as_str(), act.as_str()) {
         ("open", "sm0220-1-a01") => "done",
         ("open", "sm0220-1-a02") => "cancelled",
@@ -2222,6 +2224,7 @@ pub async fn transition_opportunity(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &ReasonOnly,
 ) -> AppResult<Value> {
     let act = action_code.to_ascii_lowercase();
@@ -2233,6 +2236,7 @@ pub async fn transition_opportunity(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let to = match (row.0.as_str(), act.as_str()) {
         ("open", "sm0223-1-a01") => "paused",
         ("paused", "sm0223-1-a02") => "open",
@@ -2477,23 +2481,25 @@ pub async fn create_quote(
     }))
 }
 
-/// API-02-075/076/077 报价提交、出具、作废（SM0228-1-A01/A02/A03/A09/A10）。
+/// API-02-075/076/077 报价提交、出具、批准、作废（SM0228-1-A01/A02/A03/A09/A10）。
 pub async fn transition_quote(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
-    input: &ReasonOnly,
+    if_match: Option<&str>,
+    input: &CmsActionReq,
 ) -> AppResult<Value> {
     let act = action_code.to_ascii_lowercase();
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, i64, chrono::NaiveDate, bool)>(
-        "SELECT opportunity_id, customer_id, status, row_version, valid_until, current_flag FROM crm_quote WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, i64, chrono::NaiveDate, bool, Uuid)>(
+        "SELECT opportunity_id, customer_id, status, row_version, valid_until, current_flag, seller_id FROM crm_quote WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let today = (ctx.now + Duration::hours(8)).date_naive();
     let to = match (row.2.as_str(), act.as_str()) {
         ("draft", "sm0228-1-a01") => "pending",
@@ -2506,6 +2512,118 @@ pub async fn transition_quote(
             ));
         }
     };
+    // B2-QA-03：SM0228-1-A03 批准必须绑定已通过审批单（对象=报价、动作=sm0228-1-a03、
+    // 源版本=当前报价版本、一次性消费）；复核人须为审批单决定的审批人且不得为申请人/报价人。
+    let mut approval_used: Option<Uuid> = None;
+    if act == "sm0228-1-a03" {
+        const INVALID: &str = "02_078_APPROVAL";
+        let approval_id = input.approval_id.ok_or_else(|| {
+            ApiError::state_conflict(INVALID, "报价批准须提供已通过的审批单审批依据")
+        })?;
+        let wf = sqlx::query_as::<
+            _,
+            (
+                String,
+                Uuid,
+                String,
+                i64,
+                String,
+                Uuid,
+                Option<Uuid>,
+                Option<DateTime<Utc>>,
+            ),
+        >(
+            "SELECT resource, object_id, action, source_version, state, applicant_id, decided_by, consumed_at FROM wf_instance WHERE id = $1 FOR UPDATE",
+        )
+        .bind(approval_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::state_conflict(INVALID, "审批单不存在"))?;
+        let (
+            res,
+            object_id,
+            wf_action,
+            source_version,
+            wf_state,
+            applicant,
+            decided_by,
+            consumed_at,
+        ) = wf;
+        if res != "crm_quote" || wf_state != "approved" {
+            return Err(ApiError::state_conflict(INVALID, "审批单未通过或类型不符"));
+        }
+        if object_id != id || !wf_action.eq_ignore_ascii_case("sm0228-1-a03") {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "审批单与目标对象或动作不符",
+            ));
+        }
+        if source_version != row.3 {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "审批期间报价已变更，需重新送审",
+            ));
+        }
+        if consumed_at.is_some() {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "审批单已使用，不可重复使用",
+            ));
+        }
+        let seller_account: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM iam_account WHERE employee_id = $1 AND realm = 'staff' ORDER BY state = 'active' DESC, id ASC LIMIT 1",
+        )
+        .bind(row.6)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if seller_account != Some(applicant) {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "审批单申请人与报价人不符",
+            ));
+        }
+        let Some(reviewer) = decided_by else {
+            return Err(ApiError::state_conflict(INVALID, "审批单缺少复核人"));
+        };
+        if reviewer == applicant || ctx.principal.account_id == applicant {
+            return Err(ApiError::state_conflict(INVALID, "复核人不得为申请人"));
+        }
+        if ctx.principal.account_id != reviewer {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "仅审批单指定复核人可执行批准",
+            ));
+        }
+        let target = hope_core::TargetObject {
+            resource: "crm_quote",
+            id,
+            owner_employee_id: Some(row.6),
+            customer_id: Some(row.1),
+            ..Default::default()
+        };
+        if !hope_iam::reviewer_can_review(tx, reviewer, "crm_quote", &target, ctx.now).await? {
+            return Err(ApiError::state_conflict(INVALID, "复核人无权复核该报价"));
+        }
+        let consumed = sqlx::query(
+            "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
+        )
+        .bind(approval_id)
+        .bind(ctx.now)
+        .bind(ctx.principal.account_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+        .rows_affected();
+        if consumed != 1 {
+            return Err(ApiError::state_conflict(
+                INVALID,
+                "审批单已使用，不可重复使用",
+            ));
+        }
+        approval_used = Some(approval_id);
+    }
     if to == "active" && row.4 < today {
         return Err(ApiError::state_conflict("02_076_EXPIRED", "报价已过期"));
     }
@@ -2529,13 +2647,14 @@ pub async fn transition_quote(
     };
     let rv = row.3 + 1;
     sqlx::query(
-        "UPDATE crm_quote SET status = $2, current_flag = $3, sent_at = CASE WHEN $2 = 'active' THEN COALESCE(sent_at, $4) ELSE sent_at END, updated_at = $4, row_version = $5 WHERE id = $1",
+        "UPDATE crm_quote SET status = $2, current_flag = $3, sent_at = CASE WHEN $2 = 'active' THEN COALESCE(sent_at, $4) ELSE sent_at END, approval_id = COALESCE($6, approval_id), updated_at = $4, row_version = $5 WHERE id = $1",
     )
     .bind(id)
     .bind(to)
     .bind(new_current)
     .bind(ctx.now)
     .bind(rv)
+    .bind(approval_used)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
@@ -2546,11 +2665,13 @@ pub async fn transition_quote(
         "crm_quote",
         Some(id),
         Some(json!({"status": row.2, "current_flag": row.5})),
-        Some(json!({"status": to, "current_flag": new_current, "action_code": act, "reason": input.reason})),
+        Some(json!({"status": to, "current_flag": new_current, "action_code": act, "reason": input.reason, "approval_id": approval_used})),
     )
     .await?;
     let _ = row.1;
-    Ok(json!({"id": id, "status": to, "row_version": rv, "action_code": act}))
+    Ok(
+        json!({"id": id, "status": to, "row_version": rv, "action_code": act, "approval_id": approval_used}),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2639,6 +2760,7 @@ pub async fn transition_pool(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &ReasonOnly,
 ) -> AppResult<Value> {
     let act = action_code.to_ascii_lowercase();
@@ -2650,6 +2772,7 @@ pub async fn transition_pool(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let to = match (row.0, act.as_str()) {
         (true, "sm0211-1-a01") => false,
         (false, "sm0211-1-a02") => true,
@@ -3581,6 +3704,7 @@ pub async fn transition_review(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &crate::models::ReviewActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -3593,6 +3717,7 @@ pub async fn transition_review(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.5)?;
     let to = match (row.1.as_str(), act.as_str()) {
         ("pending", "sm0216-1-a01") => "approved",
         ("pending", "sm0216-1-a02") => "rejected",
@@ -3759,6 +3884,7 @@ pub async fn transition_inquiry(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &crate::models::InquiryActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -3771,6 +3897,7 @@ pub async fn transition_inquiry(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.4)?;
     let operator = ctx.principal.employee_id;
     let (to, lead_id, customer_id) = match act.as_str() {
         "sm0209-1-a01" => {

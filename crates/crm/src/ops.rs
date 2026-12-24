@@ -165,6 +165,7 @@ pub async fn transition_domain(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -176,6 +177,7 @@ pub async fn transition_domain(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.4)?;
     let (site_id, state, old_primary, _released_at, rv) = row;
     let mut new_primary = old_primary;
     let mut released_at: Option<DateTime<Utc>> = None;
@@ -446,6 +448,7 @@ pub async fn transition_directory(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -457,6 +460,7 @@ pub async fn transition_directory(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (true, "sm0107-1-a01") => false,
@@ -503,6 +507,7 @@ pub async fn transition_page(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -514,6 +519,7 @@ pub async fn transition_page(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (site_id, kind, state, rv) = row;
     let site_status: String = sqlx::query_scalar("SELECT status FROM cms_site WHERE id = $1")
         .bind(site_id)
@@ -944,6 +950,7 @@ pub async fn transition_seo_rule(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -955,6 +962,7 @@ pub async fn transition_seo_rule(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (true, "sm0121-1-a01") => false,
@@ -998,6 +1006,7 @@ pub async fn transition_seo_issue(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1009,6 +1018,7 @@ pub async fn transition_seo_issue(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, state, rv) = row;
     // B2-D-20：SM0122-1-A01（open→fixed 复检）仅系统在问题消失时执行（见 create_seo_scan），
     // 运营手工仅可忽略（A02）或重开（A03 fixed / A04 ignored，同时兼容既有 a03 重开入口）。
@@ -1276,6 +1286,7 @@ pub async fn transition_prompt(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1287,6 +1298,7 @@ pub async fn transition_prompt(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (site_id, enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0118-1-a01") => true,
@@ -1333,6 +1345,7 @@ pub async fn transition_chat(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &ChatActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1344,6 +1357,7 @@ pub async fn transition_chat(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (site_id, state, owner, rv) = row;
     let emp = require_employee(ctx)?;
     let mut new_owner = owner;
@@ -1580,6 +1594,7 @@ pub async fn transition_customer(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CustomerActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1591,6 +1606,7 @@ pub async fn transition_customer(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.5)?;
     let (lifecycle, ownership, cooperation, risk, owner, rv) = row;
     let (dim, to): (&str, String) = match act {
         "sm0202-1-a03" if lifecycle == "won" => ("lifecycle", "lost".into()),
@@ -2052,6 +2068,7 @@ pub async fn transition_customer_contact(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &ContactEmploymentReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2063,6 +2080,7 @@ pub async fn transition_customer_contact(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let (customer_id, employment, main_flag, rv) = row;
     let (to, left_on): (&str, Option<chrono::NaiveDate>) = match (employment.as_str(), act) {
         ("unknown", "sm0205-1-a01") => ("employed", None),
@@ -2131,6 +2149,7 @@ pub async fn transition_collaborator(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2142,6 +2161,7 @@ pub async fn transition_collaborator(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.5)?;
     let (customer_id, _opportunity_id, starts_at, ends_at, revoked_at, rv) = row;
     if !matches!(act, "sm0217-1-a04" | "sm0217-1-a05") {
         return Err(ApiError::state_conflict(
@@ -2497,6 +2517,7 @@ pub async fn transition_route_rule(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2508,6 +2529,7 @@ pub async fn transition_route_rule(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let (enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0212-1-a01") => {
@@ -2562,6 +2584,7 @@ pub async fn transition_route_member(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2573,6 +2596,7 @@ pub async fn transition_route_member(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.2)?;
     let (employee_id, accepting, rv) = row;
     let to = match (accepting, act) {
         (true, "sm0213-1-a01") => false,
@@ -2624,6 +2648,7 @@ pub async fn transition_pipeline(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2635,6 +2660,7 @@ pub async fn transition_pipeline(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.1)?;
     let (enabled, rv) = row;
     let to = match (enabled, act) {
         (false, "sm0221-1-a01") => {
@@ -2929,6 +2955,7 @@ pub async fn transition_demo(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     act: &str,
+    if_match: Option<&str>,
     input: &DemoActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2940,6 +2967,7 @@ pub async fn transition_demo(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.6)?;
     let (lead_id, customer_id, opportunity_id, presenter_id, attendees, state, rv) = row;
     let to = match (state.as_str(), act) {
         ("pending", "sm0227-1-a01") => "booked",

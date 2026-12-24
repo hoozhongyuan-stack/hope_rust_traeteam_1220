@@ -617,6 +617,7 @@ pub async fn transition_version(
     resource: &str,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -631,6 +632,7 @@ pub async fn transition_version(
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(ApiError::not_found)?;
+            hope_iam::check_if_match(true, if_match, row.2)?;
             let to = match (row.0.as_str(), act.as_str()) {
                 ("draft", "sm0106-1-a01") => "review",
                 ("review", "sm0106-1-a02") => "rejected",
@@ -674,6 +676,7 @@ pub async fn transition_version(
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(ApiError::not_found)?;
+            hope_iam::check_if_match(true, if_match, row.1)?;
             let to = match (row.0.as_str(), act.as_str()) {
                 ("draft", "sm0108-1-a01") => "active",
                 ("archived", "sm0108-1-a03") => "draft",
@@ -715,6 +718,7 @@ pub async fn transition_version(
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(ApiError::not_found)?;
+            hope_iam::check_if_match(true, if_match, row.2)?;
             let to = match (row.0.as_str(), act.as_str()) {
                 ("draft", "sm0110-1-a01") => "review",
                 ("review", "sm0110-1-a02") => "rejected",
@@ -1344,6 +1348,7 @@ pub async fn transition_form(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -1356,6 +1361,7 @@ pub async fn transition_form(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.4)?;
     let to = match (row.2.as_str(), act.as_str()) {
         ("draft", "sm0116-1-a01") | ("disabled", "sm0116-1-a01") => "active",
         ("active", "sm0116-1-a03") => "disabled",
@@ -2060,6 +2066,7 @@ pub async fn transition_submission(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action_code: &str,
+    if_match: Option<&str>,
     input: &CmsActionReq,
 ) -> AppResult<Value> {
     require_text("reason", &input.reason, 1, 500)?;
@@ -2072,6 +2079,7 @@ pub async fn transition_submission(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    hope_iam::check_if_match(true, if_match, row.3)?;
     let to = match (row.2.as_str(), act.as_str()) {
         ("failed", "sm0119-1-a03") => "pending",
         ("pending", "sm0119-1-a04") | ("failed", "sm0119-1-a04") => "invalid",

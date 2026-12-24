@@ -172,7 +172,7 @@ pub async fn transition_domain(
         &action,
         "cms_domain",
         Some(id),
-        hope_crm::ops::transition_domain(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_domain(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -315,7 +315,8 @@ pub async fn transition_directory(
         &action,
         "cms_directory",
         Some(id),
-        hope_crm::ops::transition_directory(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_directory(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -360,7 +361,7 @@ pub async fn transition_page(
         &action,
         "cms_page",
         Some(id),
-        hope_crm::ops::transition_page(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_page(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -614,7 +615,8 @@ pub async fn transition_seo_rule(
         &action,
         "cms_seo_rule",
         Some(id),
-        hope_crm::ops::transition_seo_rule(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_seo_rule(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -659,7 +661,8 @@ pub async fn transition_seo_issue(
         &action,
         "cms_seo_issue",
         Some(id),
-        hope_crm::ops::transition_seo_issue(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_seo_issue(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -785,7 +788,7 @@ pub async fn transition_prompt(
         &action,
         "cms_prompt",
         Some(id),
-        hope_crm::ops::transition_prompt(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_prompt(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -834,7 +837,7 @@ pub async fn transition_chat(
         &action,
         "cms_chat",
         Some(id),
-        hope_crm::ops::transition_chat(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_chat(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
@@ -960,7 +963,8 @@ pub async fn transition_customer(
         &action,
         "crm_customer",
         Some(id),
-        hope_crm::ops::transition_customer(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_customer(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1110,7 +1114,15 @@ pub async fn transition_customer_contact(
         &action,
         "crm_customer_contact",
         Some(id),
-        hope_crm::ops::transition_customer_contact(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_customer_contact(
+            &mut tx,
+            &wctx,
+            id,
+            &act,
+            if_match(&headers),
+            &body
+        )
+        .await
     );
     finish_write_snapshot(
         &state,
@@ -1155,7 +1167,8 @@ pub async fn transition_collaborator(
         &action,
         "crm_collaborator",
         Some(id),
-        hope_crm::ops::transition_collaborator(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_collaborator(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1408,7 +1421,8 @@ pub async fn transition_route_rule(
         &action,
         "crm_route_rule",
         Some(id),
-        hope_crm::ops::transition_route_rule(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_route_rule(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1453,7 +1467,8 @@ pub async fn transition_route_member(
         &action,
         "crm_route_member",
         Some(id),
-        hope_crm::ops::transition_route_member(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_route_member(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1498,7 +1513,8 @@ pub async fn transition_pipeline(
         &action,
         "crm_pipeline",
         Some(id),
-        hope_crm::ops::transition_pipeline(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_pipeline(&mut tx, &wctx, id, &act, if_match(&headers), &body)
+            .await
     );
     finish_write_snapshot(
         &state,
@@ -1640,7 +1656,7 @@ pub async fn transition_demo(
         &action,
         "crm_demo",
         Some(id),
-        hope_crm::ops::transition_demo(&mut tx, &wctx, id, &act, &body).await
+        hope_crm::ops::transition_demo(&mut tx, &wctx, id, &act, if_match(&headers), &body).await
     );
     finish_write_snapshot(
         &state,
