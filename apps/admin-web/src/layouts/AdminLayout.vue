@@ -107,6 +107,15 @@ function navigate(path: string) {
   void router.push(path)
 }
 
+async function recoverAndNotify() {
+  const token = await session.recoverCsrf(true)
+  if (token) {
+    ElMessage.success('已通过 GET /auth/csrf 恢复当前会话防伪令牌')
+  } else {
+    ElMessage.warning('自动恢复未成功，请使用重新口令验证')
+  }
+}
+
 async function onLogout() {
   loggingOut.value = true
   try {
@@ -207,12 +216,13 @@ async function onLogout() {
           :closable="!session.csrfAlertMessage"
           @close="session.csrfNoticeDismissed = true"
         >
-          <template #title>Cookie 会话可正常读取，但执行写操作前需补充防伪令牌</template>
+          <template #title>当前会话防伪令牌尚未就绪</template>
           <div>
-            {{ session.csrfAlertMessage || '浏览器刷新或空间切换后，页面只保留了 HttpOnly Cookie 会话（B1 未实现 GET /auth/csrf 接口，防伪值不落本地存储）。' }}
+            {{ session.csrfAlertMessage || '可尝试从当前 Cookie 会话（GET /auth/csrf）重新获取防伪令牌；若会话已失效请重新口令验证。防伪值只存内存，不落本地存储。' }}
           </div>
-          <div style="margin-top: 6px">
-            <el-button size="small" type="primary" plain @click="session.openReauth('刷新当前会话的内存防伪令牌')">重新口令验证（不离开本页）</el-button>
+          <div style="margin-top: 6px" class="actions-row">
+            <el-button size="small" type="primary" plain @click="recoverAndNotify">尝试自动恢复防伪令牌</el-button>
+            <el-button size="small" plain @click="session.openReauth('重新口令验证以刷新会话与防伪令牌')">重新口令验证</el-button>
           </div>
         </el-alert>
       </div>

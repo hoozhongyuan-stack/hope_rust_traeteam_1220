@@ -396,18 +396,7 @@ async function submitException() {
 
         <div class="exception-layout">
           <div>
-            <el-alert
-              v-if="daysError"
-              type="warning"
-              show-icon
-              :closable="false"
-              title="例外日列表读取受限（不影响上方写入接口提交，但月历标记与明细暂无法从接口回显）"
-              style="margin-bottom: 12px; align-items: flex-start"
-            >
-              <div style="font-size: 12px">
-                {{ daysError instanceof Error ? daysError.message : '读取被拒绝' }}。后端记录列表将资源标识为 <span class="mono">sys_calendar_day</span> 鉴权，而权限目录与预置角色规则登记在 <span class="mono">sys_calendar.list_day</span> 下（403），已登记契约缺口 B1-FE-GAP，待后端对齐资源映射后自动恢复回显。
-              </div>
-            </el-alert>
+            <ErrorBanner :error="daysError" title="例外日列表加载失败" @close="daysError = null" @retry="loadDays" />
             <div class="panel-title">
               <span>例外日明细（{{ filteredDayRows.length }}）</span>
               <el-checkbox v-model="onlyCurrentMonth">仅看当前月 {{ monthValue }}</el-checkbox>

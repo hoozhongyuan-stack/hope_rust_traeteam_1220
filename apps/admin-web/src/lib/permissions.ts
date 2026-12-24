@@ -49,6 +49,7 @@ const RAW_CATALOG: Array<[string, string, string]> = [
   ['API-09-054', 'iam_role', 'sm0916-1-a02'],
   ['API-09-055', 'org_dept', 'list'],
   ['API-09-057', 'org_position', 'list'],
+  ['API-09-058', 'org_position', 'config_roles'],
   ['API-09-059', 'org_employee', 'list'],
   ['API-09-063', 'iam_account', 'list'],
   ['API-09-064', 'iam_member', 'list'],

@@ -11,6 +11,7 @@ vi.mock('@/lib/api', () => ({
     verifyMfa: vi.fn(),
     logout: vi.fn(),
     me: vi.fn(),
+    csrf: vi.fn(),
     completePassword: vi.fn(),
   },
   portalApi: {
@@ -117,14 +118,19 @@ describe('会话与 CSRF 存储约束（令牌只走 Cookie，不落地 localSto
     expect((await store.logout()).serverRevoked).toBe(true)
   })
 
-  it('G08 空间切换: 轮换 Cookie 后旧 CSRF 立即作废，重取 me 并递增 contextEpoch 清空旧视图状态', async () => {
+  it('G08 空间切换: 轮换 Cookie 后经响应头 X-CSRF-Token 与 me.csrf 恢复新 CSRF，并递增 contextEpoch 清空旧视图状态', async () => {
     const customerMe: MeInfo = {
       ...meInfo,
       realm: 'customer',
       customer_id: '01900000-0000-7000-8000-0000000000d2',
       member_id: '01900000-0000-7000-8000-0000000000m2',
+      csrf: 'hdr-csrf-rotated',
     }
-    vi.mocked(portalApi.switchContext).mockResolvedValueOnce({ customer_id: customerMe.customer_id!, site_id: 'site-2' })
+    vi.mocked(portalApi.switchContext).mockResolvedValueOnce({
+      customer_id: customerMe.customer_id!,
+      site_id: 'site-2',
+      csrfFromHeader: 'hdr-csrf-rotated',
+    })
     vi.mocked(authApi.me).mockResolvedValueOnce(customerMe)
 
     const store = useSessionStore()
@@ -135,11 +141,55 @@ describe('会话与 CSRF 存储约束（令牌只走 Cookie，不落地 localSto
 
     const res = await store.switchCustomerSpace('01900000-0000-7000-8000-0000000000m2')
     expect(res.customer_id).toBe(customerMe.customer_id)
-    expect(store.csrfToken).toBeNull()
-    expect(store.csrfReady).toBe(false)
+    expect(store.csrfToken).toBe('hdr-csrf-rotated')
+    expect(store.csrfReady).toBe(true)
     expect(store.contexts).toEqual([])
+    expect(store.lastSwitchNotice?.customer_id).toBe(customerMe.customer_id)
     expect(store.contextEpoch).toBe(epochBefore + 1)
     expect(store.me?.customer_id).toBe(customerMe.customer_id)
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('B1-FE-02 刷新恢复: 仅有有效 Cookie（内存 CSRF 为空）时 fetchMe 从 auth/me.csrf 恢复内存 CSRF', async () => {
+    vi.mocked(authApi.me).mockResolvedValueOnce({ ...meInfo, csrf: 'csrf-from-me-after-reload' })
+    const store = useSessionStore()
+    store.csrfToken = null
+    expect(store.csrfReady).toBe(false)
+    const info = await store.fetchMe(true)
+    expect(info?.account_id).toBe(meInfo.account_id)
+    expect(store.csrfToken).toBe('csrf-from-me-after-reload')
+    expect(store.csrfReady).toBe(true)
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('B1-FE-02 兜底恢复: recoverCsrf 支持 force 强制重取与并发去重，失败时返回 null 不弹重验证', async () => {
+    const store = useSessionStore()
+    store.csrfToken = 'cached-token'
+    expect(await store.recoverCsrf()).toBe('cached-token')
+    expect(authApi.csrf).not.toHaveBeenCalled()
+
+    vi.mocked(authApi.csrf).mockResolvedValueOnce({ csrf: 'forced-fresh-csrf', expires_at: '2026-12-25T00:00:00+08:00' })
+    expect(await store.recoverCsrf(true)).toBe('forced-fresh-csrf')
+    expect(store.csrfToken).toBe('forced-fresh-csrf')
+
+    store.csrfToken = null
+    let release!: (v: { csrf: string; expires_at: string }) => void
+    vi.mocked(authApi.csrf).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
+    )
+    const p1 = store.recoverCsrf(true)
+    const p2 = store.recoverCsrf(true)
+    release({ csrf: 'dedup-csrf', expires_at: '2026-12-25T00:00:00+08:00' })
+    expect(await Promise.all([p1, p2])).toEqual(['dedup-csrf', 'dedup-csrf'])
+    expect(store.reauthDialogVisible).toBe(false)
+
+    store.csrfToken = null
+    vi.mocked(authApi.csrf).mockRejectedValueOnce(new ApiClientError(401, '09_032_SESSION', '会话失效'))
+    expect(await store.recoverCsrf(true)).toBeNull()
   })
 
   it('CSRF 失效回调打开重验证对话框；fetchMe 并发去重并在 401 时清理本地会话', async () => {

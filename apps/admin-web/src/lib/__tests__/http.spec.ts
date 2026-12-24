@@ -59,7 +59,7 @@ describe('公共契约 HTTP 客户端（CSRF / Cookie / If-Match / 幂等 / 错�
     expect(headers['X-Request-ID']).toBeTruthy()
   })
 
-  it('API-09-032 CSRF: 非豁免写请求缺少内存 CSRF 时在本地拦截并回调，不发出网络请求', async () => {
+  it('API-09-032 CSRF 兜底: 无恢复桥接且内存缺失时在本地拦截并回调，不发出网络请求', async () => {
     const onCsrfFailed = vi.fn()
     const bridge: SessionBridge = {
       getCsrfToken: () => null,
@@ -164,14 +164,14 @@ describe('公共契约 HTTP 客户端（CSRF / Cookie / If-Match / 幂等 / 错�
     expect(onCsrfFailed).toHaveBeenCalledTimes(1)
   })
 
-  it('API 文档差异兼容: 非 JSON 空响应 404 不崩溃，query 忽略空值参数', async () => {
+  it('错误响应兼容: 非 JSON 空响应 404 不崩溃，query 忽略空值参数', async () => {
     fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }))
-    await expect(apiRequest('GET', '/api/v1/auth/csrf', { query: { a: '1', b: undefined, c: '', d: null } })).rejects.toMatchObject({
+    await expect(apiRequest('GET', '/api/v1/staff/unknown-resource', { query: { a: '1', b: undefined, c: '', d: null } })).rejects.toMatchObject({
       status: 404,
       code: 'NOT_FOUND',
     })
     const [url] = fetchMock.mock.calls[0] as [string]
-    expect(url).toBe('/api/v1/auth/csrf?a=1')
+    expect(url).toBe('/api/v1/staff/unknown-resource?a=1')
   })
 
   it('describeApiError: 422 INVALID_FIELD 展示具体字段与明细错误', () => {
@@ -197,5 +197,104 @@ describe('公共契约 HTTP 客户端（CSRF / Cookie / If-Match / 幂等 / 错�
     expect(describeApiError(new ApiClientError(503, 'UNAVAILABLE', 'db down'))).toContain('稍后重试')
     expect(describeApiError(new Error('raw'))).toContain('网络连接异常')
     expect(describeApiError(new ApiClientError(400, 'BAD_REQUEST', '坏请求'))).toBe('坏请求')
+  })
+
+  it('B1-FE-02 适配: 内存 CSRF 缺失时先经 recoverCsrf（GET /auth/csrf）恢复再继续写请求，不触发重验证弹窗', async () => {
+    let token: string | null = null
+    const onCsrfFailed = vi.fn()
+    configureHttpSession({
+      getCsrfToken: () => token,
+      recoverCsrf: vi.fn(async () => {
+        token = 'restored-from-auth-csrf'
+        return token
+      }),
+      onUnauthorized: vi.fn(),
+      onCsrfFailed,
+    })
+    fetchMock.mockResolvedValueOnce(jsonResponse(okEnvelope({ dept_id: 'd-new' })))
+    const res = await apiRequest('POST', '/api/v1/staff/departments', { body: { code: 'A', name: 'A' } })
+    expect(res.data).toEqual({ dept_id: 'd-new' })
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('restored-from-auth-csrf')
+    expect(onCsrfFailed).not.toHaveBeenCalled()
+  })
+
+  it('B1-FE-02 适配: 服务端返回 CSRF_FAILED 时强制刷新 CSRF 并沿用同一幂等键自动重试一次', async () => {
+    let token: string | null = 'stale-csrf'
+    const recoverCsrf = vi.fn(async (force?: boolean) => {
+      expect(force).toBe(true)
+      token = 'fresh-csrf-token'
+      return token
+    })
+    const onCsrfFailed = vi.fn()
+    configureHttpSession({
+      getCsrfToken: () => token,
+      recoverCsrf,
+      onUnauthorized: vi.fn(),
+      onCsrfFailed,
+    })
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(failEnvelope('CSRF_FAILED', '缺少或无效的 CSRF 令牌'), 403))
+      .mockResolvedValueOnce(jsonResponse(okEnvelope({ position_id: 'p-1' })))
+
+    const res = await apiRequest<{ position_id: string }>('POST', '/api/v1/staff/positions', {
+      body: { code: 'P1', name: '岗' },
+      idempotencyScope: 'test.csrf.retry',
+    })
+    expect(res.data.position_id).toBe('p-1')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const h1 = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>
+    const h2 = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>
+    expect(h1['X-CSRF-Token']).toBe('stale-csrf')
+    expect(h2['X-CSRF-Token']).toBe('fresh-csrf-token')
+    expect(h2['Idempotency-Key']).toBe(h1['Idempotency-Key'])
+    expect(onCsrfFailed).not.toHaveBeenCalled()
+  })
+
+  it('B1-FE-02 适配: CSRF 自动恢复返回空或重试仍失败时最多重试一次并回调 onCsrfFailed', async () => {
+    let token: string | null = 'bad-old'
+    const onCsrfFailed = vi.fn()
+    configureHttpSession({
+      getCsrfToken: () => token,
+      recoverCsrf: vi.fn(async () => 'still-bad'),
+      onUnauthorized: vi.fn(),
+      onCsrfFailed,
+    })
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(failEnvelope('CSRF_FAILED', '仍失败'), 403)))
+    await expect(apiRequest('POST', '/api/v1/staff/positions', { body: { code: 'X' } })).rejects.toMatchObject({
+      code: 'CSRF_FAILED',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(onCsrfFailed).toHaveBeenCalledTimes(1)
+
+    fetchMock.mockClear()
+    onCsrfFailed.mockClear()
+    configureHttpSession({
+      getCsrfToken: () => null,
+      recoverCsrf: vi.fn(async () => null),
+      onUnauthorized: vi.fn(),
+      onCsrfFailed,
+    })
+    await expect(apiRequest('POST', '/api/v1/staff/positions', { body: { code: 'Y' } })).rejects.toMatchObject({
+      code: 'CSRF_REQUIRED_LOCAL',
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(onCsrfFailed).toHaveBeenCalledTimes(1)
+  })
+
+  it('B1-FE-02 适配: apiRequest 暴露响应头 X-CSRF-Token（switch_context 下发新 CSRF）', async () => {
+    configureHttpSession({
+      getCsrfToken: () => 'pre-switch',
+      onUnauthorized: vi.fn(),
+      onCsrfFailed: vi.fn(),
+    })
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(okEnvelope({ customer_id: 'c2', site_id: 's1' }), 200, { 'X-CSRF-Token': 'new-header-csrf' }),
+    )
+    const res = await apiRequest<{ customer_id: string }>('POST', '/api/v1/portal/context', {
+      body: { member_id: 'm2' },
+    })
+    expect(res.data.customer_id).toBe('c2')
+    expect(res.csrfHeader).toBe('new-header-csrf')
   })
 })

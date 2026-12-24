@@ -69,7 +69,7 @@ async function doRevoke(payload: { reason: string }) {
   >
     <ErrorBanner :error="error" @close="error = null" />
     <div v-if="!session.csrfReady" class="muted" style="margin-bottom: 12px">
-      提示：当前缺少内存防伪令牌，强退操作前需先完成重新验证。<a href="javascript:void(0)" @click="session.openReauth('强退设备前需刷新防伪令牌')">立即验证</a>
+      提示：当前内存防伪令牌未就绪，点击操作时会自动从会话恢复，或点此<a href="javascript:void(0)" @click="session.recoverCsrf(true)">立即恢复</a>。
     </div>
     <div class="actions-row" style="margin-bottom: 12px">
       <el-button size="small" :loading="loading" @click="load">刷新设备列表</el-button>

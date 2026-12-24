@@ -19,6 +19,7 @@ const router = createAppRouter()
 
 configureHttpSession({
   getCsrfToken: () => session.csrfToken,
+  recoverCsrf: (force?: boolean) => session.recoverCsrf(Boolean(force)),
   onUnauthorized: (_err: ApiClientError) => {
     session.clearLocalSession()
     const current = router.currentRoute.value

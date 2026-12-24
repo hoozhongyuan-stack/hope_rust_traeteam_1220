@@ -35,7 +35,10 @@ export class CsrfRequiredError extends ApiClientError {
 
 export interface SessionBridge {
   getCsrfToken: () => string | null
+  /** 通过 GET /auth/csrf 从当前有效 Cookie 会话恢复 CSRF；失败返回 null（不在此层弹窗）。force=true 忽略内存旧值强制重取 */
+  recoverCsrf?: (force?: boolean) => Promise<string | null>
   onUnauthorized: (error: ApiClientError) => void
+  /** 仅在自动恢复失败或重试验证仍失败时回调，用于提示用户口令重验证 */
   onCsrfFailed: (error: ApiClientError) => void
 }
 
@@ -65,6 +68,8 @@ export interface ApiRequestOptions {
   siteId?: string | null
   idempotencyScope?: string
   headers?: Record<string, string>
+  /** 内部标记：CSRF_FAILED 后仅允许自动恢复并重试一次 */
+  _csrfRetried?: boolean
 }
 
 export const idempotencyKeys = new IdempotencyKeyStore()
@@ -93,7 +98,7 @@ function parseEtagVersion(header: string | null): number | undefined {
 
 export function describeApiError(err: unknown): string {
   if (err instanceof CsrfRequiredError || (err instanceof ApiClientError && err.code === 'CSRF_REQUIRED_LOCAL')) {
-    return '浏览器刷新或空间切换后，当前 Cookie 会话仍在，但防伪令牌需重新口令验证才能恢复写入。请点击「重新验证」登录。'
+    return '当前 Cookie 会话的防伪令牌自动恢复未成功（可能已过期或被撤销），请重新口令验证后再执行写操作。'
   }
   if (err instanceof ApiClientError) {
     if (err.code === 'INVALID_FIELD' && err.issues.length > 0) {
@@ -102,7 +107,7 @@ export function describeApiError(err: unknown): string {
         .join('；')
     }
     if (err.code === 'CSRF_FAILED') {
-      return 'CSRF 防伪校验未通过（会话 Cookie 可能已轮换），请重新口令验证后再试。'
+      return 'CSRF 防伪校验未通过（自动恢复后仍未通过，会话 Cookie 可能已失效），请重新口令验证后再试。'
     }
     if (err.code === '09_008_LOGIN_THROTTLED' || err.status === 429) {
       return `${err.message || '尝试过多'}。连续口令失败已触发锁定保护，期间已签发会话亦会失效；请稍后再试或联系组织管理员处理。`
@@ -142,7 +147,7 @@ export async function apiRequest<T = unknown>(
   method: string,
   path: string,
   options: ApiRequestOptions = {},
-): Promise<{ data: T; etagVersion?: number; requestId?: string }> {
+): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string }> {
   const upperMethod = method.toUpperCase()
   const write = isWriteMethod(upperMethod)
   const csrfExempt = CSRF_EXEMPT_PATHS.includes(path)
@@ -163,12 +168,19 @@ export async function apiRequest<T = unknown>(
     ...options.headers,
   }
 
-  const csrfToken = bridge?.getCsrfToken() ?? null
+  let csrfToken = bridge?.getCsrfToken() ?? null
   if (write) {
     // 所有写请求统一携带幂等键与原版本头；具体后端强制校验的接口传入精确 row_version。
     const scope = options.idempotencyScope || `${upperMethod}:${path}`
     headers['Idempotency-Key'] = idempotencyKeys.keyFor(scope, { method: upperMethod, path, body: options.body ?? null })
     headers['If-Match'] = `"${options.version ?? 1}"`
+    if (!csrfExempt && !csrfToken && bridge?.recoverCsrf) {
+      try {
+        csrfToken = await bridge.recoverCsrf()
+      } catch {
+        csrfToken = null
+      }
+    }
     if (!csrfExempt && !csrfToken) {
       const missingErr = new CsrfRequiredError()
       bridge?.onCsrfFailed(missingErr)
@@ -206,6 +218,7 @@ export async function apiRequest<T = unknown>(
   }
 
   const etagVersion = parseEtagVersion(response.headers.get('etag'))
+  const csrfHeader = response.headers.get('x-csrf-token') || undefined
   const text = await response.text()
   let body: Record<string, unknown> | null = null
   if (text) {
@@ -232,6 +245,18 @@ export async function apiRequest<T = unknown>(
       parseIssues(body?.errors),
       etagVersion !== undefined ? `"${etagVersion}"` : response.headers.get('etag') || undefined,
     )
+    if (response.status === 403 && err.code === 'CSRF_FAILED' && write && !csrfExempt && !options._csrfRetried && bridge?.recoverCsrf) {
+      // 中间件在进入业务前拦截 CSRF_FAILED，可安全地重新获取新会话 CSRF 并用同一幂等键重试一次。
+      let freshToken: string | null = null
+      try {
+        freshToken = await bridge.recoverCsrf(true)
+      } catch {
+        freshToken = null
+      }
+      if (freshToken) {
+        return apiRequest<T>(upperMethod, path, { ...options, _csrfRetried: true })
+      }
+    }
     if (response.status === 401 && !NO_REDIRECT_401_PATHS.includes(path)) {
       bridge?.onUnauthorized(err)
     }
@@ -248,6 +273,7 @@ export async function apiRequest<T = unknown>(
   return {
     data: body!.data as T,
     etagVersion,
+    csrfHeader,
     requestId,
   }
 }

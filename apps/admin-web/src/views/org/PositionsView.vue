@@ -28,11 +28,11 @@ const activeFilter = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 
-// 岗位角色读取接口缺口登记与本地回执缓存
-const positionRolesReadUnsupported = ref(false)
-const positionRolesNotice = ref('')
-const knownRoleMap = reactive<Record<string, string[]>>({})
-const knownSensitiveMap = reactive<Record<string, string[]>>({})
+// 服务端岗位默认角色配置回读（API-09-058 / org-position-role）
+const positionRoleConfigs = ref<
+  Array<{ id: string; dept_id: string; position_id: string; role_id: string; sensitive?: boolean; row_version?: number }>
+>([])
+const configReadError = ref<unknown>(null)
 
 // 新建岗位
 const createVisible = ref(false)
@@ -75,12 +75,12 @@ watch(
 const staffRoles = computed(() => roles.value.filter((r) => r.realm === 'staff' && r.active))
 const roleMap = computed(() => new Map(roles.value.map((r) => [r.id, r])))
 
-const currentConfiguredIds = computed<string[] | null>(() => {
+const currentConfiguredIds = computed<string[]>(() => {
   const pos = currentPosition.value
-  if (!pos || !selectedDeptId.value) return null
-  const key = `${selectedDeptId.value}:${pos.id}`
-  if (knownRoleMap[key]) return knownRoleMap[key]
-  return positionRolesReadUnsupported.value ? null : []
+  if (!pos || !selectedDeptId.value) return []
+  return positionRoleConfigs.value
+    .filter((r) => r.position_id === pos.id && r.dept_id === selectedDeptId.value)
+    .map((r) => r.role_id)
 })
 
 const currentSetKey = computed(() => [...(currentConfiguredIds.value || [])].sort().join(','))
@@ -133,23 +133,12 @@ async function loadAll() {
   roles.value = rRes.status === 'fulfilled' ? rRes.value : []
   depts.value = dRes.status === 'fulfilled' ? dRes.value : []
 
+  configReadError.value = null
   try {
-    const existing = await orgApi.tryListPositionRoles()
-    for (const row of existing) {
-      const key = `${row.dept_id}:${row.position_id}`
-      const list = knownRoleMap[key] || []
-      knownRoleMap[key] = [...list, String(row.role_id)]
-      if (row.sensitive) {
-        knownSensitiveMap[key] = [...(knownSensitiveMap[key] || []), String(row.role_id)]
-      }
-    }
-    positionRolesReadUnsupported.value = false
-    positionRolesNotice.value = ''
+    positionRoleConfigs.value = await orgApi.listPositionRoleConfigs()
   } catch (err) {
-    positionRolesReadUnsupported.value = true
-    positionRolesNotice.value =
-      '岗位角色配置列表读取接口（API-09-058 /records/org-position-role）在当前后端未开放（实测返回 404）。下方回显本会话已成功保存的配置；首次编辑某「岗位+部门」组合时请核对拟选角色后再保存。'
-    void err
+    positionRoleConfigs.value = []
+    configReadError.value = err
   }
 }
 
@@ -194,7 +183,7 @@ async function submitCreate() {
 function openRoleConfig(row: OrgPosition) {
   currentPosition.value = row
   selectedDeptId.value = depts.value.find((d) => d.state === 'active')?.id || ''
-  selectedRoleIds.value = selectedDeptId.value ? [...(knownRoleMap[`${selectedDeptId.value}:${row.id}`] || [])] : []
+  selectedRoleIds.value = selectedDeptId.value ? [...currentConfiguredIds.value] : []
   approvalId.value = ''
   roleDrawerError.value = null
   roleDrawer.value = true
@@ -225,10 +214,9 @@ async function submitRoleConfig() {
     }
     if (approvalId.value.trim()) body.approval_id = approvalId.value.trim()
     const res = await orgApi.positionRoles(pos.id, pos.row_version, body)
-    const key = `${body.dept_id}:${pos.id}`
-    knownRoleMap[key] = [...res.role_ids]
     pos.row_version = res.row_version
-    selectedRoleIds.value = [...res.role_ids]
+    // 保存后重新回读服务端岗位默认角色列表（API-09-058），确保差异基线以数据库持久值为准
+    await loadAll()
     roleDrawer.value = false
     ElMessage({
       type: 'success',
@@ -277,14 +265,7 @@ async function doTransition(payload: { reason: string }) {
     </PageHeader>
 
     <ErrorBanner :error="error" @close="error = null" @retry="loadAll" />
-    <el-alert
-      v-if="positionRolesReadUnsupported"
-      type="info"
-      show-icon
-      :closable="false"
-      :title="positionRolesNotice"
-      style="align-items: flex-start"
-    />
+    <ErrorBanner :error="configReadError" title="岗位默认角色配置回读失败" @close="configReadError = null" @retry="loadAll" />
 
     <div class="panel">
       <div class="query-bar" role="search" aria-label="岗位筛选">
@@ -409,7 +390,7 @@ async function doTransition(payload: { reason: string }) {
       <div class="panel" style="background: #F7F9FD; margin-bottom: 16px">
         <div style="font-weight: 600; margin-bottom: 8px">保存前角色差异</div>
         <div style="font-size: 12px" class="muted">
-          变更前：{{ currentConfiguredIds === null ? '未读取到（读取接口不可用）' : currentConfiguredIds.length ? currentConfiguredIds.map((id) => roleMap.get(id)?.name || id).join('、') : '（空）' }}
+          变更前（服务端 API-09-058 回读）：{{ currentConfiguredIds.length ? currentConfiguredIds.map((id) => roleMap.get(id)?.name || id).join('、') : '（空，尚未配置）' }}
         </div>
         <div class="actions-row" style="margin-top: 8px">
           <el-tag v-for="id in addedRoles" :key="`add-${id}`" type="success" size="small">新增：{{ roleMap.get(id)?.name || id }}</el-tag>

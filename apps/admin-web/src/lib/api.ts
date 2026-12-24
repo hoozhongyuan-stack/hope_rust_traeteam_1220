@@ -66,6 +66,8 @@ export const authApi = {
       idempotencyScope: 'auth.logout',
     }).then((r) => r.data),
   me: () => apiRequest<MeInfo>('GET', '/api/v1/auth/me').then((r) => r.data),
+  csrf: () =>
+    apiRequest<{ csrf: string; expires_at: string }>('GET', '/api/v1/auth/csrf').then((r) => r.data),
   completePassword: (body: { challenge_id: string; proof: string; new_password: string }) =>
     apiRequest<{ completed: boolean }>('POST', '/api/v1/auth/password/complete', {
       body,
@@ -93,12 +95,14 @@ export const sessionApi = {
 export const portalApi = {
   contexts: () =>
     apiRequest<Items<ContextOption>>('GET', '/api/v1/portal/contexts').then((r) => r.data.items || []),
-  switchContext: (memberId: string) =>
-    apiRequest<{ customer_id: string; site_id: string }>('POST', '/api/v1/portal/context', {
+  switchContext: async (memberId: string) => {
+    const r = await apiRequest<{ customer_id: string; site_id: string }>('POST', '/api/v1/portal/context', {
       body: { member_id: memberId },
       version: 1,
       idempotencyScope: `portal.context_switch:${memberId}`,
-    }).then((r) => r.data),
+    })
+    return { ...r.data, csrfFromHeader: r.csrfHeader }
+  },
 }
 
 export const orgApi = {
@@ -173,7 +177,10 @@ export const orgApi = {
         idempotencyScope: `org_position.config_roles:${positionId}:${body.dept_id}`,
       },
     ).then((r) => r.data),
-  tryListPositionRoles: () => listRecords<Record<string, unknown>>('org-position-role'),
+  listPositionRoleConfigs: () =>
+    listRecords<{ id: string; dept_id: string; position_id: string; role_id: string; sensitive?: boolean; row_version?: number }>(
+      'org-position-role',
+    ),
 
   employees: () => listRecords<OrgEmployee>('org-employee'),
   createEmployee: (body: {

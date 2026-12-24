@@ -5,6 +5,7 @@ import { describeApiError, ApiClientError, idempotencyKeys } from '@/lib/http'
 import { hasPermission, hasResourceAction } from '@/lib/permissions'
 
 let meInFlight: Promise<MeInfo | null> | null = null
+let csrfInFlight: Promise<string | null> | null = null
 
 export const useSessionStore = defineStore('session', {
   state: () => ({
@@ -79,6 +80,11 @@ export const useSessionStore = defineStore('session', {
         try {
           const info = await authApi.me()
           this.me = info
+          if (info.csrf && typeof info.csrf === 'string') {
+            this.csrfToken = info.csrf
+            this.csrfAlertMessage = ''
+            this.csrfNoticeDismissed = false
+          }
           this.meChecked = true
           return info
         } catch (err) {
@@ -105,6 +111,7 @@ export const useSessionStore = defineStore('session', {
       this.reauthDialogVisible = false
       this.meChecked = true
       meInFlight = null
+      csrfInFlight = null
       idempotencyKeys.reset()
       if (incrementEpoch) this.contextEpoch += 1
     },
@@ -132,24 +139,47 @@ export const useSessionStore = defineStore('session', {
     },
     async switchCustomerSpace(memberId: string): Promise<{ customer_id: string; site_id: string }> {
       const res = await portalApi.switchContext(memberId)
-      // 空间切换已轮换 HttpOnly Cookie，响应按契约不含 csrf_token；旧防伪令牌必须立即作废。
-      this.csrfToken = null
+      // 空间切换轮换 HttpOnly Cookie；响应体仍仅两字段，新 CSRF 由响应头 X-CSRF-Token 下发，
+      // 并在随后 fetchMe(true) 中由 auth/me.csrf 同源复核（若响应头缺失也可由 fetchMe / /auth/csrf 恢复）。
+      this.csrfToken = res.csrfFromHeader || null
       this.csrfNoticeDismissed = false
       await this.fetchMe(true)
+      if (!this.csrfToken) await this.recoverCsrf()
       this.clearSensitiveContext()
-      this.lastSwitchNotice = res
-      return res
+      this.lastSwitchNotice = { customer_id: res.customer_id, site_id: res.site_id }
+      return { customer_id: res.customer_id, site_id: res.site_id }
     },
     clearSwitchNotice(): void {
       this.lastSwitchNotice = null
+    },
+    async recoverCsrf(force = false): Promise<string | null> {
+      if (!force && this.csrfToken) return this.csrfToken
+      if (csrfInFlight) return csrfInFlight
+      csrfInFlight = (async () => {
+        try {
+          const info = await authApi.csrf()
+          if (info.csrf) {
+            this.csrfToken = info.csrf
+            this.csrfAlertMessage = ''
+            this.csrfNoticeDismissed = false
+            return info.csrf
+          }
+          return null
+        } catch {
+          return null
+        } finally {
+          csrfInFlight = null
+        }
+      })()
+      return csrfInFlight
     },
     markCsrfInvalid(_err: ApiClientError): void {
       this.csrfToken = null
       this.csrfNoticeDismissed = false
       this.csrfAlertMessage =
         _err.code === 'CSRF_REQUIRED_LOCAL'
-          ? '当前 Cookie 会话缺少内存中的防伪令牌。请重新口令验证以恢复写入能力。'
-          : '服务端拒绝了 CSRF 防伪令牌（会话可能已轮换）。请重新口令验证后再执行写操作。'
+          ? '防伪令牌自动恢复未成功（会话 Cookie 可能已失效或被撤销），请重新口令验证以恢复写入能力。'
+          : '自动恢复 CSRF 后服务端仍返回 CSRF_FAILED（会话可能已失效），请重新口令验证后再执行写操作。'
       this.openReauth(this.csrfAlertMessage)
     },
     openReauth(reason: string): void {

@@ -70,13 +70,9 @@ onMounted(() => {
 
 async function switchCustomer(item: ContextOption) {
   if (!item.member_id) return
-  if (!session.csrfReady) {
-    session.openReauth('空间切换会轮换会话 Cookie，需要当前会话防伪令牌。请先完成口令验证。')
-    return
-  }
   try {
     await ElMessageBox.confirm(
-      `目标企业/站点：${item.company} / ${item.host}\n切换后旧会话立即失效、新会话令牌仅经 HttpOnly Cookie 下发，当前页面筛选与未保存内容将被清空。`,
+      `目标企业/站点：${item.company} / ${item.host}\n切换后旧会话立即失效、新会话令牌仅经 HttpOnly Cookie 下发，新防伪令牌经响应头 X-CSRF-Token 同步恢复；当前页面筛选与未保存内容将被清空。`,
       `确认切换空间`,
       {
         confirmButtonText: '确认切换并轮换会话',
@@ -137,23 +133,21 @@ async function staffSwitchSite(item: ContextOption) {
 
     <el-alert
       v-if="lastSwitchResult"
-      type="warning"
+      type="success"
       show-icon
       closable
       style="align-items: flex-start"
+      data-test="switch-success-notice"
       @close="session.clearSwitchNotice()"
     >
-      <template #title>空间切换成功：Cookie 已轮换，写入前需重新口令验证</template>
+      <template #title>空间切换成功：Cookie 已轮换，新防伪令牌已恢复</template>
       <template #default>
         <div class="mono" style="margin-top: 4px">
           customer_id={{ lastSwitchResult.customer_id }}；site_id={{ lastSwitchResult.site_id }}
         </div>
         <div style="margin-top: 4px">
-          接口按契约只返回上述两个字段，响应体不含任何会话令牌；新 Cookie 的 CSRF 防伪值需重新验证获取。
+          响应体按契约仅含上述两个字段、不含会话令牌；新会话防伪值已由响应头 X-CSRF-Token 与 auth/me.csrf 同步恢复至内存，可立即继续写操作。
         </div>
-        <el-button size="small" type="primary" style="margin-top: 8px" @click="session.openReauth('空间切换后刷新新会话的内存防伪令牌')">
-          立即重新口令验证以恢复写入
-        </el-button>
       </template>
     </el-alert>
 
@@ -216,25 +210,15 @@ async function staffSwitchSite(item: ContextOption) {
             <div v-if="item.member_id" class="mono muted" style="margin-top: 2px">member_id：{{ item.member_id }}</div>
 
             <div style="margin-top: 16px" class="actions-row">
-              <el-tooltip
-                v-if="!item.current"
-                :disabled="session.csrfReady || session.me?.realm !== 'customer'"
-                content="切换空间需当前会话 CSRF 防伪令牌，请先重新口令验证"
-                placement="top"
+              <el-button
+                v-if="!item.current && session.me?.realm === 'customer'"
+                type="primary"
+                :loading="switching === item.member_id"
+                :data-test="`switch-space-${item.site_id}`"
+                @click="item.member_id && switchCustomer(item)"
               >
-                <span>
-                  <el-button
-                    v-if="session.me?.realm === 'customer'"
-                    type="primary"
-                    :loading="switching === item.member_id"
-                    :disabled="!session.csrfReady"
-                    :data-test="`switch-space-${item.site_id}`"
-                    @click="item.member_id && switchCustomer(item)"
-                  >
-                    切换到此空间
-                  </el-button>
-                </span>
-              </el-tooltip>
+                切换到此空间
+              </el-button>
               <el-button
                 v-if="!item.current && session.me?.realm === 'staff'"
                 type="primary"

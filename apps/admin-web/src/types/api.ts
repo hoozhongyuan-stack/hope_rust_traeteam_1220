@@ -34,6 +34,7 @@ export interface MeInfo {
   session_id: string
   site_id: string | null
   primary_dept_id: string | null
+  csrf?: string
   permissions: PermissionItem[]
 }
 
