@@ -42,9 +42,6 @@ const quoteLoading = ref(false)
 const quoteError = ref<unknown>(null)
 const customerQuote = ref<CustomerQuoteView | null>(null)
 
-const renewalNote = ref('')
-const selectedRightPreview = ref(false)
-
 // ---------------- UI-01-25 本企业成员（API-01-132/133/134，仅 realm=customer 调用） ----------------
 const members = ref<Row[]>([])
 const membersLoading = ref(false)
@@ -450,16 +447,7 @@ async function lookupQuote() {
           <div class="rtype-card"><strong>永久软件使用权</strong><p>永久授权单独成卡展示，<strong>不显示「到期失效」误导文案</strong>；仅其附带的周期性升级/运维服务有服务期限。</p></div>
           <div class="rtype-card"><strong>周期性服务期限</strong><p>展示许可期限、权益内容、剩余额度与有效截止日期（业务时区），临期显示剩余天数；当前后端未接入 B4 权益源。</p></div>
         </div>
-        <EmptyBlock description="暂无可续服务（真实权益主档依赖模块 07 B4；不展示内部商机编号、内部价格或销售跟进笔记）" />
-        <el-divider content-position="left">续费意向提交预览（G09 API-01-135 未挂载，按钮禁用）</el-divider>
-        <el-form label-position="top" @submit.prevent>
-          <el-form-item label="续费说明 note（选填，≤500 字）"><el-input v-model="renewalNote" type="textarea" :rows="3" maxlength="500" show-word-limit /></el-form-item>
-        </el-form>
-        <div class="actions-row">
-          <el-tooltip content="G09 续费接口未挂载（B2-FE-G01），按钮禁用且不发请求" placement="top"><span><el-button type="primary" disabled>提交续费意向（接口未开放）</el-button></span></el-tooltip>
-          <el-button link @click="selectedRightPreview = !selectedRightPreview">查看续费规则确认文案</el-button>
-        </div>
-        <el-alert v-if="selectedRightPreview" type="info" :closable="false" style="margin-top: 10px" title="续费意向确认文案" description="提交续费意向将通知负责人，不产生新合同、不扣款、不自动延长授权期限。同一权益同一周期重复提交由服务端 renewal_id / 业务幂等去重；已结或已定周期返回 409 01_135_RENEW_CLOSED。" />
+        <EmptyBlock description="暂无可续服务（真实权益主档依赖模块 07 B4；续费意向在线提交属 G09/模块 07 顺延项，本页不提供表单、不发起请求）" />
       </div>
     </template>
 

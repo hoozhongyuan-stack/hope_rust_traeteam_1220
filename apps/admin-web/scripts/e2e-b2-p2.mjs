@@ -1105,6 +1105,22 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     const staffPortal = await api(adminContext, 'GET', '/api/v1/portal/members')
     c.check('员工身份域调用 /portal/members 被服务端 403 01_132_MEMBER_SCOPE 拒绝（身份域隔离不共享）', staffPortal.status === 403 && staffPortal.json?.code === '01_132_MEMBER_SCOPE', `HTTP=${staffPortal.status}, code=${staffPortal.json?.code}`)
 
+    // UI-01-27 我的续费：B2 仅保留权益口径与顺延占位，字面零表单、无禁用输入/折叠文案、零续费请求
+    const renewalReqs = []
+    const onRenewalReq = (req) => { if (/\/api\/v1\/[^?#]*renewal/i.test(req.url())) renewalReqs.push(`${req.method()} ${req.url()}`) }
+    page.on('request', onRenewalReq)
+    await page.goto('/portal/renewals', { waitUntil: 'networkidle' })
+    await page.waitForTimeout(300)
+    page.off('request', onRenewalReq)
+    const renewPanel = page.locator('.panel').first()
+    await renewPanel.waitFor({ state: 'visible', timeout: 10000 })
+    const renewFormCount = await renewPanel.locator('form').count()
+    const renewInputCount = await renewPanel.locator('input, textarea').count()
+    const renewText = await renewPanel.innerText()
+    const renewForbiddenText = ['续费说明', '查看续费规则确认文案', '续费意向提交预览'].filter((t) => renewText.includes(t))
+    c.check('UI-01-27 我的续费占位为字面零表单：无 form/输入控件、无「续费说明」与折叠说明、零续费请求且保留权益口径说明', renewFormCount === 0 && renewInputCount === 0 && renewForbiddenText.length === 0 && renewalReqs.length === 0 && renewText.includes('永久软件使用权') && renewText.includes('周期性服务期限'), `forms=${renewFormCount}, inputs=${renewInputCount}, forbidden=${renewForbiddenText.join(',')}, reqs=${renewalReqs.length}`)
+    await shot(page, '59-portal-renewals-zero-form.png')
+
     // 顺延六项禁用逐项实证
     await adminPage.goto(`/cms/releases?site=${S.siteId}`, { waitUntil: 'networkidle' })
     const schedDisabled = await adminPage.locator('[data-test="scheduled-release-input"] input').first().evaluate((el) => el.disabled)
