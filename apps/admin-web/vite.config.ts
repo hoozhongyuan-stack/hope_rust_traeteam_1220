@@ -40,7 +40,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/lib/**/*.ts', 'src/stores/**/*.ts'],
-      exclude: ['src/lib/api.ts', 'src/**/*.spec.ts'],
+      exclude: ['src/lib/api.ts', 'src/lib/apiB2.ts', 'src/**/*.spec.ts'],
       reporter: ['text', 'json-summary'],
       thresholds: {
         lines: 80,

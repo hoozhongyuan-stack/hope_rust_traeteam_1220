@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, Expand, Fold, Switch } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
+import { MODULE1_PAGES, MODULE2_PAGES } from '@/lib/b2Catalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -48,8 +49,48 @@ const MENU_GROUPS: MenuGroup[] = [
       { title: '参数版本与预览', uiCode: 'UI-15-04', path: '/settings/parameters', perm: 'API-15-072' },
       { title: '工作日历与例外', uiCode: 'UI-15-05', path: '/settings/calendars', perm: 'API-15-073' },
       { title: '字典管理', uiCode: 'UI-15-07', path: '/settings/dictionaries', perm: 'API-15-077' },
-      { title: '站点配置', uiCode: 'UI-01-14', path: '/settings/sites', perm: 'API-01-083' },
     ],
+  },
+  {
+    title: '工作台与消息中心',
+    items: [
+      { title: '我的工作台（CRM 待办）', uiCode: 'UI-13-01', path: '/desk/workbench', perm: 'API-13-003', staffOnly: true },
+      { title: '个人与团队待办', uiCode: 'UI-13-03', path: '/desk/todos', perm: 'API-13-003', staffOnly: true },
+    ],
+  },
+  {
+    title: '官网管理',
+    items: [
+      ...MODULE1_PAGES.filter((p) => p.realmKind === 'staff').map((p) => ({
+        title: p.name,
+        uiCode: p.uiCode,
+        path: p.path,
+        perm: p.anyPerms?.length ? undefined : p.perm,
+        anyPerms: p.anyPerms,
+        staffOnly: true,
+      })),
+      { title: '正式 27+13 页面清单', uiCode: 'UI-01', path: '/cms/page-inventory', perm: 'API-01-083', staffOnly: true },
+    ],
+  },
+  {
+    title: 'CRM 客户管理',
+    items: MODULE2_PAGES.map((p) => ({
+      title: p.uiCode === 'UI-02-13' ? '客户确认报价只读视图' : p.name,
+      uiCode: p.uiCode,
+      path: p.path,
+      perm: p.uiCode === 'UI-02-13' ? undefined : p.anyPerms?.length ? undefined : p.perm,
+      anyPerms: p.uiCode === 'UI-02-13' ? ['API-02-105', 'API-02-136'] : p.anyPerms,
+      staffOnly: p.uiCode !== 'UI-02-13',
+    })),
+  },
+  {
+    title: '客户中心',
+    items: MODULE1_PAGES.filter((p) => p.domain === '模块 01 官网管理' && p.realmKind === 'customer').map((p) => ({
+      title: p.name,
+      uiCode: p.uiCode,
+      path: p.path,
+      anyPerms: ['API-09-087', 'API-01-083'],
+    })),
   },
 ]
 
@@ -146,7 +187,7 @@ async function onLogout() {
         <div class="brand-mark" aria-hidden="true">H</div>
         <div v-if="!(collapsed && !isNarrow)" class="brand-text">
           <div class="brand-name">经营管理平台</div>
-          <div class="brand-sub">员工与权限中心</div>
+          <div class="brand-sub">{{ session.me?.realm === 'customer' ? '客户服务中心' : '企业经营管理平台' }}</div>
         </div>
       </div>
       <el-scrollbar class="menu-scroll">
