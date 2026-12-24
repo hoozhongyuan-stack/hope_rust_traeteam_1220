@@ -309,7 +309,7 @@ python3 scripts/ci/check_docs.py
 
 ### 11.4 验证结果摘要（适配后端修复 `4f996ef` 后的前端回归）
 
-- **后端修复基线与 CI**：03 修复提交 `4f996ef`（文档提交 `7de9fc3`）自身 CI 运行 `51591889012` 四项全绿（用户转交信息）。本轮 04 前端适配实现提交及其 CI 运行号与 PROGRESS 同步回填的实现提交与 CI：`【COMMIT_CI_PLACEHOLDER】`（最终台账提交自身 CI 号随汇报给出）。
+- **CI 复核（GitHub Actions）**：03 后端修复基线提交 `4f996ef`（文档 `7de9fc3`）CI `51591889012` 四项全绿（用户转交信息）；本轮 04 前端适配实现提交 `8fea3a068ffaaf138889885b1511996ccf0d9c96` 的 CI 运行 [`51594957812`](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51594957812) 四任务全部 `success`（文档与基线检查、探测业务目录、Node、Rust）：Node 任务（pnpm 10.12.4 + Node 24）执行 `--frozen-lockfile`、类型检查、9 个测试文件 **58 项测试**与覆盖率门槛、`vite build` 全通过；Rust 任务配置未改且格式/clippy/迁移校验通过，测试累计 **252 通过 / 0 失败**。后续台账回写提交自身的 CI 运行号随交付汇报给出。
 - **本地门禁**：`vue-tsc --noEmit` 通过；`vite build` 通过（无 `@ts-ignore`、无降低检查级别）；`RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check` 通过（本轮未改任何 Rust 代码）。
 - **单元与组件测试**：Vitest 3 共 **9 个测试文件、58 项测试全部通过**。新增覆盖：`http.ts` 内存缺失经 `recoverCsrf` 恢复、`CSRF_FAILED` 强制重取并沿用同幂等键自动重试一次、重试仍失败最多一次后回调报错、`apiRequest` 提取响应头 `X-CSRF-Token`；`session` store 的 `me.csrf` 刷新恢复、空间切换头+`me.csrf` 恢复、`recoverCsrf` force 与并发去重及失败返回 null；新增 `PositionsView` 组件测试验证 `API-09-058` 服务端列表驱动“变更前”与保存后回读刷新。
 - **覆盖率（强制门槛 ≥80%）**：`src/lib/**` 与 `src/stores/**` 合计行覆盖 **97.7%**、分支 **89.94%**、函数 **98.7%**（V8 报告 `All files` Stmts/Lines 97.7、Branch 89.94、Funcs 98.7）。
