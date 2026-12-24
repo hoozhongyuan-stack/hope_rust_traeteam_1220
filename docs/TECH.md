@@ -198,9 +198,9 @@ python3 scripts/ci/check_docs.py
 - 会话防伪值（B1-FE-02）：`GET /api/v1/auth/csrf`（API-09-032）返回 `data.csrf` 与 `data.expires_at`（北京时间 ISO 8601 含偏移），`Cache-Control: no-store`，无效/缺失会话统一 401 `09_032_SESSION`；`GET /api/v1/auth/me`（API-09-028）的 `data.csrf` 与之一致。CSRF 计算仍为 `SHA256(会话令牌 + ":csrf")`，令牌仅存于 HttpOnly Cookie。API 文档所述“`auth/csrf` 还允许访客会话”中访客会话不在 B1 范围，故匿名请求当前返回 401，待后续批次访客会话落地后再开放。
 - 本次未部署、未接生产库、未新增基础设施；CI 仅使用临时 PostgreSQL 18 服务容器执行迁移校验与测试。
 
-### 10.1 已知边界与待办（B1-R13~R16、outbox 投递边界）
+### 10.1 已知边界与待办（B1-R13~R16、outbox 投递边界、B1-ACC-03 测试缺口）
 
-> 以下为第三轮复验确认的非阻断边界，已登记待后续批次或部署前处理；不影响 B1 已关闭项结论。
+> 以下为第三轮复验与 05 本轮复验（[docs/QUALITY.md](QUALITY.md) §12.3）确认的非阻断边界，已登记待后续批次或部署前处理；不影响 B1 已关闭项结论。
 
 | 编号 | 边界/限制 | 处理批次或要求 |
 |---|---|---|
@@ -209,6 +209,7 @@ python3 scripts/ci/check_docs.py
 | B1-R15 | `switch_context` 在会话已绑定站点时只能沿用原站点，跨站切换依赖重新登录，未实现 G08“跨站通过一次性码兑换”；切换响应无 `row_version`/ETag，幂等重放因旧令牌已撤销不可达（客户端丢响应需重新登录） | B2 站点/门户能力落地时实现跨站一次性码兑换与会话上下文幂等语义 |
 | B1-R16 | `redact_json` 敏感键表未包含 `legal_no/billing`；当前实体创建/流转审计未写这两字段，故未实际泄露，但后续若在审计/日志写入实体 `legal_no/billing` 存在回归风险 | B2 起在 `crates/core/src/redact.rs` 键表补齐 `legal_no/billing/tax_no` 等并补脱敏单测；新增实体审计字段前必须完成 |
 | 投递边界 | `sys_delivery_outbox` 以明文保存一次性凭据（`proof`）供本地/CI 核验；默认 `OutboxDelivery` 仅落库不实际发送短信/邮件/OTP | **部署前必须替换为真实带外投递适配器**（`AppState::with_delivery`），禁止生产使用默认 outbox 适配器；同时制定 outbox 表访问控制、保留期与清理策略（或改用不落明文的渠道适配器） |
+| B1-ACC-03 | 测试缺口（05 复验 §12.3 登记，非阻断）：新增 `sys_calendar_day`/`org_position_role` 两个记录资源未单列越权 403 负向集成用例（代码鉴权路径正确）；e2e 未单列受限账号直接输入受限 URL 的 403 项；`e2e-results.json` 的 `simulatedHttpResponses: 0` 为脚本常量而非自动计数（脚本无 HTTP mock） | 后续批次补测试，本轮不改代码：在 `apps/api/tests/b1_integration.rs` 补两资源普通员工/受限范围越权 403 负向用例；在 `run-e2e.mjs` 补受限账号直访受限路由 403 项，并将 `simulatedHttpResponses` 改为自动计数 |
 
 ### 10.2 前端联调发现的契约缺口、后端缺陷与文档差异（含 04 适配后当前状态）
 
@@ -309,7 +310,7 @@ python3 scripts/ci/check_docs.py
 
 ### 11.4 验证结果摘要（适配后端修复 `4f996ef` 后的前端回归）
 
-- **CI 复核（GitHub Actions）**：03 后端修复基线提交 `4f996ef`（文档 `7de9fc3`）CI `51591889012` 四项全绿（用户转交信息）；本轮 04 前端适配实现提交 `8fea3a068ffaaf138889885b1511996ccf0d9c96` 的 CI 运行 [`51594957812`](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51594957812) 四任务全部 `success`（文档与基线检查、探测业务目录、Node、Rust）：Node 任务（pnpm 10.12.4 + Node 24）执行 `--frozen-lockfile`、类型检查、9 个测试文件 **58 项测试**与覆盖率门槛、`vite build` 全通过；Rust 任务配置未改且格式/clippy/迁移校验通过，测试累计 **252 通过 / 0 失败**。后续台账回写提交自身的 CI 运行号随交付汇报给出。
+- **CI 复核（GitHub Actions）**：03 后端修复基线提交 `4f996ef`（文档 `7de9fc3`）CI `51591889012` 四项全绿（用户转交信息）；本轮 04 前端适配实现提交 `8fea3a068ffaaf138889885b1511996ccf0d9c96` 的 CI 运行 [`51594957812`](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51594957812) 四任务全部 `success`（文档与基线检查、探测业务目录、Node、Rust）：Node 任务（pnpm 10.12.4 + Node 24）执行 `--frozen-lockfile`、类型检查、9 个测试文件 **58 项测试**与覆盖率门槛、`vite build` 全通过；Rust 任务配置未改且格式/clippy/迁移校验通过，测试 **8 集成 + 16 单元 = 24 项通过 / 0 失败**（前端 58 项另计，不并入 Rust 口径）。后续台账回写提交自身的 CI 运行号随交付汇报给出。
 - **本地门禁**：`vue-tsc --noEmit` 通过；`vite build` 通过（无 `@ts-ignore`、无降低检查级别）；`RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check` 通过（本轮未改任何 Rust 代码）。
 - **单元与组件测试**：Vitest 3 共 **9 个测试文件、58 项测试全部通过**。新增覆盖：`http.ts` 内存缺失经 `recoverCsrf` 恢复、`CSRF_FAILED` 强制重取并沿用同幂等键自动重试一次、重试仍失败最多一次后回调报错、`apiRequest` 提取响应头 `X-CSRF-Token`；`session` store 的 `me.csrf` 刷新恢复、空间切换头+`me.csrf` 恢复、`recoverCsrf` force 与并发去重及失败返回 null；新增 `PositionsView` 组件测试验证 `API-09-058` 服务端列表驱动“变更前”与保存后回读刷新。
 - **覆盖率（强制门槛 ≥80%）**：`src/lib/**` 与 `src/stores/**` 合计行覆盖 **97.7%**、分支 **89.94%**、函数 **98.7%**（V8 报告 `All files` Stmts/Lines 97.7、Branch 89.94、Funcs 98.7）。
@@ -319,6 +320,6 @@ python3 scripts/ci/check_docs.py
   3. **B1-FE-04 日历例外回读**：`PUT .../exception` 200 后，列表 `API-15-074` 正常读取，月历 2026-12-26 格显示“调休上班”、例外明细表出现该行（1 行），页面无回显受限告警；随后新建 rev 2 锁定 rev 1 并禁改例外正常。截图 `21-calendar-exception-day.png`、`22-calendar-locked-version.png`。
   4. **B1-FE-06 岗位角色回读**：`GET /records/org-position-role` 返回 **200**，页面无 404 未开放提示；G05 保存“销售”角色 200 后重开抽屉，“变更前（服务端 API-09-058 回读）”显示“销售”且无差异时保存按钮禁用。截图 `10-g05-saved.png`、`10b-g05-server-readback.png`。
   5. **全局安全与视觉不变量**：`hope_session` 为 `HttpOnly; Secure` 且 `document.cookie` 不可读、localStorage/sessionStorage 为 0；全程 0 个 `Bearer` 头请求、所有写请求均带 `Idempotency-Key` 与 `If-Match`、会话内非豁免写请求 `X-CSRF-Token` 0 违规；1920/1440/1280/1024/768/390 六档响应式无页面横向溢出、每页单一 `h1`。
-- **仍为本地模拟/夹具（非模拟 HTTP 接口响应，明确区分）**：一次性凭据仅从本地 `sys_delivery_outbox` 表读取以模拟带外投递渠道（界面与 API 响应本身不返回 proof）；模块 10 审批单与审计员/管理员预置角色绑定使用明确标注的本地 SQL 夹具。35 张本轮干净全页截图、`e2e-results.json` 与可复跑脚本保存在工作区未提交目录 `artifacts/b1-frontend/` 并同步 `/home/trae/b1-frontend-evidence/`（已清理旧的模拟 409 截图，不与历史结果混淆）。
+- **仍为本地模拟/夹具（非模拟 HTTP 接口响应，明确区分）**：一次性凭据仅从本地 `sys_delivery_outbox` 表读取以模拟带外投递渠道（界面与 API 响应本身不返回 proof）；模块 10 审批单与审计员/管理员预置角色绑定使用明确标注的本地 SQL 夹具。35 张本轮干净全页截图、`e2e-results.json` 与可复跑脚本保存在可核验共享证据目录 `/home/trae/b1-frontend-evidence/`（未提交入仓库；已清理旧的模拟 409 截图，不与历史结果混淆）。
 
-- **仍保持登记的剩余缺口（本轮范围外/非阻断）**：`B1-FE-03`（退出 `logout` 不发送清 Cookie `Set-Cookie`，服务端已撤销会话使旧 Cookie 访问 `/auth/me` 返回 401，前端维持内存清理与提示）、`B1-FE-05`（主体硬隔离 `sys_entity`/`sys_profile` 目标隔离键导致新建非当前主体不可见/不可流转，前端维持暂停跨主体默认主体切换编排并待 02 裁决）、`B1-R13–R16`、`outbox` 投递边界，以及 `B1-FE-07–B1-FE-11` 已适配的非阻断文档/接口细节差异。
+- **仍保持登记的剩余缺口（本轮范围外/非阻断）**：`B1-FE-03`（退出 `logout` 不发送清 Cookie `Set-Cookie`，服务端已撤销会话使旧 Cookie 访问 `/auth/me` 返回 401，前端维持内存清理与提示）、`B1-FE-05`（主体硬隔离 `sys_entity`/`sys_profile` 目标隔离键导致新建非当前主体不可见/不可流转，前端维持暂停跨主体默认主体切换编排并待 02 裁决）、`B1-R13–R16`、`outbox` 投递边界，`B1-FE-07–B1-FE-11` 已适配的非阻断文档/接口细节差异，以及 `B1-ACC-03` 测试缺口（新增日历例外/岗位角色两个资源未单列越权 403 负向集成用例；e2e 未单列受限账号直访受限路由 403；`simulatedHttpResponses: 0` 为脚本常量而非自动计数；均为非阻断，后续批次补强测试，本轮不改实现代码）。
