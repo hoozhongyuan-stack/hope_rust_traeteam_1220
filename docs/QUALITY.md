@@ -513,3 +513,89 @@ $ gh run view 51568942530 --json headSha,headBranch,conclusion,event
 $ python3 scripts/ci/check_docs.py   # 通过
 $ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
 ```
+
+---
+
+## 11 B1 平台底座第四轮复验记录（整改提交 89e8696 / 台账 47b9579）
+
+> 复验日期：2026-12-24（北京时间）
+> 复验人：05 独立质量与安全
+> 复验对象：`b1/platform` 提交 `89e8696`（R11/R12 整改与边界登记）与 `47b9579`（台账），父提交 `875ef0e`（第三轮复验记录）；`origin/main=d8f85aa` 未变，未合并 `main`、无 tag。
+> 依据：`docs/requirements/` 13 份 V1.0 文档、`AGENTS.md`、`docs/QUALITY.md` §10.4 的 B1-R11/R12 与 §10.5 复验条件、负责人批准边界（只修 R11/R12，R13–R16 与投递边界登记）。
+> 方式：只读复核 `git diff 875ef0e..89e8696`、当前源码/测试/文档、CI 运行与日志；本地执行文档/基线校验。未修改实现代码，仅追加本记录并单独提交。
+> 环境：同 §8–§10；本地仍无 PostgreSQL/Docker/`cc`，测试实测证据来自 GitHub Actions 真实 PostgreSQL 18 日志。
+
+### 11.1 结论
+
+**通过（复验通过；建议负责人可将 B1 转「已验收」）。** B1-R11、B1-R12 均已真正关闭，回归无影响，边界登记与代码现状一致；仅余 2 项非阻断测试/边界细节建议后续批次补强。
+
+- **B1-R11 关闭**：`switch_context` 返回值改为 `(data, token)`，`data` 仅含 `customer_id/site_id`（`crates/iam/src/service.rs:1116-1264`），令牌只经 `HttpOnly; Secure; SameSite=Lax` Cookie 下发（`apps/api/src/handlers/iam.rs:1465-1492`）；测试断言响应 `data` 恰为 2 个字段、不含 `session_token/csrf_token/session_id/member_id/expires_at`、不含新旧令牌，旧令牌 401、新 Cookie 可访问 `/auth/me`（`apps/api/tests/b1_integration.rs:1982-2035`）。
+- **B1-R12 关闭**：新增 `reviewer_can_review`（`crates/iam/src/service.rs:1463-1513`）复用 `principal_for_account_in` + `load_rules_in` + `evaluate`，校验复核人启用员工域账号、员工 `active/leave`、绑定与关联任职有效期，并按目标对象（主体/站点/客户/部门）范围与显式禁止优先判定；`validate_approval` 与 `validate_setting_approval` 均改用统一校验（`service.rs:1530-1620`、`settings/service.rs:491-615`）；岗位角色配置传部门目标（`org.rs:525-535`），参数审批按作用域构造目标；`scope_filters_ok` 补 `dept_ids` 过滤（`crates/core/src/authz.rs:289-292`）。
+- **负向/正控测试**：规则审批受限范围复核人被拒且不消费审批单、无范围限制复核人正控（`b1_integration.rs:2490-2587`）；复核人绑定任职过期被拒（`:2588-2670`）；参数审批受限站点复核人被拒且不消费、正控（`:3610-3700`）。CI 实测 8 集成 + 16 单元 = 24 项通过。
+- **边界登记**：`docs/TECH.md` §10.1 与 `docs/PROGRESS.md`「已知边界」已登记 B1-R13~R16 与 outbox 明文落盘/默认适配器不实际发送的部署前替换要求，内容与当前代码一致，无误导。
+
+### 11.2 B1-R11 / B1-R12 逐条结果
+
+| 编号 | 结果 | 核对证据 |
+|---|---|---|
+| B1-R11（切换空间响应体令牌） | **关闭** | `switch_context` 响应体仅 `customer_id/site_id`；新令牌只经 `with_cookie` 下发，旧会话已撤销；测试校验 `data` 字段数=2、禁止字段列表、正文不含新旧令牌，并验证旧令牌 401/新 Cookie 200；`TECH.md:196` 已声明。 |
+| B1-R12（复核人范围/任职校验） | **关闭** | `reviewer_can_review` 统一校验账号/员工状态、绑定与任职有效期（`load_rules_in`）、规则数据范围（`evaluate` + `scope_filters_ok`）；规则、绑定、参数三类审批均走该函数；测试覆盖受限主体复核人、任职过期复核人、受限站点复核人被拒且不消费审批单，及无范围限制复核人正控；`TECH.md:190` 已同步口径。 |
+
+### 11.3 回归确认
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 此前通过项（首轮 16 条 / 二轮 R01–R10 / 三轮 R11–R16 判定） | **无回归** | 24 项测试全过（`8 passed` 集成、`13 passed` core、`2 passed` iam、`1 passed` settings，`0 failed/0 ignored`）；无 `#[ignore]`、无 `||` 弱断言、无静默跳过；`switch_context` 旧令牌失效/新 Cookie 可用、MFA/激活/重置、审批一次性消费、审计范围、字段脱敏、ETag、迁移分离/回退演练均保持通过。 |
+| CI 与提交一致性 | **通过** | `gh run view 51578017346`：`headSha=89e8696b2d9270baf6a063ae4175d6dd7e5d94a9`、`headBranch=b1/platform`、`conclusion=success`、`event=push`；`gh run view 51578382876`：`headSha=47b9579815bec5bc4c5522f97043aa472f22e842`、`success`；日志显示真实 `postgres:18` 启动、`migrations applied` 两次、`migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`、`account separation ok`。 |
+| 迁移与回退 | **通过** | 本轮无新增迁移（仍为 0001/0002/0003）；`it_15_04` 回退演练（0003→0002→重新迁移）保持通过；`check-separation` 权限面校验通过。 |
+| 文档与基线 | **通过** | 本地 `python3 scripts/ci/check_docs.py` 通过；`sha256sum -c SHA256SUMS.txt` 13/13 OK；`TECH.md`/追踪矩阵无旧用例名与虚报；仅 `docs/QUALITY.md` 有本次改动。 |
+| 边界登记一致性 | **一致** | 逐项核对：R13 员工 `allowed_customer_ids` 未填充（`auth.rs:1153-1157/1269-1273`）→ 已登记；R14 未知账号/客户事件审计不可见（`db/audit.rs:218-222`、`auth.rs:187-201`）→ 已登记；R15 跨站一次性码未实现、切换响应无 `row_version`、重放不可达（`service.rs:1116-1264`）→ 已登记；R16 `redact_json` 未含 `legal_no/billing` 且当前实体审计未写该字段（`core/redact.rs:8-32`、`settings/service.rs:145-152`）→ 已登记；outbox 明文落盘与默认适配器仅落库不发送（`iam/delivery.rs:34-64`、`state.rs:22`）→ 已登记部署前替换要求。`TECH.md` §10.1 与 `PROGRESS.md` 表格内容一致，无夸大或误导。 |
+
+### 11.4 残余非阻断项（建议后续批次补强）
+
+| 编号 | 等级 | 说明 |
+|---|---|---|
+| B1-R17 | 低（测试缺口） | 提交说明称“规则、绑定、参数三类审批各补受限复核人被拒负向测试”；实际新增用例为规则审批（受限主体 + 任职过期）与参数审批（受限站点），绑定类审批未单列受限复核人负向用例。因三类审批共用 `reviewer_can_review` 且规则/参数负向已覆盖，判为非阻断；建议 B4 补一条绑定审批受限复核人被拒用例。 |
+| B1-R18 | 低（边界语义） | `scope_filters_ok` 新增 `dept_ids` 过滤按目标 `dept_id` 精确匹配（`authz.rs:289-292`）；若后续存在 `scope_kind=dept_and_children` 且显式填写 `dept_ids` 的规则，子部门目标会被拒（当前 B1 规则用法与测试未触发）。建议 B2 明确“`dept_ids` 与 `dept_and_children` 组合”语义并补单测。 |
+| B1-R13~R16 / 投递边界 | 已登记 | 维持 `TECH.md` §10.1 与 `PROGRESS.md` 登记：R13/R14 待 B2/B4；R15 待 B2 站点/门户能力；R16 待 B2 补键表；outbox 部署前必须替换真实带外投递适配器并制定访问控制/保留期/清理策略。 |
+
+### 11.5 是否可转「已验收」的依据
+
+**可以转「已验收」。** 依据：
+
+1. 第三轮遗留的两项阻断 B1-R11、B1-R12 已按要求关闭，并有对应负向/正控测试与 CI 实测证据；未发现新的安全/授权/审计阻断。
+2. 首轮 16 条、第二轮 R01–R10 与第三轮已关闭项回归通过；CI 两轮 success、24 项测试全过、真实 PostgreSQL 18、迁移两次幂等与账号分离/回退演练均通过。
+3. `TECH.md` §10.1 与 `PROGRESS.md` 已如实登记 R13–R16 与投递边界，内容与代码现状一致，未将未实现项写成已完成。
+4. 建议由负责人将 `docs/PROGRESS.md` 中 B1 状态由「待验收」转「已验收」；B1-R13~R16 与 outbox 替换要求作为已登记边界在 B2/B4 及部署前跟踪，不阻断本次验收。
+
+### 11.6 未测项与限制
+
+1. 本地无 PostgreSQL/Docker/`cc`，未本地复跑 24 项测试；实测证据来自 CI 真实 PostgreSQL 18 日志（已核对提交哈希、日志与用例名）。
+2. 未做动态渗透、性能压测、备份恢复与离线安装演练；未对全部 88/135 接口逐项验收。
+3. B1-R17（绑定审批受限复核人测试缺口）与 B1-R18（`dept_ids` 与 `dept_and_children` 组合语义）为静态核对确认的非阻断项。
+
+### 11.7 证据命令摘要
+
+```text
+# 提交与分支
+$ git log --oneline -5 origin/b1/platform
+# 47b9579 B1: 进度台账回写为待验收（第四轮整改 89e8696，CI 51578017346，待 05 复验）
+# 89e8696 B1 第四轮整改：修复 B1-R11/R12 并登记 R13–R16 与投递边界
+# 875ef0e B1: 第三轮复验记录（有条件通过，残余 B1-R11~R16）
+$ git merge-base --is-ancestor origin/main HEAD && echo ok   # ok；origin/main=d8f85aa
+$ git ls-remote --tags origin                                # 空
+
+# CI（两轮均 success，真实 postgres:18）
+$ gh run view 51578017346 --json headSha,headBranch,conclusion,event
+# headSha=89e8696b2d9270baf6a063ae4175d6dd7e5d94a9, headBranch=b1/platform, conclusion=success, event=push
+$ gh run view 51578382876 --json headSha,headBranch,conclusion,event
+# headSha=47b9579815bec5bc4c5522f97043aa472f22e842, headBranch=b1/platform, conclusion=success, event=push
+# 日志：docker pull postgres:18 / migrations applied ×2
+#       migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0 / account separation ok
+#       test result: 8 passed（集成）；13 passed（core）；2 passed（iam）；1 passed（settings）
+#       合计 24 passed / 0 failed / 0 ignored
+
+# 文档与基线（本地）
+$ python3 scripts/ci/check_docs.py   # 通过
+$ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
+```
