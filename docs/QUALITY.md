@@ -287,3 +287,119 @@ $ gh run view 51543892830 --json headSha,headBranch,conclusion,event,jobs
 $ RUSTUP_TOOLCHAIN=stable cargo test --workspace --offline
 # error: linker `cc` not found（本地无 C 编译器；另默认 cargo 触发 rustup 1.100.1 镜像 404）
 ```
+
+---
+
+## 9 B1 平台底座第二轮复验记录（整改提交 dbeb3d2 / 台账 b89ec2a）
+
+> 复验日期：2026-12-24（北京时间）
+> 复验人：05 独立质量与安全
+> 复验对象：`b1/platform` 提交 `dbeb3d2`（整改）与 `b89ec2a`（台账），基于首轮验收 `3482bea` 与 `c3ad556`；`origin/main=d8f85aa` 未变，未合并 `main`、无 tag。
+> 依据：`docs/requirements/` 13 份 V1.0 文档、`AGENTS.md`、`docs/QUALITY.md` §8.3 的 16 条阻断。
+> 方式：只读复核 `git diff c3ad556..dbeb3d2`、当前源码/迁移/回退脚本、CI 运行与日志；本地执行文档与基线校验。未修改实现代码，仅追加本记录并单独提交。
+> 环境：同 §8；本地仍无 PostgreSQL/Docker/`cc`，测试实测证据来自 GitHub Actions 真实 PostgreSQL 18 日志。
+
+### 9.1 结论
+
+**不通过（复验未通过，维持「待验收」，暂不可转「已验收」）。** 16 条阻断中：
+
+- **完全关闭 6 条**：B1-QA-08（幂等动作码）、B1-QA-11（凭据尝试次数）、B1-QA-12（API-09-088/G28）、B1-QA-14（参数登记/审批/Worker 切换/日历/档案）、B1-QA-15（测试静默跳过/弱断言）、B1-QA-16（列表截断/权限面/TRUNCATE/回退演练）。
+- **主体通过（有保留）2 条**：B1-QA-03（任职有效期/可授范围，保留兼职范围解析与 full_admin 说明）、B1-QA-09（SM0905/0909/1505 与 A07，保留 A02/A03 分配池/接单资格副作用与 TECH 描述）。
+- **部分关闭、仍含残余阻断 8 条**：B1-QA-01、02、04、05、06、07、10、13。关键残余问题不是文档瑕疵，而是安全/授权/审计实质：
+
+1. **MFA 证明与密码重置/激活凭据直接返回给调用方**：`login` 对 `mfa_required` 账号把 `proof` 放在登录响应中返回（`apps/api/src/handlers/auth.rs:92-101`、`crates/iam/src/auth.rs:438-493`），拿到口令的人可直接完成 MFA，第二因子形同虚设；`create_account`/`issue_reset_challenge` 把 `proof` 返回给管理员（`crates/iam/src/org.rs:1508-1556`、`1580-1615`），管理员可代设密码，违反 API-09-011“管理员不能代设密码”和 03 正式需求 §3.2“员工核实身份后自行设置密码”。
+2. **审批单未绑定目标对象/动作且可重复使用**：`validate_approval` 与 `validate_setting_approval` 仅校验资源类型、状态、申请人、复核人，不校验 `wf_instance.object_id/action/source_version`，也不标记已使用；同一张已通过审批可跨不同账号绑定、不同规则、不同参数版本反复使用（`crates/iam/src/service.rs:1276-1356`、`crates/settings/src/service.rs:491-556`）。同时 B1 无创建/审批 `wf_instance` 的接口，测试均通过 SQL 直接造审批单（`b1_integration.rs:709-734`），真实 HTTP 链路下敏感操作无法正常完成。
+3. **org_admin 可绕过内置规则收敛重新扩权**：`check_rule_grant` 对持有 `iam_account:binding` 全量空范围规则的账号直接放行（`crates/iam/src/service.rs:1540-1552`），`create_rule` 仅在 `resource=="*"` 或字段 `full` 时要求复核（`crates/iam/src/org.rs:2530-2549`）；org_admin 可新建 `iam_member`/`sys_audit` 等具体资源的 allow 规则，不经复核即恢复被迁移移除的越界权限。
+4. **审计范围仍存在跨主体/跨客户泄露面**：审计 SQL 的实体谓词放行 `entity_id IS NULL`（`crates/db/src/audit.rs:218-222`），而 `logout`、`revoke_session`、`complete_password`（dummy principal 无 entity）及登录失败早期事件未写实体范围（`crates/iam/src/auth.rs:750-765`、`811-830`；`apps/api/src/handlers/auth.rs:267-304`），实体 A 的审计员可读取实体 B 的这些事件；内置 `auditor` 仍保留 `iam_member` list/read 全量规则（迁移 `20261224000100_b1_platform.sql:551-561` 未在整改迁移中收敛），且员工侧 `isolation_ok` 不校验 `customer_id`（`crates/core/src/authz.rs:246-260`），审计员可跨客户读取客户成员。
+5. **审计仍写联系方式明文**：`create_site`/`update_site` 审计把 `contacts` 原样写入 `sys_audit.changes`（`crates/iam/src/service.rs:797-804`、`870-881`），与 `TECH.md:154`“审计差异不含联系方式明文”不符；`sys_entity.legal_no/billing` 也不在字段裁剪范围。
+6. **文档与边界仍虚报/过期**：`TECH.md` §9 仍写“23 项总计/7 项集成测试”及已不存在的旧用例名（`TECH.md:158-166`），§10 仍把“多因素”列为未实现（`:182`）且称“审计/响应不含联系方式明文”（`:185`）；追踪矩阵仍引用旧测试名（`docs/traceability/需求追踪矩阵.md:209`、`314-315`）。实际为 8 集成 + 16 单元 = 24 项（CI 日志实测）。
+
+### 9.2 逐条复验结果（B1-QA-01 ~ 16）
+
+| 编号 | 复验结果 | 核对证据与残余说明 |
+|---|---|---|
+| B1-QA-01 | **部分关闭（残余阻断）** | 已修：`CompletePassword` 字段改为 `proof`（`models.rs:123-129`），响应含 `completed: true`（`org.rs:1736-1740`），错误码 `09_012_RESET_INVALID`/`09_012_PASSWORD_POLICY`；`create_account`/`reset` 支持 `If-Match`、`reason` 并返回 `challenge_id`/`proof`；错误 proof 的 `attempts+1` 已落库（测试 `it_09_01` 实测 attempts=1→2）；密码策略与旧会话失效已测。残余：`proof` 直接返回给管理员（`org.rs:1550-1556`、`1610-1615`），管理员可自行完成激活/重置，违反“管理员不能代设密码”；B1 无受控投递渠道且 `TECH.md` 未记录该偏离。 |
+| B1-QA-02 | **部分关闭（残余阻断）** | 已修：`mfa_required` 登录不创建 `iam_session`、不下发 Cookie，返回 `challenge_id`/`proof`；新增 `POST /auth/sessions/verify`（`routes.rs:16`、`handlers/auth.rs:116-198`）；会话新增 `mfa_verified`，`authenticate` 强制校验（`auth.rs:1031-1037`）；挑战一次性、错误 proof 409、重复使用 409、旧会话锁定失效均测试通过（`it_09_01`）。残余：MFA `proof` 随登录响应返回给口令持有人（`handlers/auth.rs:98`、`auth.rs:482-493`），攻击者仅凭口令即可完成“第二因子”，MFA 未形成独立因子；`TECH.md:182` 仍将多因素列为未实现。 |
+| B1-QA-03 | **通过（有保留）** | 已修：`load_rules_in` 关联 `org_assignment`，校验任职时间窗与员工状态 `active/leave`（`crates/iam/src/auth.rs:861-905`）；`create_binding` 校验绑定时间窗落在任职有效期内（`org.rs:2281-2316`）；实现 `caller_can_grant_role`、`check_rule_grant`、`caller_can_manage_dept`（`service.rs:1390-1595`）；测试以时钟推进验证任职结束后权限失效（`b1_integration.rs:1461-1523`）、有限权限绑定 org_admin 被 422 拒绝（`:1933-1988`）、规则/字段越权 422（`:1990-2080`）。保留：兼职任职的 `dept` 范围仍按主岗部门解析（`authz.rs:315-320`），未按绑定所属任职部门解析；`caller_can_grant_role` 的 `full_admin` 判定见 B1-QA-05 残余。 |
+| B1-QA-04 | **部分关闭（残余阻断）** | 已修：`GET /portal/contexts` 客户仅本人全部有效成员关系、员工按站点规则/会话站点过滤（`service.rs:989-1086`，测试 `:1598-1639`）；整改迁移移除 org_admin 通配及 `iam_member/sys_audit/portal` 规则（`20261224000200_b1_remediation.sql` §7），测试验证纯 org_admin 读成员/审计 403（`:1250-1307`）；`sys_audit` 列表/详情按站点/主体/客户过滤且越界详情 404（`handlers/records.rs:49-57`、`69-89`、`119-139`、`db/audit.rs:218-290`；测试 `:1698-1812`）。残余：① 审计实体谓词 `entity_id IS NULL` 放行，`logout`/`revoke_session`/`complete_password` 与早期登录失败事件无实体范围，可跨主体被审计员读取（见 9.1-4）；② 内置 `auditor` 仍可 `iam_member` list/read，且员工 `isolation_ok` 不校验 `customer_id`，审计员可跨客户读取成员；③ `org_admin` 仍保留 `cms_site` 全量规则且可通过 `create_rule` 自扩权（见 B1-QA-05）；④ `switch_context` 仍只更新当前会话 `site_id/member_id`，未按 G08 轮换会话/一次性码，也未清空旧视图上下文（`service.rs:1154-1163`）。 |
+| B1-QA-05 | **部分关闭（残余阻断）** | 已修：新增 `wf_instance` 与自审 CHECK（`20261224000200_b1_remediation.sql`）；`validate_approval` 校验审批存在、`approved`、申请人=当前操作人、复核人≠申请人且为在职有权的 staff（`service.rs:1276-1356`、`settings/service.rs:491-556`）；`create_binding` 敏感角色（org_admin/岗位敏感标记）必须审批；`create_rule` 通配/字段 full 必须审批；`update_position_roles` 校验可维护部门/可授角色并敏感审批；测试覆盖无审批/伪造/未通过/自审/无权复核/可授范围/规则与字段越权/岗位敏感（`it_09_03`）。残余：① `validate_approval`/`validate_setting_approval` 未校验 `wf_instance.object_id`、`action`、`source_version`，审批单不绑定目标且无“已使用”标记，可跨对象/重复使用（测试 helper 的 `object_id` 为随机 UUID 仍通过，`b1_integration.rs:709-734`）；② B1 无创建/审批 `wf_instance` 的接口，审批只能由 SQL 造数；③ `create_rule` 对具体资源（如 `iam_member`/`sys_audit`）不要求复核，`check_rule_grant` 对 `full_admin` 直接放行，org_admin 可自扩权；④ `effect=deny` 在 `check_rule_grant` 直接放行（`service.rs:1535-1537`），低权限规则管理员可对高权限角色建禁止规则。 |
+| B1-QA-06 | **部分关闭（残余阻断）** | 已修：`apply_field_modes` 默认掩码 `phone/mobile/email/contact/contacts`，仅 `full` 返回明文（`authz.rs:451-490`）；`get_record`/`list_records`/幂等重放均应用（`service.rs:668-701`、`db/replay.rs:49-53`）；`preview_setting` 对敏感参数只返回/审计 `[REDACTED]`（`settings/service.rs:438-444`、`654-682`）；测试验证默认掩码、full 需审批、重放掩码、敏感参数审计无明文（`it_09_02`、`it_15_02`）。残余：① `create_site`/`update_site` 审计仍写 `contacts` 原文（`service.rs:797-804`、`870-881`）；② `apply_field_modes` 仅覆盖 5 个顶层键，`legal_no`、`billing`、`branding/seo` 内嵌联系方式等未纳入字段策略；③ 重放恒按默认掩码，不按当前字段权限重算（保守但非“按当前权限重放”）。 |
+| B1-QA-07 | **部分关闭（有保留）** | 已修：CSRF 中间件校验 Cookie 会话写操作的 `X-CSRF-Token`，Bearer 豁免，Cookie 增加 `Secure`（`middleware.rs:53-77`、`handlers/auth.rs:24-26`），测试无 CSRF 403/有 CSRF 200（`it_09_01`）；`ApiOk` 按 `data.row_version` 输出 `ETag`（`error.rs:15-31`），测试 get/patch 校验；`logout`/`portal/context`/`access-check` 补幂等键，`create_account`/`reset`/`revoke_session` 补 `If-Match`/`reason`；`proof`/`member_id`/`completed`/`revoked_at` 与主要错误码修正（`09_018_CONTEXT_DENIED`、`15_128_*`、`15_129_*`、`09_085_*` 等）。残余：① 创建类响应（部门/岗位/角色/规则/站点/主体/字典/日历/预览）只返回 id、无 `row_version`，`ApiOk` 不输出 `ETag`，与“单对象成功响应含 ETag”仍有差距（`handlers/iam.rs:74` 等）；② `verify_mfa`/`logout` 的业务事务在服务内部用 `pool` 另起并提交（`handlers/auth.rs:145-172`、`217-240`），与 `start_write` 幂等事务分离，若 `finish_write` 失败会留下业务副作用与 `accepted` 凭据；③ `switch_context` 未轮换会话（见 B1-QA-04）；④ `me_view` 对禁止规则的判断仍只认 `AllAuthorized` 范围（`service.rs:1610-1616`），指定范围禁止不会从 `auth/me` 权限列表剔除。 |
+| B1-QA-08 | **通过** | 全部状态机流转 handler 的幂等 `action` 已含动作码（`org_dept/org_position/org_employee/org_handover/org_handover_item/iam_role/iam_account/cms_site/sys_entity/sys_setting/sys_dict_item` 的 `format!("...:{act}")`，见 `handlers/iam.rs:296/339/583/645/704/943/1135`、`handlers/sites.rs:148`、`handlers/settings.rs:118/319/499`），payload 也含 `action`；测试同键同 reason 先 A01 后 A02 成功执行新动作、再同动作重放返回 `replayed:true`（`b1_integration.rs:2204-2240`）。 |
+| B1-QA-09 | **通过（有保留）** | 已修：SM0905-A04/A05 离职时结束全部有效任职、停用账号、撤销会话、递增代次，并校验最后管理员（`org.rs:1034-1200`，测试 `:2242-2290`）；SM0909-A02 锁定同时撤销既有会话并递增 `auth_epoch`（`auth.rs:291-305`，测试 `:1170-1202`）；SM1505-A03 Worker 先结束同键旧 active 再激活新版本并写审计（`settings/service.rs:1598-1686`，测试 `:2768-2822`）；SM0909-A07 重开已实现 `POST /actions/iam-account/{id}/sm0909-1-a07`，重新签发激活挑战并可完成激活（`handlers/iam.rs:926-989`、`org.rs:1755-1886`，测试 `:2351-2398`）。保留：SM0905-A02 休假未实现矩阵“移出分配池”（`accepts_lead/on_duty` 未调整），A03 返岗未实现“重算接单资格”（`org.rs:1022-1033`）；`TECH.md:122` 仍写 A04/A05“需先停用账号”，与现实现（自动停用）描述不一致。 |
+| B1-QA-10 | **部分关闭（残余阻断）** | 已修：未知账号登录改为 `record_denied`（`auth.rs:197-214`）；登录成功/失败与锁定在同一事务写会话与审计（`auth.rs:279-329`、`413-539`）；`record_rejection` 对 409/412/422/428 写拒绝审计，`svc_try!` 在多数 handler 接入（`handlers/mod.rs:159-220`）；`update_site` 补 contacts/seo、`update_employee` 补脱敏 phone/email、日历例外 before 补完整 shifts、`preview_setting` 敏感值脱敏；`sys_audit` 增加 `BEFORE TRUNCATE` 触发器（迁移 §1），测试实测迁移账号 TRUNCATE 失败（`it_15_04`）。残余：① `logout`/`revoke_session` 审计未调用 `with_scope`（`auth.rs:750-765`、`811-830`），`complete_password` 使用无 entity 的 dummy principal（`handlers/auth.rs:267-304`），登录失败早期事件 entity 为空，叠加审计谓词 `entity_id IS NULL` 放行导致跨主体可见；② `create_site`/`update_site` 审计写 contacts 原文（见 B1-QA-06）；③ `verify_mfa`/`logout` 幂等与业务非同一事务（见 B1-QA-07）；④ `record_rejection` 仅覆盖接入 `svc_try!` 的路径，若某服务错误在 handler 外提前返回则不留痕。 |
+| B1-QA-11 | **通过** | `complete_password` 对 `09_012_RESET_INVALID` 错误路径通过 `fail_write` 提交 `attempts+1` 与幂等失败标记（`handlers/auth.rs:315-325`、`handlers/mod.rs:90-114`）；`verify_mfa` 错误 proof 先提交 `attempts+1` 再返回 409（`auth.rs:610-626`）；测试验证 attempts=1→2 且 5 次上限逻辑（`it_09_01`）。 |
+| B1-QA-12 | **通过** | API-09-088 重做为仅客户本人维护 `iam_member.display_name/avatar_id`（`service.rs:1183-1269`、`handlers/iam.rs:1449-1497`），不修改 `org_employee.name`；`MeProfile` 用双 Option 区分“未提交/ null 清除/ 绑定”（`models.rs:214-229`）；校验至少一项、`If-Match`、头像 `sys_file.status=ready` 且 `owner_id=本人`（`09_088_AVATAR`）；测试覆盖空提交/缺版本/员工调用/改名/未就绪/非本人/设置/清除/审计（`it_09_04` 全文）。 |
+| B1-QA-13 | **部分关闭（有保留）** | 已修：`TECH.md` 增补 API-09-035 路径与 API-09-072 目录（`TECH.md:100`、`114`），权限目录移除 API-09-050、新增 072（`permissions.rs`）；追踪矩阵补充 027/051、修正审计查询 API 编号（`需求追踪矩阵.md:209-214`）；A07 已真实实现。残余：`TECH.md:158-166` 仍写“23 项总计/7 项集成测试”及已不存在的旧用例名（实际 8 集成 + 16 单元 = 24，CI 实测）；`TECH.md:182` 仍将“多因素”列为未实现（实际已实现 API-09-009/verify）；`TECH.md:185` 仍称“审计/响应视图不含联系方式明文”（`cms_site` 审计仍含 contacts 明文）；`TECH.md:122` 与现离职实现不一致；追踪矩阵 `:209`、`:314-315` 仍引用旧用例名（`it_09_02_dept_employee_state_and_audit`、`it_09_04_state_guards`、`it_15_02_settings_dict_calendar_site_worker`）。 |
+| B1-QA-14 | **通过（有保留）** | 已修：参数登记 `PARAMS` + 类型/范围校验（`settings/service.rs:270-436`），未登记 409 `15_003_PARAM`、敏感值仅允许凭据引用；预览绑定操作者与 30 分钟 TTL、同键同范围重叠校验（`submit_setting:694-816`）；重大参数审批校验（见 B1-QA-05 残余）；`API-15-046` 动作提交校验 `If-Match`/`reason`/`evidence_ids`；Worker 到期 A04/A05 与切换 A03（`:1524-1691`）；日历时区/班次重叠/休息日无班次/锁定/新版本复制例外（`:1095-1340`）；初始化档案时区/Logo 归属/主体/版本冲突/ready_at 保留（`:1346-1500`）；测试覆盖 `it_15_02`、`it_15_03`。保留：`preview_setting` 的 revision 取 `MAX+1` 未加锁，并发预览可能撞唯一约束；`validate_evidence` 只校验 `sys_file` 存在，不校验归属/状态；`approval` 未绑定对象（B1-QA-05）。 |
+| B1-QA-15 | **通过（有保留）** | 已消除静默跳过：`TestEnv::setup` 对 `ADMIN_DATABASE_URL`/`MIGRATE_DATABASE_URL`/`DATABASE_URL` 缺失直接 `expect` 失败（`b1_integration.rs:238-245`），每个用例创建独立库并清理（`:247-288`、`:405-415`）；无 `#[ignore]`、无 `assert!(status==200 || 412)` 类弱断言；8 个集成用例覆盖账号生命周期/MFA/CSRF/ETag、权限隔离/审计/字段、授权审批/状态机/并发最后管理员、参数/Worker、日历/档案、G28、迁移分离/审计只追加/回退演练；CI 实测 8+13+2+1=24 项通过。保留：少量 `let _ =` 未使用变量（`:1524`、`:1836-1837`）；`it_09_02` 审计站点断言允许 `site_id` 为 null（`:1758-1763`），掩盖了 B1-QA-04/10 的无范围审计行；未测到审批单跨对象复用、org_admin 自扩权、auditor 跨客户读成员等残余场景。 |
+| B1-QA-16 | **通过（有保留）** | 已修：`list_records` 去掉 `LIMIT 500`，改为全量候选逐对象鉴权（`service.rs:649-675`）；`check-separation` 增加 `runtime_privilege_violations`，校验 schema CREATE、库 CREATE、表属主、TRUNCATE/TRIGGER/REFERENCES（`db/migrate.rs:30-78`、`apps/migrate/src/main.rs:101-117`），CI 输出 `violations=0`；新增 `BEFORE TRUNCATE` 触发器；`it_15_04` 在隔离库真实执行回退脚本、验证列/表/org_admin 规则恢复并重新迁移成功（`:3524-3563`）。保留：`list_records` 全量加载并逐行查询 `load_target`，大数据量下性能/内存风险未评估；回退脚本未演练“含业务数据的库保留数据”场景，仅验证结构回退与重新迁移。 |
+
+### 9.3 残余阻断与影响
+
+| 编号 | 等级 | 位置 | 问题与影响 |
+|---|---|---|---|
+| B1-R01 | 阻断 | `apps/api/src/handlers/auth.rs:92-101`；`crates/iam/src/auth.rs:438-493` | MFA 挑战 `proof` 随登录响应返回给口令持有人，攻击者仅凭口令即可调用 `/auth/sessions/verify` 完成验证；MFA 未形成独立第二因子，违反 03 正式需求 §3.2“多因素验证”与 API-09-008“二次挑战”。 |
+| B1-R02 | 阻断 | `crates/iam/src/org.rs:1508-1556`、`1580-1615` | 开通账号与密码重置的原始 `proof` 返回给发起管理员，管理员可自行完成激活/重置并设置他人密码，违反 API-09-011“管理员不能代设密码”、03 §3.2“员工核实身份后自行设置密码”。 |
+| B1-R03 | 阻断 | `crates/iam/src/service.rs:1276-1356`；`crates/settings/src/service.rs:491-556`；`migrations/20261224000200_b1_remediation.sql`（`wf_instance`） | 审批单未绑定 `object_id/action/source_version` 且无一次性使用标记，已通过审批可跨账号绑定、跨规则、跨参数版本重复使用；B1 无审批创建/决定接口，测试以 SQL 造数，真实链路敏感操作不可完成或可被复用绕过。 |
+| B1-R04 | 阻断 | `crates/iam/src/service.rs:1540-1552`；`crates/iam/src/org.rs:2530-2549`；`migrations/20261224000200_b1_remediation.sql` §7 | org_admin 的 `check_rule_grant` 走 `full_admin` 直接放行，`create_rule` 对具体资源 allow 不要求复核；org_admin 可新建 `iam_member`/`sys_audit` 等规则恢复被移除的越界权限，未经另一名有权人员复核，违反“不能自行扩大授权边界”。 |
+| B1-R05 | 阻断 | `crates/db/src/audit.rs:218-222`；`crates/iam/src/auth.rs:750-765`、`811-830`；`apps/api/src/handlers/auth.rs:267-304` | 审计实体谓词放行 `entity_id IS NULL`；`logout`/`revoke_session`/`complete_password` 与登录失败早期事件无实体范围，实体 A 的审计员可读取实体 B 的会话注销/密码完成/失败登录事件；审计隔离未真正按主体闭合。 |
+| B1-R06 | 阻断 | `crates/core/src/authz.rs:246-260`；`migrations/20261224000100_b1_platform.sql:551-561`（auditor 规则未收敛） | 员工侧 `isolation_ok` 不校验 `customer_id`，内置 `auditor` 仍拥有 `iam_member` list/read 全量规则；审计员可跨客户读取客户成员档案，违反客户企业隔离与审计人员最小权限（03 §3.3/§3.4、AGENTS §5）。 |
+| B1-R07 | 阻断 | `crates/iam/src/service.rs:797-804`、`870-881`；`docs/TECH.md:154`、`185` | `cms_site` 创建/修改审计把 `contacts`（含手机号/地址）原文写入 `sys_audit.changes`，与 `TECH.md`“审计差异不含联系方式明文”声明冲突；字段裁剪未覆盖 `legal_no/billing` 及内嵌联系方式。 |
+| B1-R08 | 中 | `apps/api/src/error.rs:15-31`；`apps/api/src/handlers/iam.rs:74` 等；`apps/api/src/handlers/auth.rs:145-172`、`217-240`；`crates/iam/src/service.rs:1154-1163` | 创建类响应无 `row_version`/`ETag`，未完全满足单对象成功响应契约；`verify_mfa`/`logout` 业务事务与幂等事务分离；`switch_context` 未轮换会话/未按 G08 一次性码切换，切换后旧视图/上下文未清空。 |
+| B1-R09 | 中 | `docs/TECH.md:122`、`158-166`、`182`、`185`；`docs/traceability/需求追踪矩阵.md:209`、`314-315` | 文档仍写 23 项/7 集成/旧用例名、将已实现的 MFA 列为未实现、声称审计无联系方式明文；追踪矩阵仍引用不存在的旧测试名，边界声明与实际不一致。 |
+| B1-R10 | 低 | `crates/iam/src/org.rs:1022-1033`；`crates/settings/src/service.rs:597-608`；`crates/settings/src/service.rs:558-577`；`crates/iam/src/service.rs:1610-1616` | SM0905-A02/A03 未实现“移出分配池/重算接单资格”；预览 revision `MAX+1` 无并发锁；证据校验只查存在不查归属/状态；`me_view` 仅对 AllAuthorized 禁止规则剔除权限点。 |
+
+### 9.4 回归确认（原通过项与工程基线）
+
+| 项 | 回归结果 | 证据 |
+|---|---|---|
+| 分支/提交 | 通过 | `origin/b1/platform=b89ec2a`，父提交 `dbeb3d2`，其父 `c3ad556`（首轮验收记录）；`origin/main=d8f85aa` 为祖先，未合并 `main`；`git ls-remote --tags origin` 为空。 |
+| CI 运行一致性 | 通过 | `gh run view 51555361285`：`headSha=dbeb3d245be83ca162e0152f42c7a4df24f0b5ae`、`headBranch=b1/platform`、`conclusion=success`；`gh run view 51555986659`：`headSha=b89ec2a07ab68c0839e59e8b2905083eeb37aa0d`、`success`；两轮均真实拉取/启动 `postgres:18`，执行两次迁移、账号分离、fmt/clippy/build/test。 |
+| 测试真实性与数量 | 通过（以 CI 实测为准） | 两轮日志均显示 `8 passed`（集成）、`13 passed`（hope-core）、`2 passed`（hope-iam）、`1 passed`（hope-settings），合计 **24 项**、`0 failed/0 ignored`；8 个集成用例逐项列出（`it_09_01..it_09_04`、`it_15_01..it_15_04`）。`TECH.md:158-166` 仍写 23 项/7 集成/旧名称，属文档未同步（B1-R09）。 |
+| 迁移与回退演练 | 通过（有保留） | 新迁移 `20261224000200_b1_remediation.sql` 只追加、不修改已发布迁移；CI 输出 `migrations applied` 两次、`migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`、`account separation ok`；`it_15_04` 在隔离库真实执行 `scripts/db/b1_remediation_rollback.sql`，验证 `mfa_verified`/`sys_file` 移除、org_admin 原规则恢复、重新迁移成功；审计 `UPDATE/DELETE` 运行账号失败、`TRUNCATE` 迁移账号被触发器拒绝。保留：回退未在含业务数据的库演练；新增迁移对既有 `iam_session.mfa_verified=false` 会使存量会话失效，需在发布说明中提示。 |
+| 文档与基线 | 通过 | 本地 `python3 scripts/ci/check_docs.py` 通过；`sha256sum -c SHA256SUMS.txt` 13/13 OK；本记录仅追加 `docs/QUALITY.md`。 |
+
+### 9.5 复验条件（关闭残余阻断后方可转已验收）
+
+1. **B1-R01/R02**：MFA 挑战 `proof`、账号激活/重置 `proof` 不得在登录/管理员响应中返回；B1 无外部渠道时，至少应改为服务端受控交付（如独立本地投递/一次性兑换端点仅对目标本人开放、管理员不可见），并补充“管理员无法取得 proof”“仅口令无法完成 MFA”的负向测试；同步更新 `TECH.md` 边界说明。
+2. **B1-R03**：审批单校验 `object_id`、`action`、`source_version` 与目标一致，增加一次性使用标记/状态迁移（已用于目标后不可复用）；明确 B1 无审批接口时的边界声明与受控造数流程，或提供最小审批创建/决定入口；补充跨对象复用、重复使用被拒测试。
+3. **B1-R04**：取消 `full_admin` 对规则授予的无条件放行（或至少要求敏感资源/扩大边界走复核），`create_rule` 将 `iam_member`、`sys_audit`、`iam_account` 等敏感资源/跨主体客户范围纳入复核范围，禁止授权人超出自身当前有效规则边界；补充 org_admin 自扩权被拒测试。
+4. **B1-R05/R06**：审计实体谓词改为 `entity_id = $7 OR (entity_id IS NULL AND account_id = $9)`，并为 `logout`/`revoke_session`/`complete_password`/登录失败事件写入站点/主体/客户范围；收敛 `auditor` 的 `iam_member` 规则或按客户范围过滤，员工侧 `isolation_ok` 对 `customer_id` 增加隔离判定；补充跨主体无范围审计、auditor 跨客户成员访问被拒测试。
+5. **B1-R07**：`create_site`/`update_site` 审计对 `contacts` 做脱敏或仅存摘要；字段策略覆盖 `legal_no`、`billing` 及内嵌联系方式；补充审计无明文测试。
+6. **B1-R08**：创建类响应补 `row_version` 或统一输出 `ETag`；`verify_mfa`/`logout` 将业务写入并入 `start_write` 同一事务（或明确失败补偿）；`switch_context` 按 G08 轮换会话/一次性码并清空旧上下文；`me_view` 对指定范围禁止规则正确剔除权限点。
+7. **B1-R09/R10**：同步 `TECH.md` §9/§10 的测试数量、用例名、MFA/审计边界；修正追踪矩阵旧用例名；补齐 SM0905-A02/A03 分配池/接单资格副作用或从“与矩阵一致”表述中移除；预览 revision 并发加锁；证据校验归属/状态。
+8. **回归门槛**：整改后重新推送并触发 CI，提供新运行编号；05 对 B1-R01~R10 逐项复验通过、且原有通过项无回归，方可由负责人决定是否转「已验收」。当前状态建议维持「待验收」，不转「已验收」。
+
+### 9.6 未测项与限制
+
+1. 本地无 PostgreSQL/Docker/`cc`，未能本地复跑 24 项测试与回退演练；本轮实测证据来自 CI 真实 PostgreSQL 18 日志（已核对提交哈希、日志与测试名称）。
+2. 未做动态渗透、并发审批复用/org_admin 自扩权复现、跨客户成员实际请求复现（以上残余项基于源码与测试缺口静态确认）；未做性能压测、备份恢复、离线安装演练。
+3. 未对全部 88/135 接口逐项验收；仅复核本批声明落地接口、首轮 16 条阻断、公共契约与迁移回退。
+4. 未核查 GitHub 分支保护/必需审批人等仓库设置；仅核对 refs、tag 与 CI 运行状态。
+
+### 9.7 证据命令摘要
+
+```text
+# 提交与分支
+$ git log --oneline -4 origin/b1/platform
+# b89ec2a B1: 进度台账回写为待验收（整改提交 dbeb3d2，CI 51555361285，16 条阻断待 05 复验）
+# dbeb3d2 B1 后端整改：修复 05 验收 16 条阻断（QUALITY.md §8.3）
+# c3ad556 B1: 独立验收记录（不通过，含阻断项与复验条件）
+$ git merge-base --is-ancestor origin/main HEAD && echo ok   # ok；origin/main=d8f85aa
+$ git ls-remote --tags origin                                # 空
+
+# CI（两轮均 success，真实 postgres:18）
+$ gh run view 51555361285 --json headSha,headBranch,conclusion,event
+# headSha=dbeb3d245be83ca162e0152f42c7a4df24f0b5ae, headBranch=b1/platform, conclusion=success, event=push
+$ gh run view 51555986659 --json headSha,headBranch,conclusion,event
+# headSha=b89ec2a07ab68c0839e59e8b2905083eeb37aa0d, headBranch=b1/platform, conclusion=success, event=push
+# 日志：docker pull postgres:18 / migrations applied ×2
+#       migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0 / account separation ok
+#       test result: 8 passed（集成：it_09_01..04、it_15_01..04）；13 passed（core）；2 passed（iam）；1 passed（settings）
+#       合计 24 passed / 0 failed / 0 ignored
+
+# 文档与基线（本地）
+$ python3 scripts/ci/check_docs.py   # 通过
+$ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
+```
