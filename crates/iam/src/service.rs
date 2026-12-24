@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hope_core::{
     ApiError, AppResult, Decision, Effect, FieldModes, Principal, Realm, ScopeKind, TargetObject,
     apply_field_modes, evaluate, find_transition,
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::{load_rules, load_rules_in, principal_for_account, principal_for_account_in};
 use crate::models::{
-    AccessCheck, ContextSwitch, CreateSite, MeProfile, UpdateSite, UpdateSiteBranding,
+    AccessCheck, ContextSwitch, CreateSite, MeProfile, SiteCodeReq, UpdateSite, UpdateSiteBranding,
 };
 use crate::state::SM0101_1;
 
@@ -282,6 +282,62 @@ pub async fn load_target(
         "org_position_role" => "org_position_role",
         "sys_profile" => "sys_profile",
         "sys_audit" => "sys_audit",
+        "cms_page" => "cms_page",
+        "cms_page_version" => "cms_page_version",
+        "cms_content" => "cms_content",
+        "cms_content_version" => "cms_content_version",
+        "cms_release" => "cms_release",
+        "cms_release_item" => "cms_release_item",
+        "cms_form" => "cms_form",
+        "cms_submission" => "cms_submission",
+        "cms_campaign" => "cms_campaign",
+        "cms_prompt" => "cms_prompt",
+        "cms_visit_event" => "cms_visit_event",
+        "cms_seo_rule" => "cms_seo_rule",
+        "cms_seo_issue" => "cms_seo_issue",
+        "cms_domain" => "cms_domain",
+        "cms_directory" => "cms_directory",
+        "cms_template" => "cms_template",
+        "cms_media" => "cms_media",
+        "cms_chat" => "cms_chat",
+        "cms_chat_line" => "cms_chat_line",
+        "cms_component" => "cms_component",
+        "cms_model" => "cms_model",
+        "cms_content_link" => "cms_content_link",
+        "cms_media_ref" => "cms_media_ref",
+        "cms_campaign_cost" => "cms_campaign_cost",
+        "crm_lead" => "crm_lead",
+        "crm_customer" => "crm_customer",
+        "crm_contact" => "crm_contact",
+        "crm_contact_method" => "crm_contact_method",
+        "crm_customer_contact" => "crm_customer_contact",
+        "crm_customer_tag" => "crm_customer_tag",
+        "crm_intent" => "crm_intent",
+        "crm_opportunity" => "crm_opportunity",
+        "crm_quote" => "crm_quote",
+        "crm_quote_line" => "crm_quote_line",
+        "crm_follow" => "crm_follow",
+        "crm_follow_revision" => "crm_follow_revision",
+        "crm_follow_plan" => "crm_follow_plan",
+        "crm_assignment" => "crm_assignment",
+        "crm_protection" => "crm_protection",
+        "crm_collaborator" => "crm_collaborator",
+        "crm_pool" => "crm_pool",
+        "crm_route_rule" => "crm_route_rule",
+        "crm_route_member" => "crm_route_member",
+        "crm_tag" => "crm_tag",
+        "crm_inquiry" => "crm_inquiry",
+        "crm_conversion" => "crm_conversion",
+        "crm_review" => "crm_review",
+        "crm_pipeline" => "crm_pipeline",
+        "crm_stage" => "crm_stage",
+        "crm_opp_contact" => "crm_opp_contact",
+        "crm_opp_product" => "crm_opp_product",
+        "crm_stage_event" => "crm_stage_event",
+        "crm_demo" => "crm_demo",
+        "crm_demo_participant" => "crm_demo_participant",
+        "crm_quote_delivery" => "crm_quote_delivery",
+        "desk_todo" => "desk_todo",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -461,7 +517,8 @@ pub async fn load_target(
             if !exists {
                 return Err(ApiError::not_found());
             }
-            t.entity_id = Some(id);
+            // B1-FE-05：主体档案本身是组织管理资源，不以自身 id 作为员工主体隔离键。
+            t.entity_id = None;
         }
         "cms_site" => {
             let exists: bool =
@@ -532,14 +589,17 @@ pub async fn load_target(
             .flatten();
         }
         "sys_profile" => {
-            let entity_id: Uuid =
-                sqlx::query_scalar("SELECT default_entity_id FROM sys_profile WHERE id = $1")
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sys_profile WHERE id = $1)")
                     .bind(id)
-                    .fetch_optional(pool)
+                    .fetch_one(pool)
                     .await
-                    .map_err(ApiError::internal)?
-                    .ok_or_else(ApiError::not_found)?;
-            t.entity_id = Some(entity_id);
+                    .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+            // B1-FE-05：初始化档案属组织管理资源，默认主体切换不触发主体硬隔离。
+            t.entity_id = None;
         }
         "session" => {
             let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>)>(
@@ -583,9 +643,464 @@ pub async fn load_target(
             t.entity_id = row.2;
             t.customer_id = row.3;
         }
+        "cms_page" => {
+            let row = sqlx::query_as::<_, (Uuid,)>("SELECT site_id FROM cms_page WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(row.0);
+        }
+        "cms_page_version" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT p.site_id, v.author_id FROM cms_page_version v JOIN cms_page p ON p.id = v.page_id WHERE v.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(row.0);
+            t.owner_employee_id = Some(row.1);
+        }
+        "cms_content" => {
+            let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM cms_content WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(owner);
+        }
+        "cms_content_version" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Uuid)>(
+                "SELECT site_id, author_id FROM cms_content_version WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = row.0;
+            t.owner_employee_id = Some(row.1);
+        }
+        "cms_release" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT site_id, owner_id FROM cms_release WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(row.0);
+            t.owner_employee_id = Some(row.1);
+        }
+        "cms_release_item" => {
+            let site: Uuid = sqlx::query_scalar(
+                "SELECT r.site_id FROM cms_release_item i JOIN cms_release r ON r.id = i.release_id WHERE i.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(site);
+        }
+        "cms_form" | "cms_submission" | "cms_campaign" | "cms_prompt" | "cms_visit_event"
+        | "cms_seo_rule" | "cms_seo_issue" | "cms_domain" => {
+            let sql = format!("SELECT site_id FROM {resource} WHERE id = $1");
+            let site: Uuid = sqlx::query_scalar(&sql)
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(site);
+        }
+        "cms_directory" => {
+            let row =
+                sqlx::query_as::<_, (Uuid,)>("SELECT site_id FROM cms_directory WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(row.0);
+        }
+        "cms_template" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+                "SELECT site_id, owner_id FROM cms_template WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = row.0;
+            t.owner_employee_id = row.1;
+        }
+        "cms_media" => {
+            let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM cms_media WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(owner);
+        }
+        "cms_chat" => {
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+                "SELECT site_id, owner_id FROM cms_chat WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(row.0);
+            t.owner_employee_id = row.1;
+        }
+        "cms_chat_line" => {
+            let site: Uuid = sqlx::query_scalar(
+                "SELECT c.site_id FROM cms_chat_line l JOIN cms_chat c ON c.id = l.chat_id WHERE l.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.site_id = Some(site);
+        }
+        "cms_component" | "cms_model" | "cms_content_link" | "cms_media_ref"
+        | "cms_campaign_cost" => {
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM {resource} WHERE id = $1)");
+            let exists: bool = sqlx::query_scalar(&sql)
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+        }
+        "crm_lead" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+                "SELECT owner_id, dept_id FROM crm_lead WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.dept_id = row.1;
+            if let Some(d) = row.1 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+        }
+        "crm_customer" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+                "SELECT owner_id, dept_id FROM crm_customer WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.dept_id = row.1;
+            t.customer_id = Some(id);
+            if let Some(d) = row.1 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            t.collaborator_employee_ids = sqlx::query_scalar(
+                "SELECT employee_id FROM crm_collaborator WHERE customer_id = $1 AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2) AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .bind(now)
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::internal)?;
+        }
+        "crm_contact" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT c.owner_id, c.dept_id, cc.customer_id FROM crm_contact ct LEFT JOIN crm_customer_contact cc ON cc.contact_id = ct.id LEFT JOIN crm_customer c ON c.id = cc.customer_id WHERE ct.id = $1 LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.dept_id = row.1;
+            t.customer_id = row.2;
+        }
+        "crm_contact_method" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT c.owner_id, c.dept_id, cc.customer_id FROM crm_contact_method m JOIN crm_contact ct ON ct.id = m.contact_id LEFT JOIN crm_customer_contact cc ON cc.contact_id = ct.id LEFT JOIN crm_customer c ON c.id = cc.customer_id WHERE m.id = $1 LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.dept_id = row.1;
+            t.customer_id = row.2;
+        }
+        "crm_customer_contact" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT cc.customer_id, c.owner_id, c.dept_id FROM crm_customer_contact cc JOIN crm_customer c ON c.id = cc.customer_id WHERE cc.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.customer_id = row.0;
+            t.owner_employee_id = row.1;
+            t.dept_id = row.2;
+        }
+        "crm_customer_tag" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT t.customer_id, c.owner_id, c.dept_id FROM crm_customer_tag t JOIN crm_customer c ON c.id = t.customer_id WHERE t.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.customer_id = row.0;
+            t.owner_employee_id = row.1;
+            t.dept_id = row.2;
+        }
+        "crm_intent" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT i.customer_id, c.owner_id, c.dept_id FROM crm_intent i LEFT JOIN crm_customer c ON c.id = i.customer_id WHERE i.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.customer_id = row.0;
+            t.owner_employee_id = row.1;
+            t.dept_id = row.2;
+        }
+        "crm_opportunity" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Uuid, Option<Uuid>)>(
+                "SELECT o.owner_id, o.customer_id, c.dept_id FROM crm_opportunity o JOIN crm_customer c ON c.id = o.customer_id WHERE o.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = Some(row.1);
+            t.dept_id = row.2;
+            t.collaborator_employee_ids = sqlx::query_scalar(
+                "SELECT employee_id FROM crm_collaborator WHERE opportunity_id = $1 AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2) AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .bind(now)
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::internal)?;
+        }
+        "crm_quote" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
+                "SELECT q.seller_id, q.customer_id, c.dept_id FROM crm_quote q JOIN crm_customer c ON c.id = q.customer_id WHERE q.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = Some(row.1);
+            t.dept_id = row.2;
+        }
+        "crm_quote_line" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
+                "SELECT q.seller_id, q.customer_id, c.dept_id FROM crm_quote_line l JOIN crm_quote q ON q.id = l.quote_id JOIN crm_customer c ON c.id = q.customer_id WHERE l.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = Some(row.1);
+            t.dept_id = row.2;
+        }
+        "crm_follow" => {
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT f.employee_id, f.lead_id, f.customer_id, c.dept_id FROM crm_follow f LEFT JOIN crm_customer c ON c.id = f.customer_id WHERE f.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = row.2;
+            t.dept_id = row.3;
+            let _ = row.1;
+        }
+        "crm_follow_revision" => {
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>)>(
+                "SELECT op_id, customer_id, dept_id FROM (SELECT r.operator_id AS op_id, f.employee_id, f.customer_id, c.dept_id FROM crm_follow_revision r JOIN crm_follow f ON f.id = r.follow_id LEFT JOIN crm_customer c ON c.id = f.customer_id WHERE r.id = $1) x",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = row.1;
+            t.dept_id = row.2;
+        }
+        "crm_follow_plan" => {
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT p.owner_id, p.lead_id, p.customer_id, c.dept_id FROM crm_follow_plan p LEFT JOIN crm_customer c ON c.id = p.customer_id WHERE p.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = row.2;
+            t.dept_id = row.3;
+            let _ = row.1;
+        }
+        "crm_assignment" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT a.new_owner, a.lead_id, a.customer_id, c.dept_id FROM crm_assignment a LEFT JOIN crm_customer c ON c.id = a.customer_id WHERE a.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.2;
+            t.dept_id = row.3;
+            let _ = row.1;
+        }
+        "crm_protection" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT COALESCE(c.owner_id, l.owner_id), p.customer_id, p.lead_id, c.dept_id FROM crm_protection p LEFT JOIN crm_customer c ON c.id = p.customer_id LEFT JOIN crm_lead l ON l.id = p.lead_id WHERE p.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.1;
+            t.dept_id = row.3;
+            let _ = row.2;
+        }
+        "crm_collaborator" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT c.owner_id, col.customer_id, c.dept_id FROM crm_collaborator col LEFT JOIN crm_customer c ON c.id = col.customer_id WHERE col.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.1;
+            t.dept_id = row.2;
+        }
+        "crm_pool"
+        | "crm_route_rule"
+        | "crm_route_member"
+        | "crm_tag"
+        | "crm_inquiry"
+        | "crm_conversion"
+        | "crm_review"
+        | "crm_pipeline"
+        | "crm_stage"
+        | "crm_opp_contact"
+        | "crm_opp_product"
+        | "crm_stage_event"
+        | "crm_demo"
+        | "crm_demo_participant"
+        | "crm_quote_delivery" => {
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM {resource} WHERE id = $1)");
+            let exists: bool = sqlx::query_scalar(&sql)
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+        }
+        "desk_todo" => {
+            let row =
+                sqlx::query_as::<_, (Uuid,)>("SELECT account_id FROM desk_todo WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            t.owner_account_id = Some(row.0);
+        }
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
+}
+
+/// B1-R13：按有效规则与业务协作为员工填充可访问客户清单（不在登录路径做额外查询）。
+async fn with_allowed_customers(
+    pool: &PgPool,
+    principal: &Principal,
+    rules: &[hope_core::EffectiveRule],
+    now: DateTime<Utc>,
+) -> Principal {
+    let mut p = principal.clone();
+    if p.realm != Realm::Staff {
+        return p;
+    }
+    let mut ids = Vec::new();
+    for r in rules {
+        if r.effect == Effect::Allow && r.starts_at <= now && r.ends_at.is_none_or(|e| e > now) {
+            for cid in &r.scope_spec.customer_ids {
+                if !ids.contains(cid) {
+                    ids.push(*cid);
+                }
+            }
+        }
+    }
+    if let Some(emp) = p.employee_id
+        && let Ok(mut collab) = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT DISTINCT customer_id FROM crm_collaborator
+            WHERE employee_id = $1 AND customer_id IS NOT NULL
+              AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(emp)
+        .bind(now)
+        .fetch_all(pool)
+        .await
+    {
+        for cid in collab.drain(..) {
+            if !ids.contains(&cid) {
+                ids.push(cid);
+            }
+        }
+    }
+    p.allowed_customer_ids = ids;
+    p
 }
 
 pub async fn authorize(
@@ -597,7 +1112,8 @@ pub async fn authorize(
     now: DateTime<Utc>,
 ) -> AppResult<Decision> {
     let rules = load_rules(pool, principal.account_id, principal.member_id, now).await?;
-    Ok(evaluate(principal, &rules, target, resource, action, now))
+    let effective = with_allowed_customers(pool, principal, &rules, now).await;
+    Ok(evaluate(&effective, &rules, target, resource, action, now))
 }
 
 /// 逐对象鉴权；拒绝时写审计（独立事务，不随业务回滚）并返回 403。
@@ -668,6 +1184,62 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "org_position_role" => "org_position_role",
         "sys_profile" => "sys_profile",
         "sys_audit" => "sys_audit",
+        "cms_domain" => "cms_domain",
+        "cms_page" => "cms_page",
+        "cms_component" => "cms_component",
+        "cms_template" => "cms_template",
+        "cms_page_version" => "cms_page_version",
+        "cms_directory" => "cms_directory",
+        "cms_content" => "cms_content",
+        "cms_model" => "cms_model",
+        "cms_content_version" => "cms_content_version",
+        "cms_content_link" => "cms_content_link",
+        "cms_release" => "cms_release",
+        "cms_release_item" => "cms_release_item",
+        "cms_media" => "cms_media",
+        "cms_media_ref" => "cms_media_ref",
+        "cms_form" => "cms_form",
+        "cms_campaign" => "cms_campaign",
+        "cms_prompt" => "cms_prompt",
+        "cms_submission" => "cms_submission",
+        "cms_visit_event" => "cms_visit_event",
+        "cms_seo_rule" => "cms_seo_rule",
+        "cms_seo_issue" => "cms_seo_issue",
+        "cms_chat" => "cms_chat",
+        "cms_chat_line" => "cms_chat_line",
+        "cms_campaign_cost" => "cms_campaign_cost",
+        "crm_lead" => "crm_lead",
+        "crm_customer" => "crm_customer",
+        "crm_contact" => "crm_contact",
+        "crm_contact_method" => "crm_contact_method",
+        "crm_customer_contact" => "crm_customer_contact",
+        "crm_tag" => "crm_tag",
+        "crm_customer_tag" => "crm_customer_tag",
+        "crm_intent" => "crm_intent",
+        "crm_inquiry" => "crm_inquiry",
+        "crm_conversion" => "crm_conversion",
+        "crm_pool" => "crm_pool",
+        "crm_route_rule" => "crm_route_rule",
+        "crm_route_member" => "crm_route_member",
+        "crm_assignment" => "crm_assignment",
+        "crm_protection" => "crm_protection",
+        "crm_review" => "crm_review",
+        "crm_collaborator" => "crm_collaborator",
+        "crm_follow" => "crm_follow",
+        "crm_follow_revision" => "crm_follow_revision",
+        "crm_follow_plan" => "crm_follow_plan",
+        "crm_pipeline" => "crm_pipeline",
+        "crm_stage" => "crm_stage",
+        "crm_opportunity" => "crm_opportunity",
+        "crm_opp_contact" => "crm_opp_contact",
+        "crm_opp_product" => "crm_opp_product",
+        "crm_stage_event" => "crm_stage_event",
+        "crm_demo" => "crm_demo",
+        "crm_quote" => "crm_quote",
+        "crm_quote_line" => "crm_quote_line",
+        "crm_demo_participant" => "crm_demo_participant",
+        "crm_quote_delivery" => "crm_quote_delivery",
+        "desk_todo" => "desk_todo",
         _ => return None,
     })
 }
@@ -701,6 +1273,7 @@ pub async fn list_records(
     if !has_any {
         return Err(ApiError::forbidden("无列表访问权限"));
     }
+    let effective = with_allowed_customers(pool, principal, &rules, now).await;
     // 先取全量候选再逐对象鉴权，避免 LIMIT 截断导致可见记录缺失（B1-QA-16）。
     let sql =
         format!("SELECT to_jsonb(t) AS row FROM {table} t ORDER BY t.updated_at DESC, t.id DESC");
@@ -720,7 +1293,7 @@ pub async fn list_records(
             Ok(t) => t,
             Err(_) => continue,
         };
-        let decision = evaluate(principal, &rules, &target, authz_resource, action, now);
+        let decision = evaluate(&effective, &rules, &target, authz_resource, action, now);
         if decision.allowed {
             hope_db::replay::scrub_public(&mut value);
             apply_field_modes(&mut value, &decision.fields);
@@ -789,9 +1362,10 @@ pub async fn access_check(
     .await?;
     let principal = principal_for_account(pool, input.account_id, None, now).await?;
     let rules = load_rules(pool, principal.account_id, principal.member_id, now).await?;
+    let effective = with_allowed_customers(pool, &principal, &rules, now).await;
     let target = load_target(pool, &input.resource, input.object_id, now).await?;
     let decision = evaluate(
-        &principal,
+        &effective,
         &rules,
         &target,
         &input.resource,
@@ -1149,6 +1723,265 @@ pub async fn contexts(
     }
 }
 
+/// API-09-025 申请跨域登录一次性码（B1-R15）：校验当前成员对目标站点的有效准入，
+/// 仅返回明文一次性码一次；库内只保存摘要，不跨站共享 Cookie。
+pub async fn issue_site_code(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    input: &SiteCodeReq,
+) -> AppResult<Value> {
+    let principal = ctx.principal;
+    if principal.realm != Realm::Customer {
+        return Err(ApiError::conflict("09_025_SITE", "目标未授权"));
+    }
+    let Some(member_id) = principal.member_id else {
+        return Err(ApiError::conflict("09_025_SITE", "目标未授权"));
+    };
+    let Some(customer_id) = principal.customer_id else {
+        return Err(ApiError::conflict("09_025_SITE", "目标未授权"));
+    };
+    let path = input.return_path.trim();
+    if path.is_empty()
+        || path.len() > 512
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\r')
+        || path.contains('\n')
+    {
+        return Err(ApiError::invalid_field("return_path", "仅允许本站相对路径"));
+    }
+    let allowed: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM iam_member_site ms
+            JOIN cms_site s ON s.id = ms.site_id
+            JOIN iam_member m ON m.id = ms.member_id
+            WHERE ms.member_id = $1 AND ms.site_id = $2
+              AND m.account_id = $3 AND m.state = 'active'
+              AND (m.ends_at IS NULL OR m.ends_at > $4)
+              AND ms.starts_at <= $4 AND (ms.ends_at IS NULL OR ms.ends_at > $4)
+              AND s.status IN ('active', 'maintenance')
+        )
+        "#,
+    )
+    .bind(member_id)
+    .bind(input.site_id)
+    .bind(principal.account_id)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !allowed {
+        return Err(ApiError::conflict("09_025_SITE", "目标未授权"));
+    }
+    let code = crate::auth::generate_token();
+    let digest = crate::auth::hash_token(&code);
+    let expires_at = ctx.now + Duration::minutes(5);
+    sqlx::query(
+        r#"
+        INSERT INTO iam_challenge (account_id, purpose, digest, expires_at, context, created_at, updated_at)
+        VALUES ($1, 'site_code', $2, $3, $4, $5, $5)
+        "#,
+    )
+    .bind(principal.account_id)
+    .bind(&digest)
+    .bind(expires_at)
+    .bind(json!({
+        "site_id": input.site_id,
+        "member_id": member_id,
+        "customer_id": customer_id,
+        "return_path": path,
+    }))
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let scoped = ctx.scoped_customer(customer_id).scoped_site(input.site_id);
+    write_audit(
+        tx,
+        &scoped,
+        "portal.site_code",
+        "iam_challenge",
+        None,
+        None,
+        Some(json!({
+            "site_id": input.site_id,
+            "member_id": member_id,
+            "return_path": path,
+            "expires_at": expires_at,
+        })),
+    )
+    .await?;
+    Ok(json!({
+        "code": code,
+        "expires_at": hope_core::format_beijing(expires_at),
+    }))
+}
+
+/// 兑换前按摘要定位账号（用于幂等键主体归属），不消费挑战。
+pub async fn site_code_account(pool: &PgPool, code: &str) -> AppResult<Option<Uuid>> {
+    let digest = crate::auth::hash_token(code.trim());
+    sqlx::query_scalar(
+        "SELECT account_id FROM iam_challenge WHERE purpose = 'site_code' AND digest = $1 LIMIT 1",
+    )
+    .bind(digest)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)
+}
+
+/// API-09-026 兑换本站客户会话（B1-R15）：一次性核销并签发目标站点独立客户会话。
+pub async fn exchange_site_code(
+    tx: &mut Transaction<'_, Postgres>,
+    config: &hope_core::Config,
+    now: DateTime<Utc>,
+    trace_key: &str,
+    code: &str,
+    device: Option<&str>,
+) -> AppResult<(Value, String, Uuid)> {
+    let digest = crate::auth::hash_token(code.trim());
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            String,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+            Value,
+        ),
+    >(
+        r#"
+        SELECT id, account_id, purpose, expires_at, used_at, context
+        FROM iam_challenge
+        WHERE purpose = 'site_code' AND digest = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(&digest)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some((challenge_id, account_id, _purpose, expires_at, used_at, context)) = row else {
+        return Err(ApiError::conflict("09_026_CODE", "无效或已使用"));
+    };
+    if used_at.is_some() || expires_at <= now {
+        return Err(ApiError::conflict("09_026_CODE", "无效或已使用"));
+    }
+    let site_id: Uuid = context
+        .get("site_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::conflict("09_026_CODE", "无效或已使用"))?;
+    let member_id: Uuid = context
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::conflict("09_026_CODE", "无效或已使用"))?;
+    let customer_id: Option<Uuid> = context
+        .get("customer_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let acc = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT realm, state, auth_epoch FROM iam_account WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some((realm, state, epoch)) = acc else {
+        return Err(ApiError::conflict("09_026_CODE", "无效或已使用"));
+    };
+    if realm != "customer" || state != "active" {
+        return Err(ApiError::conflict("09_026_CODE", "无效或已使用"));
+    }
+    let allowed: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM iam_member_site ms
+            JOIN cms_site s ON s.id = ms.site_id
+            JOIN iam_member m ON m.id = ms.member_id
+            WHERE ms.member_id = $1 AND ms.site_id = $2 AND m.account_id = $3
+              AND m.state = 'active' AND (m.ends_at IS NULL OR m.ends_at > $4)
+              AND ms.starts_at <= $4 AND (ms.ends_at IS NULL OR ms.ends_at > $4)
+              AND s.status IN ('active', 'maintenance')
+        )
+        "#,
+    )
+    .bind(member_id)
+    .bind(site_id)
+    .bind(account_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !allowed {
+        return Err(ApiError::conflict("09_026_CODE", "无效或已使用"));
+    }
+    let token = crate::auth::generate_token();
+    let token_hash = crate::auth::hash_token(&token);
+    let session_expires = now + Duration::minutes(config.session_ttl_minutes);
+    let session_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO iam_session
+            (account_id, token_hash, site_id, member_id, device, epoch, mfa_verified,
+             last_seen_at, expires_at, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $7, $7)
+        RETURNING id
+        "#,
+    )
+    .bind(account_id)
+    .bind(&token_hash)
+    .bind(site_id)
+    .bind(member_id)
+    .bind(device)
+    .bind(epoch)
+    .bind(now)
+    .bind(session_expires)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    sqlx::query(
+        "UPDATE iam_challenge SET used_at = $2, attempts = attempts + 1, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let audit_event = AuditEvent::allow(
+        trace_key,
+        account_id.to_string(),
+        "auth.site_code_exchange",
+        "iam_session",
+        Some(session_id),
+        Some(json!({
+            "before": null,
+            "after": {
+                "member_id": member_id,
+                "site_id": site_id,
+                "expires_at": session_expires,
+                "challenge_id": challenge_id
+            }
+        })),
+        now,
+    )
+    .with_account(Some(account_id))
+    .with_origin("api")
+    .with_scope(Some(site_id), None, customer_id);
+    audit::write_tx(tx, &audit_event)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok((
+        json!({
+            "member_id": member_id,
+            "expires_at": hope_core::format_beijing(session_expires),
+        }),
+        token,
+        session_id,
+    ))
+}
+
 /// API-09-018 选择客户空间：按 member_id 校验本人有效成员关系与站点准入，
 /// 轮换会话（旧会话立即失效并签发新会话凭据）并清空旧上下文（B1-R07 / G08）。
 /// 返回 `(响应数据, 新会话令牌)`：响应数据仅含 `customer_id`/`site_id`（API-09-018），
@@ -1157,7 +1990,7 @@ pub async fn switch_context(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     input: &ContextSwitch,
-) -> AppResult<(Value, String)> {
+) -> AppResult<(Value, String, Uuid)> {
     let principal = ctx.principal;
     if principal.realm != Realm::Customer {
         return Err(ApiError::conflict("09_018_CONTEXT_DENIED", "空间未授权"));
@@ -1293,13 +2126,15 @@ pub async fn switch_context(
         })),
     )
     .await?;
-    // API-09-018 仅返回 customer_id/site_id；会话令牌只经 Cookie 下发（B1-R11）。
+    // API-09-018 返回 customer_id/site_id 与会话新版本（B1-R15）；会话令牌只经 Cookie 下发（B1-R11）。
     Ok((
         json!({
             "customer_id": customer_id,
-            "site_id": site_id
+            "site_id": site_id,
+            "row_version": 1
         }),
         token,
+        new_session_id,
     ))
 }
 

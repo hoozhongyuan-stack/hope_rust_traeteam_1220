@@ -13,6 +13,7 @@ path = "src/main.rs"
 hope-core.workspace = true
 hope-db.workspace = true
 hope-settings.workspace = true
+hope-crm.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 tracing.workspace = true

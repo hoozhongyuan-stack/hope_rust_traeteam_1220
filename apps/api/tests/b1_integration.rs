@@ -801,6 +801,17 @@ async fn create_customer(
     .fetch_one(pool)
     .await
     .expect("customer account");
+    // B2：iam_member.customer_id 已补物理外键，客户夹具同时建 crm_customer。
+    sqlx::query(
+        "INSERT INTO crm_customer (id, code, name, kind, first_source, lifecycle, ownership, created_at, updated_at) VALUES ($1, $2, $3, 'enterprise', '测试', 'prospect', 'private', $4, $4) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(customer_id)
+    .bind(format!("CU-{}", &customer_id.simple().to_string()[..12]))
+    .bind(format!("测试客户-{login}"))
+    .bind(fixed_now())
+    .execute(pool)
+    .await
+    .expect("crm customer fixture");
     let member_id: Uuid = sqlx::query_scalar(
         "INSERT INTO iam_member (account_id, customer_id, state, approved_at) VALUES ($1, $2, 'active', $3) RETURNING id",
     )
@@ -1216,6 +1227,20 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .await;
     assert_eq!(with_csrf.status, 200, "{}", with_csrf.body);
     assert_eq!(with_csrf.body["data"]["revoked"], true);
+    // B1-FE-03：logout 响应清除同 Path/Domain/Secure/HttpOnly/SameSite 的会话 Cookie（Max-Age=0）。
+    let cleared = with_csrf.set_cookie_raw();
+    assert!(
+        cleared.starts_with("hope_session=;"),
+        "应清除会话 Cookie: {cleared}"
+    );
+    for flag in ["Max-Age=0", "Path=/", "HttpOnly", "Secure", "SameSite=Lax"] {
+        assert!(cleared.contains(flag), "清除 Cookie 缺少 {flag}: {cleared}");
+    }
+    let after_logout_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .cookie(Some(&cookie_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(after_logout_me.status, 401, "注销后旧会话必须已撤销");
     let logout_scope: Option<Uuid> = sqlx::query_scalar(
         "SELECT entity_id FROM sys_audit WHERE action = 'auth.logout' AND account_id = $1 ORDER BY happened_at DESC, id DESC LIMIT 1",
     )
@@ -2073,14 +2098,15 @@ async fn it_09_02_permission_isolation_audit_fields() {
     );
     assert_ne!(rotated_token, cust_token);
     assert!(own_switch.set_cookie_raw().contains("Secure"));
-    // R11/API-09-018：响应体仅含 customer_id/site_id，不得出现任何会话令牌/凭据
+    // R11/API-09-018 + B1-R15：响应体仅含 customer_id/site_id/row_version，不得出现任何会话令牌/凭据
     let switch_data = own_switch.body["data"].as_object().unwrap();
     assert_eq!(
         switch_data.len(),
-        2,
-        "选择空间响应仅允许 customer_id/site_id: {}",
+        3,
+        "选择空间响应仅允许 customer_id/site_id/row_version: {}",
         own_switch.body
     );
+    assert_eq!(switch_data["row_version"], 1);
     for forbidden in [
         "session_token",
         "csrf_token",
@@ -4800,6 +4826,20 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B2 回退演练（须先于 B1 0003/0002 回退，因 wf_instance/sys_file 被 cms_*/crm_* 引用）
+    let rollback_b2 = include_str!("../../../scripts/db/b2_cms_crm_rollback.sql");
+    sqlx::raw_sql(rollback_b2)
+        .execute(&migrator)
+        .await
+        .expect("b2 rollback script");
+    let b2_tables_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND ((table_name LIKE 'cms_%' AND table_name <> 'cms_site') OR table_name LIKE 'crm_%' OR table_name = 'desk_todo')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b2_tables_left, 0, "B2 回退后 cms_*/crm_*/desk_todo 应移除");
+
     // 回退脚本演练（第三轮 0003 先行）：outbox/审批消费标记移除、auditor 规则恢复
     let rollback3 = include_str!("../../../scripts/db/b1_round3_rollback.sql");
     sqlx::raw_sql(rollback3)
@@ -4885,6 +4925,13 @@ async fn it_15_04_migration_separation_audit_rollback() {
         auditor_rules, 0,
         "重新迁移后 auditor 不得保留 iam_member 规则"
     );
+    let b2_restored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'crm_lead')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(b2_restored, "重新迁移后 B2 表应恢复");
 
     let _ = runtime.close().await;
     let _ = migrator.close().await;

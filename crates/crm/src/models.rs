@@ -1,0 +1,374 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+// ---------------- CMS ----------------
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSiteCopy {
+    pub code: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDomain {
+    pub host: String,
+    pub primary_flag: Option<bool>,
+    pub redirect_main: Option<bool>,
+    #[serde(default)]
+    pub certificate_ref: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePage {
+    pub site_id: Uuid,
+    pub title: String,
+    pub kind: String,
+    pub path: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePage {
+    pub title: Option<String>,
+    pub path: Option<String>,
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavePageVersion {
+    #[serde(default)]
+    pub page_id: Option<Uuid>,
+    pub title: String,
+    pub path: String,
+    pub kind: String,
+    pub layout: Value,
+    pub seo: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateContentVersion {
+    #[serde(default)]
+    pub content_id: Option<Uuid>,
+    pub kind: String,
+    pub title: String,
+    pub body: Value,
+    #[serde(default)]
+    pub media_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateForm {
+    pub code: String,
+    pub title: String,
+    pub kind: String,
+    pub fields: Value,
+    pub guard: Value,
+    pub success_action: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSubmit {
+    pub revision: i32,
+    pub payload: Value,
+    #[serde(default)]
+    pub attribution: Option<Value>,
+    pub consent: bool,
+    #[serde(default)]
+    pub challenge: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRelease {
+    pub versions: Vec<Uuid>,
+    #[serde(default)]
+    pub content_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub scheduled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRelease {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CmsActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub approval_id: Option<Uuid>,
+}
+
+// ---------------- CRM ----------------
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateLead {
+    pub title: String,
+    pub source: String,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub product_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignItem {
+    pub lead_id: Uuid,
+    pub row_version: i64,
+    pub employee_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchAssign {
+    pub items: Vec<AssignItem>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchLead {
+    pub company: Option<String>,
+    pub person: Option<String>,
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadPoolReq {
+    pub reason: String,
+    #[serde(default)]
+    pub pool_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConvertLead {
+    #[serde(default)]
+    pub customer_id: Option<Uuid>,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub contact_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCustomer {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    #[serde(default)]
+    pub credit_code: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchCustomer {
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub industry: Option<String>,
+    pub scale: Option<String>,
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMethodInput {
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddContact {
+    #[serde(default)]
+    pub contact_id: Option<Uuid>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub methods: Vec<ContactMethodInput>,
+    pub roles: Vec<String>,
+    pub main_flag: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectionReq {
+    pub reason: String,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateFollow {
+    #[serde(default)]
+    pub lead_id: Option<Uuid>,
+    #[serde(default)]
+    pub customer_id: Option<Uuid>,
+    pub method: String,
+    pub happened_at: DateTime<Utc>,
+    pub body: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowRevisionReq {
+    pub body: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateFollowPlan {
+    #[serde(default)]
+    pub customer_id: Option<Uuid>,
+    #[serde(default)]
+    pub lead_id: Option<Uuid>,
+    pub subject: String,
+    pub due_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanActionReq {
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub follow_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateOpportunity {
+    pub customer_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub stage_id: Uuid,
+    pub expected: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchOpportunity {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvanceStage {
+    pub stage_id: Uuid,
+    #[serde(default)]
+    pub evidence_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteLineInput {
+    pub title: String,
+    pub unit: String,
+    pub qty: String,
+    pub unit_price: String,
+    pub tax_rate: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateQuote {
+    #[serde(default)]
+    pub prior_id: Option<Uuid>,
+    pub valid_until: NaiveDate,
+    pub tax_included: bool,
+    pub lines: Vec<QuoteLineInput>,
+    #[serde(default)]
+    pub discount: Option<String>,
+    pub terms: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferCustomer {
+    pub employee_id: Uuid,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCollaborator {
+    pub employee_id: Uuid,
+    pub role: String,
+    pub grants: Vec<String>,
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePool {
+    pub code: String,
+    pub kind: String,
+    pub scope: Value,
+    #[serde(default)]
+    pub first_hours: Option<i32>,
+    #[serde(default)]
+    pub lead_days: Option<i32>,
+    #[serde(default)]
+    pub customer_days: Option<i32>,
+    #[serde(default)]
+    pub stale_days: Option<i32>,
+    pub daily_limit: i32,
+    #[serde(default)]
+    pub holding_limit: Option<i32>,
+    #[serde(default)]
+    pub cooldown_days: Option<i32>,
+    pub reminder: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolClaim {
+    pub kind: String,
+    pub object_id: Uuid,
+    pub object_version: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub pool_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonOnly {
+    pub reason: String,
+}

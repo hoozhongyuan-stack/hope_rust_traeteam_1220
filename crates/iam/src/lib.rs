@@ -22,7 +22,8 @@ pub use org::{
 pub use service::{
     WriteCtx, access_check, audit_event, authorize, authorize_or_deny, caller_can_grant_role,
     caller_can_manage_dept, check_if_match, check_rule_grant, contexts, create_site,
-    dept_ancestors, dept_target, employee_context, get_record, list_records, load_target, me_view,
-    require_len, reviewer_can_review, switch_context, transition_site, update_me_profile,
-    update_site, update_site_branding, validate_approval, write_audit, write_policy_event,
+    dept_ancestors, dept_target, employee_context, exchange_site_code, get_record, issue_site_code,
+    list_records, load_target, me_view, require_len, reviewer_can_review, site_code_account,
+    switch_context, transition_site, update_me_profile, update_site, update_site_branding,
+    validate_approval, write_audit, write_policy_event,
 };

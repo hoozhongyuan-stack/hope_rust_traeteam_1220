@@ -234,6 +234,21 @@ pub struct ContextSwitch {
     pub member_id: Uuid,
 }
 
+/// API-09-025 申请跨域登录一次性码（B1-R15）。
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteCodeReq {
+    pub site_id: Uuid,
+    pub return_path: String,
+}
+
+/// API-09-026 兑换本站客户会话（B1-R15）。
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteCodeExchange {
+    pub code: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSite {

@@ -5,6 +5,7 @@ members = [
     "crates/db",
     "crates/iam",
     "crates/settings",
+    "crates/crm",
     "apps/api",
     "apps/worker",
     "apps/migrate",
@@ -22,7 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net
 tower = { version = "0.5", features = ["util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "chrono", "json", "bigdecimal"] }
 uuid = { version = "1", features = ["v7", "v4", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 tracing = "0.1"
@@ -33,11 +34,13 @@ hex = "0.4"
 rand = "0.8"
 http = "1"
 serde_urlencoded = "0.7"
+bigdecimal = { version = "0.4", default-features = false, features = ["std"] }
 
 hope-core = { path = "crates/core" }
 hope-db = { path = "crates/db" }
 hope-iam = { path = "crates/iam" }
 hope-settings = { path = "crates/settings" }
+hope-crm = { path = "crates/crm" }
 
 [profile.dev]
 debug = 0

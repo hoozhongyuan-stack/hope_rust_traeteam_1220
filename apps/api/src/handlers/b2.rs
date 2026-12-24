@@ -1,0 +1,1975 @@
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use hope_core::{ApiError, Principal, Realm, TargetObject};
+use hope_crm::models::{
+    AddContact, AdvanceStage, BatchAssign, CmsActionReq, ConvertLead, CreateCollaborator,
+    CreateContentVersion, CreateCustomer, CreateDomain, CreateFollow, CreateFollowPlan, CreateForm,
+    CreateLead, CreateOpportunity, CreatePage, CreatePool, CreateQuote, CreateRelease,
+    CreateSiteCopy, FollowRevisionReq, PatchCustomer, PatchLead, PatchOpportunity, PlanActionReq,
+    PoolActionReq, PoolClaim, ProtectionReq, PublicSubmit, ReasonOnly, RestoreRelease,
+    SavePageVersion, TransferCustomer, UpdatePage,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
+use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx, header_str};
+use crate::handlers::{
+    WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
+};
+use crate::state::AppState;
+use crate::svc_try;
+
+fn api_err(req_id: &str, e: ApiError) -> ApiErr {
+    map_err(req_id, e)
+}
+
+fn create_target(principal: &Principal, resource: &'static str, id: Uuid) -> TargetObject {
+    TargetObject {
+        resource,
+        id,
+        owner_employee_id: principal.employee_id,
+        dept_id: principal.primary_dept_id,
+        site_id: principal.site_id,
+        ..Default::default()
+    }
+}
+
+fn site_target(site_id: Uuid, resource: &'static str) -> TargetObject {
+    TargetObject {
+        resource,
+        id: site_id,
+        site_id: Some(site_id),
+        ..Default::default()
+    }
+}
+
+fn no_target(resource: &'static str, id: Uuid) -> TargetObject {
+    TargetObject {
+        resource,
+        id,
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenderQuery {
+    host: String,
+    path: String,
+    terminal: String,
+}
+
+/// API-01-001 解析官网页面（公开渲染服务，仅返回已发布快照）。
+pub async fn render_page(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    ApiQuery(q): ApiQuery<RenderQuery>,
+) -> ApiResult {
+    let now = state.now();
+    let data = hope_crm::cms::render_page(&state.pool, &q.host, &q.path, &q.terminal, now)
+        .await
+        .map_err(|e| api_err(&ctx.request_id, e))?;
+    Ok(ApiOk::new(&ctx.request_id, data))
+}
+
+// ---------------- 站点复制、域名、页面与装修 ----------------
+
+/// API-01-011 复制站点。
+pub async fn copy_site(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateSiteCopy>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(id, "cms_site");
+    authorize_target(&state, &req_id, &principal, &target, "cms_site", "create").await?;
+    let action = "cms_site.copy";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let new_id = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_site",
+        Some(id),
+        hope_crm::cms::copy_site(&mut tx, &wctx, id, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_site", new_id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"site_id": new_id, "id": new_id, "status": "draft"}),
+    ))
+}
+
+/// API-01-012 申请域名绑定。
+pub async fn create_domain(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateDomain>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(site_id, "cms_domain");
+    authorize_target(&state, &req_id, &principal, &target, "cms_domain", "create").await?;
+    let action = "cms_domain.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_domain",
+        Some(site_id),
+        hope_crm::cms::create_domain(&mut tx, &wctx, site_id, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_domain", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "domain_id": id, "row_version": rv}),
+    ))
+}
+
+/// API-01-030 新建页面。
+pub async fn create_page(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreatePage>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(body.site_id, "cms_page");
+    authorize_target(&state, &req_id, &principal, &target, "cms_page", "create").await?;
+    let action = "cms_page.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_page",
+        None,
+        hope_crm::cms::create_page(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_page", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "page_id": id, "row_version": rv}),
+    ))
+}
+
+/// API-01-035 修改页面基础资料。
+pub async fn update_page(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<UpdatePage>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "cms_page", id, "update").await?;
+    let action = "cms_page.update";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_page",
+        Some(id),
+        hope_crm::cms::update_page(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_page", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+}
+
+/// API-01-013 保存装修草稿。
+pub async fn save_page_version(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+    ApiJson(body): ApiJson<SavePageVersion>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(site_id, "cms_page_version");
+    authorize_target(
+        &state,
+        &req_id,
+        &principal,
+        &target,
+        "cms_page_version",
+        "create",
+    )
+    .await?;
+    let action = "cms_page_version.save";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_page_version",
+        Some(site_id),
+        hope_crm::cms::save_page_version(&mut tx, &wctx, site_id, if_match(&headers), &body).await
+    );
+    let version_id = data["version_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "cms_page_version",
+        version_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-01-016 编制内容版本。
+pub async fn create_content_version(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateContentVersion>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = create_target(&principal, "cms_content_version", Uuid::nil());
+    authorize_target(
+        &state,
+        &req_id,
+        &principal,
+        &target,
+        "cms_content_version",
+        "create",
+    )
+    .await?;
+    let action = "cms_content_version.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_content_version",
+        None,
+        hope_crm::cms::create_content_version(&mut tx, &wctx, &body).await
+    );
+    let version_id = data["version_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "cms_content_version",
+        version_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-01-022 创建发布批次。
+pub async fn create_release(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateRelease>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(site_id, "cms_release");
+    authorize_target(
+        &state,
+        &req_id,
+        &principal,
+        &target,
+        "cms_release",
+        "create",
+    )
+    .await?;
+    let action = "cms_release.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_release",
+        Some(site_id),
+        hope_crm::cms::create_release(&mut tx, &wctx, site_id, if_match(&headers), &body).await
+    );
+    let release_id = data["release_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "cms_release",
+        release_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-01-023 恢复历史发布版本。
+pub async fn restore_release(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(release_id): Path<Uuid>,
+    ApiJson(body): ApiJson<RestoreRelease>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "cms_release",
+        release_id,
+        "restore",
+    )
+    .await?;
+    let action = "cms_release.restore";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_release",
+        Some(release_id),
+        hope_crm::cms::restore_release(&mut tx, &wctx, release_id, &body).await
+    );
+    let new_id = data["release_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "cms_release",
+        new_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// 版本/内容状态机动作（cms-page-version / cms-content-version / cms-content）。
+pub async fn transition_page_version(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<CmsActionReq>,
+) -> ApiResult {
+    transition_version_inner(
+        state,
+        ctx,
+        headers,
+        principal,
+        "cms_page_version",
+        id,
+        action_code,
+        body,
+    )
+    .await
+}
+
+pub async fn transition_content_version(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<CmsActionReq>,
+) -> ApiResult {
+    transition_version_inner(
+        state,
+        ctx,
+        headers,
+        principal,
+        "cms_content_version",
+        id,
+        action_code,
+        body,
+    )
+    .await
+}
+
+pub async fn transition_content(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<CmsActionReq>,
+) -> ApiResult {
+    transition_version_inner(
+        state,
+        ctx,
+        headers,
+        principal,
+        "cms_content",
+        id,
+        action_code,
+        body,
+    )
+    .await
+}
+
+async fn transition_version_inner(
+    state: AppState,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    principal: Principal,
+    resource: &'static str,
+    id: Uuid,
+    action_code: String,
+    body: CmsActionReq,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, resource, id, &act).await?;
+    let action = format!("{resource}.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        resource,
+        Some(id),
+        hope_crm::cms::transition_version(&mut tx, &wctx, resource, id, &act, &body).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, resource, id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+// ---------------- 表单与公开咨询 ----------------
+
+/// API-01-018 定义获客表单版本。
+pub async fn create_form(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateForm>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = site_target(site_id, "cms_form");
+    authorize_target(&state, &req_id, &principal, &target, "cms_form", "create").await?;
+    let action = "cms_form.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "cms_form",
+        Some(site_id),
+        hope_crm::cms::create_form(&mut tx, &wctx, site_id, if_match(&headers), &body).await
+    );
+    let form_id = data["form_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state, tx, &principal, action, &headers, "cms_form", form_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// 表单版本启用/停用（sm0116-1-a01/a03）。
+pub async fn transition_form(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<CmsActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "cms_form", id, &act).await?;
+    let action = format!("cms_form.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "cms_form",
+        Some(id),
+        hope_crm::cms::transition_form(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "cms_form", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-01-003 读取公开表单。
+pub async fn public_form(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    let data = hope_crm::cms::public_form(&state.pool, id, state.now())
+        .await
+        .map_err(|e| api_err(&ctx.request_id, e))?;
+    Ok(ApiOk::new(&ctx.request_id, data))
+}
+
+/// API-01-004 提交咨询（公开访客，以表单编号作用域做幂等）。
+pub async fn public_submit(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Path(form_id): Path<Uuid>,
+    ApiJson(body): ApiJson<PublicSubmit>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let public_principal = Principal {
+        account_id: form_id,
+        realm: Realm::Staff,
+        employee_id: None,
+        customer_id: None,
+        member_id: None,
+        session_id: Uuid::nil(),
+        site_id: None,
+        entity_id: None,
+        display_name: "public".into(),
+        primary_dept_id: None,
+        subordinate_employee_ids: Vec::new(),
+        allowed_site_ids: Vec::new(),
+        allowed_customer_ids: Vec::new(),
+    };
+    let action = "cms.form.submit";
+    let mut tx = match start_write(&state, &public_principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => {
+            let id = v
+                .get("id")
+                .or_else(|| v.get("submission_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or(Uuid::nil());
+            let receipt = hope_crm::cms::submission_receipt(&state.pool, id)
+                .await
+                .map_err(|e| api_err(&req_id, e))?;
+            return Ok(ApiOk::new(&req_id, receipt));
+        }
+        WriteStart::Tx(tx) => tx,
+    };
+    let key = header_str(&headers, "Idempotency-Key")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            api_err(
+                &req_id,
+                ApiError::bad_request("写操作必须携带 Idempotency-Key"),
+            )
+        })?
+        .to_string();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &public_principal, state.now(), "api");
+    let data =
+        match hope_crm::cms::submit_form(&mut tx, &wctx, form_id, if_match(&headers), &key, &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(api_err(&req_id, e));
+            }
+        };
+    let submission_id = data["receipt"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &public_principal,
+        action,
+        &headers,
+        "cms_submission",
+        submission_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-01-074/075 原始咨询重试/判无效。
+pub async fn transition_submission(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<CmsActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "cms_submission", id, &act).await?;
+    let action = format!("cms_submission.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "cms_submission",
+        Some(id),
+        hope_crm::cms::transition_submission(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        "cms_submission",
+        id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+// ---------------- CRM：线索、客户、跟进、商机、报价、公海 ----------------
+
+/// API-02-002 新建线索。
+pub async fn create_lead(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateLead>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = create_target(&principal, "crm_lead", Uuid::nil());
+    authorize_target(&state, &req_id, &principal, &target, "crm_lead", "create").await?;
+    let action = "crm_lead.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, assignment, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_lead",
+        None,
+        hope_crm::crm::create_lead(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"lead_id": id, "assignment": assignment, "row_version": rv}),
+    ))
+}
+
+/// API-02-003 批量分配/转交线索。
+pub async fn batch_assign_leads(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<BatchAssign>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = create_target(&principal, "crm_lead", Uuid::nil());
+    authorize_target(&state, &req_id, &principal, &target, "crm_lead", "assign").await?;
+    let action = "crm_lead.assign_batch";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_lead",
+        None,
+        hope_crm::crm::batch_assign_leads(&mut tx, &wctx, &body).await
+    );
+    let first = body.items.first().map(|i| i.lead_id).unwrap_or(Uuid::nil());
+    finish_write(&state, tx, &principal, action, &headers, "crm_lead", first)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-030 修改线索基础资料。
+pub async fn patch_lead(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<PatchLead>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_lead", id, "update").await?;
+    let action = "crm_lead.update";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_lead",
+        Some(id),
+        hope_crm::crm::patch_lead(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+}
+
+/// API-02-006 转化线索。
+pub async fn convert_lead(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<ConvertLead>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_lead", id, "convert").await?;
+    let action = "crm_lead.convert";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_lead",
+        Some(id),
+        hope_crm::crm::convert_lead(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_lead", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-038 线索入池（sm0201-2-a03）。
+pub async fn lead_pool_action(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<PoolActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_lead", id, &act).await?;
+    let action = format!("crm_lead.action:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = if act == "sm0201-2-a03" {
+        svc_try!(
+            state,
+            tx,
+            req_id,
+            principal,
+            &action,
+            "crm_lead",
+            Some(id),
+            hope_crm::crm::lead_to_pool(&mut tx, &wctx, id, if_match(&headers), &body).await
+        )
+    } else {
+        let reason = ReasonOnly {
+            reason: body.reason.clone(),
+        };
+        svc_try!(
+            state,
+            tx,
+            req_id,
+            principal,
+            &action,
+            "crm_lead",
+            Some(id),
+            hope_crm::crm::transition_lead(&mut tx, &wctx, id, if_match(&headers), &act, &reason)
+                .await
+        )
+    };
+    finish_write(&state, tx, &principal, &action, &headers, "crm_lead", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-007 登记企业客户。
+pub async fn create_customer(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateCustomer>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = create_target(&principal, "crm_customer", Uuid::nil());
+    authorize_target(
+        &state,
+        &req_id,
+        &principal,
+        &target,
+        "crm_customer",
+        "create",
+    )
+    .await?;
+    let action = "crm_customer.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        None,
+        hope_crm::crm::create_customer(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_customer", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"customer_id": id, "id": id, "row_version": rv}),
+    ))
+}
+
+/// API-02-031 修改客户档案。
+pub async fn patch_customer(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<PatchCustomer>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_customer", id, "update").await?;
+    let action = "crm_customer.update";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        Some(id),
+        hope_crm::crm::patch_customer(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_customer", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+}
+
+/// API-02-008 客户全景。
+pub async fn customer_overview(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    authorize_existing(
+        &state,
+        &ctx.request_id,
+        &principal,
+        "crm_customer",
+        id,
+        "read",
+    )
+    .await?;
+    let data = hope_crm::crm::customer_overview(&state.pool, id)
+        .await
+        .map_err(|e| api_err(&ctx.request_id, e))?;
+    Ok(ApiOk::new(&ctx.request_id, data))
+}
+
+/// API-02-009 登记客户联系人。
+pub async fn add_contact(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(customer_id): Path<Uuid>,
+    ApiJson(body): ApiJson<AddContact>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        customer_id,
+        "update",
+    )
+    .await?;
+    let action = "crm_customer.add_contact";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        Some(customer_id),
+        hope_crm::crm::add_contact(&mut tx, &wctx, customer_id, &body).await
+    );
+    let contact_id = data["contact_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_contact",
+        contact_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-012 申请客户保护。
+pub async fn create_protection(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(customer_id): Path<Uuid>,
+    ApiJson(body): ApiJson<ProtectionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        customer_id,
+        "update",
+    )
+    .await?;
+    let action = "crm_customer.protection";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        Some(customer_id),
+        hope_crm::crm::create_protection(&mut tx, &wctx, customer_id, &body).await
+    );
+    let pid = data["protection_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_protection",
+        pid,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-011 授予客户协作。
+pub async fn create_collaborator(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(customer_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateCollaborator>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        customer_id,
+        "collaborator",
+    )
+    .await?;
+    let action = "crm_customer.collaborator";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        Some(customer_id),
+        hope_crm::crm::create_collaborator(&mut tx, &wctx, customer_id, &body).await
+    );
+    let cid = data["collaborator_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_collaborator",
+        cid,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-023 转交客户。
+pub async fn transfer_customer(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(customer_id): Path<Uuid>,
+    ApiJson(body): ApiJson<TransferCustomer>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        customer_id,
+        "transfer",
+    )
+    .await?;
+    let action = "crm_customer.transfer";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_customer",
+        Some(customer_id),
+        hope_crm::crm::transfer_customer(&mut tx, &wctx, customer_id, if_match(&headers), &body)
+            .await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_customer",
+        customer_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+async fn authorize_follow_target(
+    state: &AppState,
+    req_id: &str,
+    principal: &Principal,
+    body: &CreateFollow,
+) -> ApiResult<()> {
+    if let Some(lead) = body.lead_id {
+        authorize_existing(state, req_id, principal, "crm_lead", lead, "follow").await?;
+    }
+    if let Some(customer) = body.customer_id {
+        authorize_existing(state, req_id, principal, "crm_customer", customer, "follow").await?;
+    }
+    Ok(())
+}
+
+/// API-02-013 登记实际跟进。
+pub async fn create_follow(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateFollow>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_follow_target(&state, &req_id, &principal, &body).await?;
+    let action = "crm_follow.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_follow",
+        body.lead_id.or(body.customer_id),
+        hope_crm::crm::create_follow(&mut tx, &wctx, &body).await
+    );
+    let fid = data["follow_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(&state, tx, &principal, action, &headers, "crm_follow", fid)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-022 更正跟进记录。
+pub async fn revise_follow(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(follow_id): Path<Uuid>,
+    ApiJson(body): ApiJson<FollowRevisionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_follow",
+        follow_id,
+        "update",
+    )
+    .await?;
+    let action = "crm_follow.revision";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_follow",
+        Some(follow_id),
+        hope_crm::crm::revise_follow(&mut tx, &wctx, follow_id, if_match(&headers), &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_follow",
+        follow_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-014 创建跟进计划。
+pub async fn create_follow_plan(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateFollowPlan>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    if let Some(lead) = body.lead_id {
+        authorize_existing(&state, &req_id, &principal, "crm_lead", lead, "follow").await?;
+    }
+    if let Some(customer) = body.customer_id {
+        authorize_existing(
+            &state,
+            &req_id,
+            &principal,
+            "crm_customer",
+            customer,
+            "follow",
+        )
+        .await?;
+    }
+    let action = "crm_follow_plan.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_follow_plan",
+        body.lead_id.or(body.customer_id),
+        hope_crm::crm::create_follow_plan(&mut tx, &wctx, &body).await
+    );
+    let pid = data["plan_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_follow_plan",
+        pid,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-063/064 跟进计划完成/取消。
+pub async fn transition_follow_plan(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<PlanActionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_follow_plan", id, &act).await?;
+    let action = format!("crm_follow_plan.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "crm_follow_plan",
+        Some(id),
+        hope_crm::crm::transition_follow_plan(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        "crm_follow_plan",
+        id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-015 新建商机。
+pub async fn create_opportunity(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreateOpportunity>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_customer",
+        body.customer_id,
+        "update",
+    )
+    .await?;
+    let action = "crm_opportunity.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_opportunity",
+        Some(body.customer_id),
+        hope_crm::crm::create_opportunity(&mut tx, &wctx, &body).await
+    );
+    let oid = data["opportunity_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_opportunity",
+        oid,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-033 修改商机基础资料。
+pub async fn patch_opportunity(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<PatchOpportunity>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_opportunity", id, "update").await?;
+    let action = "crm_opportunity.update";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_opportunity",
+        Some(id),
+        hope_crm::crm::patch_opportunity(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_opportunity",
+        id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, json!({"id": id, "row_version": rv})))
+}
+
+/// API-02-016 推进销售阶段。
+pub async fn advance_stage(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<AdvanceStage>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(&state, &req_id, &principal, "crm_opportunity", id, "stage").await?;
+    let action = "crm_opportunity.stage";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_opportunity",
+        Some(id),
+        hope_crm::crm::advance_stage(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "crm_opportunity",
+        id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-067/068/069 商机暂停/激活/输单。
+pub async fn transition_opportunity(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<ReasonOnly>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_opportunity", id, &act).await?;
+    let action = format!("crm_opportunity.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "crm_opportunity",
+        Some(id),
+        hope_crm::crm::transition_opportunity(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        "crm_opportunity",
+        id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-018 编制报价版本。
+pub async fn create_quote(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(opportunity_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateQuote>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "crm_opportunity",
+        opportunity_id,
+        "quote",
+    )
+    .await?;
+    let action = "crm_quote.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_opportunity",
+        Some(opportunity_id),
+        hope_crm::crm::create_quote(&mut tx, &wctx, opportunity_id, if_match(&headers), &body)
+            .await
+    );
+    let qid = data["quote_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or(Uuid::nil());
+    finish_write(&state, tx, &principal, action, &headers, "crm_quote", qid)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-075/076/077 报价提交/出具/作废。
+pub async fn transition_quote(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<ReasonOnly>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_quote", id, &act).await?;
+    let action = format!("crm_quote.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "crm_quote",
+        Some(id),
+        hope_crm::crm::transition_quote(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "crm_quote", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-02-026 新建公海池。
+pub async fn create_pool(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    ApiJson(body): ApiJson<CreatePool>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = no_target("crm_pool", Uuid::nil());
+    authorize_target(&state, &req_id, &principal, &target, "crm_pool", "create").await?;
+    let action = "crm_pool.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let (id, rv) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_pool",
+        None,
+        hope_crm::crm::create_pool(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "crm_pool", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "pool_id": id, "row_version": rv}),
+    ))
+}
+
+/// API-02-005 领取公海记录。
+pub async fn claim_pool(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(pool_id): Path<Uuid>,
+    ApiJson(body): ApiJson<PoolClaim>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let target = no_target("crm_pool", pool_id);
+    authorize_target(&state, &req_id, &principal, &target, "crm_pool", "claim").await?;
+    let action = "crm_pool.claim";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "crm_pool",
+        Some(pool_id),
+        hope_crm::crm::claim_pool(&mut tx, &wctx, pool_id, &body).await
+    );
+    let object_type = if body.kind == "lead" {
+        "crm_lead"
+    } else {
+        "crm_customer"
+    };
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        object_type,
+        body.object_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// 公海池停用/启用。
+pub async fn transition_pool(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<ReasonOnly>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "crm_pool", id, &act).await?;
+    let action = format!("crm_pool.transition:{act}");
+    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        &action,
+        "crm_pool",
+        Some(id),
+        hope_crm::crm::transition_pool(&mut tx, &wctx, id, &act, &body).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "crm_pool", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TodoQuery {
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+/// API-13-003 查询个人待办。
+pub async fn list_todos(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    ApiQuery(q): ApiQuery<TodoQuery>,
+) -> ApiResult {
+    let target = no_target("desk_todo", Uuid::nil());
+    authorize_target(
+        &state,
+        &ctx.request_id,
+        &principal,
+        &target,
+        "desk_todo",
+        "list",
+    )
+    .await?;
+    let items = hope_crm::crm::list_todos(
+        &state.pool,
+        &principal,
+        q.status.as_deref(),
+        q.limit.unwrap_or(50),
+    )
+    .await
+    .map_err(|e| api_err(&ctx.request_id, e))?;
+    Ok(ApiOk::new(&ctx.request_id, json!({"items": items})))
+}
+
+/// API-13-004 打开待办目标。
+pub async fn todo_target(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    authorize_existing(&state, &ctx.request_id, &principal, "desk_todo", id, "read").await?;
+    let data = hope_crm::crm::todo_target(&state.pool, &principal, id)
+        .await
+        .map_err(|e| api_err(&ctx.request_id, e))?;
+    Ok(ApiOk::new(&ctx.request_id, data))
+}
+
+#[allow(dead_code)]
+fn _unused(_: &HeaderMap, _: Value) -> impl IntoResponse {
+    ()
+}

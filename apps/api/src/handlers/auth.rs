@@ -34,6 +34,16 @@ pub(crate) fn with_cookie(mut response: Response, token: Option<&str>) -> Respon
     response
 }
 
+/// B1-FE-03：注销响应清除会话 Cookie（与签发时同 Path/HttpOnly/Secure/SameSite，Max-Age=0）。
+pub(crate) fn clear_cookie(mut response: Response) -> Response {
+    if let Ok(value) =
+        HeaderValue::from_str("hope_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0")
+    {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
 pub async fn login(
     State(state): State<AppState>,
     ctx: RequestCtx,
@@ -193,7 +203,7 @@ pub async fn logout(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-) -> ApiResult {
+) -> Result<Response, ApiErr> {
     let req_id = ctx.request_id;
     let action = "auth.logout";
     let payload = json!({});
@@ -201,7 +211,9 @@ pub async fn logout(
         .await
         .map_err(|e| map_err(&req_id, e))?
     {
-        WriteStart::Replay(value) => return Ok(ApiOk::new(&req_id, value)),
+        WriteStart::Replay(value) => {
+            return Ok(clear_cookie(ApiOk::new(&req_id, value).into_response()));
+        }
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
@@ -221,7 +233,10 @@ pub async fn logout(
     )
     .await
     .map_err(|e| map_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"revoked": true})))
+    // B1-FE-03：注销成功同时撤销会话并清除浏览器 Cookie。
+    Ok(clear_cookie(
+        ApiOk::new(&req_id, json!({"revoked": true})).into_response(),
+    ))
 }
 
 /// API-09-032 获取本站会话防伪值：仅当前有效会话可取，返回 `csrf` 与到期时间，不缓存（B1-FE-02）。
@@ -297,6 +312,16 @@ fn dummy_principal(account_id: Uuid) -> Principal {
         allowed_site_ids: Vec::new(),
         allowed_customer_ids: Vec::new(),
     }
+}
+
+/// API-09-026 兑换本站客户会话（B1-R15）：委托 iam 处理器，保持入口路径。
+pub async fn exchange_site_code(
+    state: State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    body: ApiJson<hope_iam::models::SiteCodeExchange>,
+) -> Result<Response, ApiErr> {
+    crate::handlers::iam::exchange_site_code(state, ctx, headers, body).await
 }
 
 pub async fn complete_password(

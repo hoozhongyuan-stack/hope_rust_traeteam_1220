@@ -2,7 +2,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, iam, records, settings, sites};
+use crate::handlers::{auth, b2, iam, records, settings, sites};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -20,6 +20,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/auth/password/complete",
             post(auth::complete_password),
+        )
+        .route(
+            "/api/v1/auth/site-codes/exchange",
+            post(auth::exchange_site_code),
         )
         // 模块 09：组织、员工、角色、规则、交接、账号
         .route("/api/v1/staff/departments", post(iam::create_dept))
@@ -81,6 +85,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/staff/sessions", get(iam::list_sessions))
         .route("/api/v1/portal/contexts", get(iam::contexts))
         .route("/api/v1/portal/context", post(iam::switch_context))
+        .route("/api/v1/portal/site-codes", post(iam::issue_site_code))
         .route("/api/v1/portal/me/profile", patch(iam::me_profile))
         .route(
             "/api/v1/staff/actions/org-dept/{id}/{action}",
@@ -157,6 +162,140 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/staff/actions/cms-site/{id}/{action}",
             post(sites::transition_site),
         )
+        // 模块 01 官网管理（B2）
+        .route("/api/v1/internal/site/render", get(b2::render_page))
+        .route("/api/v1/public/forms/{id}", get(b2::public_form))
+        .route(
+            "/api/v1/public/forms/{id}/submissions",
+            post(b2::public_submit),
+        )
+        .route("/api/v1/staff/sites/{id}/copies", post(b2::copy_site))
+        .route("/api/v1/staff/sites/{id}/domains", post(b2::create_domain))
+        .route(
+            "/api/v1/staff/sites/{id}/page-versions",
+            post(b2::save_page_version),
+        )
+        .route(
+            "/api/v1/staff/content-versions",
+            post(b2::create_content_version),
+        )
+        .route("/api/v1/staff/sites/{id}/forms", post(b2::create_form))
+        .route(
+            "/api/v1/staff/sites/{id}/releases",
+            post(b2::create_release),
+        )
+        .route(
+            "/api/v1/staff/releases/{id}/restore",
+            post(b2::restore_release),
+        )
+        .route("/api/v1/staff/definitions/cms-page", post(b2::create_page))
+        .route(
+            "/api/v1/staff/records/cms-page/{id}",
+            get(records::get_cms_page).patch(b2::update_page),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-page-version/{id}/{action}",
+            post(b2::transition_page_version),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-content-version/{id}/{action}",
+            post(b2::transition_content_version),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-content/{id}/{action}",
+            post(b2::transition_content),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-form/{id}/{action}",
+            post(b2::transition_form),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-submission/{id}/{action}",
+            post(b2::transition_submission),
+        )
+        // 模块 02 CRM 客户管理（B2）
+        .route("/api/v1/staff/leads", post(b2::create_lead))
+        .route(
+            "/api/v1/staff/leads/assignments",
+            post(b2::batch_assign_leads),
+        )
+        .route(
+            "/api/v1/staff/leads/{id}/conversion",
+            post(b2::convert_lead),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-lead/{id}/{action}",
+            post(b2::lead_pool_action),
+        )
+        .route("/api/v1/staff/customers", post(b2::create_customer))
+        .route(
+            "/api/v1/staff/customers/{id}/overview",
+            get(b2::customer_overview),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/contacts",
+            post(b2::add_contact),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/protections",
+            post(b2::create_protection),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/collaborators",
+            post(b2::create_collaborator),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/transfer",
+            post(b2::transfer_customer),
+        )
+        .route("/api/v1/staff/follows", post(b2::create_follow))
+        .route(
+            "/api/v1/staff/follows/{id}/revisions",
+            post(b2::revise_follow),
+        )
+        .route("/api/v1/staff/follow-plans", post(b2::create_follow_plan))
+        .route(
+            "/api/v1/staff/actions/crm-follow-plan/{id}/{action}",
+            post(b2::transition_follow_plan),
+        )
+        .route("/api/v1/staff/opportunities", post(b2::create_opportunity))
+        .route(
+            "/api/v1/staff/opportunities/{id}/stage",
+            post(b2::advance_stage),
+        )
+        .route(
+            "/api/v1/staff/opportunities/{id}/quotes",
+            post(b2::create_quote),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-opportunity/{id}/{action}",
+            post(b2::transition_opportunity),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-quote/{id}/{action}",
+            post(b2::transition_quote),
+        )
+        .route("/api/v1/staff/definitions/crm-pool", post(b2::create_pool))
+        .route("/api/v1/staff/pools/{id}/claims", post(b2::claim_pool))
+        .route(
+            "/api/v1/staff/actions/crm-pool/{id}/{action}",
+            post(b2::transition_pool),
+        )
+        .route(
+            "/api/v1/staff/records/crm-lead/{id}",
+            get(records::get_crm_lead).patch(b2::patch_lead),
+        )
+        .route(
+            "/api/v1/staff/records/crm-customer/{id}",
+            get(records::get_crm_customer).patch(b2::patch_customer),
+        )
+        .route(
+            "/api/v1/staff/records/crm-opportunity/{id}",
+            get(records::get_crm_opportunity).patch(b2::patch_opportunity),
+        )
+        // 模块 13 工作台待办（B2 CRM 子集）
+        .route("/api/v1/staff/desk/todos", get(b2::list_todos))
+        .route("/api/v1/staff/desk/todos/{id}/target", get(b2::todo_target))
         // 通用记录列表与详情（逐对象鉴权）
         .route(
             "/api/v1/staff/records/{resource}",

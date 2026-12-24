@@ -44,6 +44,61 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "sys-dict-item" => ("sys_dict_item", "list", "read"),
         "sys-profile" => ("sys_profile", "list", "read"),
         "cms-site" => ("cms_site", "list", "read"),
+        "cms-domain" => ("cms_domain", "list", "read"),
+        "cms-page" => ("cms_page", "list", "read"),
+        "cms-component" => ("cms_component", "list", "read"),
+        "cms-template" => ("cms_template", "list", "read"),
+        "cms-page-version" => ("cms_page_version", "list", "read"),
+        "cms-directory" => ("cms_directory", "list", "read"),
+        "cms-content" => ("cms_content", "list", "read"),
+        "cms-model" => ("cms_model", "list", "read"),
+        "cms-content-version" => ("cms_content_version", "list", "read"),
+        "cms-content-link" => ("cms_content_link", "list", "read"),
+        "cms-release" => ("cms_release", "list", "read"),
+        "cms-release-item" => ("cms_release_item", "list", "read"),
+        "cms-media" => ("cms_media", "list", "read"),
+        "cms-media-ref" => ("cms_media_ref", "list", "read"),
+        "cms-form" => ("cms_form", "list", "read"),
+        "cms-campaign" => ("cms_campaign", "list", "read"),
+        "cms-prompt" => ("cms_prompt", "list", "read"),
+        "cms-submission" => ("cms_submission", "list", "read"),
+        "cms-seo-rule" => ("cms_seo_rule", "list", "read"),
+        "cms-seo-issue" => ("cms_seo_issue", "list", "read"),
+        "cms-chat" => ("cms_chat", "list", "read"),
+        "cms-chat-line" => ("cms_chat_line", "list", "read"),
+        "cms-campaign-cost" => ("cms_campaign_cost", "list", "read"),
+        "crm-lead" => ("crm_lead", "list", "read"),
+        "crm-customer" => ("crm_customer", "list", "read"),
+        "crm-contact" => ("crm_contact", "list", "read"),
+        "crm-contact-method" => ("crm_contact_method", "list", "read"),
+        "crm-customer-contact" => ("crm_customer_contact", "list", "read"),
+        "crm-tag" => ("crm_tag", "list", "read"),
+        "crm-customer-tag" => ("crm_customer_tag", "list", "read"),
+        "crm-intent" => ("crm_intent", "list", "read"),
+        "crm-inquiry" => ("crm_inquiry", "list", "read"),
+        "crm-conversion" => ("crm_conversion", "list", "read"),
+        "crm-pool" => ("crm_pool", "list", "read"),
+        "crm-route-rule" => ("crm_route_rule", "list", "read"),
+        "crm-route-member" => ("crm_route_member", "list", "read"),
+        "crm-assignment" => ("crm_assignment", "list", "read"),
+        "crm-protection" => ("crm_protection", "list", "read"),
+        "crm-review" => ("crm_review", "list", "read"),
+        "crm-collaborator" => ("crm_collaborator", "list", "read"),
+        "crm-follow" => ("crm_follow", "list", "read"),
+        "crm-follow-revision" => ("crm_follow_revision", "list", "read"),
+        "crm-follow-plan" => ("crm_follow_plan", "list", "read"),
+        "crm-pipeline" => ("crm_pipeline", "list", "read"),
+        "crm-stage" => ("crm_stage", "list", "read"),
+        "crm-opportunity" => ("crm_opportunity", "list", "read"),
+        "crm-opp-contact" => ("crm_opp_contact", "list", "read"),
+        "crm-opp-product" => ("crm_opp_product", "list", "read"),
+        "crm-stage-event" => ("crm_stage_event", "list", "read"),
+        "crm-demo" => ("crm_demo", "list", "read"),
+        "crm-quote" => ("crm_quote", "list", "read"),
+        "crm-quote-line" => ("crm_quote_line", "list", "read"),
+        "crm-demo-participant" => ("crm_demo_participant", "list", "read"),
+        "crm-quote-delivery" => ("crm_quote_delivery", "list", "read"),
+        "desk-todo" => ("desk_todo", "list", "read"),
         _ => return None,
     })
 }
@@ -54,8 +109,32 @@ fn audit_scope_filter(principal: &hope_core::Principal) -> AuditFilter {
         entity_id: principal.entity_id,
         customer_id: principal.customer_id,
         self_account_id: Some(principal.account_id),
+        wide: false,
         ..Default::default()
     }
+}
+
+/// B1-R14：具备全授权 sys_audit 读取规则的审计员/管理员可跨身份域（未知账号、客户事件）
+/// 读取审计，但仍受站点闭合约束。
+async fn audit_wide_allowed(
+    state: &AppState,
+    principal: &hope_core::Principal,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Ok(rules) =
+        hope_iam::load_rules(&state.pool, principal.account_id, principal.member_id, now).await
+    else {
+        return false;
+    };
+    rules.iter().any(|r| {
+        r.effect == hope_core::Effect::Allow
+            && (r.resource == "sys_audit" || r.resource == "*")
+            && matches!(r.action.as_str(), "list" | "read" | "*")
+            && r.scope_kind == hope_core::ScopeKind::AllAuthorized
+            && r.scope_spec.customer_ids.is_empty()
+            && r.starts_at <= now
+            && r.ends_at.is_none_or(|e| e > now)
+    })
 }
 
 pub async fn list_records(
@@ -79,6 +158,7 @@ pub async fn list_records(
         };
         authorize_target(&state, &req_id, &principal, &target, "sys_audit", "list").await?;
         let mut filter = audit_scope_filter(&principal);
+        filter.wide = audit_wide_allowed(&state, &principal, now).await;
         filter.account_id = query.account_id;
         filter.object_type = query.object_type;
         filter.object_id = query.object_id;
@@ -130,7 +210,8 @@ async fn get_record_impl(
             ..Default::default()
         };
         authorize_target(state, &req_id, principal, &target, "sys_audit", "read").await?;
-        let filter = audit_scope_filter(principal);
+        let mut filter = audit_scope_filter(principal);
+        filter.wide = audit_wide_allowed(state, principal, now).await;
         let item = audit::get(&state.pool, id, &filter)
             .await
             .map_err(|e| map_err(&req_id, e))?;
@@ -176,3 +257,7 @@ record_get_wrapper!(get_org_position, "org-position");
 record_get_wrapper!(get_iam_role, "iam-role");
 record_get_wrapper!(get_sys_dict_item, "sys-dict-item");
 record_get_wrapper!(get_cms_site, "cms-site");
+record_get_wrapper!(get_cms_page, "cms-page");
+record_get_wrapper!(get_crm_lead, "crm-lead");
+record_get_wrapper!(get_crm_customer, "crm-customer");
+record_get_wrapper!(get_crm_opportunity, "crm-opportunity");

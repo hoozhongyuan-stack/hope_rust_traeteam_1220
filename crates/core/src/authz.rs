@@ -250,15 +250,22 @@ fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
             {
                 return false;
             }
+            // B1-FE-05：签约主体是组织管理资源，不是会话租户隔离键；
+            // sys_entity / sys_profile 由 org_admin 类规则与主体范围控制，不按主岗主体硬隔离。
+            let org_management = matches!(target.resource, "sys_entity" | "sys_profile");
             if let Some(entity) = principal.entity_id
                 && let Some(target_entity) = target.entity_id
                 && entity != target_entity
+                && !org_management
             {
                 return false;
             }
             // B1-R06：客户归属对象（如 iam_member）须显式在员工可访问客户清单内；
             // 员工无跨客户授权时一律拒绝，审计员不得跨客户读取客户成员。
+            // B2：CRM 业务对象不按客户租户键隔离，由业务规则与数据范围逐对象鉴权。
+            let crm_object = target.resource.starts_with("crm_");
             if let Some(target_customer) = target.customer_id
+                && !crm_object
                 && !contains(&principal.allowed_customer_ids, &target_customer)
             {
                 return false;

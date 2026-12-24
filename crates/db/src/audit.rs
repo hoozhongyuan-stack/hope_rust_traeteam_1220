@@ -143,6 +143,8 @@ pub struct AuditFilter {
     pub entity_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub self_account_id: Option<Uuid>,
+    /// B1-R14：具备跨身份域审计可见性的审计员/管理员（仍受站点闭合约束）。
+    pub wide: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -215,11 +217,17 @@ impl From<AuditRow> for AuditView {
     }
 }
 
-/// 范围谓词（B1-R05）：主体必须匹配（无主体的历史行仅对本人可见，不再整体放行）；
-/// 站点/客户未指定时仅限自有或匹配范围。
+/// 范围谓词（B1-R05 / B1-R14）：主体必须匹配；无主体行仅本人或具备跨身份域可见性的
+/// 审计员在站点闭合范围内可见（未知账号登录拒绝、客户域事件），不再整体放行。
 const SCOPE_PREDICATE: &str = r#"
     ($6::uuid IS NULL OR site_id = $6 OR (site_id IS NULL AND account_id = $9))
-    AND (entity_id = $7 OR (entity_id IS NULL AND account_id = $9))
+    AND (
+        entity_id = $7
+        OR (entity_id IS NULL AND account_id = $9)
+        OR ($11::bool AND entity_id IS NULL AND customer_id IS NOT NULL)
+        OR ($11::bool AND entity_id IS NULL AND account_id IS NULL
+            AND object_type = 'iam_account' AND action = 'auth.login')
+    )
     AND ($8::uuid IS NULL OR customer_id = $8 OR (customer_id IS NULL AND account_id = $9))
 "#;
 
@@ -256,6 +264,7 @@ pub async fn list(pool: &PgPool, filter: &AuditFilter) -> AppResult<Vec<AuditVie
         .bind(filter.customer_id)
         .bind(filter.self_account_id)
         .bind(limit)
+        .bind(filter.wide)
         .fetch_all(pool)
         .await
         .map_err(ApiError::internal)?;
@@ -284,6 +293,7 @@ pub async fn get(pool: &PgPool, id: Uuid, filter: &AuditFilter) -> AppResult<Aud
         .bind(filter.customer_id)
         .bind(filter.self_account_id)
         .bind(id)
+        .bind(filter.wide)
         .fetch_optional(pool)
         .await
         .map_err(ApiError::internal)?

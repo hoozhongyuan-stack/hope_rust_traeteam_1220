@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod b2;
 pub mod iam;
 pub mod records;
 pub mod settings;

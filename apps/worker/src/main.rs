@@ -44,6 +44,16 @@ async fn main() {
                         tracing::error!(error = %e, "setting transitions failed");
                     }
                 }
+                match hope_crm::crm::reclaim_due(&pool, now).await {
+                    Ok((leads, customers)) => {
+                        if leads + customers > 0 {
+                            tracing::info!(leads, customers, "crm reclaim applied");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "crm reclaim failed");
+                    }
+                }
             }
         }
     }

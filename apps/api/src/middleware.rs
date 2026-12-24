@@ -54,7 +54,8 @@ pub async fn request_context(
     let is_write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let csrf_exempt = path == "/api/v1/auth/sessions"
         || path == "/api/v1/auth/sessions/verify"
-        || path == "/api/v1/auth/password/complete";
+        || path == "/api/v1/auth/password/complete"
+        || path == "/api/v1/auth/site-codes/exchange";
     if is_write
         && !csrf_exempt
         && !has_bearer(req.headers())

@@ -5,15 +5,15 @@ use hope_core::{ApiError, TargetObject};
 use hope_iam::models::{
     AccessCheck, AssignHead, ContextSwitch, CreateAccount, CreateAssignment, CreateBinding,
     CreateDept, CreateEmployee, CreateHandover, CreatePosition, CreateRole, CreateRule, MeProfile,
-    PositionRoles, ReasonReq, ReassignItem, ReparentDept, TransitionReq, UpdateDept,
-    UpdateEmployee, UpdateRole,
+    PositionRoles, ReasonReq, ReassignItem, ReparentDept, SiteCodeExchange, SiteCodeReq,
+    TransitionReq, UpdateDept, UpdateEmployee, UpdateRole,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
-use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx};
+use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx, extract_token, header_str};
 use crate::handlers::{
     WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
     start_write,
@@ -1467,14 +1467,276 @@ pub async fn contexts(
     Ok(ApiOk::new(&req_id, json!({"items": items})))
 }
 
-pub async fn switch_context(
+/// API-09-025 申请跨域登录一次性码（B1-R15）。
+pub async fn issue_site_code(
     State(state): State<AppState>,
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
+    ApiJson(body): ApiJson<SiteCodeReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    if principal.realm != hope_core::Realm::Customer {
+        return Err(api_err(
+            &req_id,
+            ApiError::conflict("09_025_SITE", "目标未授权"),
+        ));
+    }
+    let action = "portal.site_code";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(_) => {
+            // 一次性码明文不重放（等同会话凭据），要求客户端更换幂等键重新申请。
+            return Err(api_err(
+                &req_id,
+                ApiError::conflict("KEY_CONFLICT", "一次性码不重放明文，请使用新幂等键"),
+            ));
+        }
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "portal",
+        None,
+        hope_iam::issue_site_code(&mut tx, &wctx, &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "iam_member",
+        principal.member_id.unwrap_or(Uuid::nil()),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// API-09-026 兑换本站客户会话（B1-R15）：独立客户 Cookie，一次性核销，重放不新建会话。
+pub async fn exchange_site_code(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SiteCodeExchange>,
+) -> Result<axum::response::Response, ApiErr> {
+    let req_id = ctx.request_id;
+    let now = state.now();
+    if body.code.trim().is_empty() || body.code.len() > 256 {
+        return Err(api_err(
+            &req_id,
+            ApiError::conflict("09_026_CODE", "无效或已使用"),
+        ));
+    }
+    let Some(account_id) = hope_iam::site_code_account(&state.pool, &body.code)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    else {
+        return Err(api_err(
+            &req_id,
+            ApiError::conflict("09_026_CODE", "无效或已使用"),
+        ));
+    };
+    let principal = hope_core::Principal {
+        account_id,
+        realm: hope_core::Realm::Customer,
+        employee_id: None,
+        customer_id: None,
+        member_id: None,
+        session_id: Uuid::nil(),
+        site_id: None,
+        entity_id: None,
+        display_name: "site-code".into(),
+        primary_dept_id: None,
+        subordinate_employee_ids: Vec::new(),
+        allowed_site_ids: Vec::new(),
+        allowed_customer_ids: Vec::new(),
+    };
+    let action = "auth.site_code_exchange";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => {
+            let data = json!({
+                "member_id": v.get("member_id").cloned().unwrap_or(Value::Null),
+                "expires_at": v.get("expires_at").cloned().unwrap_or(Value::Null),
+                "replayed": true,
+            });
+            return Ok(ApiOk::new(&req_id, data).into_response());
+        }
+        WriteStart::Tx(tx) => tx,
+    };
+    let device = header_str(&headers, "User-Agent");
+    let (data, token, session_id) = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "iam_session",
+        None,
+        hope_iam::exchange_site_code(&mut tx, &state.config, now, &req_id, &body.code, device)
+            .await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "iam_session",
+        session_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    let new_csrf = hope_iam::csrf_token_for(&token);
+    let mut resp = ApiOk::new(&req_id, data).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&new_csrf) {
+        resp.headers_mut().insert("x-csrf-token", value);
+    }
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(crate::handlers::auth::with_cookie(resp, Some(&token)))
+}
+
+/// 构造空间切换重放响应（旧会话轮换后的同键重放，B1-R15）。
+fn context_replay_response(req_id: &str, data: Value, token: &str) -> axum::response::Response {
+    let new_csrf = hope_iam::csrf_token_for(token);
+    let mut resp = ApiOk::new(req_id, data).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&new_csrf) {
+        resp.headers_mut().insert("x-csrf-token", value);
+    }
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    crate::handlers::auth::with_cookie(resp, Some(token))
+}
+
+pub async fn switch_context(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<ContextSwitch>,
 ) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
+    let now = state.now();
+    let Some(token) = extract_token(&headers) else {
+        return Err(api_err(&req_id, ApiError::unauthenticated()));
+    };
+    let principal = match hope_iam::authenticate(&state.pool, &token, now).await {
+        Ok(p) => p,
+        Err(auth_err) => {
+            // B1-R15：旧会话已因首次切换撤销时，允许同一幂等键重放并返回同一目标上下文。
+            let Some(key_raw) = header_str(&headers, "Idempotency-Key") else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            let token_hash = hope_iam::hash_token(&token);
+            let acc: Option<Uuid> =
+                sqlx::query_scalar("SELECT account_id FROM iam_session WHERE token_hash = $1")
+                    .bind(&token_hash)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
+            let Some(account_id) = acc else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            let hash =
+                hope_db::idempotency::payload_hash(&body).map_err(|e| api_err(&req_id, e))?;
+            let principal_key = format!("customer:{account_id}");
+            let stored: Option<(String, String, Option<String>, Option<Uuid>)> =
+                sqlx::query_as(
+                    "SELECT payload_hash, status, object_type, object_id FROM sys_request WHERE principal_key = $1 AND action = 'portal.context_switch' AND request_key = $2",
+                )
+                .bind(&principal_key)
+                .bind(key_raw.trim())
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
+            let Some((stored_hash, status, object_type, object_id)) = stored else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            if stored_hash != hash {
+                return Err(api_err(&req_id, ApiError::key_conflict()));
+            }
+            if status != "done" || object_type.as_deref() != Some("iam_session") {
+                return Err(api_err(
+                    &req_id,
+                    ApiError::conflict("KEY_CONFLICT", "相同幂等键的请求正在处理或结果未知"),
+                ));
+            }
+            let Some(new_session_id) = object_id else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            let sess = sqlx::query_as::<
+                _,
+                (
+                    Uuid,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    chrono::DateTime<chrono::Utc>,
+                ),
+            >(
+                "SELECT account_id, site_id, member_id, expires_at FROM iam_session WHERE id = $1 AND revoked_at IS NULL",
+            )
+            .bind(new_session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
+            let Some((sess_account, site_id, member_id, expires_at)) = sess else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            if sess_account != account_id || expires_at <= now {
+                return Err(api_err(&req_id, auth_err));
+            }
+            let customer_id: Option<Uuid> = match member_id {
+                Some(mid) => sqlx::query_scalar(
+                    "SELECT customer_id FROM iam_member WHERE id = $1 AND account_id = $2 AND state = 'active' AND (ends_at IS NULL OR ends_at > $3)",
+                )
+                .bind(mid)
+                .bind(account_id)
+                .bind(now)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| api_err(&req_id, ApiError::internal(e)))?,
+                None => None,
+            };
+            let Some(customer_id) = customer_id else {
+                return Err(api_err(&req_id, auth_err));
+            };
+            // 以同一目标上下文签发新令牌并轮换原新会话令牌，保持业务状态幂等且旧令牌不复活。
+            let fresh = hope_iam::generate_token();
+            let fresh_hash = hope_iam::hash_token(&fresh);
+            let rv: i64 = sqlx::query_scalar(
+                "UPDATE iam_session SET token_hash = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1 RETURNING row_version",
+            )
+            .bind(new_session_id)
+            .bind(&fresh_hash)
+            .bind(now)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
+            let data = json!({
+                "customer_id": customer_id,
+                "site_id": site_id,
+                "row_version": rv,
+                "replayed": true,
+            });
+            return Ok(context_replay_response(&req_id, data, &fresh));
+        }
+    };
     if principal.realm != hope_core::Realm::Customer {
         return Err(api_err(
             &req_id,
@@ -1486,12 +1748,33 @@ pub async fn switch_context(
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
-        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v).into_response()),
+        WriteStart::Replay(v) => {
+            let member_id: Option<Uuid> = v
+                .get("member_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let site_id = v.get("site_id").cloned().unwrap_or(Value::Null);
+            let rv = v.get("row_version").cloned().unwrap_or(json!(1));
+            let customer_id: Option<Uuid> = match member_id {
+                Some(mid) => sqlx::query_scalar("SELECT customer_id FROM iam_member WHERE id = $1")
+                    .bind(mid)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| api_err(&req_id, ApiError::internal(e)))?,
+                None => None,
+            };
+            let data = json!({
+                "customer_id": customer_id,
+                "site_id": site_id,
+                "row_version": rv,
+                "replayed": true,
+            });
+            return Ok(ApiOk::new(&req_id, data).into_response());
+        }
         WriteStart::Tx(tx) => tx,
     };
-    let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (data, new_token) = svc_try!(
+    let (data, new_token, new_session_id) = svc_try!(
         state,
         tx,
         req_id,
@@ -1507,23 +1790,14 @@ pub async fn switch_context(
         &principal,
         action,
         &headers,
-        "iam_member",
-        body.member_id,
+        "iam_session",
+        new_session_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    // 轮换后的新会话凭据只经安全 Cookie 下发（响应体不含令牌），旧会话令牌立即失效（B1-R07/R11）；
+    // 轮换后的新会话凭据只经安全 Cookie 下发（响应体不含令牌），旧会话令牌立即失效（B1-R07/R11/R15）；
     // 新会话防伪值经响应头 X-CSRF-Token 返回，供前端轮换后立即恢复写操作（B1-FE-02）。
-    let new_csrf = hope_iam::csrf_token_for(&new_token);
-    let mut resp = ApiOk::new(&req_id, data).into_response();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&new_csrf) {
-        resp.headers_mut().insert("x-csrf-token", value);
-    }
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    Ok(crate::handlers::auth::with_cookie(resp, Some(&new_token)))
+    Ok(context_replay_response(&req_id, data, &new_token))
 }
 
 pub async fn me_profile(

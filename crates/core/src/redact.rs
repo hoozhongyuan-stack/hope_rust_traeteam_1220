@@ -22,6 +22,9 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "digest",
         "id_card",
         "id_number",
+        "legal_no",
+        "tax_no",
+        "billing",
         "bank_account",
         "card_no",
         "phone",
@@ -72,7 +75,11 @@ pub fn redact_value_for_key(key: &str, value: &Value) -> Value {
                 mask_email(s)
             } else if k.contains("phone") || k.contains("mobile") {
                 mask_phone(s)
-            } else if k.contains("id_card") || k.contains("id_number") {
+            } else if k.contains("id_card")
+                || k.contains("id_number")
+                || k.contains("legal_no")
+                || k.contains("tax_no")
+            {
                 mask_id_card(s)
             } else if k.contains("bank_account") || k.contains("card_no") {
                 mask_bank_account(s)
@@ -244,5 +251,22 @@ mod tests {
     fn redacts_standalone_bank_and_id() {
         assert_eq!(redact_text("6222021234567890"), "6222********7890");
         assert_eq!(redact_text("11010519491231002X"), "1101**********002X");
+    }
+
+    #[test]
+    fn redacts_legal_no_billing_tax_no_keys() {
+        let mut v = json!({
+            "legal_no": "91110000123456789X",
+            "tax_no": "91110000123456789X",
+            "billing": {"bank_account": "6222021234567890", "address": "秘密地址"}
+        });
+        redact_json(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("91110000123456789X"));
+        assert!(!text.contains("6222021234567890"));
+        assert!(!text.contains("秘密地址"));
+        assert_eq!(v["legal_no"], "9111**********789X");
+        assert_eq!(v["tax_no"], "9111**********789X");
+        assert_eq!(v["billing"], "[REDACTED]");
     }
 }
