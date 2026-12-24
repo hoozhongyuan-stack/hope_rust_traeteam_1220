@@ -561,6 +561,8 @@ try {
     const r2 = await send(body)
     assert(r1.status === 200 && r2.status === 200, `两次重放状态 ${r1.status}/${r2.status}: ${r2.text}`)
     assert(r1.json.data.receipt === r2.json.data.receipt, '幂等重放未返回同一受理号')
+    assert(JSON.stringify(r2.json.data) === JSON.stringify(r1.json.data), `重放 data 与首响应快照不完全同形: ${JSON.stringify(r2.json.data)} vs ${JSON.stringify(r1.json.data)}`)
+    assert(!('replayed' in r2.json.data) && Object.keys(r2.json.data).sort().join(',') === 'message,receipt', `重放 data 携带 replayed 或非首响应字段: ${JSON.stringify(r2.json.data)}`)
     const cnt = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key = '${idemKey}';`))
     assert(cnt === 1, `同幂等键落库 ${cnt} 条（期望 1）`)
 
@@ -568,7 +570,35 @@ try {
     assert(r3.status === 409, `同键不同内容未返回 409，实际 ${r3.status}`)
     const cntAfter = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key = '${idemKey}';`))
     assert(cntAfter === 1, '冲突重试产生了新记录')
-    return `同键同参两次 200 且 receipt 一致、DB 仅 1 行；同键不同参返回 HTTP 409 code=${r3.json?.code}，仍 1 行`
+
+    // 公开咨询建会话（API-01-006）同幂等键重放同样验证首响应快照同形、无 replayed 与整行字段
+    const vs = await rawHttp({
+      hostHeader: HEAD_HOST_A,
+      path: '/api/public/visitor-sessions',
+      method: 'POST',
+      headers: { Origin: `http://${HEAD_HOST_A}`, 'Idempotency-Key': `E2E-VS-REPLAY-${Date.now()}` },
+      body: {},
+    })
+    assert(vs.status === 200, `重放测试访客会话创建失败 ${vs.status}`)
+    const vCookie = String(vs.headers['set-cookie'] || '').split(';')[0]
+    assert(vCookie.startsWith('hope_visitor='), `未拿到 hope_visitor Cookie: ${vs.headers['set-cookie']}`)
+    const chatKey = `E2E-CHAT-SNAP-${Date.now()}`
+    const sendChat = () => rawHttp({
+      hostHeader: HEAD_HOST_A,
+      path: '/api/public/chats',
+      method: 'POST',
+      headers: { Origin: `http://${HEAD_HOST_A}`, Cookie: vCookie, 'Idempotency-Key': chatKey },
+      body: { path: '/service' },
+    })
+    const c1 = await sendChat()
+    const c2 = await sendChat()
+    assert(c1.status === 200 && c2.status === 200, `建会话重放状态 ${c1.status}/${c2.status}`)
+    assert(JSON.stringify(c2.json.data) === JSON.stringify(c1.json.data) && !('replayed' in c2.json.data), `建会话重放非首响应快照或无 replayed 断言失败: ${JSON.stringify(c2.json.data)}`)
+    assert(Object.keys(c2.json.data).sort().join(',') === 'chat_id,mode', `建会话重放混入整行字段: ${JSON.stringify(c2.json.data)}`)
+    const chatCnt = Number(psql(`SELECT count(*) FROM cms_chat WHERE id = '${c1.json.data.chat_id}';`))
+    assert(chatCnt === 1, `建会话重放产生了 ${chatCnt} 个会话`)
+
+    return `API-01-004 表单提交与 API-01-006 建会话同键重放 data 均与首响应完全相等（无 replayed、无整行多余字段：表单 keys=message,receipt，会话 keys=chat_id,mode），DB 各仅 1 行；同键不同参 409 ${r3.json?.code} 仍 1 行`
   })
 
   await runCheck('existing-lead-appends-not-duplicates', 'CRM 查重', 'REQ-01-1.7 / 2.4 已有未转化线索追加', async () => {
@@ -607,27 +637,39 @@ try {
     return `订阅/资料表单（to_crm=false）提交成功留存原始记录 process_state=success，crm_inquiry=0、crm_lead=0`
   })
 
-  await runCheck('S18-N02-route-crm-missing-contact-rejected-422', '表单业务规则', 'S18-N02 / B2-D-09 与 edc55a9 行为变化实测：route_crm 缺联系方式 422 回滚', async () => {
+  await runCheck('S18-N02-missing-contact-accepted-retained-failed-retryable', '表单业务规则', 'S18-N02 / TECH §14.6 / PROJECT D-007：200 受理回执 + failed 留存 + 可重试', async () => {
     const page = await newPage(desktopCtx, 'loose')
     await page.goto(`${URL_A}/loose-register`, { waitUntil: 'networkidle' })
-    await page.locator('input.form-input').first().fill('缺联系方式合成企业')
+    await page.locator('input.form-input').first().fill('缺联系方式留存合成企业')
     await page.locator('.consent-box input[type="checkbox"]').check()
     await page.locator('[data-testid="form-submit"]').click()
-    await page.locator('[data-testid="form-banner"]').filter({ hasText: '缺少有效联系方式' }).waitFor({ state: 'visible', timeout: 10000 })
-    const bannerText = await page.locator('[data-testid="form-banner"]').innerText()
-    assert(bannerText.includes('INVALID_FIELD') && bannerText.includes('422'), `错误条未显示真实 422 INVALID_FIELD 码: ${bannerText}`)
-    assert(!(await page.locator('[data-testid="form-receipt"]').count()), '缺联系方式仍返回了成功回执')
-    const subCnt = Number(psql(`SELECT count(*) FROM cms_submission WHERE payload->>'company' = '缺联系方式合成企业';`))
-    const leadCnt = Number(psql(`SELECT count(*) FROM crm_lead WHERE company = '缺联系方式合成企业';`))
-    assert(subCnt === 0 && leadCnt === 0, `后端回滚不彻底 sub=${subCnt} lead=${leadCnt}`)
-    await shot(page, '03d-loose-missing-contact-422-1440.png')
-    contractGapProbes.submitFormContactRuleChange = {
-      backendCommit: 'edc55a9',
-      observed: 'submit_form 在 route_crm=true（success_action.to_crm=true）且提取不到非空 phone 与 email 时直接返回 422 INVALID_FIELD（field=payload，message=缺少有效联系方式）并回滚事务，cms_submission 落库 0 行。',
-      previousFrontendBaseline: '上一轮 b2/backend（f391f67）同场景返回 200 回执并写入 cms_submission process_state=failed（S18-N02 / B2-D-09 留存原始记录不建线索）。',
-      impact: '若正式需求 B2-D-09/S18-N02 仍要求“原始咨询独立留存（failed）但不建普通线索”，需 03/02/负责人确认是否恢复留存语义；前端已如实按新后端 422 错误展示并提示访客补充电话/邮箱。',
-    }
-    return `后端 edc55a9 新行为实测：route_crm=true 表单无 phone/email 返回 422 INVALID_FIELD（缺少有效联系方式），前端显示真实码且无回执，DB cms_submission=${subCnt}、crm_lead=${leadCnt}（与旧 S18-N02 留存 failed 口径差异已登记）`
+    await page.locator('[data-testid="form-receipt"]').waitFor({ state: 'visible', timeout: 15000 })
+
+    const receipt = (await page.locator('[data-testid="receipt-code"]').innerText()).trim()
+    const receiptText = await page.locator('[data-testid="form-receipt"]').innerText()
+    assert(/^[0-9a-f-]{36}$/i.test(receipt), `回执非 UUID: ${receipt}`)
+    assert(!receiptText.includes('02_002_CONTACT') && !receiptText.toLowerCase().includes('failed') && !receiptText.includes('缺少有效联系方式'), `200 回执泄露了内部 CRM 失败原因: ${receiptText}`)
+
+    const sub = sqlJson(`SELECT process_state, error_text FROM cms_submission WHERE id = '${receipt}'`)[0]
+    assert(sub && sub.process_state === 'failed', `cms_submission.process_state=${sub?.process_state}（期望 failed）`)
+    assert(String(sub.error_text || '').includes('02_002_CONTACT'), `error_text 未记录 02_002_CONTACT: ${sub.error_text}`)
+    const leadCnt = Number(psql(`SELECT count(*) FROM crm_lead WHERE company = '缺联系方式留存合成企业';`))
+    const inqCnt = Number(psql(`SELECT count(*) FROM crm_inquiry WHERE submission_id = '${receipt}';`))
+    assert(leadCnt === 0 && inqCnt === 0, `缺联系方式不应建线索或 inquiry: lead=${leadCnt} inquiry=${inqCnt}`)
+    await shot(page, '03d-s18-n02-accepted-crm-failed-retryable-1440.png')
+
+    // 通过真实员工接口执行 SM0119-1-A03 重试：仍无联系方式时保持 failed、原始记录仍 1 行、不建线索/inquiry
+    const rvBefore = Number(psql(`SELECT row_version FROM cms_submission WHERE id = '${receipt}';`))
+    const retried = await staffApi('POST', `/api/v1/staff/actions/cms-submission/${receipt}/sm0119-1-a03`, { reason: 'S18-N02 缺联系方式原始咨询重试复核' })
+    assert(retried && retried.process_state === 'failed', `sm0119-1-a03 重试返回 process_state=${retried?.process_state}（期望 failed）`)
+    const rvAfter = Number(psql(`SELECT row_version FROM cms_submission WHERE id = '${receipt}';`))
+    assert(rvAfter > rvBefore, '重试未推进行版本（未真实执行重试动作）')
+    const subCntAfter = Number(psql(`SELECT count(*) FROM cms_submission WHERE id = '${receipt}';`))
+    const leadAfter = Number(psql(`SELECT count(*) FROM crm_lead WHERE company = '缺联系方式留存合成企业';`))
+    const inqAfter = Number(psql(`SELECT count(*) FROM crm_inquiry WHERE submission_id = '${receipt}';`))
+    assert(subCntAfter === 1 && leadAfter === 0 && inqAfter === 0, `重试后原始记录或 CRM 记录异常: sub=${subCntAfter} lead=${leadAfter} inquiry=${inqAfter}`)
+
+    return `S18-N02（§14.6 / D-007）实测通过：route_crm=true 缺联系方式提交返回 200 公开受理回执（访客不见内部错误）；状态为「受理成功但转 CRM 失败、可重试」——DB process_state=failed、error_text 含 02_002_CONTACT，crm_lead=0、crm_inquiry=0；经真实 staff 接口 sm0119-1-a03 重试成功受理动作（row_version ${rvBefore}→${rvAfter}）后仍保持 failed、原始记录 1 行、线索与 inquiry 均 0`
   })
 
   await runCheck('form-challenge-422-then-accepted-and-trial-not-opened', '风控与试用边界', 'UI-01-10 / S18-F03 / S18-N03', async () => {
@@ -1387,16 +1429,20 @@ try {
     await page.waitForURL((u) => !u.searchParams.has('cursor'))
     assert((await page.locator('.search-results').innerText()).includes('协同云分页检索样本第 1 期'), '返回第一页失败')
 
-    // 观察并登记后端 public_search audience 过滤列与 release payload 顶层键是否对齐（不冒充已通过项）
-    const audProbe = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=' + encodeURIComponent('伙伴专刊') })
-    contractGapProbes.searchAudienceFilterObservation = {
-      probeKeyword: '伙伴专刊',
-      httpStatus: audProbe.status,
-      matchedPaths: Array.isArray(audProbe.json?.data?.items) ? audProbe.json.data.items.map((i) => i.path) : [],
-      detail: 'public_search SQL 过滤条件为 COALESCE(i.payload->>\'audience\', \'public\')=\'public\'，而 create_release 写入 cms_release_item.payload 的结构为 {title,path,kind,blocks,seo}（未写入顶层 audience 键；受限页 audience 在区块 props.audience / seo）。若命中受限页标题或区块文本，搜索结果仍可能返回其 title/path/摘要。前端已对受限页 SSR 正文做 customer 会话拦截与 noindex，但检索条目过滤建议 03 在 create_release 写入顶层 audience 或 public_search 改按 cms_page.audience 过滤。',
-    }
+    // 受众三重过滤正向断言（B2-D-14 / TECH §14.6 / D-007）：匿名检索不再命中受限页标题、路径或区块正文
+    const audTitle = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=' + encodeURIComponent('伙伴专刊') })
+    assert(audTitle.status === 200 && Array.isArray(audTitle.json?.data?.items) && audTitle.json.data.items.length === 0, `匿名搜索仍命中受限页标题/路径: ${audTitle.text}`)
+    const audSecret = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=' + encodeURIComponent('SECRET-PARTNER-BODY-9911') })
+    assert(audSecret.status === 200 && audSecret.json.data.items.length === 0, `匿名搜索命中受限页区块正文: ${audSecret.text}`)
+    const nojsSearchCtx = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 1280, height: 900 } })
+    const nsp = await nojsSearchCtx.newPage()
+    await nsp.goto(`${URL_A}/search?keyword=${encodeURIComponent('伙伴专刊')}`, { waitUntil: 'load' })
+    const sText = await nsp.locator('#main-content').innerText()
+    const partnerLinks = await nsp.locator('#main-content a[href="/partner-only"]').count()
+    await nojsSearchCtx.close()
+    assert(sText.includes('未找到') && partnerLinks === 0, `搜索页可见结果出现受限页: ${sText.slice(0, 120)}`)
 
-    return `API-01-002 直连与经 BFF 实测：8 条样本按 limit=3 分为 3/3/2 页，next_cursor 依次 o:3、o:6、null，页间零重叠；kind=product 过滤后 0 条；空关键词 422 01_002_KEYWORD；浏览器真实 <a href> 翻页/回首页正常、零降级提示（audience 过滤列差异已如实登记 contractGapProbes）`
+    return `API-01-002 实测：8 条样本按 limit=3 分为 3/3/2 页（next_cursor o:3、o:6、null，零重叠），kind=product 过滤后 0 条，空词 422 01_002_KEYWORD，浏览器 <a href> 翻页/回首页零降级提示；受众三重过滤生效：匿名搜索「伙伴专刊」与受限正文密钥均 0 命中，搜索页无 /partner-only 链接`
   })
 
   await runCheck('g05-public-redirects-301-302-ssr-and-site-isolation', '重定向收口', 'G05 / TECH §13.2 GET /public/redirects 301/302 与站点隔离', async () => {

@@ -259,7 +259,7 @@ describe('API-01-003/004 表单代理（后端判定同源与运行态，BFF 透
         const h = init?.headers as Record<string, string>
         if (!h['Idempotency-Key']) return jsonResponse(400, { code: 'BAD_REQUEST', message: '写操作必须携带 Idempotency-Key' })
         if (h['Idempotency-Key'] === 'k-429') return jsonResponse(429, { code: 'RATE_LIMIT', message: '频繁' }, { 'retry-after': '30' })
-        return jsonResponse(422, { code: 'INVALID_FIELD', message: '业务参数校验失败', errors: [{ field: 'payload', message: '缺少有效联系方式', code: 'INVALID_FIELD' }] })
+        return jsonResponse(422, { code: 'INVALID_FIELD', message: '业务参数校验失败', errors: [{ field: 'payload', message: '提交内容结构未通过校验', code: 'INVALID_FIELD' }] })
       },
     })
     const noKey = await submitPublicFormForSite(API, { authority: AUTHORITY, formId: FORM_A, body: { revision: 1, payload: {}, consent: true }, fetchImpl: fn })
@@ -268,7 +268,7 @@ describe('API-01-003/004 表单代理（后端判定同源与运行态，BFF 透
 
     const invalid = await submitPublicFormForSite(API, { authority: AUTHORITY, formId: FORM_A, idempotencyKey: 'k-422', body: { revision: 1, payload: {}, consent: true }, fetchImpl: fn })
     expect(invalid.status).toBe(422)
-    expect((invalid.body.errors as Array<Record<string, unknown>>)[0]).toEqual({ field: 'payload', message: '缺少有效联系方式' })
+    expect((invalid.body.errors as Array<Record<string, unknown>>)[0]).toEqual({ field: 'payload', message: '提交内容结构未通过校验' })
 
     const limited = await submitPublicFormForSite(API, { authority: AUTHORITY, formId: FORM_A, idempotencyKey: 'k-429', body: { revision: 1, payload: {}, consent: true }, fetchImpl: fn })
     expect(limited.status).toBe(429)

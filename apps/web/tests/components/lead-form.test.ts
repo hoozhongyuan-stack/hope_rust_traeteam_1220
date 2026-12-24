@@ -253,10 +253,10 @@ describe('版本升级、停用、错误定位、限频与附件边界（S18-F01
     expect(wrapper.html()).toContain('tel:01088889999')
   })
 
-  it('422 INVALID_FIELD 非字段级错误（如 field=payload 缺少有效联系方式）展示具体原因与真实码且不丢字段细节', async () => {
+  it('422 INVALID_FIELD 非字段级错误展示具体原因与真实码且不丢字段细节', async () => {
     const http = makeHttp(async () =>
       new Response(
-        JSON.stringify({ code: 'INVALID_FIELD', message: '业务参数校验失败', errors: [{ field: 'payload', message: '缺少有效联系方式' }] }),
+        JSON.stringify({ code: 'INVALID_FIELD', message: '业务参数校验失败', errors: [{ field: 'payload', message: '提交内容结构未通过服务端校验' }] }),
         { status: 422 },
       ),
     )
@@ -265,10 +265,33 @@ describe('版本升级、停用、错误定位、限频与附件边界（S18-F01
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     const text = wrapper.find('[data-testid="form-banner"]').text()
-    expect(text).toContain('缺少有效联系方式')
+    expect(text).toContain('提交内容结构未通过服务端校验')
     expect(text).toContain('422')
     expect(text).toContain('INVALID_FIELD')
     expect(wrapper.find('[data-testid="form-receipt"]').exists()).toBe(false)
+  })
+
+  it('S18-N02 / D-007 口径：route_crm 缺联系方式留存 failed 时后端返回 200 受理回执，前端展示公开回执且不泄露 02_002_CONTACT', async () => {
+    const http = makeHttp(async (_url, init) => {
+      if (init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({ code: 'OK', data: { receipt: 'b1234567-1111-4222-8333-444455556666', message: '您的咨询已受理，工作人员将尽快联系您' } }),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    })
+    const wrapper = await mountForm(http)
+    await fillValid(wrapper)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="form-receipt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="receipt-code"]').text()).toBe('b1234567-1111-4222-8333-444455556666')
+    expect(wrapper.text()).toContain('您的咨询已受理')
+    expect(wrapper.text()).toContain('不代表')
+    expect(wrapper.text()).not.toContain('02_002_CONTACT')
+    expect(wrapper.text().toLowerCase()).not.toContain('failed')
+    expect(wrapper.text()).not.toContain('缺少有效联系方式')
   })
 
   it('422 字段错误定位到具体字段下方并聚焦，保留非敏感输入', async () => {

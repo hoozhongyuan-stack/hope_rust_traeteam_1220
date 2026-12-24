@@ -565,7 +565,7 @@ python3 scripts/ci/check_docs.py
 
 ### 15.1 范围、合并基线与工程约束
 
-- 分支：初版从 `origin/b2/backend`（`f391f67`）新建并合并 `origin/b2/product`；此前合并后端补齐 `origin/b2/backend`（实现 `edc55a9`，文档 HEAD `e66f020`，合并提交 `117ad70`）；本轮再合并 `origin/b2/backend` HEAD `fe33f80`（含 `47dfb8c` 缺联系方式留存与搜索受众修复、`3f041a5` 幂等首响应快照与 P2 接口，迁移 0007/0008）；未合并 `main`、未打 tag、未部署。
+- 分支：初版从 `origin/b2/backend`（`f391f67`）新建并合并 `origin/b2/product`；此前合并后端补齐 `origin/b2/backend`（实现 `edc55a9`，文档 HEAD `e66f020`，合并提交 `117ad70`）；本轮再合并 `origin/b2/backend` HEAD `fe33f80`（含 `47dfb8c` 缺联系方式留存与搜索受众修复、`3f041a5` 幂等首响应快照与 P2 接口，迁移 0007/0008），合并提交 `6b926b51613c17da72bcfbbfa8532ae5c375a42f`（保留 03 §14 原节号含 §14.6，本包前端说明顺延为 §15）；未合并 `main`、未打 tag、未部署。
 - 改动边界：仅修改 `apps/web` 与 `docs/TECH.md`、`docs/PROGRESS.md`；后端、`crates/`、`migrations/`、`Cargo.*`、`.github/`、`apps/admin-web`、`docs/PRODUCT.md` 与 `docs/requirements/` 零改动。对齐依据为本文 **§13.2 / §13.3** 与后端 `edc55a9` 源码实测。
 
 ### 15.2 六项收口适配明细
