@@ -421,7 +421,7 @@ python3 scripts/ci/check_docs.py
 | B2-D-06 | CRM 资源隔离键 | AGENTS「隔离站点、主体、客户、员工」 | CRM 业务对象不按「员工会话客户租户键」硬隔离，客户归属由数据范围（self/collab/manager）+ 逐对象鉴权 + 站点/主体隔离控制；`iam_member` 等客户归属对象仍要求 `allowed_customer_ids` | B1-R06 语义保持，避免把所有销售锁死 |
 | B2-D-07 | 报价作废动作编码 | API-02-077 目录登记 `sm0228-1-a09` | 服务同时接受 `sm0228-1-a09`（草稿作废）与 `sm0228-1-a10`（当前有效版本作废），按当前状态校验 | 状态机矩阵 SM0228-1 |
 | B2-D-08 | 字段敏感清单 | 正式需求未逐字段列出 `wechat/address/demand/expected/discount` | 按 02 缺陷清单纳入默认掩码敏感键；`contact_id` 为外键不掩码；`methods[].value` 默认掩码 | 负责人/02 缺陷修复要求 |
-| B2-D-09 | 表单提交缺联系方式 | API-01-004 未明确缺联系方式错误 | 原始提交仍保存，CRM 流转记 `failed` 并可经 `sm0119-1-a03` 重试；不向访客泄露原因 | 正式需求「原始咨询独立保存、CRM 不可用时保留」 |
+| B2-D-09 | 表单提交缺联系方式 | API-01-004 未明确缺联系方式错误 | 原始提交仍保存，CRM 流转记 `failed` 并可经 `sm0119-1-a03` 重试；不向访客泄露原因。2026-12-25 复核 01 正式需求 §1.7/§2.4 与 SRS §1.7/§2.3 后固化（撤销 edc55a9 的 422 前置拦截），详见 §14.6 B2-D-15 | 正式需求「原始咨询独立保存、缺少有效联系方式可留存不直接建线索」 |
 | B2-D-10 | 销售角色规则 | B1 基线 `sales` 无规则（仅 `org_admin` 等） | B2 0004/0005 补齐 `sales` CRM/文件/产品规则与主管专属动作禁止规则，并同步权限目录与前端目录 | 02 缺陷「sales 无规则」 |
 | B2-D-11 | `first_response_at` 口径（TBD-33） | 正式需求存在首次响应/有效沟通表述歧义 | 按「首次有效双向响应」：首次有效跟进（含有效销售沟通或客户回复）写入；未接通、备注、计划、通知、AI 摘要不写；`first_attempt_at` 单记首次真实拨号尝试 | 02 PRODUCT.md TBD-33 建议口径，B2 跟进计时测试锁定 |
 | B2-D-12 | 转交待办标识（TBD-34） | CT-01 要求待办标识不变 vs DB U1 含 `account_id`/状态机转派 | B2 按负责人批准的 CT-01 语义：同一事项转交更新原待办责任人与标题，待办 id/时限不变、不新增第二条 open 待办；不采用 void+新行方案 | 本批任务说明「分配保护与公海/有效跟进计时」与 CT-01 |
@@ -532,8 +532,8 @@ python3 scripts/ci/check_docs.py
 
 ### 14.4 测试与验证（真实 PostgreSQL 18 隔离库）
 
-- 新增集成测试 4 项：`it_b2_p0_idem_replay_snapshot_and_confirm_authz`、`it_b2_p1_scope_and_field_mask`、`it_b2_p2_cms_ops`、`it_b2_p2_crm_ops`；新增 `hope-core` 字段掩码断言（`landline`、`crm_contact_method.value` 默认/`hidden`/`full`）。
-- 本地全量：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features` 全绿；Rust 单元 23 项、集成 22 项（`b1_integration` 8 + `b2_integration` 14），合计 45 项。
+- 新增集成测试 5 项：`it_b2_p0_idem_replay_snapshot_and_confirm_authz`、`it_b2_p1_scope_and_field_mask`、`it_b2_p2_cms_ops`、`it_b2_p2_crm_ops`、`it_b2_p3_search_audience_and_missing_contact_submission`；新增 `hope-core` 字段掩码断言（`landline`、`crm_contact_method.value` 默认/`hidden`/`full`）。
+- 本地全量：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features` 全绿；Rust 单元 23 项、集成 23 项（`b1_integration` 8 + `b2_integration` 15），合计 46 项。
 - 前端未改动；`apps/admin-web` 与 `apps/web` 无本提交变更。
 
 ### 14.5 仍无法在本批完成项（顺延清单，前端不得伪造）
@@ -550,3 +550,13 @@ python3 scripts/ci/check_docs.py
 | 客户注册/邀请/审核与 OIDC/短信 | 属模块 09 客户侧全流程与外部认证渠道 | B5/B6 |
 
 > 其余差异：`API-01-005` 访问事件、`API-01-014` 预览凭据、`cms-component/cms-template/cms-model` 写接口、素材标签/替换/回收恢复、`crm_opp_product` 手工写与商机日常转交、客户回收站恢复等仍按 §12.7 顺延，前端保持禁用说明；本轮按 04 列出的页面必需写接口优先补齐，不扩大模块 07/10/12/14 全量。
+
+### 14.6 追加两项修复与口径判定（2026-12-25，前台 `b2/web` `18de639` 联调反馈）
+
+| 编号 | 事项 | 判定与实现 | 证据/影响 |
+|---|---|---|---|
+| B2-D-14 | 匿名搜索泄露受限页（`/partner-only`） | `create_release` 计算生效受众并写入 `cms_release_item.payload.audience`：`cms_page.audience` 非 `public` 优先取页面受众，否则取区块 `props.audience` 中首个非 `public` 值，缺省 `public`；`public_search` 三重过滤：`payload.audience`、`cms_page.audience` 与区块 `props.audience`，并兼容历史发布数据（payload 无顶层 audience 时仍按页面/区块受众排除）。不动 `apps/web`（`b2/web` 已按区块 `props.audience` 做 SSR 拦截与 noindex） | `it_b2_p3_search_audience_and_missing_contact_submission`：区块受限页、页面主档受限页均不命中匿名搜索；剥离顶层 audience 的历史数据仍不命中；公开页正常命中 |
+| B2-D-15 | `submit_form` 缺联系方式是 422 还是留存 failed（S18-N02） | **以正式需求为准**：01 正式需求 §1.7「提交时先校验字段、验证码及访问频率。通过校验后独立保存原始记录……创建失败：保留待处理记录，支持重新处理」、§2.3/§2.4「缺少有效联系方式的原始咨询可留存，不直接建立普通销售线索」及 SRS §1.7/§2.3 同文。实现：撤销 `edc55a9` 在入库前的 missing-contact 422 拦截；`route_crm=true` 缺有效 phone/email 时先保存 `cms_submission`，`route_submission_to_crm` 返回 `422 02_002_CONTACT 缺少有效联系方式` 被捕获并落 `process_state='failed'`（`error_text` 记录原因），不创建 `crm_lead`/`crm_inquiry`，向访客返回 **200 受理回执**（不泄露内部原因），可由 `sm0119-1-a03` 重试且保持 failed。`S18-N02` 场景描述更新为「200 受理 + 原始记录 failed 留存 + 不建线索」；04 复跑前台脚本时按此口径断言（前端已能处理真实 200 回执，无需改 `apps/web`） | `it_b2_p3_search_audience_and_missing_contact_submission`：缺联系方式提交 200 受理、`cms_submission.process_state=failed`、`crm_lead=0`/`crm_inquiry=0`、重试保持 failed 且仅一条原始记录 |
+| B2-D-16 | 前台 `b2/web` `18de639` 6 项适配 | 前台已按后端契约完成 6 项适配（53/53 通过）；后台按钮由 04 在 `b2/admin` 放开并复跑 `e2e-b2.mjs`；本轮不改 `apps/web` | 汇报注明；后端写接口清单见 §14.3 |
+
+> 追加修复提交见 `docs/PROGRESS.md` B2 行；本轮最终测试口径：Rust 单元 23 + 集成 23（b1 8 + b2 15）= 46 项全绿。
