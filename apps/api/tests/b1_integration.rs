@@ -4836,6 +4836,21 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B2 客户成员管理员迁移回退（须先于页面写接口/幂等快照/公开运行时回退，移除 member_role 与 portal 成员权限点）
+    let rollback_b2_portal_admin =
+        include_str!("../../../scripts/db/b2_portal_member_admin_rollback.sql");
+    sqlx::raw_sql(rollback_b2_portal_admin)
+        .execute(&migrator)
+        .await
+        .expect("b2 portal member admin rollback script");
+    let member_role_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'iam_member' AND column_name = 'member_role')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!member_role_left, "回退后 iam_member.member_role 应移除");
+
     // B2 页面写接口补充迁移回退（须先于幂等快照与公开运行时回退，移除 cms_seo_scan）
     let rollback_b2_ops = include_str!("../../../scripts/db/b2_ops_jobs_rollback.sql");
     sqlx::raw_sql(rollback_b2_ops)

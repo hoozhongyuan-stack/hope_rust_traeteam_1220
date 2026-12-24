@@ -826,9 +826,10 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             t.owner_employee_id = row.0;
             t.dept_id = row.1;
-            // G20：待分配或公海线索无个人归属，读/列表对已授权销售（self_and_collab）可见，
-            // 写操作仍按线索负责人/协作范围校验。
-            if row.0.is_none() && matches!(row.2.as_str(), "pending" | "pool") {
+            // B2-D-21：仅公海（pool）线索对已授权销售只读/列表共享（默认脱敏）；
+            // 待分配（pending）属于主管人工分配队列（01 §2.5、SM0201-2），不是公海，
+            // 不向普通销售共享，仅 all_authorized（主管/管理员）可见与分配。
+            if row.0.is_none() && row.2 == "pool" {
                 t.shared = true;
             }
             if let Some(d) = row.1 {

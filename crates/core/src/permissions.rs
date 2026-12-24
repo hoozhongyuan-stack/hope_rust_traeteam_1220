@@ -1360,6 +1360,27 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "read",
         "检索公开内容",
     ),
+    p(
+        "API-01-132",
+        "api.01.132",
+        "portal",
+        "member_list",
+        "查询企业成员",
+    ),
+    p(
+        "API-01-133",
+        "api.01.133",
+        "portal",
+        "member_update",
+        "编辑企业成员资料",
+    ),
+    p(
+        "API-01-134",
+        "api.01.134",
+        "portal",
+        "member_disable",
+        "停用本企业成员",
+    ),
 ];
 
 pub fn catalog() -> &'static [PermissionPoint] {

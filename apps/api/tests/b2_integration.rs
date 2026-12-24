@@ -4520,6 +4520,37 @@ async fn it_b2_p1_scope_and_field_mask() {
         .execute(&env.pool)
         .await
         .unwrap();
+    // B2-D-21：待分配（pending）线索不属于公海，销售不可见；主管（all_authorized）可见可分配
+    let pre_pool_list = Req::new(Method::GET, "/api/v1/staff/records/crm-lead")
+        .bearer(Some(&sales_a.token))
+        .send(&env.app)
+        .await;
+    assert_eq!(pre_pool_list.status, 200, "{}", pre_pool_list.body);
+    assert!(
+        pre_pool_list.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != json!(lead_id.to_string())),
+        "pending 线索不应向普通销售共享: {}",
+        pre_pool_list.body
+    );
+    let pre_pool_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/crm-lead/{lead_id}"),
+    )
+    .bearer(Some(&sales_a.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(pre_pool_get.status, 403, "{}", pre_pool_get.body);
+    let admin_pending_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/crm-lead/{lead_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(admin_pending_get.status, 200, "{}", admin_pending_get.body);
     let lrv = row_version(&env, "crm_lead", lead_id).await;
     let to_pool = env
         .acall(
@@ -4672,6 +4703,34 @@ async fn it_b2_p2_cms_ops() {
         .await;
     assert_eq!(d1.status, 200, "{}", d1.body);
     let d1_id = Uuid::parse_str(d1.body["data"]["domain_id"].as_str().unwrap()).unwrap();
+    // 必修 1：单条 GET 不再被 PATCH 静态路由遮蔽（鉴权与字段投影走统一 records 详情）
+    let d1_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/cms-domain/{d1_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        d1_get.status, 200,
+        "cms-domain GET 应返回 200: {}",
+        d1_get.body
+    );
+    assert_eq!(d1_get.body["data"]["id"], d1_id.to_string());
+    let d1_get_sales = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/cms-domain/{d1_id}"),
+    )
+    .bearer(Some(
+        &create_staff(&env, "domsales", "sales", None).await.token,
+    ))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        d1_get_sales.status, 403,
+        "cms-domain GET 须逐对象鉴权: {}",
+        d1_get_sales.body
+    );
     let d1_db = sqlx::query_as::<_, (bool, String)>(
         "SELECT primary_flag, verify_state FROM cms_domain WHERE id = $1",
     )
@@ -4763,6 +4822,19 @@ async fn it_b2_p2_cms_ops() {
         .await;
     assert_eq!(dir.status, 200, "{}", dir.body);
     let dir_id = Uuid::parse_str(dir.body["data"]["directory_id"].as_str().unwrap()).unwrap();
+    let dir_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/cms-directory/{dir_id}"),
+    )
+    .bearer(Some(&env.admin_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        dir_get.status, 200,
+        "cms-directory GET 应返回 200: {}",
+        dir_get.body
+    );
+    assert_eq!(dir_get.body["data"]["title"], "产品中心");
     let dir_patch = Req::new(
         Method::PATCH,
         format!("/api/v1/staff/records/cms-directory/{dir_id}"),
@@ -4954,6 +5026,23 @@ async fn it_b2_p2_cms_ops() {
         )
         .await;
     assert_eq!(seo_off.status, 200, "{}", seo_off.body);
+    // B2-D-20：巡检复检问题消失自动 fixed（SM0122-1-A01 系统边），ignored 不自动关闭
+    let vanished_issue: Uuid = sqlx::query_scalar(
+        "INSERT INTO cms_seo_issue (site_id, path, kind, detail, hits, last_seen, state, created_at, updated_at) VALUES ($1, '/vanished', 'missing_title', '已消失的问题', 1, $2, 'open', $2, $2) RETURNING id",
+    )
+    .bind(site_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let ignored_issue: Uuid = sqlx::query_scalar(
+        "INSERT INTO cms_seo_issue (site_id, path, kind, detail, hits, last_seen, state, created_at, updated_at) VALUES ($1, '/ignored-not-seen', 'missing_alt', '已忽略问题', 1, $2, 'ignored', $2, $2) RETURNING id",
+    )
+    .bind(site_id)
+    .bind(base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     let scan = env
         .acall(
             Method::POST,
@@ -4965,6 +5054,19 @@ async fn it_b2_p2_cms_ops() {
         .await;
     assert_eq!(scan.status, 202, "{}", scan.body);
     let job_id = Uuid::parse_str(scan.body["data"]["job_id"].as_str().unwrap()).unwrap();
+    let vanished_state: String =
+        sqlx::query_scalar("SELECT state FROM cms_seo_issue WHERE id = $1")
+            .bind(vanished_issue)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(vanished_state, "fixed", "问题消失应自动置 fixed");
+    let ignored_state: String = sqlx::query_scalar("SELECT state FROM cms_seo_issue WHERE id = $1")
+        .bind(ignored_issue)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(ignored_state, "ignored", "ignored 不自动关闭");
     let progress = Req::new(Method::GET, format!("/api/v1/staff/jobs/{job_id}/progress"))
         .bearer(Some(&env.admin_token))
         .send(&env.app)
@@ -4979,6 +5081,17 @@ async fn it_b2_p2_cms_ops() {
     .fetch_one(&env.pool)
     .await
     .unwrap();
+    // 运营不可人工标 A01 已修复（系统边）；忽略与重开为运营动作
+    let manual_fix = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/cms-seo-issue/{issue_id}/sm0122-1-a01"),
+            Some(json!({"reason": "手工假修复"})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(manual_fix.status, 422, "{}", manual_fix.body);
     let ignore = env
         .acall(
             Method::POST,
@@ -5189,7 +5302,24 @@ async fn it_b2_p2_crm_ops() {
     let contact_id = Uuid::parse_str(contact.body["data"]["contact_id"].as_str().unwrap()).unwrap();
     let relation_id =
         Uuid::parse_str(contact.body["data"]["relation_id"].as_str().unwrap()).unwrap();
-    let patch_contact = Req::new(Method::PATCH, format!("/api/v1/staff/records/crm-contact/{contact_id}"))
+    // 必修 1：crm-contact 单条 GET 不再 405，按逐对象鉴权返回详情
+    let contact_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/crm-contact/{contact_id}"),
+    )
+    .bearer(Some(&sales_a.token))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        contact_get.status, 200,
+        "crm-contact GET 应返回 200: {}",
+        contact_get.body
+    );
+    assert_eq!(contact_get.body["data"]["name"], "王采购");
+    let patch_contact = Req::new(
+        Method::PATCH,
+        format!("/api/v1/staff/records/crm-contact/{contact_id}"),
+    )
         .bearer(Some(&sales_a.token))
         .body(json!({"name": "王经理", "preferred": "phone", "methods": [{"kind": "email", "value": "wang@example.com"}]}))
         .idem(&key())
@@ -5469,6 +5599,31 @@ async fn it_b2_p2_crm_ops() {
         .await;
         assert_eq!(resp.status, 200, "{act_code}: {}", resp.body);
         assert_eq!(resp.body["data"]["state"], expect);
+        if expect == "completed" {
+            // B2-D-19：SM0227-1-A03 完成即生成跟进（demo_id 唯一）
+            let follow_id = resp.body["data"]["follow_id"]
+                .as_str()
+                .expect("完成演示应返回 follow_id");
+            let follow = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+                "SELECT method, outcome, body, feedback FROM crm_follow WHERE id = $1 AND demo_id = $2",
+            )
+            .bind(Uuid::parse_str(follow_id).unwrap())
+            .bind(new_demo_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+            assert_eq!(follow.0, "demo");
+            assert_eq!(follow.1, "completed");
+            assert!(follow.2.contains("客户认可产品"));
+            assert!(follow.3.unwrap_or_default().contains("客户认可产品"));
+            let follow_cnt: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM crm_follow WHERE demo_id = $1")
+                    .bind(new_demo_id)
+                    .fetch_one(&env.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(follow_cnt, 1, "每场完成演示仅生成一条跟进");
+        }
     }
 
     // 客户中心企业成员：查询/编辑资料/停用（离职撤权）
@@ -5482,6 +5637,45 @@ async fn it_b2_p2_crm_ops() {
     let m2_resp = login_customer(&env.app, &m2_login, "Admin#12345").await;
     assert_eq!(m2_resp.status, 200, "{}", m2_resp.body);
     let m2_token = m2_resp.set_cookie_token();
+    // 必修 2：普通成员（非管理员）调用成员管理接口一律 403（RBAC 权限点 + 逐对象管理员校验）
+    let m2_list = Req::new(Method::GET, "/api/v1/portal/members")
+        .cookie(Some(&m2_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(
+        m2_list.status, 403,
+        "普通成员查询成员应 403: {}",
+        m2_list.body
+    );
+    let m2_edit = Req::new(Method::PATCH, format!("/api/v1/portal/members/{m1_id}"))
+        .cookie(Some(&m2_token))
+        .csrf(Some(&hope_iam::csrf_token_for(&m2_token)))
+        .body(json!({"department": "越权部门"}))
+        .idem(&key())
+        .if_match(1)
+        .send(&env.app)
+        .await;
+    assert_eq!(
+        m2_edit.status, 403,
+        "普通成员编辑成员应 403: {}",
+        m2_edit.body
+    );
+    let m2_disable = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/members/{m1_id}/disable"),
+    )
+    .cookie(Some(&m2_token))
+    .csrf(Some(&hope_iam::csrf_token_for(&m2_token)))
+    .body(json!({"reason": "越权停用"}))
+    .idem(&key())
+    .if_match(1)
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        m2_disable.status, 403,
+        "普通成员停用成员应 403: {}",
+        m2_disable.body
+    );
     let members = Req::new(Method::GET, "/api/v1/portal/members")
         .cookie(Some(&m1_token))
         .send(&env.app)
@@ -5529,6 +5723,14 @@ async fn it_b2_p2_crm_ops() {
     .await;
     assert_eq!(disable.status, 200, "{}", disable.body);
     assert_eq!(disable.body["data"]["state"], "disabled");
+    let revoked_bindings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_binding WHERE member_id = $1 AND revoked_at IS NOT NULL",
+    )
+    .bind(m2_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(revoked_bindings >= 1, "停用应撤销该成员在本企业的角色绑定");
     let revoked_me = Req::new(Method::GET, "/api/v1/auth/me")
         .cookie(Some(&m2_token))
         .send(&env.app)

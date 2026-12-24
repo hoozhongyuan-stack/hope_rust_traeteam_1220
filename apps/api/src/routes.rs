@@ -356,7 +356,7 @@ pub fn router(state: AppState) -> Router {
         // P2 页面必需写接口：域名/栏目/页面/素材/活动费用/SEO/坐席/客户流转/配置/演示
         .route(
             "/api/v1/staff/records/cms-domain/{id}",
-            patch(b2_ops::patch_domain),
+            get(records::get_cms_domain).patch(b2_ops::patch_domain),
         )
         .route(
             "/api/v1/staff/actions/cms-domain/{id}/{action}",
@@ -368,7 +368,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/staff/records/cms-directory/{id}",
-            patch(b2_ops::patch_directory),
+            get(records::get_cms_directory).patch(b2_ops::patch_directory),
         )
         .route(
             "/api/v1/staff/actions/cms-directory/{id}/{action}",
@@ -430,7 +430,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/staff/records/crm-contact/{id}",
-            patch(b2_ops::patch_contact),
+            get(records::get_crm_contact).patch(b2_ops::patch_contact),
         )
         .route(
             "/api/v1/staff/actions/crm-customer-contact/{id}/{action}",

@@ -611,7 +611,7 @@ python3 scripts/ci/check_docs.py
   - 分配规则与流程配置：`POST /api/v1/staff/routing-rules`（API-02-004，返回 `rule_id`，含成员权重校验，初态停用）；`POST /api/v1/staff/definitions/crm-route-member`（API-02-027，排除离职/停用/不接收线索）；`POST /api/v1/staff/definitions/crm-pipeline`（API-02-028）；`POST /api/v1/staff/definitions/crm-stage`（API-02-029，概率 0..1、won=1/lost=0）；动作 `crm-route-rule` `sm0212-1-a01/a02`、`crm-route-member` `sm0213-1-a01/a02`、`crm-pipeline` `sm0221-1-a01/a02`。
   - 产品演示：`POST /api/v1/staff/demos`（API-02-017，校验商机/产品/演示人/参与联系人与演示人排期冲突 `409 02_017_CONFLICT`）；`POST /api/v1/staff/demos/{id}/reschedule`（API-02-024，原场次置 `moved` 并新建 `prior_id` 链新场次、复制参与人）；`POST /api/v1/staff/actions/crm-demo/{id}/{action}`（SM0227-1 `a01` 确认、`a02` 开始、`a03` 完成、`a04` 缺席、`a05/a06` 取消）。
 - **权限与幂等**：新写接口全部沿用 `start_write` / `finish_write_snapshot`（幂等快照同形）、`authorize_existing`/`authorize_target` 逐对象鉴权与 `hope_iam::write_audit`（`history_id` 为审计事件 id）；配置类新建（路由规则/成员/流程/阶段）要求 `all_authorized`（销售主管/管理员）。
-- **迁移与回退**：新增 0007（幂等快照列）与 0008（`cms_seo_scan`）；回退顺序更新为 0008 → 0007 → 0006 → 0005 → 0004 → B1 0003/0002，`it_15_04` 已演练并断言 `cms_seo_scan` 与 `response_snapshot` 移除。
+- **迁移与回退**：新增 0007（幂等快照列）、0008（`cms_seo_scan`）与 0009（客户成员管理员 `member_role` 与 portal 成员权限点）；回退顺序更新为 0009 → 0008 → 0007 → 0006 → 0005 → 0004 → B1 0003/0002，`it_15_04` 已演练并断言 `member_role`、`cms_seo_scan` 与 `response_snapshot` 移除。
 
 ### 14.4 测试与验证（真实 PostgreSQL 18 隔离库）
 
@@ -643,3 +643,15 @@ python3 scripts/ci/check_docs.py
 | B2-D-16 | 前台 `b2/web` `18de639` 6 项适配 | 前台已按后端契约完成 6 项适配（53/53 通过）；后台按钮由 04 在 `b2/admin` 放开并复跑 `e2e-b2.mjs`；本轮不改 `apps/web` | 汇报注明；后端写接口清单见 §14.3 |
 
 > 追加修复提交见 `docs/PROGRESS.md` B2 行；本轮最终测试口径：Rust 单元 23 + 集成 23（b1 8 + b2 15）= 46 项全绿。
+
+### 14.7 04 后台终验留项处理（五项结论，2026-12-25，实现提交 `484013b`）
+
+| 序号 | 事项 | 结论与处理 | 依据 / 证据 |
+|---|---|---|---|
+| 1 | `cms-domain`、`cms-directory`、`crm-contact/{id}` 单条 GET 被 PATCH 静态路由遮蔽返回 405 | **改代码**：`records.rs` 增加 `get_cms_domain/get_cms_directory/get_crm_contact` 包装器，三条路由改为 `get(...).patch(...)`；复用统一 `get_record_impl` 做逐对象鉴权（`load_target`+`authorize`）与字段投影/掩码（`crm_contact_method.value`、`landline` 的策略保持不变） | 测试断言三条 GET 均 200 且返回详情；`cms-domain` 用销售 token 访问返回 403（逐对象鉴权） |
+| 2 | `/portal/members` 缺权限码，普通成员可编辑/停用，与「客户管理员专属」不符 | **改代码**：迁移 0009 为 `iam_member` 增加 `member_role`（admin/member，存量企业以最早生效成员回填 admin），补齐存量成员 `customer_member` 角色绑定，并补充 `portal.member_list/member_update/member_disable` 权限规则；权限目录登记 `api.01.132/133/134`。接口先验身份域（员工/非客户返回 `403 01_132/133/134_MEMBER_SCOPE`，保留 04 E2E-32 断言）与 RBAC 权限点 `portal.member_list/update/disable`，服务层再逐对象校验当前成员为企业管理员（存在显式 `admin` 时仅显式管理员；否则最早生效成员为管理员，兼容未标注的夹具/存量），普通成员返回 `403 01_132/133/134_FORBIDDEN`。保留自停 409 `01_134_MEMBER_PROTECTED`、最后一名管理员 409 `01_134_MEMBER_PROTECTED`；停用同时撤销该成员在本企业会话、角色绑定与未用邀请码 | 迁移 `20261224000900_b2_portal_member_admin.sql` + 回退 `scripts/db/b2_portal_member_admin_rollback.sql`（回退顺序 0009→0008→…，`it_15_04` 演练）；测试断言普通成员 GET/PATCH/disable 均 403、管理员可查改停、自停 409、绑定撤销且被停用会话 401 |
+| 3 | 演示完成后不自动生成 `crm_follow` | **改代码**（SM0227-1-A03 办理结果明确「生成跟进」，一致性「改期撤旧提醒」、联动「仅完成计次数」）：`crm_demo` `running→completed` 时在同一事务写 `crm_follow`（`method='demo'`、`outcome='completed'`、`feedback`/`body` 取完成结论、`actual_attempt=true`、`is_valid=true`、`demo_id=当前演示`），以 `uq_crm_follow_01(demo_id)` 去重，重复不重复生成；响应增加 `follow_id` | 测试断言完成演示生成且仅生成 1 条 `crm_follow`（含 `demo_id` 关联与结论内容），确认/开始/缺席/取消不生成 |
+| 4 | SEO 扫描只累计/重开命中项，不把消失问题置 `fixed` | **改代码**（SM0122-1-A01：系统/问题消失时 open→fixed，办理结果「关闭告警」；一致性「同路径同问题归并」，异常「复检超时保持待处理」）：巡检结束后，将本次巡检范围内未再命中的 `open` 问题自动置 `fixed`（指定 `paths` 时仅处理这些路径，未指定则全站）；`ignored` 保持忽略不自动关闭；命中 `fixed/ignored` 仍重开为 `open` 并累计 `hits`；运营手工仅可 A02 忽略与 A03(fixed)/A04(ignored) 重开（兼容既有 a03 重开入口），**禁止人工 A01 标修复**（返回 422） | 测试断言未消失 open 问题自动 fixed、ignored 不自动关闭、人工 a01 被拒、a02/a03 忽略与重开正常 |
+| 5 | 未分配 `pending` 线索被 `load_target` 标为 shared，销售可见 | **改代码**（01 正式需求 §2.1「待分配线索」为独立入口、§2.3「待分配及公海线索可无负责人」、§2.5「未命中规则或无可接收人员时转待分配并通知主管，允许人工重新分配」、§2.10 公海规则仅约束公海池；SM0201-2-A01/A03「分配领取/入池」）：`pending` 是主管分配队列、**不是公海**，取消其 shared；仅 `assignment='pool'` 且无负责人的公海线索对 `self_and_collab` 销售只读/列表共享（默认字段脱敏），写操作仍需负责人/协作/主管；`pending` 仅 `all_authorized`（主管/管理员）可见与分配。`crm_customer` 仅 `ownership='pool'` 保持共享 | 测试断言 pending 线索销售列表不可见、详情 403，主管可见；入池为 `pool` 后销售列表可见且详情 200（手机/固话默认掩码） |
+
+> 前台 `b2/web` `18de639` 6 项适配已通过（53/53），本轮未改动 `apps/web` 与 `apps/admin-web`。本轮测试口径不变：Rust 单元 23 + 集成 23（`b1_integration` 8 + `b2_integration` 15）= 46 项，全部通过；本地 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test --workspace --all-features` 全绿。
