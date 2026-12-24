@@ -375,7 +375,7 @@ onBeforeUnmount(() => stopPolling())
         </div>
 
         <p class="req-note" style="margin-bottom: 12px" data-testid="chat-agent-honesty-note">
-          说明：mode=human 表示人工服务通道（区别于 AI 机器人），不代表人工坐席已在线。后台坐席在线回复本批未开放；您的消息已持久化保存，补充下方联系方式可便于坐席后续回访。
+          说明：mode=human 表示非 AI 的人工服务通道（区别于 AI 自动回复机器人），不代表人工坐席已在线。后台坐席在线回复本批未开放；您的消息已持久化保存，补充下方联系方式可便于坐席后续回访。
         </p>
 
         <div class="chat-messages" aria-live="polite" aria-label="会话消息列表" data-testid="chat-messages">
