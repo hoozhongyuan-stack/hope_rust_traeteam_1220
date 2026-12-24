@@ -17,8 +17,13 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { chromium } from '/home/trae/.npm/_npx/0b9ff77863cb6e9f/node_modules/@playwright/test/node_modules/playwright-core/index.mjs'
-import { ENV, uiLogin, createReportRunner, OUT_DIR, SHOT_DIR } from './e2e-b2-helpers.mjs'
+import { ENV, uiLogin, createReportRunner, loadChromium, REPO_ROOT, OUT_DIR, SHOT_DIR, SHARED_EVIDENCE_DIR, resetSharedScreenshots, syncEvidenceToShared } from './e2e-b2-helpers.mjs'
+
+const chromium = await loadChromium()
+resetSharedScreenshots()
+process.on('exit', () => {
+  syncEvidenceToShared()
+})
 import { runCmsScenarios } from './e2e-b2-cms.mjs'
 import { setupCrmActors, runCrmScenarios } from './e2e-b2-crm.mjs'
 import { runVerifyScenarios } from './e2e-b2-verify.mjs'
@@ -45,7 +50,7 @@ const report = {
     apiBase: ENV.apiBase,
     pgDb: ENV.pgDb,
     pgPort: ENV.pgPort,
-    chromeBin: ENV.chromeBin,
+    chromeBin: ENV.chromeBin || 'playwright-bundled-default',
     note: '真实 hope-api 进程 + 隔离 PostgreSQL 18.7 数据库（hope_runtime 运行账号连接） + 真实 Chrome 浏览器 UI 与 HTTP',
   },
   scenarios: [],
@@ -57,7 +62,7 @@ const report = {
 const runScenario = createReportRunner(report, outJson)
 const browser = await chromium.launch({
   headless: true,
-  executablePath: ENV.chromeBin,
+  executablePath: ENV.chromeBin || undefined,
   args: ['--no-sandbox', '--disable-dev-shm-usage'],
 })
 globalThis.__b2Browser = browser
@@ -76,7 +81,9 @@ try {
   report.finishedAt = new Date().toISOString()
   fs.writeFileSync(outJson, JSON.stringify(report, null, 2))
   console.log(`\nFINAL SUMMARY: scenarios=${report.summary.total} passed=${report.summary.passed} failed=${report.summary.failed}; backendDefectsFound=${report.backendDefects.length}`)
+  syncEvidenceToShared()
   console.log(`RESULT_JSON=${outJson}`)
+  console.log(`SHARED_EVIDENCE_DIR=${SHARED_EVIDENCE_DIR}`)
   if (report.summary.failed > 0) process.exitCode = 1
 } finally {
   await browser.close()

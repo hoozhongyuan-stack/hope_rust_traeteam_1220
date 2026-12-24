@@ -72,7 +72,7 @@ describe('B2 P2 放开动作与校验纯函数（REQ-01/REQ-02，TECH §14.3）'
 
     expect(seoIssueTransitionActions({ state: 'open' }).map((o) => o.act)).toEqual(['sm0122-1-a02'])
     expect(seoIssueTransitionActions({ state: 'fixed' }).map((o) => o.act)).toEqual(['sm0122-1-a03'])
-    expect(seoIssueTransitionActions({ state: 'ignored' }).map((o) => o.act)).toEqual(['sm0122-1-a03'])
+    expect(seoIssueTransitionActions({ state: 'ignored' }).map((o) => o.act)).toEqual(['sm0122-1-a04'])
     expect(seoIssueTransitionActions({ state: 'other' })).toEqual([])
   })
 

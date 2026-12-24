@@ -17,6 +17,7 @@ import { projectCustomerQuote, type CustomerQuoteView } from '@/lib/b2Logic'
 import type { ContextOption } from '@/types/api'
 import { formatDateTime } from '@/lib/time'
 import { str, type Row } from '@/lib/b2Types'
+import { ApiClientError } from '@/lib/http'
 
 const props = defineProps<{ section: 'home' | 'company' | 'downloads' | 'renewals' }>()
 const router = useRouter()
@@ -48,6 +49,9 @@ const selectedRightPreview = ref(false)
 const members = ref<Row[]>([])
 const membersLoading = ref(false)
 const membersError = ref<unknown>(null)
+const portalAdminAllowed = ref(false)
+const portalAdminDenyCode = ref('')
+const portalMemberDeniedKey = ref('')
 
 const editMemberOpen = ref(false)
 const editMemberRow = ref<Row | null>(null)
@@ -61,16 +65,43 @@ const disableMemberReason = ref('')
 const disableMemberSaving = ref(false)
 const disableMemberError = ref('')
 
-async function loadMembers() {
+async function loadMembers(force = false) {
   members.value = []
   membersError.value = null
+  portalAdminAllowed.value = false
+  portalAdminDenyCode.value = ''
   if (!isCustomer.value) return
+  // 只有服务端 GET /portal/members 返回 200（已校验企业管理员）才展示成员名单与管理入口；
+  // 在发起请求前即按成员占位去重（同时覆盖在途并发重复调用与普通成员 403 后的会话内重入），
+  // 普通成员 403 01_132_FORBIDDEN 后不重复请求、不显示编辑/停用按钮；切换企业上下文时重置该键。
+  const accountKey = session.me?.member_id || session.me?.account_id || 'self'
+  const denyKey = String(accountKey)
+  if (!force && portalMemberDeniedKey.value && portalMemberDeniedKey.value === denyKey) {
+    if (portalAdminDenyCode.value !== '01_132_FORBIDDEN') {
+      // 同一上下文正在加载中：直接复用在途请求，避免并发重发
+      return
+    }
+    portalAdminDenyCode.value = '01_132_FORBIDDEN'
+    return
+  }
+  portalMemberDeniedKey.value = denyKey
+  portalAdminDenyCode.value = 'loading'
   membersLoading.value = true
   try {
     members.value = await crmB2Api.portalMembers()
+    portalAdminAllowed.value = true
+    portalAdminDenyCode.value = ''
   } catch (err) {
-    membersError.value = err
-    members.value = []
+    if (err instanceof ApiClientError && err.status === 403 && err.code === '01_132_FORBIDDEN') {
+      portalAdminDenyCode.value = err.code
+      portalMemberDeniedKey.value = denyKey
+      portalAdminAllowed.value = false
+    } else {
+      membersError.value = err
+      // 非权限类错误允许用户点刷新重试，不长期锁死占位
+      portalMemberDeniedKey.value = ''
+      portalAdminDenyCode.value = ''
+    }
   } finally {
     membersLoading.value = false
   }
@@ -100,7 +131,7 @@ async function submitEditMember() {
     await crmB2Api.patchPortalMember(str(row, 'id'), body, Number(row.row_version || 1))
     editMemberOpen.value = false
     ElMessage.success('成员部门/职务已更新（If-Match 版本校验通过；不会修改全局身份或权限）')
-    await loadMembers()
+    await loadMembers(true)
   } catch (err) {
     editMemberError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -127,8 +158,8 @@ async function submitDisableMember() {
   try {
     const res = await crmB2Api.disablePortalMember(str(row, 'id'), disableMemberReason.value.trim(), Number(row.row_version || 1))
     disableMemberOpen.value = false
-    ElMessage.success(`成员已停用（state=disabled），服务端已撤销该成员在本企业的 ${Number(res.sessions_revoked || 0)} 个会话`)
-    await loadMembers()
+    ElMessage.success(`成员已停用（state=disabled）：已撤销其在本企业的 ${Number(res.sessions_revoked || 0)} 个会话，并同步撤销角色绑定与未用邀请`)
+    await loadMembers(true)
   } catch (err) {
     disableMemberError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -206,6 +237,9 @@ async function switchSpace(item: ContextOption) {
     quoteError.value = null
     members.value = []
     membersError.value = null
+    portalAdminAllowed.value = false
+    portalAdminDenyCode.value = ''
+    portalMemberDeniedKey.value = ''
     await loadContexts()
     if (props.section === 'company') await loadMembers()
     ElMessage.success('已切换客户空间并清空上一企业的视图与缓存')
@@ -328,20 +362,30 @@ async function lookupQuote() {
       <div class="panel">
         <div class="panel-title">
           <span>本企业成员（API-01-132 /portal/members）</span>
-          <el-button v-if="isCustomer" size="small" :loading="membersLoading" data-test="reload-portal-members" @click="loadMembers">刷新成员列表</el-button>
+          <ActionButton v-if="isCustomer && portalAdminAllowed" rule-id="portalMember.read" label="刷新成员列表" size="small" :loading="membersLoading" test-id="reload-portal-members" @click="loadMembers(true)" />
         </div>
         <el-alert
-          v-if="isCustomer"
+          v-if="isCustomer && portalAdminAllowed"
           type="info"
           :closable="false"
           show-icon
-          title="本企业成员边界（服务端按 principal.customer_id 强隔离）"
-          description="成员列表只返回当前客户企业的 iam_member；停用成员将写入 state=disabled 并撤销其在本企业的会话（禁止停用本人 01_134_MEMBER_PROTECTED、禁止停用最后一名有效成员 01_134_MEMBER_PROTECTED）。成员邀请/注册审核链路属模块 09 顺延未开放。"
+          title="企业管理员专属成员管理（服务端 RBAC 132/133/134 + member_role 双重校验）"
+          description="停用成员将写入 state=disabled，并撤销其在本企业的会话、角色绑定与未用邀请（禁止停用本人、禁止移除最后一名管理员，返回 409 01_134_MEMBER_PROTECTED）。普通成员无权查看成员名单或执行成员管理。成员邀请/注册审核链路属模块 09 顺延未开放。"
           style="margin-bottom: 14px"
         />
         <template v-if="isCustomer">
-          <ErrorBanner :error="membersError" title="本企业成员读取失败" @close="membersError = null" />
-          <el-table :data="members" size="small" border v-loading="membersLoading" row-key="id" data-test="portal-members-table">
+          <el-alert
+            v-if="portalAdminDenyCode"
+            type="info"
+            :closable="false"
+            show-icon
+            title="当前账号为本企业普通成员（非企业管理员），成员管理仅企业管理员可用"
+            :description="`服务端按企业管理员逐对象校验返回 403 ${portalAdminDenyCode}（API-01-132/133/134）：本视图不展示企业成员名单，不提供编辑/停用入口，也不会重复请求该接口。如需管理成员请联系本企业管理员，或在上方切换身份空间。`"
+            style="margin-bottom: 14px"
+            data-test="portal-member-non-admin-note"
+          />
+          <ErrorBanner v-if="membersError" :error="membersError" title="本企业成员读取失败" @close="membersError = null" />
+          <el-table v-if="portalAdminAllowed && !membersError" :data="members" size="small" border v-loading="membersLoading" row-key="id" data-test="portal-members-table">
             <el-table-column prop="name" label="成员姓名" min-width="150" />
             <el-table-column label="部门 department" min-width="150"><template #default="{ row }">{{ row.department || '—' }}</template></el-table-column>
             <el-table-column label="职务 job_title" min-width="150"><template #default="{ row }">{{ row.job_title || '—' }}</template></el-table-column>
@@ -372,7 +416,7 @@ async function lookupQuote() {
               </template>
             </el-table-column>
           </el-table>
-          <EmptyBlock v-if="!members.length && !membersLoading && !membersError" description="未查询到本企业成员记录" />
+          <EmptyBlock v-if="portalAdminAllowed && !members.length && !membersLoading && !membersError" description="未查询到本企业成员记录" />
         </template>
         <template v-else>
           <el-alert type="info" :closable="false" show-icon title="员工侧客户视图预览（只读，不调用客户身份域成员接口）" description="API-01-132~134 要求 principal.realm=customer，员工会话调用将被服务端 403 拒绝（01_132_MEMBER_SCOPE）。请以客户账号登录客户中心体验真实成员列表、编辑与停用。" style="margin-bottom: 12px" />
@@ -436,7 +480,7 @@ async function lookupQuote() {
 
     <!-- 停用成员确认弹窗（API-01-134） -->
     <el-dialog v-model="disableMemberOpen" :title="`停用企业成员 · ${str(disableMemberRow, 'name')}`" width="500px" data-test="portal-member-disable-dialog">
-      <el-alert type="warning" :closable="false" show-icon title="停用即离职撤权并撤销会话" description="服务端将该成员 iam_member.state 置 disabled，并撤销其在本企业的有效会话。禁止停用本人，禁止停用最后一名有效成员（返回 409 01_134_MEMBER_PROTECTED）。" style="margin-bottom: 12px" />
+      <el-alert type="warning" :closable="false" show-icon title="停用即离职撤权、撤销会话与角色绑定" description="服务端将该成员 iam_member.state 置 disabled，撤销其在本企业的有效会话、角色绑定与未用邀请码。禁止停用本人，禁止移除最后一名企业管理员（返回 409 01_134_MEMBER_PROTECTED）。" style="margin-bottom: 12px" />
       <div v-if="disableMemberError" class="field-error-msg" role="alert" data-test="portal-member-disable-error">{{ disableMemberError }}</div>
       <el-input v-model="disableMemberReason" type="textarea" :rows="3" maxlength="500" placeholder="填写停用原因（1~500 字）" data-test="portal-member-disable-reason" />
       <template #footer>

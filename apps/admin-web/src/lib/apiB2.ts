@@ -25,16 +25,10 @@ export async function getRecord(resource: string, id: string): Promise<Row> {
 }
 
 /**
- * 后端 routes.rs 对 cms-domain/cms-directory/crm-contact/{id} 仅绑定了 PATCH（静态路由优先于 {resource} 通用 GET），
- * 直接 GET 单条会返回 405；这三类对象回读统一走逐对象鉴权的列表接口后按 id 匹配。
+ * 单条记录读取：后端 484013b 已为 cms-domain/cms-directory/crm-contact/{id} 补齐 .get(...)（含逐对象鉴权与掩码），
+ * 直接走通用 GET 单条接口（不再绕道列表规避 405；保留函数名兼容既有调用点）。
  */
-const LIST_ONLY_SINGLE_RESOURCES = new Set(['cms-domain', 'cms-directory', 'crm-contact'])
-
 export async function getRecordOrList(resource: string, id: string): Promise<Row> {
-  if (LIST_ONLY_SINGLE_RESOURCES.has(resource)) {
-    const items = await listRecords(resource)
-    return items.find((r) => str(r, 'id') === id) || {}
-  }
   return getRecord(resource, id)
 }
 

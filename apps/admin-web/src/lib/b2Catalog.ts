@@ -33,7 +33,7 @@ export const MODULE1_PAGES: FormalPageEntry[] = [
   visitorPage(6, '新闻动态与资料列表', '多级栏目导航、置顶/推荐、可抓取分页链接与资料下载绑定表单边界核对。'),
   visitorPage(7, '文章及企业介绍单页', '唯一 h1、760px 正文宽、目录高亮、audience 登录/指定对象访问与 XSS 清洗核对。'),
   visitorPage(8, '推广落地页', '活动首屏、SM0117-1 投放窗口派生状态（planned/active/ended）与窗口外停止收集表单核对。'),
-  visitorPage(9, '站内搜索', '本站已发布公开内容检索边界、分页重置与零结果建议核对（公开搜索 API-01-002 未挂载时如实标注）。'),
+  visitorPage(9, '站内搜索', '本站已发布公开内容检索边界、分页重置与零结果建议核对（公开搜索 API-01-002 已在后端挂载并过滤受限 audience；公开检索展示归 Nuxt 前台任务，后台仅做本地快照核对）。'),
   visitorPage(10, '咨询与演示预约', '按已启用表单服务端发布版字段渲染的真实提交沙盒：consent、revision/If-Match、幂等键与仅公开回执核对。'),
   visitorPage(11, '在线客服与人工咨询', 'AI 未启用时按「人工咨询/离线留言」降级展示（不假机器人回复）；核对 cms_chat 真实状态或留言入口说明。'),
   visitorPage(12, '维护及页面不可用', '站点维护中 / 页面下架调整 / 404 / 未登记域名四种状态页预览与维护期关闭一切表单写入核对。'),
@@ -477,7 +477,7 @@ export const RESOLVED_GAPS: ContractGapItem[] = [
     title: '公海可领记录列表对 self_and_collab 销售返回空',
     uiCodes: ['UI-02-03'],
     formalRef: 'TECH §14.2 G20',
-    evidence: 'service.rs load_target 对 crm_lead（owner_id IS NULL 且 assignment IN pending/pool）与 crm_customer（owner_id IS NULL 且 ownership=pool）标记 shared=true，self_and_collab 对 read/list 命中；crm_pool 等共享配置亦标记 shared。',
+    evidence: '最终后端 484013b（B2-D-21）修正：仅 assignment=pool 的公海线索对 self_and_collab 销售 shared 只读/列表共享（默认掩码）；pending 待分配线索不共享，仅 all_authorized 主管/管理员可见与分配。crm_customer 仅 ownership=pool 保持共享；crm_pool 等配置标记 shared。',
     handling: '公海列表与池列表对销售正常返回；保留「按原单编号领取」作为手输对象编号的便捷入口（仍走真实行锁 claim 接口）。',
   },
   {
@@ -510,6 +510,26 @@ export const RESOLVED_GAPS: ContractGapItem[] = [
     evidence: 'crm.rs confirm_quote 先校验 customer_id 归属与 delivery（quote_id + member_id + revoked_at IS NULL），无有效投递返回 409 02_021_STALE_QUOTE，再判断 confirmed 早退分支。非接收人确认返回 409 且响应 data=null、不含 confirmed_at。',
     handling: '后端已修复，E2E-16 正向断言非接收人对已确认报价 confirm 返回 409 02_021_STALE_QUOTE 且不含 confirmed_at；前端 UI-02-13 对 02_021_STALE_QUOTE 展示明确拒绝说明且不渲染确认时间。',
   },
+  {
+    code: 'B2-FE-G24',
+    level: '文档差异',
+    resolvedIn: '484013b（B2-D-19，TECH §14.7 第 3 项）',
+    title: '【已修复】演示完成（sm0227-1-a03）未自动生成 crm_follow',
+    uiCodes: ['UI-02-11'],
+    formalRef: 'PRODUCT UI-02-11 完成自动有效跟进描述 vs ops.rs transition_demo',
+    evidence: '后端 484013b 起 transition_demo 在 running→completed 同一事务生成 crm_follow（method=demo、outcome=completed、is_valid=true、body 取 conclusion），以 demo_id 唯一约束去重，响应返回 follow_id；确认/开始/缺席/取消不生成。',
+    handling: 'DemosView 已移除 B2-FE-G24 活动告警并更新文案如实说明完成自动建跟进；E2E-31 正向断言仅生成 1 条带 demo_id 与结论的 crm_follow 且响应含 follow_id。',
+  },
+  {
+    code: 'B2-FE-G25',
+    level: '文档差异',
+    resolvedIn: '484013b（必修 1，TECH §14.7 第 1 项）',
+    title: '【已修复】cms-domain / cms-directory / crm-contact 单条 GET 返回 405',
+    uiCodes: ['UI-01-15', 'UI-01-16', 'UI-02-06'],
+    formalRef: 'routes.rs L358/370/432 vs 通用 GET /staff/records/{resource}/{id}',
+    evidence: '后端 484013b 已把三条路由改为 get(records::get_cms_domain/get_cms_directory/get_crm_contact).patch(...)，复用逐对象鉴权 get_record_impl 与字段投影/掩码；E2E 断言单条 GET 200 且无权限角色访问 403。',
+    handling: '已恢复直接 GET /staff/records/{resource}/{id} 单条读取（getRecordOrList/getRecordAny 直连单条接口），不再绕道列表回读。',
+  }
 ]
 
 export const CONTRACT_GAPS: ContractGapItem[] = [
@@ -521,8 +541,8 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '正式页跨三端归属拆分与客户邀请/续费/下载/对客报价列表接口未开放',
     uiCodes: ['UI-01-01', 'UI-01-02', 'UI-01-03', 'UI-01-04', 'UI-01-05', 'UI-01-06', 'UI-01-07', 'UI-01-08', 'UI-01-09', 'UI-01-10', 'UI-01-11', 'UI-01-12', 'UI-01-13', 'UI-01-25', 'UI-01-26', 'UI-01-27', 'UI-02-13'],
     formalRef: 'PRODUCT.md §1.1/§3.1；TECH §13/§14.5',
-    evidence: '正式 27 页含访客 12（SSR 归 Nuxt 前台任务）与客户中心 4，CRM 13 含 UI-02-13 客户页。成员列表/编辑/停用（API-01-132~134）已在 routes.rs 挂载（仅 realm=customer 可调）；客户注册/邀请/审核、API-01-135/136 续费、API-01-141 对客报价列表、API-15-028 原单资料列表仍未挂载或顺延。',
-    handling: '员工后台 11 页全功能；访客 12 页在 admin-web 提供逐编号规格/真实快照与草稿核对（公开 SSR 归 Nuxt 前台）；UI-01-25 客户会话接真实 /portal/members 与编辑/停用，员工预览保持只读；续费/邀请/下载分组/报价列表未开放项保持禁用说明。UI-02-13 保持只读视图不代客确认。',
+    evidence: '正式 27 页含访客 12（SSR 归 Nuxt 前台任务）与客户中心 4，CRM 13 含 UI-02-13 客户页。成员列表/编辑/停用（API-01-132~134）已在 routes.rs 挂载并限企业管理员（realm=customer + RBAC 132/133/134 + member_role=admin 双重校验，普通成员 403）；客户注册/邀请/审核、API-01-135/136 续费、API-01-141 对客报价列表、API-15-028 原单资料列表仍未挂载或顺延。',
+    handling: '员工后台 11 页全功能；访客 12 页在 admin-web 提供逐编号规格/真实快照与草稿核对（公开 SSR 归 Nuxt 前台）；UI-01-25 企业管理员会话接真实 /portal/members 与编辑/停用（普通成员显示非管理员只读说明、不渲染成员表与管理按钮，员工预览只读）；续费/邀请/下载分组/报价列表未开放项保持禁用说明。UI-02-13 保持只读视图不代客确认。',
   },
   {
     code: 'B2-FE-G05',
@@ -566,7 +586,7 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '部分状态机尾码与正式矩阵存在差异（含审批/复检边保护）',
     uiCodes: ['UI-01-16', 'UI-01-20', 'UI-01-22', 'UI-02-02', 'UI-02-10', 'UI-02-12'],
     formalRef: '状态机矩阵 SM0103-1/SM0116-1/SM0119-1/SM0122-1/SM0205-1/SM0223-1/SM0228-1',
-    evidence: '表单启停均 a01（draft/disabled→active，无 a02）；咨询判无效 pending/failed 均 a04（无 a05）；商机 paused 输单用 a06（无 a07）且 lost→open(a03) 未实现；报价支持 a01/a02/a03/a09/a10，a11(confirmed 作废)与 a04 未实现，且 a03(pending→active) 未校验 approval_id；seo_issue 重开 a03 同时处理 fixed 与 ignored（正式矩阵 a04 处理 ignored），a01 在 ops.rs 可 open→fixed 但正式矩阵 A01 为系统复检边；SM0205-1 left 终态无复职边。',
+    evidence: '表单启停均 a01（draft/disabled→active，无 a02）；咨询判无效 pending/failed 均 a04（无 a05）；商机 paused 输单用 a06（无 a07）且 lost→open(a03) 未实现；报价支持 a01/a02/a03/a09/a10，a11(confirmed 作废)与 a04 未实现，且 a03(pending→active) 未校验 approval_id；SEO 问题经 484013b 已禁止人工 a01（422 01_078_STATE），重开为 a03(fixed)/a04 或 a03(ignored)；巡检自动把范围内消失 open 问题置 fixed（ignored 不自动关闭）；SM0205-1 left 终态无复职边。',
     handling: '按钮严格按后端真实边与正式权限边界构造：未实现边禁用说明；quote pending→active a03 不开放绕过审批按钮（审批中心 B5）；SEO 问题不提供人工「标已修复」（a01 留系统复检），仅放开运营忽略 a02 与重开 a03；所有写请求统一带 If-Match 真实行版本与幂等键、CSRF。',
   },
   {
@@ -593,7 +613,7 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     title: '客户回收站恢复、意向产品手工写、商机日常转交与标签写接口未挂载',
     uiCodes: ['UI-02-05', 'UI-02-07', 'UI-02-10'],
     formalRef: 'PRODUCT TBD-25/30、G30；TECH §14.5',
-    evidence: '客户合并 merge-requests（API-02-010）、crm-contact PATCH（API-02-032）、SM0205-1 离职、SM0217-1 协作撤销均已挂载且 review kind=merge 批准同事务执行 execute_customer_merge；G13/G20/G21 归属与 shared 读列表已在后端修复。另注：fe33f80 load_target 对 crm_lead 的 shared 条件为 owner_id IS NULL 且 assignment IN (pending, pool)，故未分配 pending 线索也对销售 shared 读列表开放（敏感字段仍默认掩码，已提请 03/05 核对口径）。仍未挂载客户回收站恢复（deleted_at 清除）、crm_opp_product 手工写、商机日常 transfer、标签增删（API-02-140）。',
+    evidence: '客户合并 merge-requests（API-02-010）、crm-contact PATCH（API-02-032）、SM0205-1 离职、SM0217-1 协作撤销均已挂载且 review kind=merge 批准同事务执行 execute_customer_merge；G13/G20/G21 归属与 shared 读列表已在后端修复。客户与线索数据范围最终口径（484013b B2-D-21）：pending 待分配线索不共享、仅 all_authorized 可见，入池 pool 后公海线索对销售只读共享且默认掩码。仍未挂载客户回收站恢复（deleted_at 清除）、crm_opp_product 手工写、商机日常 transfer、标签增删（API-02-140）。',
     handling: '客户合并走真实申请→非申请人主管裁定通过→同事务迁移回读；联系人修改/离职/协作撤销已放开；回收站查看只读并注明恢复接口未挂载，意向产品手工写/商机日常转交/标签写保持禁用说明。',
   },
   {
@@ -613,24 +633,6 @@ export const CONTRACT_GAPS: ContractGapItem[] = [
     formalRef: 'TECH §14.5、§13.5',
     evidence: 'create_release INSERT 未写 scheduled_at 且立即置 active，publish_scheduled 为空实现；客户注册/邀请/审核属模块 09（TECH §14.5），routes.rs 未提供邀请 POST（仅 /portal/members 查询/编辑/停用）。',
     handling: '发布页定时发布时间选择器禁用并说明服务端当前仅即时生效；UI-01-25 保持「邀请企业成员」禁用说明（邀请链路顺延模块 09），不伪造邀请成功。',
-  },
-  {
-    code: 'B2-FE-G24',
-    level: '文档差异',
-    title: '演示完成（sm0227-1-a03）仅写 state/feedback，未自动生成 crm_follow',
-    uiCodes: ['UI-02-11'],
-    formalRef: 'PRODUCT UI-02-11 完成自动有效跟进描述 vs ops.rs transition_demo',
-    evidence: 'crates/crm/src/ops.rs transition_demo 仅 UPDATE crm_demo SET state=$2, feedback=COALESCE(conclusion, feedback)，未像 advance_stage 那样写入 crm_follow 记录。',
-    handling: '如实登记差异（上报 02/03 核对口径）：完成演示弹窗提供 conclusion 反馈录入并说明「当前服务端仅写入演示反馈 feedback，不自动生成跟进记录，需要跟进请另在跟进页登记」，UI 不宣称已自动建跟进。',
-  },
-  {
-    code: 'B2-FE-G25',
-    level: '文档差异',
-    title: 'cms-domain / cms-directory / crm-contact 静态 PATCH 路由遮蔽单条 GET（返回 405）',
-    uiCodes: ['UI-01-15', 'UI-01-16', 'UI-02-06'],
-    formalRef: 'routes.rs L358/370/432 vs 通用 GET /staff/records/{resource}/{id}',
-    evidence: 'routes.rs 对 /staff/records/cms-domain/{id}、/staff/records/cms-directory/{id}、/staff/records/crm-contact/{id} 仅绑定 patch(...)；Axum 静态段优先于 {resource} 参数段，导致这三个资源的 GET 单条匹配到仅含 PATCH 的路由返回 405（列表 GET /staff/records/{resource} 正常）。',
-    handling: '前端与 E2E 对这三类资源统一通过逐对象鉴权的 GET /staff/records/{resource} 列表按 id 回读（getRecordOrList），不请求会 405 的单条 GET；建议后端后续在对应路由补 .get(records::...) 消除差异。',
   },
 ]
 

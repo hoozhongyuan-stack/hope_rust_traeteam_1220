@@ -238,7 +238,7 @@ async function runPreview() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G25']" />
+    <ContractGapAlert :codes="['B2-FE-G09']" />
 
     <div class="panel">
       <div class="query-bar">

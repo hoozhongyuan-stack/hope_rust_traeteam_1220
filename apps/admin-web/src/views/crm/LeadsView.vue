@@ -487,7 +487,7 @@ async function submitLeadAction() {
       <EmptyBlock
         v-else
         :filter-empty="Boolean(statusFilter || keyword) || viewTab !== 'all'"
-        :description="viewTab === 'pool' ? '公海暂无可领取线索' : '当前数据范围内暂无线索（销售可见本人/协作线索与 shared 未分配/公海记录，他人私海线索不可见）'"
+        :description="viewTab === 'pool' ? '公海暂无可领取线索' : '当前数据范围内暂无线索（销售可见本人/协作线索与公海可领 shared 掩码记录；未分配 pending 线索仅主管可见，他人私海不可见）'"
         :can-create="ctx.canDo('lead.create')"
         create-label="新建线索"
         @clear="statusFilter = ''; keyword = ''; viewTab = 'all'"

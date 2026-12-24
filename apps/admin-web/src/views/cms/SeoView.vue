@@ -386,12 +386,12 @@ async function submitScan() {
             <el-option label="fixed 已修复" value="fixed" />
             <el-option label="ignored 已忽略" value="ignored" />
           </el-select>
-          <el-tooltip content="SM0122-1-A01 正式矩阵执行主体为「系统复检」：不开放人工代点关闭问题（即便 ops.rs 受理 a01 也按正式矩阵禁用）" placement="top">
+          <el-tooltip content="SM0122-1-A01 执行主体为「系统复检」：问题消失由巡检自动置 fixed；后端已返回 422 01_078_STATE 拒绝人工 A01，前端按钮保持禁用" placement="top">
             <span><el-button size="small" type="success" plain disabled>人工标已修复 A01（系统复检边禁用）</el-button></span>
           </el-tooltip>
         </div>
       </div>
-      <el-alert type="info" :closable="false" show-icon title="巡检与问题状态口径说明" description="后端 create_seo_scan 会检查当前发布快照的标题、描述与图片 ALT，对命中问题新增或累计 hits 并将 fixed/ignored 复发项重开；当前版本不会自动把「已消失的问题」置为 fixed。运营可执行忽略（a02）与重开（a03）；A01 人工关闭保持禁用并已登记正式矩阵差异。" style="margin-bottom: 12px" />
+      <el-alert type="info" :closable="false" show-icon title="巡检与问题状态口径说明" description="巡检检查当前发布快照的标题、描述与图片 ALT：命中问题新增或累计 hits 并将 fixed/ignored 复发项重开；本次巡检范围内未再命中的 open 问题由系统自动置为 fixed（关闭告警），ignored 保持忽略不自动关闭。运营手工仅可忽略（a02）与重开（a03 fixed / a04 ignored）；人工 a01 已被服务端 422 拒绝并保持禁用。" style="margin-bottom: 12px" />
       <el-table :data="filteredIssues" size="small" row-key="id" data-test="seo-issues-table">
         <el-table-column prop="path" label="问题页面" min-width="130" />
         <el-table-column prop="kind" label="问题类型" width="150" />

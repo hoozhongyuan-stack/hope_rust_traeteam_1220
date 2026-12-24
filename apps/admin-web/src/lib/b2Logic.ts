@@ -996,14 +996,17 @@ export function seoRuleTransitionActions(row: Row): TransitionOption[] {
     : [{ label: '启用规则', act: 'sm0121-1-a02', ruleId: 'seoRule.enable', reasonDefault: '启用 SEO/跳转规则' }]
 }
 
-/** 正式 SM0122-1：A02 open→ignored（运营忽略）、A03 重开（后端同时支持 fixed/ignored→open）；A01 为系统复检边不开放人工代点。 */
+/** 正式 SM0122-1（对齐 484013b）：A02 open→ignored（运营忽略）、A03 fixed→open、A04 ignored→open（后端兼容 a03）；A01 为系统复检边人工调用服务端 422 拒绝。 */
 export function seoIssueTransitionActions(row: Row): TransitionOption[] {
   const state = str(row, 'state')
   if (state === 'open') {
     return [{ label: '忽略问题', act: 'sm0122-1-a02', ruleId: 'seoIssue.ignore', reasonDefault: '确认当前阶段暂不处理该问题（暂停告警，复检可重开）', bodyKind: 'cmsAction' }]
   }
-  if (state === 'fixed' || state === 'ignored') {
-    return [{ label: '重开问题', act: 'sm0122-1-a03', ruleId: 'seoIssue.reopen', reasonDefault: '问题复发或撤销忽略，重新打开待处理', bodyKind: 'cmsAction' }]
+  if (state === 'fixed') {
+    return [{ label: '重开问题', act: 'sm0122-1-a03', ruleId: 'seoIssue.reopen', reasonDefault: '已修复问题复发，重新打开待处理', bodyKind: 'cmsAction' }]
+  }
+  if (state === 'ignored') {
+    return [{ label: '重开问题', act: 'sm0122-1-a04', ruleId: 'seoIssue.reopen', reasonDefault: '撤销忽略，重新打开待处理', bodyKind: 'cmsAction' }]
   }
   return []
 }

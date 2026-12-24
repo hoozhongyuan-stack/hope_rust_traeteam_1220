@@ -293,7 +293,7 @@ async function submitEmpAction() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10', 'B2-FE-G25']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10']" />
 
     <div class="panel">
       <div class="query-bar">

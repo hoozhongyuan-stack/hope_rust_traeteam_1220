@@ -69,9 +69,12 @@ describe('B2 权限守卫 b2Permissions.ts（fail-closed + 403 锁定 + 契约�
 
     // 坐席回复代理权限：持 cms_chat:read（API-01-008）入口可见
     expect(decideAction(makeMe([{ api_id: 'API-01-008', resource: 'cms_chat', action: 'read' }]), 'chat.reply').allowed).toBe(true)
-    // 客户成员管理：API-09-087 可读、可代理编辑停用
-    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.read').allowed).toBe(true)
-    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.disable').mode).toBe('proxy')
+    // 客户成员管理：严格映射目录 API-01-132/133/134（不再错配 API-09-087/088），exact 模式
+    expect(decideAction(makeMe([{ api_id: 'API-01-132' }]), 'portalMember.read')).toMatchObject({ allowed: true, mode: 'exact' })
+    expect(decideAction(makeMe([{ api_id: 'API-01-133' }]), 'portalMember.update')).toMatchObject({ allowed: true, mode: 'exact' })
+    expect(decideAction(makeMe([{ api_id: 'API-01-134' }]), 'portalMember.disable')).toMatchObject({ allowed: true, mode: 'exact' })
+    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.read').allowed).toBe(false)
+    expect(decideAction(makeMe([{ api_id: 'API-09-087' }]), 'portalMember.disable').allowed).toBe(false)
     expect(decideAction(makeMe([]), 'portalMember.disable').allowed).toBe(false)
 
     // 所有 B2_ACTION_RULES 中均不再残留 contractGap（P2 全部挂载）

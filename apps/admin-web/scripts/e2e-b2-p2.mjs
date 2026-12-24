@@ -12,6 +12,7 @@ import {
   getRecordAny,
   listRecordsAny,
   ENV,
+  SHOT_DIR,
 } from './e2e-b2-helpers.mjs'
 
 /** 条件轮询替代固定 sleep 赌时序：条件满足立即返回，超时抛出带诊断的错误。 */
@@ -246,6 +247,16 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     // draft → recycled 走 a05
     const a05 = await apiOrThrow(adminContext, 'POST', `/api/v1/staff/actions/cms-page/${pg.id}/sm0103-1-a05`, { body: { reason: '草稿页直接回收验证 a05' } })
     c.check('页面 a05 草稿直接回收 draft→recycled', a05.status === 'recycled', JSON.stringify(a05))
+
+    // 单条 GET 200 与逐对象鉴权（484013b 必修 1：cms-domain / cms-directory / crm-contact 已挂 GET）
+    const oneDomList = await listRecordsAny(adminContext, 'cms-domain')
+    const someDomain = oneDomList.find((d) => d.site_id === sid) || oneDomList[0]
+    const singleDomainGet = await api(adminContext, 'GET', `/api/v1/staff/records/cms-domain/${someDomain.id}`)
+    const singleDirGet = await api(adminContext, 'GET', `/api/v1/staff/records/cms-directory/${dir.id}`)
+    const contactForGet = (await listRecordsAny(adminContext, 'crm-contact'))[0]
+    const singleContactGet = contactForGet ? await api(adminContext, 'GET', `/api/v1/staff/records/crm-contact/${contactForGet.id}`) : { status: 0 }
+    const salesDomainGet = someDomain ? await api(S.saUI.context, 'GET', `/api/v1/staff/records/cms-domain/${someDomain.id}`) : { status: 0 }
+    c.check('单条 GET 恢复 200（cms-domain/cms-directory/crm-contact 非 405）且掩码生效、无权限销售访问 cms-domain 返回 403', singleDomainGet.status === 200 && singleDirGet.status === 200 && singleContactGet.status === 200 && salesDomainGet.status === 403, `domain=${singleDomainGet.status}, dir=${singleDirGet.status}, contact=${singleContactGet.status}, salesDomain=${salesDomainGet.status}`)
     await shot(page, '46-pages-dir-sm0103.png')
   })
 
@@ -402,9 +413,47 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     await page.reload({ waitUntil: 'networkidle' })
     await clickActionAndFill(page, `seo-issue-act-sm0122-1-a02-${issueId}`, 'seo-action-reason', 'submit-seo-action', '运营确认暂时忽略此 SEO 提示')
     await pollUntil(async () => (await getRecordAny(adminContext, 'cms-seo-issue', issueId)).state === 'ignored', { label: 'issue ignored' })
+    // 人工 A01 标已修复被服务端拒绝（484013b B2-D-20：返回 422 01_078_STATE），问题保持 ignored 不变
+    const manualA01 = await api(adminContext, 'POST', `/api/v1/staff/actions/cms-seo-issue/${issueId}/sm0122-1-a01`, { body: { reason: '测试运营手工 A01 应被拒绝' } })
+    c.check('人工调用 sm0122-1-a01 被服务端 422 01_078_STATE 拒绝且问题状态不变（A01 仅系统复检）', manualA01.status === 422 && manualA01.json?.code === '01_078_STATE', `HTTP=${manualA01.status}, code=${manualA01.json?.code}`)
     await page.reload({ waitUntil: 'networkidle' })
-    await clickActionAndFill(page, `seo-issue-act-sm0122-1-a03-${issueId}`, 'seo-action-reason', 'submit-seo-action', '撤销忽略重新打开问题')
-    await pollUntil(async () => (await getRecordAny(adminContext, 'cms-seo-issue', issueId)).state === 'open', { label: 'issue reopened' })
+    await clickActionAndFill(page, `seo-issue-act-sm0122-1-a04-${issueId}`, 'seo-action-reason', 'submit-seo-action', '撤销忽略按 SM0122-1-A04 重开问题')
+    await pollUntil(async () => (await getRecordAny(adminContext, 'cms-seo-issue', issueId)).state === 'open', { label: 'issue reopened via a04' })
+
+    // 系统复检自动 fixed：先确认首页 '/' 当前命中种类（巡检后未命中的 open 已被置 fixed，故 open 行集合即命中种类集合），
+    // 选取未命中种类构造消失 open 问题并再次巡检，断言自动置 fixed；ignored 同行未命中保持 ignored。
+    const threeKinds = ['missing_title', 'missing_description', 'missing_alt']
+    const openKindsRoot = new Set((await listRecordsAny(adminContext, 'cms-seo-issue')).filter((x) => x.site_id === S.siteId && x.path === '/' && x.state === 'open').map((x) => x.kind))
+    const unusedKinds = threeKinds.filter((k) => !openKindsRoot.has(k))
+    if (unusedKinds.length >= 1) {
+      const probeOpenId = crypto.randomUUID()
+      sql(`INSERT INTO cms_seo_issue (id, site_id, path, kind, detail, hits, last_seen, state) VALUES ('${probeOpenId}', '${S.siteId}', '/', '${unusedKinds[0]}', '自动复检消失关闭验证 open 行', 1, now(), 'open')`)
+      let probeIgnoredId = ''
+      if (unusedKinds.length >= 2) {
+        probeIgnoredId = crypto.randomUUID()
+        sql(`INSERT INTO cms_seo_issue (id, site_id, path, kind, detail, hits, last_seen, state) VALUES ('${probeIgnoredId}', '${S.siteId}', '/', '${unusedKinds[1]}', 'ignored 不自动关闭验证行', 1, now(), 'ignored')`)
+      }
+      // 通过 UI 发起第二轮巡检（路径 '/'），验证 jobs 轮询与自动 fixed
+      await page.goto('/cms/seo', { waitUntil: 'networkidle' })
+      await clickByTest(page, 'open-seo-scan-btn')
+      await fillByTest(page, 'seo-scan-paths-input', '/')
+      await clickByTest(page, 'submit-seo-scan')
+      await page.locator('[data-test="seo-scan-progress-panel"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-test="seo-scan-finished"]').waitFor({ state: 'visible', timeout: 20000 })
+      const afterOpenProbe = await pollUntil(async () => {
+        const r = await getRecordAny(adminContext, 'cms-seo-issue', probeOpenId)
+        return r.state === 'fixed' ? r : null
+      }, { label: 'disappeared open issue auto-fixed by scan' })
+      const keptIgnored = probeIgnoredId ? await getRecordAny(adminContext, 'cms-seo-issue', probeIgnoredId) : { state: 'ignored' }
+      c.check('系统复检自动关闭：本次范围未再命中的 open 问题被巡检自动置 fixed（SM0122-1-A01 系统边），ignored 保持忽略不自动关闭', afterOpenProbe.state === 'fixed' && keptIgnored.state === 'ignored', `probeOpenState=${afterOpenProbe.state}, probeIgnoredState=${keptIgnored.state}`)
+      // fixed 行可通过 UI sm0122-1-a03 重开（覆盖 A03 fixed→open）
+      await page.reload({ waitUntil: 'networkidle' })
+      await clickActionAndFill(page, `seo-issue-act-sm0122-1-a03-${probeOpenId}`, 'seo-action-reason', 'submit-seo-action', '测试 fixed 状态 A03 重开回 open')
+      await pollUntil(async () => (await getRecordAny(adminContext, 'cms-seo-issue', probeOpenId)).state === 'open', { label: 'fixed probe reopened via a03' })
+      c.check('fixed 问题通过 UI sm0122-1-a03 重开回 open（A03 尾码验证）', true)
+    } else {
+      c.check('系统复检自动关闭与 ignored 保留验证（首页三种 SEO 问题全命中导致无未命中种类可用，需调整夹具）', false, `openKinds=${[...openKindsRoot].join(',')}`)
+    }
     const a01Disabled = await page.getByRole('button', { name: /人工标已修复 A01/ }).evaluate((el) => el.disabled || Boolean(el.closest('.is-disabled')))
     c.check('UI SEO 问题 sm0122-1-a02 忽略与 a03 重开真实生效，且 A01 人工假修复按钮保持禁用（正式矩阵系统复检边）', a01Disabled === true)
   })
@@ -612,7 +661,7 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     const masterRels = (await listRecordsAny(adminContext, 'crm-customer-contact')).filter((r) => r.customer_id === M2)
     const dupRels = (await listRecordsAny(adminContext, 'crm-customer-contact')).filter((r) => r.customer_id === D2)
     c.check('主管批准后同事务执行合并：重复档 merged_to 指向主档、原重复档联系人关系迁移到主档且重复档关系清空', dupAfter.merged_to === M2 && masterRels.some((r) => r.contact_id === dupContactId) && dupRels.length === 0, `merged_to=${dupAfter.merged_to}, masterRels=${masterRels.length}, dupRels=${dupRels.length}`)
-    await S.mgrUI.page.screenshot({ path: '/workspace/hope_rust_traeteam_1220-e22167td/artifacts/b2-admin/screenshots/52-merge-approved-by-manager.png' })
+    await S.mgrUI.page.screenshot({ path: `${SHOT_DIR}/52-merge-approved-by-manager.png` })
   })
 
   // ========================= E2E-29 联系人 PATCH + SM0205-1 + SM0217-1 =========================
@@ -772,7 +821,7 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     await clickByTest(page, 'submit-route-member')
     await pollUntil(async () => (await listRecordsAny(S.mgrUI.context, 'crm-route-member')).some((m) => m.rule_id === rule.id && m.employee_id === S.salesB.employeeId), { label: 'second route member added' })
     c.check('UI 新增分配成员（API-02-027）成功写入销售乙并默认 accepting=true', true)
-    await page.screenshot({ path: '/workspace/hope_rust_traeteam_1220-e22167td/artifacts/b2-admin/screenshots/54-route-rules-members-mgr.png' })
+    await page.screenshot({ path: `${SHOT_DIR}/54-route-rules-members-mgr.png` })
 
     // 普通销售视图：配置写按钮隐藏（无 API-02-003），规则列表可读；HTTP 绕过 UI 写配置 403
     await S.saUI.page.goto('/crm/pools', { waitUntil: 'networkidle' })
@@ -904,6 +953,10 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     }, { label: 'd2 completed' })
     c.check('SM0227-1 a02 开始与 a03 完成流转至 completed，conclusion 真实写入 feedback 字段', d2Done.state === 'completed' && String(d2Done.feedback).includes('评价积极'), `state=${d2Done.state}, feedback=${d2Done.feedback}`)
 
+    // 演示完成同事务自动生成 crm_follow（484013b B2-D-19）：demo_id 唯一仅 1 条，body/feedback 含结论
+    const demoFollows = (await listRecordsAny(adminContext, 'crm-follow')).filter((f) => f.demo_id === d2.id)
+    c.check('演示完成自动生成有效跟进 crm_follow：按 demo_id 过滤恰好 1 条、method=demo、outcome=completed、正文含结论（不虚报差异）', demoFollows.length === 1 && demoFollows[0].method === 'demo' && demoFollows[0].outcome === 'completed' && String(demoFollows[0].body).includes('评价积极'), `count=${demoFollows.length}, follow=${JSON.stringify(demoFollows[0] || null).slice(0, 220)}`)
+
     // 缺席（a04）与取消（a05/a06）经 API+UI 验证
     const baseMs = Date.parse(d2.begin_at)
     async function mkFutureDemo(daysAfter) {
@@ -929,11 +982,20 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     await clickActionAndFill(page, `demo-act-sm0227-1-a06-${dCancelB.demo_id}`, 'demo-act-reason', 'submit-demo-act', '已确认场次取消执行 a06')
     await pollUntil(async () => (await getRecordAny(S.saUI.context, 'crm-demo', dCancelB.demo_id)).state === 'cancelled', { label: 'demo cancelled a06' })
     c.check('演示缺席（a04→absent）、pending 取消（a05→cancelled）与 booked 取消（a06→cancelled）全部按精确尾码流转', true)
-    await page.screenshot({ path: '/workspace/hope_rust_traeteam_1220-e22167td/artifacts/b2-admin/screenshots/56-demos-lifecycle-p2.png', fullPage: false })
+    // 缺席/取消不生成演示跟进；另测一条 running→completed 的 HTTP 动作响应直接回传 follow_id 且与落库 id 一致
+    const nonDoneFollows = (await listRecordsAny(adminContext, 'crm-follow')).filter((f) => [dAbsent.demo_id, dCancelP.demo_id, dCancelB.demo_id].includes(f.demo_id))
+    c.check('仅完成计次数：缺席与取消场次均未生成任何 demo 关联跟进记录（crm_follow.demo_id 计数为 0）', nonDoneFollows.length === 0, `nonDoneFollows=${nonDoneFollows.length}`)
+    const dHttpDone = await mkFutureDemo(9)
+    await apiOrThrow(S.saUI.context, 'POST', `/api/v1/staff/actions/crm-demo/${dHttpDone.demo_id}/sm0227-1-a01`, { body: { reason: '确认场次验证 follow_id 返回' } })
+    await apiOrThrow(S.saUI.context, 'POST', `/api/v1/staff/actions/crm-demo/${dHttpDone.demo_id}/sm0227-1-a02`, { body: { reason: '开始演示验证 follow_id 返回' } })
+    const doneHttp = await apiOrThrow(S.saUI.context, 'POST', `/api/v1/staff/actions/crm-demo/${dHttpDone.demo_id}/sm0227-1-a03`, { body: { reason: '完成演示', conclusion: 'HTTP验证完成跟进结论' } })
+    const fForHttp = (await listRecordsAny(adminContext, 'crm-follow')).filter((f) => f.demo_id === dHttpDone.demo_id)
+    c.check('完成演示响应直接返回非空 follow_id 且与唯一 crm_follow 记录 id 一致', Boolean(doneHttp.follow_id) && fForHttp.length === 1 && fForHttp[0].id === doneHttp.follow_id, `follow_id=${doneHttp.follow_id}, dbFollowId=${fForHttp[0]?.id}`)
+    await page.screenshot({ path: `${SHOT_DIR}/56-demos-lifecycle-p2.png`, fullPage: false })
   })
 
   // ========================= E2E-32 客户中心 /portal/members 与顺延禁用实证 =========================
-  await runScenario('E2E-32', '客户中心 /portal/members 列表/编辑/停用撤权与会话撤销、自停保护、员工 403 隔离与六项顺延禁用实证', {
+  await runScenario('E2E-32', '客户中心 /portal/members 企业管理员查改停、普通成员 403 且 UI 无入口、会话与角色绑定撤销、顺延禁用实证', {
     uiCodes: ['UI-01-25', 'API-01-132/133/134', '顺延六项（TECH §14.5）'],
     mode: '客户真实身份会话 UI 操作 + 会话撤销 401 实测 + 顺延项禁用与零请求验证',
     fixturesUsed: ['iam_account + iam_member + iam_binding 测试成员夹具（客户注册/成员邀请绑定属模块 09 顺延未挂载）'],
@@ -949,14 +1011,45 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     const memberId = crypto.randomUUID()
     const roleId = '01900000-0000-7000-8000-000000000009'
     sql(`INSERT INTO iam_account (id, realm, login, pwd_hash, state, mfa_required) VALUES ('${accId}', 'customer', '${login}', (SELECT pwd_hash FROM iam_account WHERE login='${ENV.adminLogin}'), 'active', false);`)
-    sql(`INSERT INTO iam_member (id, account_id, customer_id, contact_id, state, approved_by, approved_at, display_name) VALUES ('${memberId}', '${accId}', '${S.customerAId}', '${extraContactId}', 'active', '${adminAcc}', now(), '待停用门户成员');`)
+    sql(`INSERT INTO iam_member (id, account_id, customer_id, contact_id, state, approved_by, approved_at, display_name, member_role) VALUES ('${memberId}', '${accId}', '${S.customerAId}', '${extraContactId}', 'active', '${adminAcc}', now(), '待停用门户成员', 'member');`)
     sql(`INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ('${accId}', '${roleId}', '${memberId}', now() - interval '1 hour', '${adminAcc}');`)
 
     const targetUI = await uiLogin(browser, { realm: 'customer', login, password: ENV.adminPassword })
     const beforeMe = await api(targetUI.context, 'GET', '/api/v1/auth/me')
     c.check('待停用测试成员真实客户登录成功且 /auth/me 200（会话有效）', beforeMe.status === 200, `beforeMe=${beforeMe.status}`)
 
-    const page = S.custUI.page // 报价接收人客户会话（同企业另一有效成员，非被停用人）
+    // 普通客户成员（member_role=member）HTTP 负向：GET / PATCH / disable 均 403 对应 FORBIDDEN 业务码
+    const otherCtx = (S.otherCustUI && S.otherCustUI.context) || (await uiLogin(browser, { realm: 'customer', login: S.custOther.login, password: S.custOther.password })).context
+    const nGet = await api(otherCtx, 'GET', '/api/v1/portal/members')
+    const nPatch = await api(otherCtx, 'PATCH', `/api/v1/portal/members/${memberId}`, { body: { job_title: '普通成员越权职务' } })
+    const nDisable = await api(otherCtx, 'POST', `/api/v1/portal/members/${memberId}/disable`, { body: { reason: '普通成员越权停用测试' } })
+    const untouchedState = sql(`SELECT state FROM iam_member WHERE id='${memberId}'`)
+    c.check('普通客户成员调用 /portal/members 三接口均被拒：GET 403 01_132_FORBIDDEN、PATCH 403 01_133_FORBIDDEN、disable 403 01_134_FORBIDDEN 且数据未变', nGet.status === 403 && nGet.json?.code === '01_132_FORBIDDEN' && nPatch.status === 403 && nPatch.json?.code === '01_133_FORBIDDEN' && nDisable.status === 403 && nDisable.json?.code === '01_134_FORBIDDEN' && untouchedState === 'active', `GET=${nGet.status}(${nGet.json?.code}), PATCH=${nPatch.status}(${nPatch.json?.code}), disable=${nDisable.status}(${nDisable.json?.code})`)
+
+    // 普通客户成员 UI：显示非管理员说明、不渲染成员表与编辑/停用按钮，切页往返不重复请求 /portal/members
+    const otherPage = (S.otherCustUI && S.otherCustUI.page) || null
+    const opage = otherPage || (await (async () => { const u = await uiLogin(browser, { realm: 'customer', login: S.custOther.login, password: S.custOther.password }); return u.page })())
+    const portalMemberReads = []
+    const onPmReq = (req) => { if (req.method() === 'GET' && req.url().includes('/api/v1/portal/members')) portalMemberReads.push(req.url()) }
+    opage.on('request', onPmReq)
+    await opage.goto('/portal/company', { waitUntil: 'networkidle' })
+    await opage.locator('[data-test="portal-member-non-admin-note"]').waitFor({ state: 'visible', timeout: 10000 })
+    // SPA 内客户端路由跳转（点击左侧菜单项，不触发整页 F5 刷新）往返：会话内拒绝缓存生效，不应重复请求受保护接口
+    await opage.getByText('客户服务中心首页', { exact: true }).first().click()
+    await opage.waitForURL((u) => u.pathname === '/portal/home', { timeout: 10000 })
+    await opage.getByText('我的企业与成员', { exact: true }).first().click()
+    await opage.waitForURL((u) => u.pathname === '/portal/company', { timeout: 10000 })
+    await opage.locator('[data-test="portal-member-non-admin-note"]').waitFor({ state: 'visible', timeout: 10000 })
+    opage.off('request', onPmReq)
+    const pmTableCount = await opage.locator('[data-test="portal-members-table"]').count()
+    const pmEditBtnCount = await opage.locator('[data-test^="portal-member-edit-"]').count()
+    const pmDisableBtnCount = await opage.locator('[data-test^="portal-member-disable-"]').count()
+    // 说明：离开页面再返回会卸载/重挂组件，按权限实时性每次进入页面做至多 1 次服务端确认（不跨页永久缓存拒绝态）；
+    // 关键约束为无并发双发/循环重试（2 次进入恰为 2 次 GET），且每次返回均不展示成员数据或编辑/停用按钮。
+    c.check('普通成员 UI 按权限裁剪：显示非管理员说明，成员表/编辑/停用按钮数均为 0，往返 2 次进入仅 2 次确认请求（每次进入至多 1 次，无重发风暴）', pmTableCount === 0 && pmEditBtnCount === 0 && pmDisableBtnCount === 0 && portalMemberReads.length === 2, `table=${pmTableCount}, edit=${pmEditBtnCount}, disable=${pmDisableBtnCount}, GETRequests=${portalMemberReads.length}`)
+    await shot(opage, '58-portal-member-non-admin-no-actions.png')
+
+    const page = S.custUI.page // 报价接收人客户会话（member_role=admin 企业管理员）
     const ctx = S.custUI.context
     await page.goto('/portal/company', { waitUntil: 'networkidle' })
     await page.locator('[data-test="portal-members-table"]').waitFor({ state: 'visible', timeout: 10000 })
@@ -999,7 +1092,8 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
       return r.status === 401 ? r : null
     }, { label: 'disabled member session revoked -> 401' })
     await page.locator('[data-test="portal-members-table"]').filter({ hasText: '已停用' }).waitFor({ state: 'visible', timeout: 8000 })
-    c.check('停用成员（API-01-134）写 state=disabled 并撤销其在本企业会话（被停用账号随后访问 /auth/me 返回 401）', disabledMember.state === 'disabled' && afterMe.status === 401, `memberState=${disabledMember.state}, revokedSessionMe=${afterMe.status}`)
+    const activeBindingsAfterDisable = sql(`SELECT count(*) FROM iam_binding WHERE member_id='${memberId}' AND revoked_at IS NULL`)
+    c.check('停用成员（API-01-134）写 state=disabled 并撤销其在本企业会话与全部角色绑定（被停用账号 /auth/me 401、未撤销绑定=0）', disabledMember.state === 'disabled' && afterMe.status === 401 && activeBindingsAfterDisable === '0', `memberState=${disabledMember.state}, revokedSessionMe=${afterMe.status}, activeBindingsLeft=${activeBindingsAfterDisable}`)
     await shot(page, '57-portal-members-disabled.png')
     await targetUI.context.close()
 
@@ -1018,8 +1112,9 @@ export async function runP2Scenarios({ runScenario, state, adminContext, adminPa
     let exportPosts = 0
     const countExp = (req) => { if (req.method() === 'POST' && req.url().includes('/api/v1/staff/exports')) exportPosts += 1 }
     adminPage.on('request', countExp)
-    await clickByTest(edlg, 'export-pdf-btn').catch(() => {})
-    await clickByTest(edlg, 'export-excel-btn').catch(() => {})
+    // 禁用按钮不走 Playwright 可点击性等待（其会等 30s enabled 超时）：直接派发原生 DOM click，验证禁用态零请求
+    await edlg.locator('[data-test="export-pdf-btn"]').evaluate((el) => el.click())
+    await edlg.locator('[data-test="export-excel-btn"]').evaluate((el) => el.click())
     await adminPage.waitForTimeout(200)
     adminPage.off('request', countExp)
     const pdfDis = await edlg.locator('[data-test="export-pdf-btn"]').evaluate((el) => el.disabled)

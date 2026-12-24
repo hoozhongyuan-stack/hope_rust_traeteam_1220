@@ -480,7 +480,7 @@ async function submitPageAction() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10', 'B2-FE-G25']" />
+    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G10']" />
 
     <div class="cms-layout">
       <div class="panel dir-panel">

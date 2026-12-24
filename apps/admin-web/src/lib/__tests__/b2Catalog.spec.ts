@@ -60,8 +60,10 @@ describe('B2 正式页面台账与校验器 b2Catalog.ts', () => {
     expect(gapCodes).not.toContain('B2-FE-G02')
     expect(gapCodes).not.toContain('B2-FE-G22')
     expect(gapCodes).not.toContain('B2-FE-G23')
+    expect(gapCodes).not.toContain('B2-FE-G24')
+    expect(gapCodes).not.toContain('B2-FE-G25')
     const resolvedCodes = RESOLVED_GAPS.map((g) => g.code)
-    for (const c of ['B2-FE-G02', 'B2-FE-G03', 'B2-FE-G04', 'B2-FE-G08', 'B2-FE-G17', 'B2-FE-G20', 'B2-FE-G21', 'B2-FE-G22', 'B2-FE-G23']) {
+    for (const c of ['B2-FE-G02', 'B2-FE-G03', 'B2-FE-G04', 'B2-FE-G08', 'B2-FE-G17', 'B2-FE-G20', 'B2-FE-G21', 'B2-FE-G22', 'B2-FE-G23', 'B2-FE-G24', 'B2-FE-G25']) {
       expect(resolvedCodes).toContain(c)
     }
     for (const g of RESOLVED_GAPS) expect(g.resolvedIn).toBeTruthy()
@@ -78,7 +80,7 @@ describe('B2 正式页面台账与校验器 b2Catalog.ts', () => {
     ])
 
     expect(gapsForUi('UI-01-15').some((g) => g.code === 'B2-FE-G02')).toBe(false)
-    expect(gapsForUi('UI-02-06').some((g) => g.code === 'B2-FE-G25')).toBe(true)
+    expect(gapsForUi('UI-02-06').some((g) => g.code === 'B2-FE-G25')).toBe(false)
     expect(gapsForUi('UI-01-01').every((g) => !['全部 B2 页面'].includes(g.uiCodes[0]))).toBe(true)
   })
 

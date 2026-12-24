@@ -1,34 +1,177 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, existsSync, readdirSync, copyFileSync, rmSync } from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 
-const require = createRequire('/home/trae/.npm/_npx/0b9ff77863cb6e9f/node_modules/@playwright/test/package.json')
-// 优先从嵌套完整安装路径加载（本机 npx 缓存结构）
-export const chromiumPath = '/home/trae/.npm/_npx/0b9ff77863cb6e9f/node_modules/@playwright/test/node_modules/playwright-core/index.mjs'
+const require = createRequire(import.meta.url)
+const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url))
+// 仓库根目录：apps/admin-web/scripts 上溯三级（相对当前脚本，不含任何 /workspace 固定沙箱哈希）
+export const REPO_ROOT = process.env.B2_REPO_ROOT
+  ? path.resolve(process.env.B2_REPO_ROOT)
+  : path.resolve(SCRIPTS_DIR, '..', '..', '..')
+
+function firstExisting(paths) {
+  for (const p of paths) {
+    if (p && existsSync(p)) return p
+  }
+  return ''
+}
+
+function resolvePsqlBinary() {
+  const explicit = process.env.B2_PSQL_BIN || process.env.PGBIN
+  if (explicit) {
+    // 兼容用户把 PGBIN 设为目录的情况
+    if (existsSync(explicit) && explicit.endsWith('psql')) return explicit
+    const asDir = path.join(explicit, 'psql')
+    if (existsSync(asDir)) return asDir
+  }
+  try {
+    const w = execFileSync('which', ['psql'], { encoding: 'utf8' }).trim()
+    if (w) return w
+  } catch {
+    // PATH 中无 psql 时继续探测常见安装位置
+  }
+  const homePg = path.join(os.homedir(), 'pg', 'usr', 'lib', 'postgresql', '18', 'bin', 'psql')
+  return firstExisting([
+    '/usr/lib/postgresql/18/bin/psql',
+    '/usr/bin/psql',
+    homePg,
+    '/usr/lib/postgresql/17/bin/psql',
+  ]) || 'psql'
+}
+
+function resolvePgLibDir() {
+  const explicit = process.env.B2_PG_LIB_DIR
+  if (explicit && existsSync(explicit)) return explicit
+  const homeLib = path.join(os.homedir(), 'pg', 'usr', 'lib', 'x86_64-linux-gnu')
+  if (existsSync(homeLib)) return homeLib
+  return ''
+}
+
+/** 动态解析 playwright-core（支持 B2_PLAYWRIGHT_CORE 覆盖、本地依赖、$HOME/.npm/_npx 缓存或全局 npm root），不写死哈希目录。 */
+export function resolvePlaywrightCoreModule() {
+  const explicit = process.env.B2_PLAYWRIGHT_CORE
+  if (explicit) {
+    const p = path.resolve(explicit)
+    if (existsSync(p)) return p
+    const idx = path.join(p, 'index.mjs')
+    if (existsSync(idx)) return idx
+    throw new Error(`B2_PLAYWRIGHT_CORE 指向的模块不存在：${explicit}`)
+  }
+  try {
+    return require.resolve('playwright-core')
+  } catch {
+    // 本地无 playwright-core 依赖时继续查找 npx 缓存
+  }
+  const candidates = []
+  const npxCache = path.join(os.homedir(), '.npm', '_npx')
+  if (existsSync(npxCache)) {
+    for (const entry of readdirSync(npxCache)) {
+      candidates.push(
+        path.join(npxCache, entry, 'node_modules', 'playwright-core', 'index.mjs'),
+        path.join(npxCache, entry, 'node_modules', '@playwright', 'test', 'node_modules', 'playwright-core', 'index.mjs'),
+      )
+    }
+  }
+  try {
+    const globalRoot = execFileSync('npm', ['root', '-g'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    if (globalRoot) candidates.push(path.join(globalRoot, 'playwright-core', 'index.mjs'))
+  } catch {
+    // 忽略 npm 不可用
+  }
+  const found = firstExisting(candidates)
+  if (!found) {
+    throw new Error('未找到 playwright-core：请通过环境变量 B2_PLAYWRIGHT_CORE 指定其 index.mjs 路径（例如 /path/to/node_modules/playwright-core/index.mjs）')
+  }
+  return found
+}
+
+export const playwrightCorePath = resolvePlaywrightCoreModule()
+export const chromiumPath = playwrightCorePath // 兼容既有导入名
+
+export async function loadChromium() {
+  const mod = await import(pathToFileURL(playwrightCorePath).href)
+  return mod.chromium || mod.default?.chromium
+}
+
+function resolveChromeBinary() {
+  if (process.env.B2_CHROME_BIN) return process.env.B2_CHROME_BIN
+  return firstExisting([
+    '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) || undefined
+}
 
 export const ENV = {
   uiBase: process.env.B2_UI_BASE || 'http://127.0.0.1:15173',
   apiBase: process.env.B2_API_BASE || 'http://127.0.0.1:18082',
   adminLogin: process.env.B2_ADMIN_LOGIN || 'admin',
   adminPassword: process.env.B2_ADMIN_PASSWORD || 'Admin#2026B2',
-  pgBin: process.env.PGBIN || '/home/trae/pg/usr/lib/postgresql/18/bin/psql',
-  pgHost: process.env.B2_PG_HOST || '/tmp/b2pg-sock',
-  pgPort: process.env.B2_PG_PORT || '55433',
+  pgBin: resolvePsqlBinary(),
+  pgLibDir: resolvePgLibDir(),
+  pgHost: process.env.B2_PG_HOST || (existsSync('/tmp/b2pg-sock') ? '/tmp/b2pg-sock' : '127.0.0.1'),
+  pgPort: process.env.B2_PG_PORT || process.env.PGPORT || '55433',
   pgDb: process.env.B2_PG_DB || 'hope_b2_ui',
   pgUser: process.env.B2_PG_USER || 'postgres',
-  chromeBin: process.env.B2_CHROME_BIN || '/opt/google/chrome/chrome',
+  chromeBin: resolveChromeBinary(),
 }
 
-export const OUT_DIR = process.env.B2_OUT_DIR || '/workspace/hope_rust_traeteam_1220-e22167td/artifacts/b2-admin'
-export const SHOT_DIR = `${OUT_DIR}/screenshots`
+// 结果默认写入当前仓库相对目录（可由 B2_OUT_DIR 覆盖）；同时同步到跨沙箱共享持久目录（默认 /home/trae/b2-admin-evidence，可由 B2_EVIDENCE_DIR 覆盖）
+export const OUT_DIR = process.env.B2_OUT_DIR ? path.resolve(process.env.B2_OUT_DIR) : path.join(REPO_ROOT, 'artifacts', 'b2-admin')
+export const SHOT_DIR = path.join(OUT_DIR, 'screenshots')
+export const SHARED_EVIDENCE_DIR = process.env.B2_EVIDENCE_DIR
+  ? path.resolve(process.env.B2_EVIDENCE_DIR)
+  : (existsSync('/home/trae') ? '/home/trae/b2-admin-evidence' : path.join(os.homedir(), 'b2-admin-evidence'))
+
 mkdirSync(SHOT_DIR, { recursive: true })
 
+let syncWarned = false
+/** 将当前 e2e-results.json 与截图镜像同步到跨沙箱共享证据目录（默认 /home/trae/b2-admin-evidence/），供 05 跨沙箱核验。 */
+export function syncEvidenceToShared() {
+  try {
+    const targetShots = path.join(SHARED_EVIDENCE_DIR, 'screenshots')
+    mkdirSync(targetShots, { recursive: true })
+    const outJson = path.join(OUT_DIR, 'e2e-results.json')
+    if (existsSync(outJson)) copyFileSync(outJson, path.join(SHARED_EVIDENCE_DIR, 'e2e-results.json'))
+    if (existsSync(SHOT_DIR)) {
+      for (const f of readdirSync(SHOT_DIR)) {
+        if (f.endsWith('.png')) copyFileSync(path.join(SHOT_DIR, f), path.join(targetShots, f))
+      }
+    }
+  } catch (err) {
+    if (!syncWarned) {
+      syncWarned = true
+      console.warn(`[warn] 同步证据到共享目录 ${SHARED_EVIDENCE_DIR} 失败：${err?.message || err}`)
+    }
+  }
+}
+
+/** 新一轮 E2E 启动时清理目标共享截图目录中的旧 PNG，保证共享目录截图数与本轮严格一致。 */
+export function resetSharedScreenshots() {
+  try {
+    const targetShots = path.join(SHARED_EVIDENCE_DIR, 'screenshots')
+    mkdirSync(targetShots, { recursive: true })
+    for (const f of readdirSync(targetShots)) {
+      if (f.endsWith('.png')) rmSync(path.join(targetShots, f), { force: true })
+    }
+  } catch (err) {
+    console.warn(`[warn] 清理共享截图目录失败：${err?.message || err}`)
+  }
+}
+
 export function sql(query) {
+  const lib = ENV.pgLibDir
+  const ld = lib ? [lib, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') : process.env.LD_LIBRARY_PATH
   return execFileSync(
     ENV.pgBin,
     ['-h', ENV.pgHost, '-p', ENV.pgPort, '-U', ENV.pgUser, '-d', ENV.pgDb, '-At', '-v', 'ON_ERROR_STOP=1', '-c', query],
     {
-      env: { ...process.env, LD_LIBRARY_PATH: '/home/trae/pg/usr/lib/x86_64-linux-gnu' },
+      env: { ...process.env, ...(ld ? { LD_LIBRARY_PATH: ld } : {}) },
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
     },
@@ -64,7 +207,22 @@ export async function api(context, method, path, options = {}) {
     }
     if (context.__csrfToken) headers['X-CSRF-Token'] = context.__csrfToken
     headers['Idempotency-Key'] = options.idemKey || `e2e-${crypto.randomUUID()}`
-    headers['If-Match'] = `"${options.version ?? 1}"`
+    let ifMatchVersion = options.version
+    if (ifMatchVersion === undefined && !options.headers?.['If-Match']) {
+      const actMatch = path.match(/\/api\/v1\/staff\/actions\/([^/]+)\/([^/]+)\//)
+      if (actMatch) {
+        try {
+          const gr = await context.request.get(`${ENV.uiBase}/api/v1/staff/records/${encodeURIComponent(actMatch[1])}/${encodeURIComponent(actMatch[2])}`, { headers: { Accept: 'application/json' } })
+          if (gr.status() === 200) {
+            const gj = await gr.json().catch(() => null)
+            if (typeof gj?.data?.row_version === 'number') ifMatchVersion = gj.data.row_version
+          }
+        } catch {
+          // 回退默认 1
+        }
+      }
+    }
+    headers['If-Match'] = `"${ifMatchVersion ?? 1}"`
     if (options.body !== undefined) headers['Content-Type'] = 'application/json'
   }
   if (options.publicHost) {
@@ -88,16 +246,8 @@ export async function api(context, method, path, options = {}) {
   return { status: res.status(), json, text, data: json?.data, headers: res.headers() }
 }
 
-const PATCH_ONLY_STATIC_SINGLE = new Set(['cms-domain', 'cms-directory', 'crm-contact'])
-
-/** 通用逐对象鉴权记录读取：避开后端仅绑 PATCH 的静态单条路由（GET 返回 405，台账 B2-FE-G25）。 */
+/** 通用逐对象鉴权单条记录读取：后端 484013b 已补齐三类资源的单条 GET，直接读单条接口。 */
 export async function getRecordAny(context, resource, id) {
-  if (PATCH_ONLY_STATIC_SINGLE.has(resource)) {
-    const r = await apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}`)
-    const found = (r.items || []).find((x) => x.id === id)
-    if (!found) throw new Error(`列表中未找到 ${resource}/${id}`)
-    return found
-  }
   return apiOrThrow(context, 'GET', `/api/v1/staff/records/${resource}/${id}`)
 }
 
@@ -217,6 +367,7 @@ export function createReportRunner(report, outJsonPath) {
     report.summary.backendDefectsFound = report.backendDefects.length
     report.updatedAt = new Date().toISOString()
     writeFileSync(outJsonPath, JSON.stringify(report, null, 2))
+    syncEvidenceToShared()
     console.log(`[${entry.passed ? 'PASS' : 'FAIL'}] ${id} ${title} (${entry.durationMs}ms)${entry.error ? ` :: ${String(entry.error).slice(0, 220)}` : ''}`)
     return entry
   }

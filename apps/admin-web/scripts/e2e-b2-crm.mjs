@@ -104,12 +104,12 @@ export async function setupCrmActors(browser, adminContext, state, fixtures) {
   state.stageS2Id = s2
   state.stageWonId = sw
 
-  async function createCustomerMember(loginPrefix, customerId, contactId, name) {
+  async function createCustomerMember(loginPrefix, customerId, contactId, name, memberRole = 'member') {
     const login = `${loginPrefix}_${rs}`
     const accId = crypto.randomUUID()
     const memberId = crypto.randomUUID()
     sql(`INSERT INTO iam_account (id, realm, login, pwd_hash, state, mfa_required) VALUES ('${accId}', 'customer', '${login}', (SELECT pwd_hash FROM iam_account WHERE login='${ENV.adminLogin}'), 'active', false);`)
-    sql(`INSERT INTO iam_member (id, account_id, customer_id, contact_id, state, approved_by, approved_at, display_name) VALUES ('${memberId}', '${accId}', '${customerId}', '${contactId}', 'active', '${adminAcc}', now(), '${escapeSql(name)}');`)
+    sql(`INSERT INTO iam_member (id, account_id, customer_id, contact_id, state, approved_by, approved_at, display_name, member_role) VALUES ('${memberId}', '${accId}', '${customerId}', '${contactId}', 'active', '${adminAcc}', now(), '${escapeSql(name)}', '${memberRole}');`)
     sql(`INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ('${accId}', '${ROLE_CUSTOMER_MEMBER}', '${memberId}', now() - interval '1 hour', '${adminAcc}');`)
     return { login, password: ENV.adminPassword, accountId: accId, memberId, contactId }
   }
@@ -134,7 +134,7 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
   const mgrPage = S.mgrUI.page
   const saPage = S.saUI.page
 
-  await runScenario('E2E-08', '线索建档、私海他人不可见与 shared 掩码隔离、批量部分失败回执与 UI 分配、销售按钮裁剪', {
+  await runScenario('E2E-08', '线索建档、pending 仅主管可见且入池 pool 后共享掩码、批量部分失败回执与 UI 分配、销售按钮裁剪', {
     uiCodes: ['UI-02-02'],
     mode: 'UI + 跨角色 API 验证',
     fixturesUsed: ['销售/主管测试账号 SQL 夹具（已在 fixtures 登记）'],
@@ -173,11 +173,26 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     S.lnId = ln.id
     S.laCode = la.code
 
-    // fe33f80 口径（TECH §14.2）：owner_id IS NULL 且 assignment IN ('pending','pool') 标记 shared 对销售 read/list 开放，敏感字段仍默认掩码；
-    // 真正的私海隔离以「他人已负责线索（assigned 且 owner 非本人）不可见/直读 403」为准断言。
+    // 最终口径（484013b B2-D-21，01 §2.5 / SM0201-2）：pending 待分配线索不是公海，仅 all_authorized 主管/管理员可见与分配；
+    // 普通销售列表不含 pending 且直读详情 403；入池 assignment='pool' 后才共享给销售只读且手机号默认掩码。
     const saBefore = await listAll(saCtx, 'crm-lead')
-    const laSharedForSales = saBefore.find((l) => l.id === la.id)
-    c.check('fe33f80 G20 shared 口径：未分配 pending 线索对销售列表可见（shared read）且手机号按默认字段策略掩码不含明文', Boolean(laSharedForSales) && JSON.stringify(laSharedForSales).includes('****') && !JSON.stringify(laSharedForSales).includes(laPhone), `laInList=${Boolean(laSharedForSales)}`)
+    const mgrBefore = await listAll(mgrCtx, 'crm-lead')
+    const saReadPending = await api(saCtx, 'GET', `/api/v1/staff/records/crm-lead/${la.id}`)
+    c.check('pending 口径（销售不可见/详情403，主管可见）：销售列表不含 pending la 且直读 403，主管列表含 la', !saBefore.some((l) => l.id === la.id) && saReadPending.status === 403 && mgrBefore.some((l) => l.id === la.id), `salesHasLa=${saBefore.some((l) => l.id === la.id)}, salesDetailHTTP=${saReadPending.status}, mgrHasLa=${mgrBefore.some((l) => l.id === la.id)}`)
+
+    // 用独立线索 laPend 做「pending → 入池 pool → 销售共享掩码」全链路（不改变 la 供后续批量分配断言使用）
+    const lpPhone = genPhone('131')
+    const lpCreate = await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/leads', { body: { title: `入池共享验证线索-${S.rs}`, source: 'pending转pool测试', phone: lpPhone } })
+    const lpId = lpCreate.lead_id
+    const poolP = await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/definitions/crm-pool', {
+      body: { code: `p08pool${Date.now().toString(36).slice(-4)}`, kind: 'lead', scope: {}, first_hours: 24, lead_days: 7, customer_days: 15, daily_limit: 50, holding_limit: 50, cooldown_days: 3, reminder: {} },
+    })
+    const toPool = await apiOrThrow(mgrCtx, 'POST', `/api/v1/staff/actions/crm-lead/${lpId}/sm0201-2-a03`, { body: { reason: 'pending 入公海验证 pool 共享', pool_id: poolP.id } })
+    const saAfterPool = await listAll(saCtx, 'crm-lead')
+    const lpForSales = saAfterPool.find((l) => l.id === lpId)
+    const lpDetailHttp = await api(saCtx, 'GET', `/api/v1/staff/records/crm-lead/${lpId}`)
+    const lpDetailMasked = lpDetailHttp.status === 200 && JSON.stringify(lpDetailHttp.data).includes('****') && !lpDetailHttp.text.includes(lpPhone)
+    c.check('入池 pool 后共享且掩码：sm0201-2-a03 入池 assignment=pool，销售甲列表可见且详情 200、手机号默认掩码不含明文', toPool.state !== 'cancelled' && (await getRecordById(mgrCtx, 'crm-lead', lpId)).assignment === 'pool' && Boolean(lpForSales) && lpDetailMasked, `assignment=pool, salesListHas=${Boolean(lpForSales)}, detailHTTP=${lpDetailHttp.status}`)
     const privateForB = await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/leads', { body: { title: `他人私海隔离线索-${S.rs}`, source: '私海隔离测试', phone: genPhone('133') } })
     const privLeadId = privateForB.lead_id
     await apiOrThrow(mgrCtx, 'POST', '/api/v1/staff/leads/assignments', {
@@ -422,9 +437,9 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
     c.check('主管在公海列表 UI 领取成功（owner_id 变为领取人本人）', p1After.owner_id === S.mgr.employeeId && p1After.assignment === 'assigned')
     await shot(mgrPage, '25-manager-pool-claim-success.png')
 
-    // 2) G20 已解除：销售 self_and_collab 已能在公海候选列表读到未领取记录，再验证按编号领取兜底入口仍可用
+    // 2) pool 公海共享口径：入池后 assignment='pool' 对销售 self_and_collab 只读可见；同时保留按编号领取兜底入口验证
     const saPoolLeads = await listAll(saCtx, 'crm-lead')
-    c.check('G20 已解除：销售甲通过真实列表接口可看到公海候选记录 p1b（owner_id=NULL shared 读）', saPoolLeads.some((l) => l.id === p1b.id), `salesPoolVisible=${saPoolLeads.some((l) => l.id === p1b.id)}`)
+    c.check('pool 公海共享：入池后销售甲通过真实列表接口可看到公海候选记录 p1b（assignment=pool shared 读）', saPoolLeads.some((l) => l.id === p1b.id), `salesPoolVisible=${saPoolLeads.some((l) => l.id === p1b.id)}`)
     await saPage.goto('/crm/pools', { waitUntil: 'networkidle' })
     await saPage.waitForTimeout(600)
     await saPage.locator('.el-collapse-item__header').filter({ hasText: '按原单编号领取' }).click()
@@ -644,8 +659,9 @@ export async function runCrmScenarios({ runScenario, state, actors, adminContext
 
     // 客户成员 SQL 夹具（contact_id 绑定到接收人/非接收人）
     fixtures.push({ type: 'iam_account + iam_member + iam_binding（客户成员绑定）', reason: '报价投递强制匹配 iam_member(contact_id, customer_id, state=active)，而后端未提供创建客户成员的 HTTP 接口（模块 09 G07 顺延），按 PRODUCT §1.3 用 SQL 夹具准备绑定关系' })
-    S.custRecv = await actors.createCustomerMember('b2crecv', S.customerAId, S.recvContactId, '王总报价接收人')
-    S.custOther = await actors.createCustomerMember('b2cother', S.customerAId, S.otherContactId, '李经理非接收人')
+    // member_role：custRecv 显式为企业管理员(admin)，custOther 为普通成员(member)（对齐 484013b 0009 member_role 权限口径）
+    S.custRecv = await actors.createCustomerMember('b2crecv', S.customerAId, S.recvContactId, '王总报价接收人', 'admin')
+    S.custOther = await actors.createCustomerMember('b2cother', S.customerAId, S.otherContactId, '李经理非接收人', 'member')
 
     // UI 投递 V2 给接收人联系人
     await saPage.goto(`/crm/quotes?focus=${S.quoteV2Id}`, { waitUntil: 'networkidle' })

@@ -258,10 +258,10 @@ const RAW_RULES: B2ActionRule[] = [
   { id: 'demo.absent', label: '登记演示缺席（sm0227-1-a04）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
   { id: 'demo.cancel', label: '取消演示（sm0227-1-a05/a06）', proxy: true, anyApiIds: ['API-02-033', 'API-02-078'], gapCode: 'B2-FE-G09' },
 
-  // 客户中心企业成员（API-01-132~134，仅客户身份域调用）
-  { id: 'portalMember.read', label: '查询本企业成员（API-01-132）', anyApiIds: ['API-09-087'] },
-  { id: 'portalMember.update', label: '编辑企业成员资料（API-01-133）', proxy: true, anyApiIds: ['API-09-087', 'API-09-088'], gapCode: 'B2-FE-G09' },
-  { id: 'portalMember.disable', label: '停用企业成员（API-01-134）', proxy: true, anyApiIds: ['API-09-087', 'API-09-088'], gapCode: 'B2-FE-G09' },
+  // 客户中心企业成员（API-01-132/133/134 已入权限目录，exact 映射；服务端另按 member_role 逐对象校验企业管理员）
+  { id: 'portalMember.read', label: '查询本企业成员（API-01-132）', anyApiIds: ['API-01-132'] },
+  { id: 'portalMember.update', label: '编辑企业成员资料（API-01-133）', anyApiIds: ['API-01-133'] },
+  { id: 'portalMember.disable', label: '停用企业成员（API-01-134）', anyApiIds: ['API-01-134'] },
 ]
 
 export const B2_ACTION_RULES: ReadonlyMap<string, B2ActionRule> = new Map(RAW_RULES.map((r) => [r.id, r]))

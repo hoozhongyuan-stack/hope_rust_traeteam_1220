@@ -245,7 +245,7 @@ async function submitDemoAction() {
       </template>
     </PageHeader>
 
-    <ContractGapAlert :codes="['B2-FE-G09', 'B2-FE-G24']" />
+    <ContractGapAlert :codes="['B2-FE-G09']" />
 
     <div class="panel">
       <div class="panel-title">
@@ -268,7 +268,7 @@ async function submitDemoAction() {
         :closable="false"
         show-icon
         title="真实排期与冲突/口径说明"
-        description="服务端校验演示人时间冲突（重叠且非 cancelled/absent/moved 场次返回 409 02_017_CONFLICT）与参与联系人须属于该客户（02_017_ATTENDEE）。改期将原场次置 moved 并新建 prior_id 指向原场次的 pending 新场次、复制参与人。完成演示当前仅把 conclusion 写入 feedback（不自动建 crm_follow，见 B2-FE-G24）。"
+        description="服务端校验演示人时间冲突（重叠且非 cancelled/absent/moved 场次返回 409 02_017_CONFLICT）与参与联系人须属于该客户（02_017_ATTENDEE）。改期将原场次置 moved 并新建 prior_id 指向原场次的 pending 新场次、复制参与人。完成演示（running→completed）将在同一事务自动生成一条有效跟进 crm_follow（method=demo、以 demo_id 唯一去重，conclusion 写入正文与反馈），确认/改期/缺席/取消不生成跟进。"
         style="margin-bottom: 12px"
       />
 
@@ -316,7 +316,7 @@ async function submitDemoAction() {
       <div class="panel-title">状态机与待办联动口径说明（SM0227-1 / 模块 13）</div>
       <ul style="font-size: 13px; line-height: 1.9; color: #33425E; margin: 0; padding-left: 20px">
         <li><strong>pending → booked（A01）</strong>：销售确认日程可用并发送提醒；pending 状态仅代表已提交预约。</li>
-        <li><strong>booked → running（A02）→ completed（A03）</strong>：演示员开始与完成；当前服务端将 conclusion 写入 crm_demo.feedback 并置 completed（未自动建 crm_follow，已在 B2-FE-G24 登记差异）。</li>
+        <li><strong>booked → running（A02）→ completed（A03）</strong>：演示员开始与完成；服务端在事务内将 conclusion 写入 feedback 并置 completed，同时自动生成一条有效跟进 crm_follow（method=demo、demo_id 唯一去重，响应回传 follow_id），仅完成计入有效跟进。</li>
         <li><strong>改期（moved）</strong>：仅 pending/booked 可改期；原场次进入 moved 并新建 id 不同、state=pending、prior_id 指向原场次的下一场；旧场次不可再点开始/取消。</li>
         <li><strong>取消（a05/a06）/ 缺席（a04）/ 改期（moved）</strong>均不计入完成演示次数。</li>
       </ul>
@@ -379,7 +379,7 @@ async function submitDemoAction() {
     <el-dialog v-model="actOpen" :title="`演示${actTarget?.opt.label || ''}（${actTarget?.opt.act || ''}）`" width="520px" data-test="demo-action-dialog">
       <el-form label-position="top" @submit.prevent="submitDemoAction">
         <el-form-item label="操作原因 reason（1~500 字）" required><el-input v-model="actReason" type="textarea" :rows="2" maxlength="500" data-test="demo-act-reason" /></el-form-item>
-        <el-form-item label="演示反馈 conclusion（写入 feedback 字段，可选；完成演示建议填写客户反馈与结论）">
+        <el-form-item label="演示反馈 conclusion（写入 feedback，并在完成时作为自动生成的有效跟进正文，建议填写）">
           <el-input v-model="actConclusion" type="textarea" :rows="3" placeholder="如：客户确认 CRM 核心流程满足需求，后续推进商务条款（不自动写合同/回款）" data-test="demo-conclusion-input" />
         </el-form-item>
       </el-form>
