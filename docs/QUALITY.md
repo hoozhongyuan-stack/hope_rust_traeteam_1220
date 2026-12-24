@@ -832,3 +832,59 @@ $ (web worktree) pnpm --filter @hope/web test
 6. B2-QA-06 让后台分支合入最终后端（含 484013b），更新旧口径/缺口台账/E2E 断言，在最终组合上重跑并提交可核验的 `e2e-results.json` 与截图（路径默认可复现、逐项夹具登记、无 HTTP mock）。
 7. B2-QA-07/08 更正 CI 运行号引用、台账时间与过期页面/权限映射说明；重新提交 CI 四任务全绿与第 1–6 项复测证据后，由 05 独立复验并更新 `docs/PROGRESS.md` 状态。
 8. 复验时仍禁止合并 main、打 tag、部署、生产操作与压测（压测另行批准）。
+
+
+---
+
+## 14 B2 批次独立复验（通过，六项阻断关闭，可转「已验收」）
+
+> 复验日期：2026-12-25（北京时间）
+> 复验人：05 独立质量与安全
+> 复验对象：`origin/b2/backend`=`612e24a`（修复 `328fef7`，含迁移 0010 与回退 `4868288`；本地/CI Rust 50 项）；`origin/b2/admin`=`1f9bf9c`（合并最终后端 `9617338`，含 `612e24a`/`328fef7`/`484013b`；129 项前端测试；E2E 33/33、`backendDefectsFound=0`）；`origin/b2/web`=`fd4d192`（合并 `987116d`，含 `612e24a`；业务代码相对 `1617367` 0 改动；142 项测试；E2E 53/53）。基线 `b1/platform`=`787687e`；三头仍未合并 `origin/main`、未打 tag。
+> 依据：首轮 `§13` 六项阻断与复验条件、SRS/01–04/权限与状态机矩阵/API 与数据库详细设计、`PRODUCT.md`、`TECH.md` §12–§15、`PROJECT.md` D-001～D-008 及本轮复验要求。压测按指令未做。
+> 环境：Linux；隔离 PostgreSQL 18.7（`/home/trae/pg`，端口 55434 临时库）；Rust stable（cargo 1.100.1）；本地 Node v22.23.4（CI 为 Node 24，关键计数以 CI 日志及本地 Rust/探针交叉核验）；真实 `hope-api`（`612e24a` 编译）黑盒探针；只读审查代码/测试/迁移/证据，仅追加本记录。
+
+### 14.1 结论
+
+**通过。首轮 6 项阻断全部关闭并复验通过；前轮已通过项回归无退化；可转「已验收」。** 无剩余阻断项。仅保留两项不影响放行的观察（见 §14.5）与未执行项（压测、未合并 main/tag/部署）。证据位置：
+
+- 验收记录：本文件 §13（首轮）、§14（复验）；三分支均已推送本记录提交（`b2/backend`、`b2/web`、`b2/admin`）。
+- 官网证据：`/home/trae/b2-web-frontend-evidence/`（`e2e-results.json` 53/53、43 张截图、`seed-summary.json`、`gates/EVIDENCE-INDEX.txt`、`ssr-html/`；JSON `commit=1617367`、`simulatedHttpResponses=0`）。
+- 后台证据：`/home/trae/b2-admin-evidence/`（`e2e-results.json` 33/33、`backendDefectsFound=0`、`backendDefects=[]`、57 张截图；`gitCommit=1f9bf9c`；夹具逐项登记）。
+- CI：`612e24a`→`51657450737`、`328fef7`→`51657143865`、`1f9bf9c`→`51662250075`、`fd4d192`→`51664751315`、`1617367`→`51664360255`，均四任务 `success`；日志实测 Rust `8+19+15+5+2+1=50` 项、web `14 文件 142 项`、admin `18 文件 129 项` 全部通过。
+
+### 14.2 六项阻断逐项复验
+
+| 编号 | 结果 | 实测/证据 |
+|---|---|---|
+| B2-QA-01 角色最小权限 | **关闭** | 迁移 `20261224001000_b2_role_least_privilege.sql`：实测规则表 `org_admin crm_* = 0`、`site_operator cms_release/cms_submission = 0`、site_operator 其余 `cms_*` 均带 `require_site`、sales_manager 业务 CRM 收敛 `self_and_subordinates`。本地真实 API 探针：org_admin `GET /staff/records/crm-customer` → **403**；site_operator（无站点会话）`GET /staff/records/cms-submission` → **403**、`POST /staff/sites/{id}/releases` → **403**；sales_manager 跨团队客户详情 → **403**、列表 `items=[]`。`it_b2_qa01_role_least_privilege` 通过；后台 E2E-33 验证纯 org_admin/site_operator/主管团队范围正负向及显式授权路径、本站页面不误禁用。 |
+| B2-QA-02 空来源同源绕过 | **关闭** | `crates/crm/src/public.rs` 先将 Origin/Referer `trim` 后空值视为缺失。直连真实 API 探针（Host=`a.example.test`）：无 Origin / 空 `Origin:` / 空 `Referer:` / 双空 均 **403 `ORIGIN_FORBIDDEN`**，`cms_submission` 仅合法同源 1 行落库；合法 `Origin: http://a.example.test` → **200** 不误伤。`it_b2_qa02_empty_origin_referer_rejected` 通过；官网 E2E 53/53 新增 BFF 4 组 + 直连后端 4 组空/空白/双空用例及访客会话空来源全部 403 零落库，合法 Origin+空 Referer 200 对照通过。 |
+| B2-QA-03 报价审批绕过 | **关闭** | `crm.rs` A03 强制 `approval_id` 指向已通过 `wf_instance` 并校验 resource/object_id/action/source_version/state/未消费/申请人=报价人/复核人≠申请人且具备复核资格；消费 `UPDATE ... WHERE consumed_at IS NULL` 与状态迁移同事务，失败回滚不消费。本地真实 API：a01 提交后 A03 无审批单 → **422 `02_078_APPROVAL`**，报价保持 `pending`、`approval_id=NULL`、`row_version=2`。`it_b2_qa03_quote_approval_binding_and_self_review` 覆盖缺审批单、对象/动作/版本不符 422、本人自审 422 且审批单未消费、非指定复核人拒绝、指定复核人批准 200 `active` 且 `approval_id` 写入、审批单一次性消费、同单复用 422 不放行。后台报价 A03 按钮因 B2 无审批创建接口继续禁用并更新文案。 |
+| B2-QA-04 If-Match 428/412 | **关闭** | 18 类状态动作统一读取 `if_match`（`b2_ops.rs`/`b2.rs` 共 49 处）。本地真实 API（销售主管本人报价）：a01 缺 If-Match → **428 `VERSION_REQUIRED`**；旧版本 `999` → **412 `STALE_VERSION`**；正确版本 `1` → **200** `pending` 且 `row_version=2`。`it_b2_qa04_transition_if_match_required_and_stale` 逐项覆盖 18 类动作 428/412；后台 E2E-33 覆盖 UI 真实 412 双栏版本对照确认后重提成功、428 提示重取并重拉最新版本重发。 |
+| B2-QA-05 回退误删 B1 权限 | **关闭** | `b2_cms_crm_rollback.sql` 改为按显式 B2 资源清单删除（含 `portal:site_code`），不再通配 `cms_%`。独立空库演练 `migrate` 后按 `0010→0009→0008→0007→0006→0005→0004` 执行全部回退：`cms_site` 规则 **13→13**（org_admin/site_operator/auditor 条目完整），B2 业务规则清零（剩余 13 条即 `cms_site`）。`it_15_04` 已纳入 0010→…→0004 顺序并断言回退前后 `cms_site=13`、portal 基础规则保留、B2 规则/表清零、重迁移通过。 |
+| B2-QA-06 后台对齐与证据 | **关闭** | `b2/admin` 已含 `612e24a`、`328fef7`、`484013b`、`9617338`。E2E-08 已按新口径断言销售不可见 pending/详情 403、入池 pool 共享掩码；E2E-31 断言完成生成唯一 `crm_follow` 且响应 `follow_id`；G24/G25 已移入 RESOLVED、DemosView/LeadsView/b2Catalog 旧文案已更新，单条 GET、SEO A01/自动 fixed、审批/续费禁用保持。共享证据 `/home/trae/b2-admin-evidence/e2e-results.json`：`gitCommit=1f9bf9c`、33/33、`backendDefectsFound=0`、57 张 PNG；脚本已去除 `/workspace` 与 npx 哈希硬编码（`REPO_ROOT`/环境变量/共享目录同步），默认命令可复跑；夹具逐项登记，业务写走真实 HTTP/Chrome。官网 `fd4d192` 含合并 `987116d`，相对 `1617367` 业务代码 0 改动，E2E 53/53、43 张截图、`simulatedHttpResponses=0`。 |
+
+### 14.3 QA-08、文档与 QA-07/续费核对
+
+- **B2-QA-08（门户成员）**：`it_b2_p2_crm_ops` 断言普通客户成员对 `GET /portal/members`、`PATCH /portal/members/{id}`、`POST /portal/members/{id}/disable` 三接口均 **403**；企业管理员列表/编辑/自停 409/停用成功；停用撤销本企业角色绑定且被停用账号 `/auth/me` → **401**。后台 E2E-32 实测三接口 403、普通成员 UI 无成员表/编辑/停用按钮（计数 0）、停用后绑定撤销且会话 401、员工域调用 403、本人停用保护 409。权限点已改 exact 映射 `API-01-132/133/134`。
+- **文档**：`docs/PROJECT.md` D-006 已更正为「原运行 `51632057906` 因后续推送并发被取消；成功验证运行 `51632597298`，含测试提交 `0c8b83d`，四任务 success」；`docs/PROGRESS.md` 时间戳已更新（backend 文首/B2 行 `2026-12-25 03:57`、admin `04:26`、web `04:50`），B2 保持「待验收」待转状态。
+- **QA-07 澄清**：首轮 `B2-QA-07` 仅为「D-006 引用已取消 CI 运行号」的文档准确性问题，与续费无关，现已关闭。
+- **续费顺延（UI-01-27）**：归属模块 07/合同 B4 顺延并由页面明示占位。官网分支 `/portal/renewals` 匿名 302 至登录、登录后为守卫占位页：**0 `<form>`、无 `API-01-135` 伪造接口声明**，`Cache-Control: no-store` + `noindex`，E2E 检查通过。后台预览页 UI-01-27 仍有禁用态「续费说明 note」输入与规则说明折叠（`CustomerSectionView.vue:454-462`），按钮禁用、零请求、无伪造接口，属如实展示但非字面「零表单/无续费文案」；作为非阻断观察见 §14.5，若口径要求后台同样零表单可在后续清理，不影响 B4 顺延结论。
+
+### 14.4 回归与前轮已通过项
+
+- 本地复跑 `cargo test --workspace --all-features`：**50 项通过**（`b1_integration` 8 + `b2_integration` 19 + 单元 15/5/2/1；含首轮全部用例及新增 `it_b2_qa01~qa04`，含 `it_15_04` 回退演练），0 失败；迁移两次 applied、`check-separation` `violations=0`。
+- CI 日志/运行保持：Rust 50、web 142、admin 129 全部通过；三头 CI 最新运行均四任务 `success`。
+- 前轮通过项无退化：幂等首响应快照与重放同形/同键异参 409/报价确认非接收人 409 无 `confirmed_at`、pending/pool 规则、门户管理员/最后管理员保护、审计员跨站跨主体拒绝、发布/恢复/草稿/停站、线索转化防重、客户五维与合并、演示唯一 `crm_follow`、SEO 自动 fixed 与人工 A01 422、坐席撤销 401、B1 收口 FE-03/FE-05/R13–R16，均由本轮本地 50 项测试、前端 142/129 测试与 E2E 53/53、33/33 正向覆盖。
+- 边界：定时发布、PDF/Excel、对象存储直传、SSE、审批中心 B5、AI B5 仍按 TECH §14.5 禁用/降级；后台 E2E-32/33 验证禁用状态保持。官网 BFF `/portal/renewals` 占位核验通过。
+
+### 14.5 残余观察与未测项（非阻断）
+
+1. **后台 UI-01-27 续费预览**：页面含禁用态备注输入与规则确认文案折叠（非提交入口、无接口调用），与「页面为明示占位（零表单、无续费文案）」的字面口径存在差异；建议后续与官网/后台统一为纯占位或保留为明确只读说明；不影响续费 B4 顺延与验收结论。
+2. **后台 E2E 单次故障注入**：`e2e-b2-crm.mjs:385` 对批量分配第 3 步在浏览器层注入一次 503 以验证部分失败与仅重试失败项，属测试故障注入而非后端能力 mock；其余业务与证据为真实 HTTP/Chrome，夹具已逐项登记。
+3. **未测/未执行**：压测按指令未做；未合并 `origin/main`、未打 tag、未部署、未接触生产库；动态渗透与离线安装/备份恢复不在本轮范围。
+4. **状态流转**：`docs/PROGRESS.md` B2 当前仍为「待验收」，由助理/负责人按 05 复验结论办理转「已验收」；本记录仅代表 05 独立复验意见。
+
+### 14.6 最终结论
+
+**B2 批次独立复验通过，6 项阻断（B2-QA-01～B2-QA-06）全部关闭，无剩余阻断，可转「已验收」。** 验收依据为上述三头提交、共享证据目录、CI 运行与本地复测记录；后续发布/合并 main/压测仍需另行批准。
