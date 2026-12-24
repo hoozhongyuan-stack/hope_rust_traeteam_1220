@@ -156,6 +156,35 @@ pub fn if_match(headers: &HeaderMap) -> Option<&str> {
     header_str(headers, "If-Match")
 }
 
+/// 读取新建对象的初始版本号，供单对象成功响应输出 ETag（B1-R07）。
+/// 表名来自固定白名单，不接受外部输入。
+pub async fn row_version_of(state: &AppState, table: &str, id: Uuid) -> i64 {
+    let sql = match table {
+        "org_dept" => "SELECT row_version FROM org_dept WHERE id = $1",
+        "org_position" => "SELECT row_version FROM org_position WHERE id = $1",
+        "org_head" => "SELECT row_version FROM org_head WHERE id = $1",
+        "org_employee" => "SELECT row_version FROM org_employee WHERE id = $1",
+        "org_assignment" => "SELECT row_version FROM org_assignment WHERE id = $1",
+        "org_handover" => "SELECT row_version FROM org_handover WHERE id = $1",
+        "iam_account" => "SELECT row_version FROM iam_account WHERE id = $1",
+        "iam_role" => "SELECT row_version FROM iam_role WHERE id = $1",
+        "iam_binding" => "SELECT row_version FROM iam_binding WHERE id = $1",
+        "iam_rule" => "SELECT row_version FROM iam_rule WHERE id = $1",
+        "cms_site" => "SELECT row_version FROM cms_site WHERE id = $1",
+        "sys_entity" => "SELECT row_version FROM sys_entity WHERE id = $1",
+        "sys_calendar" => "SELECT row_version FROM sys_calendar WHERE id = $1",
+        "sys_setting" => "SELECT row_version FROM sys_setting WHERE id = $1",
+        _ => return 1,
+    };
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+}
+
 /// 状态机/前置条件拒绝（409/412/422/428）写入拒绝审计（独立事务，不随业务回滚）。
 pub async fn record_rejection(
     state: &AppState,

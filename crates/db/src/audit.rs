@@ -215,9 +215,11 @@ impl From<AuditRow> for AuditView {
     }
 }
 
+/// 范围谓词（B1-R05）：主体必须匹配（无主体的历史行仅对本人可见，不再整体放行）；
+/// 站点/客户未指定时仅限自有或匹配范围。
 const SCOPE_PREDICATE: &str = r#"
     ($6::uuid IS NULL OR site_id = $6 OR (site_id IS NULL AND account_id = $9))
-    AND ($7::uuid IS NULL OR entity_id = $7 OR entity_id IS NULL)
+    AND (entity_id = $7 OR (entity_id IS NULL AND account_id = $9))
     AND ($8::uuid IS NULL OR customer_id = $8 OR (customer_id IS NULL AND account_id = $9))
 "#;
 

@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx, header_str};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
+    start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -101,7 +102,11 @@ pub async fn create_entity(
     finish_write(&state, tx, &principal, action, &headers, "sys_entity", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "active": true})))
+    let rv = row_version_of(&state, "sys_entity", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "active": true, "row_version": rv}),
+    ))
 }
 
 pub async fn transition_entity(
@@ -234,6 +239,11 @@ pub async fn preview_setting(
     finish_write(&state, tx, &principal, action, &headers, "sys_setting", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
+    let rv = row_version_of(&state, "sys_setting", id).await;
+    let mut data = data;
+    if let Some(map) = data.as_object_mut() {
+        map.insert("row_version".into(), json!(rv));
+    }
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -599,7 +609,11 @@ pub async fn create_calendar(
     finish_write(&state, tx, &principal, action, &headers, "sys_calendar", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"id": id, "revision": revision})))
+    let rv = row_version_of(&state, "sys_calendar", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "revision": revision, "row_version": rv}),
+    ))
 }
 
 pub async fn calendar_exception(

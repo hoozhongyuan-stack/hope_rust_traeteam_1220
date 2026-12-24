@@ -256,6 +256,13 @@ fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
             {
                 return false;
             }
+            // B1-R06：客户归属对象（如 iam_member）须显式在员工可访问客户清单内；
+            // 员工无跨客户授权时一律拒绝，审计员不得跨客户读取客户成员。
+            if let Some(target_customer) = target.customer_id
+                && !contains(&principal.allowed_customer_ids, &target_customer)
+            {
+                return false;
+            }
             true
         }
     }
@@ -448,45 +455,94 @@ pub fn field_mode<'a>(fields: &'a FieldModes, field: &str) -> Option<&'a str> {
         .map(|m| m.as_str())
 }
 
-/// 按字段权限裁剪响应视图：联系方式等敏感字段默认掩码，仅 full 模式返回明文。
-pub fn apply_field_modes(value: &mut serde_json::Value, fields: &FieldModes) {
-    let Some(map) = value.as_object_mut() else {
-        return;
-    };
-    const SENSITIVE: &[&str] = &["phone", "mobile", "email", "contact", "contacts"];
-    for key in SENSITIVE {
-        let Some(current) = map.get(*key).cloned() else {
-            continue;
-        };
-        match field_mode(fields, key) {
-            Some("full") => {}
-            Some("hidden") => {
-                map.remove(*key);
-            }
-            _ => {
-                let masked = match &current {
-                    serde_json::Value::String(s) if key.contains("email") => {
-                        serde_json::Value::String(crate::redact::mask_email(s))
-                    }
-                    serde_json::Value::String(s)
-                        if key.contains("phone") || key.contains("mobile") =>
-                    {
-                        serde_json::Value::String(crate::redact::mask_phone(s))
-                    }
-                    serde_json::Value::Null => serde_json::Value::Null,
-                    serde_json::Value::String(s) => {
-                        serde_json::Value::String(crate::redact::redact_text(s))
-                    }
-                    other => {
-                        let mut cloned = other.clone();
-                        crate::redact::redact_json(&mut cloned);
-                        cloned
-                    }
-                };
-                map.insert((*key).to_string(), masked);
+/// 受字段策略保护的敏感键（含内嵌联系方式、证件号、开票信息；B1-R07）。
+const FIELD_SENSITIVE: &[&str] = &[
+    "phone",
+    "mobile",
+    "email",
+    "contact",
+    "contacts",
+    "legal_no",
+    "billing",
+    "bank_account",
+    "card_no",
+    "id_card",
+    "id_number",
+    "tax_no",
+];
+
+fn is_field_sensitive(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    FIELD_SENSITIVE.iter().any(|k| lower.contains(k))
+}
+
+fn mask_field_value(key: &str, current: &serde_json::Value) -> serde_json::Value {
+    let k = key.to_ascii_lowercase();
+    match current {
+        serde_json::Value::Null => serde_json::Value::Null,
+        serde_json::Value::String(s) => {
+            if k.contains("email") {
+                serde_json::Value::String(crate::redact::mask_email(s))
+            } else if k.contains("phone") || k.contains("mobile") {
+                serde_json::Value::String(crate::redact::mask_phone(s))
+            } else if k.contains("bank_account") {
+                serde_json::Value::String(crate::redact::mask_bank_account(s))
+            } else if k.contains("legal_no")
+                || k.contains("card_no")
+                || k.contains("id_card")
+                || k.contains("id_number")
+                || k.contains("tax_no")
+            {
+                serde_json::Value::String(crate::redact::mask_id_card(s))
+            } else {
+                serde_json::Value::String(crate::redact::redact_text(s))
             }
         }
+        other => {
+            let mut cloned = other.clone();
+            crate::redact::redact_json(&mut cloned);
+            cloned
+        }
     }
+}
+
+fn apply_field_modes_recursive(value: &mut serde_json::Value, fields: &FieldModes) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if is_field_sensitive(&key) {
+                    let Some(current) = map.get(&key).cloned() else {
+                        continue;
+                    };
+                    match field_mode(fields, &key) {
+                        Some("full") => {}
+                        Some("hidden") => {
+                            map.remove(&key);
+                        }
+                        _ => {
+                            let masked = mask_field_value(&key, &current);
+                            map.insert(key, masked);
+                        }
+                    }
+                } else if let Some(child) = map.get_mut(&key) {
+                    apply_field_modes_recursive(child, fields);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                apply_field_modes_recursive(item, fields);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 按字段权限裁剪响应视图：联系方式、证件号、开票信息等敏感字段（含内嵌）默认掩码，
+/// 仅显式 full 模式返回明文（B1-R07）。
+pub fn apply_field_modes(value: &mut serde_json::Value, fields: &FieldModes) {
+    apply_field_modes_recursive(value, fields);
 }
 
 #[cfg(test)]

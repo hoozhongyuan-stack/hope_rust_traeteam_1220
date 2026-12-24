@@ -25,7 +25,7 @@ fn session_cookie(token: &str) -> String {
     format!("hope_session={token}; HttpOnly; Secure; SameSite=Lax; Path=/")
 }
 
-fn with_cookie(mut response: Response, token: Option<&str>) -> Response {
+pub(crate) fn with_cookie(mut response: Response, token: Option<&str>) -> Response {
     if let Some(token) = token
         && let Ok(value) = HeaderValue::from_str(&session_cookie(token))
     {
@@ -65,6 +65,7 @@ pub async fn login(
     let result = hope_iam::login(
         &state.pool,
         &state.config,
+        state.delivery.as_ref(),
         now,
         hope_iam::LoginAttempt {
             realm,
@@ -78,7 +79,8 @@ pub async fn login(
     .await
     .map_err(|e| map_err(&req_id, e))?;
 
-    // 成功响应遵循 API-09-008：challenge_id? / expires_at / authenticated；MFA 挑战完成前不下发会话 Cookie。
+    // 成功响应遵循 API-09-008：challenge_id? / expires_at / authenticated；MFA 挑战完成前不下发会话 Cookie，
+    // 且一次性凭据仅经带外投递送达本人，不随响应返回（B1-R01）。
     let data = if result.authenticated {
         json!({
             "account_id": result.account_id,
@@ -95,7 +97,6 @@ pub async fn login(
             "realm": result.realm,
             "site_id": result.site_id,
             "challenge_id": result.challenge_id,
-            "proof": result.proof,
             "expires_at": result.expires_at,
             "authenticated": false,
         })
@@ -134,7 +135,7 @@ pub async fn verify_mfa(
     };
     let principal = dummy_principal(account_id);
     let action = "auth.login.mfa";
-    let tx = match start_write(&state, &principal, action, &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| map_err(&req_id, e))?
     {
@@ -142,8 +143,9 @@ pub async fn verify_mfa(
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
+    // 业务写入（会话签发、挑战消费、审计）与幂等凭据在同一事务提交（B1-R07）。
     let result = match hope_iam::verify_mfa(
-        &state.pool,
+        &mut tx,
         &state.config,
         now,
         body.challenge_id,
@@ -154,19 +156,8 @@ pub async fn verify_mfa(
     {
         Ok(r) => r,
         Err(e) => {
-            drop(tx);
-            fail_write(
-                &state,
-                state
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| map_err(&req_id, ApiError::internal(e)))?,
-                &principal,
-                action,
-                &headers,
-            )
-            .await;
+            // 失败尝试次数与幂等失败标记同事务提交，不被错误回滚。
+            fail_write(&state, tx, &principal, action, &headers).await;
             return Err(map_err(&req_id, e));
         }
     };
@@ -206,7 +197,7 @@ pub async fn logout(
     let req_id = ctx.request_id;
     let action = "auth.logout";
     let payload = json!({});
-    let tx = match start_write(&state, &principal, action, &headers, &payload)
+    let mut tx = match start_write(&state, &principal, action, &headers, &payload)
         .await
         .map_err(|e| map_err(&req_id, e))?
     {
@@ -214,28 +205,9 @@ pub async fn logout(
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
-    if let Err(e) = hope_iam::logout(
-        &state.pool,
-        principal.session_id,
-        principal.account_id,
-        now,
-        &req_id,
-    )
-    .await
-    {
-        drop(tx);
-        fail_write(
-            &state,
-            state
-                .pool
-                .begin()
-                .await
-                .map_err(|err| map_err(&req_id, ApiError::internal(err)))?,
-            &principal,
-            action,
-            &headers,
-        )
-        .await;
+    // 注销与幂等凭据同事务提交（B1-R07），审计带实体/客户范围（B1-R05）。
+    if let Err(e) = hope_iam::logout(&mut tx, &principal, now, &req_id).await {
+        fail_write(&state, tx, &principal, action, &headers).await;
         return Err(map_err(&req_id, e));
     }
     finish_write(

@@ -558,6 +558,18 @@ async fn activate_employee(env: &TestEnv, employee_id: Uuid) {
     assert_eq!(resp.status, 200, "activate employee failed: {}", resp.body);
 }
 
+/// 读取带外投递 outbox 中的一次性凭据（本地/CI 模拟目标本人收到短信/邮件）。
+async fn outbox_delivery(pool: &PgPool, account_id: Uuid, purpose: &str) -> (Uuid, String) {
+    sqlx::query_as(
+        "SELECT challenge_id, proof FROM sys_delivery_outbox WHERE account_id = $1 AND purpose = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(purpose)
+    .fetch_one(pool)
+    .await
+    .expect("outbox delivery")
+}
+
 async fn create_activated_account(
     env: &TestEnv,
     employee_id: Uuid,
@@ -577,12 +589,27 @@ async fn create_activated_account(
         )
         .await;
     assert_eq!(resp.status, 200, "create account failed: {}", resp.body);
+    // R02：管理员响应不得返回原始 proof 或挑战编号（仅经带外投递送达员工本人）
+    assert!(
+        resp.body["data"].get("proof").is_none(),
+        "开通账号响应不得包含 proof: {}",
+        resp.body
+    );
+    assert!(
+        resp.body["data"].get("challenge_id").is_none(),
+        "开通账号响应不得包含 challenge_id: {}",
+        resp.body
+    );
     let account_id = Uuid::parse_str(resp.body["data"]["account_id"].as_str().unwrap()).unwrap();
-    let challenge_id = resp.body["data"]["challenge_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let proof = resp.body["data"]["proof"].as_str().unwrap().to_string();
+    let (challenge_id, proof) = outbox_delivery(&env.pool, account_id, "activate").await;
+    let recipient: String = sqlx::query_scalar(
+        "SELECT recipient FROM sys_delivery_outbox WHERE challenge_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(recipient, login, "激活凭据必须投递给目标员工本人");
     let k = key();
     let done = Req::new(Method::POST, "/api/v1/auth/password/complete")
         .body(json!({
@@ -616,6 +643,8 @@ async fn create_role(env: &TestEnv, code: &str) -> Uuid {
         )
         .await;
     assert_eq!(resp.status, 200, "create role failed: {}", resp.body);
+    assert_eq!(resp.body["data"]["row_version"], 1);
+    assert_eq!(resp.etag(), Some("\"1\"".to_string()));
     Uuid::parse_str(resp.body["data"]["role_id"].as_str().unwrap()).unwrap()
 }
 
@@ -706,30 +735,38 @@ async fn access_check(
     resp.body["data"]["allowed"].as_bool().unwrap()
 }
 
-async fn create_approval(
+/// 夹具（fixture）：模块 10 审批创建/决定接口属 B4，B1 不提供审批接口。
+/// 测试以 SQL 直接造已通过审批单模拟审批结果；必须绑定目标对象、业务动作与送审原版本（R03）。
+#[allow(clippy::too_many_arguments)]
+async fn fixture_approval(
     pool: &PgPool,
     resource: &str,
+    object_id: Uuid,
+    action: &str,
+    source_version: i64,
     applicant: Uuid,
     decided_by: Option<Uuid>,
     state: &str,
 ) -> Uuid {
     let id: Uuid = sqlx::query_scalar(
         r#"
-        INSERT INTO wf_instance (number, resource, object_id, action, applicant_id, state, decided_by, decided_at, submitted_at)
-        VALUES ($1, $2, $3, 'review', $4, $5, $6, $7, $7)
+        INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, decided_by, decided_at, submitted_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
         RETURNING id
         "#,
     )
     .bind(format!("WF-{}", key()))
     .bind(resource)
-    .bind(Uuid::new_v4())
+    .bind(object_id)
+    .bind(source_version)
+    .bind(action)
     .bind(applicant)
     .bind(state)
     .bind(decided_by)
     .bind(fixed_now())
     .fetch_one(pool)
     .await
-    .expect("create approval");
+    .expect("fixture approval");
     id
 }
 
@@ -803,6 +840,8 @@ async fn create_site(env: &TestEnv, code: &str) -> Uuid {
         )
         .await;
     assert_eq!(resp.status, 200, "create site failed: {}", resp.body);
+    assert_eq!(resp.body["data"]["row_version"], 1);
+    assert_eq!(resp.etag(), Some("\"1\"".to_string()));
     Uuid::parse_str(resp.body["data"]["site_id"].as_str().unwrap()).unwrap()
 }
 
@@ -838,7 +877,8 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
     let (emp, _) = create_employee_with_assignment(&env, "L", dept).await;
     activate_employee(&env, emp).await;
 
-    // 开通账号：缺 If-Match 拒绝；成功后返回 challenge_id 与受控 proof
+    // 开通账号：缺 If-Match 拒绝；成功后仅返回 account_id/expires_at/row_version（含 ETag），
+    // 原始 proof 经带外投递送达员工本人，管理员响应与审计均不可得（R02）
     let k = key();
     let no_ver = env
         .acall(
@@ -862,13 +902,29 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         )
         .await;
     assert_eq!(created.status, 200, "{}", created.body);
+    assert_eq!(created.body["data"]["row_version"], 1);
+    assert_eq!(created.etag(), Some("\"1\"".to_string()));
+    assert!(
+        created.body["data"].get("proof").is_none(),
+        "管理员不得取得 proof: {}",
+        created.body
+    );
+    assert!(
+        created.body["data"].get("challenge_id").is_none(),
+        "开通响应不得返回挑战编号: {}",
+        created.body
+    );
     let account_id = Uuid::parse_str(created.body["data"]["account_id"].as_str().unwrap()).unwrap();
-    let challenge_id = created.body["data"]["challenge_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let proof = created.body["data"]["proof"].as_str().unwrap().to_string();
+    let (challenge_id, proof) = outbox_delivery(&env.pool, account_id, "activate").await;
     assert!(!proof.is_empty());
+    let recipient: String = sqlx::query_scalar(
+        "SELECT recipient FROM sys_delivery_outbox WHERE challenge_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(recipient, format!("life-{}", env.suffix));
     // 凭据不入日志/审计
     let audit_leak: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sys_audit WHERE changes::text LIKE $1")
@@ -887,12 +943,11 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .await;
     assert_eq!(bad1.status, 422, "{}", bad1.body);
     assert_eq!(bad1.body["code"], "09_012_RESET_INVALID");
-    let attempts: i32 =
-        sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1::uuid")
-            .bind(&challenge_id)
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1")
+        .bind(challenge_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
     assert_eq!(attempts, 1, "失败尝试次数必须持久化");
     let k = key();
     let bad2 = Req::new(Method::POST, "/api/v1/auth/password/complete")
@@ -901,12 +956,11 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .send(&env.app)
         .await;
     assert_eq!(bad2.status, 422);
-    let attempts: i32 =
-        sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1::uuid")
-            .bind(&challenge_id)
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1")
+        .bind(challenge_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
     assert_eq!(attempts, 2);
 
     // 弱口令：422 09_012_PASSWORD_POLICY
@@ -928,6 +982,19 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .await;
     assert_eq!(ok.status, 200, "{}", ok.body);
     assert_eq!(ok.body["data"]["completed"], true);
+    // R05：无会话的激活/重置事件必须带目标账号的实体范围，避免跨主体可见
+    let complete_scope: Option<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM sys_audit WHERE action = 'auth.password.complete' AND object_id = $1 ORDER BY happened_at DESC, id DESC LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        complete_scope,
+        Some(env.entity_id),
+        "complete_password 审计必须带实体范围"
+    );
 
     // 登录 + ETag 响应头
     let (token, status, body, _csrf) = login_staff(
@@ -969,11 +1036,27 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         )
         .await;
     assert_eq!(reset.status, 200, "{}", reset.body);
-    let reset_challenge = reset.body["data"]["challenge_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let reset_proof = reset.body["data"]["proof"].as_str().unwrap().to_string();
+    // R02：重置响应不返回原始 proof/挑战编号；凭据仅经带外投递送达员工本人
+    assert!(reset.body["data"].get("proof").is_none(), "{}", reset.body);
+    assert!(
+        reset.body["data"].get("challenge_id").is_none(),
+        "{}",
+        reset.body
+    );
+    let (reset_challenge, reset_proof) = outbox_delivery(&env.pool, account_id, "reset").await;
+    // 负向：管理员即使知道挑战编号，没有带外凭据也不能代设密码
+    let k = key();
+    let admin_set = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({
+            "challenge_id": reset_challenge,
+            "proof": "admin-guess",
+            "new_password": "AdminSet#456"
+        }))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(admin_set.status, 422, "{}", admin_set.body);
+    assert_eq!(admin_set.body["code"], "09_012_RESET_INVALID");
     let k = key();
     let done = Req::new(Method::POST, "/api/v1/auth/password/complete")
         .body(json!({
@@ -1006,11 +1089,39 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         mfa_resp.set_cookie_token().is_empty(),
         "MFA 未完成不得下发会话 Cookie"
     );
+    // R01：MFA proof 不随登录响应返回；仅经带外投递送达本人
+    assert!(
+        mfa_resp.body["data"].get("proof").is_none(),
+        "登录响应不得包含 MFA proof: {}",
+        mfa_resp.body
+    );
     let mfa_challenge = mfa_resp.body["data"]["challenge_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let mfa_proof = mfa_resp.body["data"]["proof"].as_str().unwrap().to_string();
+    let (outbox_challenge, mfa_proof) = outbox_delivery(&env.pool, mfa_acc, "mfa").await;
+    assert_eq!(outbox_challenge.to_string(), mfa_challenge);
+    assert!(!mfa_proof.is_empty());
+    assert!(
+        !mfa_resp.body.to_string().contains(&mfa_proof),
+        "登录响应正文不得包含 MFA proof"
+    );
+    // 负向：仅凭口令（空 proof）无法完成二次验证，也不建立会话
+    let k = key();
+    let empty_proof = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
+        .body(json!({"challenge_id": mfa_challenge, "proof": ""}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(empty_proof.status, 409, "{}", empty_proof.body);
+    assert_eq!(empty_proof.body["code"], "09_009_CHALLENGE_INVALID");
+    let sessions_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_session WHERE account_id = $1")
+            .bind(mfa_acc)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions_after, 0, "仅凭口令不得建立会话");
     let sessions: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM iam_session WHERE account_id = $1")
             .bind(mfa_acc)
@@ -1024,15 +1135,28 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .send(&env.app)
         .await;
     assert_eq!(fake_me.status, 401);
-    // 错误 proof → 409
-    let k = key();
+    // 错误 proof → 409，且幂等凭据登记 failed（与 attempts 递增同事务提交，R07）
+    let bad_key = key();
     let bad_verify = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
         .body(json!({"challenge_id": mfa_challenge, "proof": "wrong"}))
-        .idem(&k)
+        .idem(&bad_key)
         .send(&env.app)
         .await;
     assert_eq!(bad_verify.status, 409, "{}", bad_verify.body);
     assert_eq!(bad_verify.body["code"], "09_009_CHALLENGE_INVALID");
+    let failed_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM sys_request WHERE principal_key = $1 AND action = 'auth.login.mfa' AND request_key = $2",
+    )
+    .bind(format!("staff:{mfa_acc}"))
+    .bind(&bad_key)
+    .fetch_optional(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_status.as_deref(),
+        Some("failed"),
+        "失败验证须与幂等凭据同事务提交"
+    );
     // 正确 proof → 签发会话
     let k = key();
     let verified = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
@@ -1092,6 +1216,18 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .await;
     assert_eq!(with_csrf.status, 200, "{}", with_csrf.body);
     assert_eq!(with_csrf.body["data"]["revoked"], true);
+    let logout_scope: Option<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM sys_audit WHERE action = 'auth.logout' AND account_id = $1 ORDER BY happened_at DESC, id DESC LIMIT 1",
+    )
+    .bind(env.admin_account_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logout_scope,
+        Some(env.entity_id),
+        "logout 审计必须带实体范围"
+    );
 
     // ETag：单对象响应携带基于 row_version 的 ETag
     let emp_get = env
@@ -1161,6 +1297,18 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
             .unwrap()
             .ends_with("+08:00")
     );
+    let revoke_scope: Option<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM sys_audit WHERE action = 'session.revoke' AND object_id = $1::uuid ORDER BY happened_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&sid)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        revoke_scope,
+        Some(env.entity_id),
+        "revoke_session 审计必须带目标账号的实体范围"
+    );
     let after_revoke = Req::new(Method::GET, "/api/v1/auth/me")
         .bearer(Some(&token2))
         .send(&env.app)
@@ -1189,6 +1337,19 @@ async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
         .await;
     assert_eq!(fifth.status, 429, "{}", fifth.body);
     assert_eq!(fifth.body["code"], "09_008_LOGIN_THROTTLED");
+    // R05：登录失败/锁定事件必须带目标账号的实体范围
+    let login_deny_scope: Option<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM sys_audit WHERE action = 'auth.login' AND result = 'deny' AND account_id = $1 ORDER BY happened_at DESC, id DESC LIMIT 1",
+    )
+    .bind(lock_acc)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        login_deny_scope,
+        Some(env.entity_id),
+        "登录失败审计必须带实体范围"
+    );
     let state: String = sqlx::query_scalar("SELECT state FROM iam_account WHERE id = $1")
         .bind(lock_acc)
         .fetch_one(&env.pool)
@@ -1343,7 +1504,18 @@ async fn it_09_02_permission_isolation_audit_fields() {
     assert!(access_check(&env, acc_a, "org_employee", emp_a, "export").await);
     assert!(!access_check(&env, acc_a, "org_employee", emp_b, "export").await);
 
-    // 显式禁止优先
+    // 显式禁止优先（禁止规则属敏感规则，需复核审批单；夹具见 fixture_approval）
+    let deny_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        role_id,
+        "iam_rule.create",
+        1,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
     let deny = add_rule(
         &env,
         role_id,
@@ -1353,11 +1525,53 @@ async fn it_09_02_permission_isolation_audit_fields() {
         "specified",
         json!({"employee_ids": [emp_a]}),
         json!({}),
-        None,
+        Some(deny_approval),
     )
     .await;
     assert_eq!(deny.status, 200, "{}", deny.body);
     assert!(!access_check(&env, acc_a, "org_employee", emp_a, "export").await);
+
+    // R04：org_admin 不得通过 create_rule 重建 iam_member / sys_audit 越权规则（含 deny 变体）
+    for (resource, action, effect) in [
+        ("iam_member", "read", "allow"),
+        ("iam_member", "list", "deny"),
+        ("sys_audit", "list", "allow"),
+    ] {
+        let blocked = add_rule(
+            &env,
+            role_id,
+            resource,
+            action,
+            effect,
+            "all_authorized",
+            json!({}),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            blocked.status, 422,
+            "org_admin 不得重建越权规则 {resource}:{action}:{effect}: {}",
+            blocked.body
+        );
+        assert_eq!(blocked.body["code"], "09_021_RULE_SCOPE");
+    }
+    let rebuilt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'iam_member'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(rebuilt, 0, "不得残留 iam_member 授权规则");
+    let admin_audit_rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'org_admin' AND ru.resource IN ('iam_member', 'sys_audit')",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        admin_audit_rules, 0,
+        "org_admin 不得重建 iam_member/sys_audit 规则"
+    );
 
     // 字段权限：默认掩码；显式 full 才返回明文（需复核）
     let (token_a, status, _, _) = login_staff(
@@ -1368,6 +1582,26 @@ async fn it_09_02_permission_isolation_audit_fields() {
     )
     .await;
     assert_eq!(status, 200);
+    // R10：指定范围禁止规则也必须从 auth/me 权限点清单剔除
+    let me_view = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&token_a))
+        .send(&env.app)
+        .await;
+    assert_eq!(me_view.status, 200, "{}", me_view.body);
+    let perms = me_view.body["data"]["permissions"].as_array().unwrap();
+    assert!(
+        !perms
+            .iter()
+            .any(|p| p["resource"] == "org_employee" && p["action"] == "export"),
+        "指定范围禁止规则必须剔除对应权限点: {}",
+        me_view.body
+    );
+    assert!(
+        perms
+            .iter()
+            .any(|p| p["resource"] == "org_employee" && p["action"] == "read"),
+        "未被禁止的权限点应保留"
+    );
     let detail = Req::new(
         Method::GET,
         format!("/api/v1/staff/records/org-employee/{emp_a}"),
@@ -1391,10 +1625,13 @@ async fn it_09_02_permission_isolation_audit_fields() {
     );
     assert!(items.iter().any(|i| i["id"] == emp_a.to_string()));
     assert!(!items.iter().any(|i| i["id"] == emp_b.to_string()));
-    // 管理员授权字段明文规则（需复核审批）
-    let rule_approval = create_approval(
+    // 管理员授权字段明文规则（需复核审批；夹具绑定角色、动作与原版本）
+    let rule_approval = fixture_approval(
         &env.pool,
         "iam_rule",
+        role_id,
+        "iam_rule.create",
+        1,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "approved",
@@ -1413,6 +1650,81 @@ async fn it_09_02_permission_isolation_audit_fields() {
     )
     .await;
     assert_eq!(full_rule.status, 200, "{}", full_rule.body);
+    // R03：审批单一次性消费，重复使用被拒
+    let consumed_at: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(rule_approval)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(consumed_at.is_some(), "审批单使用后必须登记消费时间");
+    let reuse_rule = add_rule(
+        &env,
+        role_id,
+        "org_employee",
+        "read",
+        "allow",
+        "dept",
+        json!({}),
+        json!({"fields": ["phone"], "modes": ["full"]}),
+        Some(rule_approval),
+    )
+    .await;
+    assert_eq!(reuse_rule.status, 422, "{}", reuse_rule.body);
+    assert_eq!(reuse_rule.body["code"], "09_021_FIELD_EXCESS");
+    // R03：跨对象复用被拒（审批单绑定 role_id，不可用于其他角色）
+    let other_role = create_role(&env, &format!("other-{}", env.suffix)).await;
+    let cross_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        role_id,
+        "iam_rule.create",
+        1,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let cross_rule = add_rule(
+        &env,
+        other_role,
+        "org_employee",
+        "read",
+        "allow",
+        "dept",
+        json!({}),
+        json!({"fields": ["phone"], "modes": ["full"]}),
+        Some(cross_approval),
+    )
+    .await;
+    assert_eq!(cross_rule.status, 422, "{}", cross_rule.body);
+    assert_eq!(cross_rule.body["code"], "09_021_FIELD_EXCESS");
+    // R03：送审原版本与目标当前版本不一致被拒（审批期间原单已变更）
+    let stale_approval = fixture_approval(
+        &env.pool,
+        "iam_rule",
+        role_id,
+        "iam_rule.create",
+        99,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let stale_rule = add_rule(
+        &env,
+        role_id,
+        "org_employee",
+        "read",
+        "allow",
+        "dept",
+        json!({}),
+        json!({"fields": ["phone"], "modes": ["full"]}),
+        Some(stale_approval),
+    )
+    .await;
+    assert_eq!(stale_rule.status, 422, "{}", stale_rule.body);
+    assert_eq!(stale_rule.body["code"], "09_021_FIELD_EXCESS");
     let full_detail = Req::new(
         Method::GET,
         format!("/api/v1/staff/records/org-employee/{emp_a}"),
@@ -1679,18 +1991,41 @@ async fn it_09_02_permission_isolation_audit_fields() {
         customer_a.to_string()
     );
     assert_eq!(own_switch.body["data"]["site_id"], site1.to_string());
+    // R07/G08：切换空间轮换会话，旧令牌立即失效，新令牌绑定新上下文
+    let rotated_token = own_switch.set_cookie_token();
+    assert!(
+        !rotated_token.is_empty(),
+        "切换空间必须轮换并下发新会话 Cookie"
+    );
+    assert_ne!(rotated_token, cust_token);
+    assert!(own_switch.set_cookie_raw().contains("Secure"));
+    let old_session_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&cust_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(old_session_me.status, 401, "旧会话必须立即失效");
+    let new_session_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&rotated_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(new_session_me.status, 200, "{}", new_session_me.body);
+    assert_eq!(
+        new_session_me.body["data"]["member_id"],
+        member_a.to_string()
+    );
+    assert_eq!(new_session_me.body["data"]["site_id"], site1.to_string());
     // 客户访问员工接口被拒
     let cust_staff = Req::new(
         Method::GET,
         format!("/api/v1/staff/records/org-employee/{emp_a}"),
     )
-    .bearer(Some(&cust_token))
+    .bearer(Some(&rotated_token))
     .send(&env.app)
     .await;
     assert_eq!(cust_staff.status, 403);
     // 客户不可读取审计
     let cust_audit = Req::new(Method::GET, "/api/v1/staff/records/sys-audit")
-        .bearer(Some(&cust_token))
+        .bearer(Some(&rotated_token))
         .send(&env.app)
         .await;
     assert_eq!(cust_audit.status, 403);
@@ -1756,10 +2091,10 @@ async fn it_09_02_permission_isolation_audit_fields() {
     let aud_items = aud_list.body["data"]["items"].as_array().unwrap();
     assert!(!aud_items.is_empty());
     assert!(
-        aud_items
-            .iter()
-            .all(|i| { i["site_id"].is_null() || i["site_id"] == site1.to_string() }),
-        "站点会话不得读取其他站点审计"
+        aud_items.iter().all(|i| {
+            i["site_id"] == site1.to_string() || i["account_id"] == auditor_acc.to_string()
+        }),
+        "站点会话只能读取本会话站点或自有事件，不得读取无范围/他站审计"
     );
     assert!(!aud_items.iter().any(|i| i["site_id"] == site2.to_string()));
     // 管理员无站点限制可读取 S2 审计
@@ -1810,6 +2145,145 @@ async fn it_09_02_permission_isolation_audit_fields() {
         )
         .await;
     assert_eq!(e2_get.status, 404, "跨主体审计不可见");
+    let aud_e2_get = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/sys-audit/{e2_audit}"),
+    )
+    .bearer(Some(&aud_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(aud_e2_get.status, 404, "审计员不得跨主体读取审计");
+    // R05：entity_id 为空的历史/无范围行不再整体放行，仅本人可见
+    let unscoped_audit: Uuid = sqlx::query_scalar(
+        "INSERT INTO sys_audit (trace_key, account_id, actor_ref, action, object_type, result, happened_at, site_id) VALUES ($1, $2, 't', 'x.unscoped', 'org_dept', 'allow', $3, $4) RETURNING id",
+    )
+    .bind(key())
+    .bind(env.admin_account_id)
+    .bind(env.now)
+    .bind(site1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let aud_unscoped = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/sys-audit/{unscoped_audit}"),
+    )
+    .bearer(Some(&aud_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        aud_unscoped.status, 404,
+        "无主体范围且非本人的审计行不得被审计员读取"
+    );
+    let admin_unscoped = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/sys-audit/{unscoped_audit}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(admin_unscoped.status, 200, "本人无范围行可见");
+    // R06：审计员不得跨客户读取客户成员（内置规则已收敛）
+    let aud_member = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/iam-member/{member_a}"),
+    )
+    .bearer(Some(&aud_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(aud_member.status, 403, "{}", aud_member.body);
+    // 即使误配 iam_member 读取规则，员工侧客户隔离仍拒绝跨客户成员访问
+    sqlx::query(
+        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1, 'iam_member', 'read', 'allow', 'all_authorized', '{}'::jsonb, '{}'::jsonb, $2), ($1, 'iam_member', 'list', 'allow', 'all_authorized', '{}'::jsonb, '{}'::jsonb, $2)",
+    )
+    .bind(auditor_acc)
+    .bind(env.now - Duration::days(1))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert!(
+        !access_check(&env, auditor_acc, "iam_member", member_a, "read").await,
+        "员工侧 isolation 必须校验客户归属"
+    );
+    let aud_member_list = Req::new(Method::GET, "/api/v1/staff/records/iam-member")
+        .bearer(Some(&aud_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(aud_member_list.status, 200, "{}", aud_member_list.body);
+    assert!(
+        aud_member_list.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "审计员不得跨客户读取客户成员列表"
+    );
+    // R07：站点审计不得写 contacts 明文；字段策略覆盖 legal_no/billing 及内嵌联系方式
+    let contacts_leak: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action IN ('cms_site.create', 'cms_site.update') AND changes::text LIKE '%010-12345678%'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(contacts_leak, 0, "站点审计不得写 contacts 明文");
+    let contacts_masked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'cms_site.create' AND object_id = $1 AND changes::text LIKE '%010****5678%'",
+    )
+    .bind(site1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(contacts_masked >= 1, "站点审计应保留脱敏后的联系方式");
+    let k = key();
+    let site_patch = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/cms-site/{site1}"),
+            Some(json!({"contacts": {"phone": "13900139000", "address": "上海"}})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(site_patch.status, 200, "{}", site_patch.body);
+    let update_leak: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'cms_site.update' AND changes::text LIKE '%13900139000%'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(update_leak, 0, "站点更新审计不得写新 contacts 明文");
+    sqlx::query(
+        "UPDATE sys_entity SET legal_no = '91110000123456789X', billing = '{\"bank_account\":\"6222021234567890\"}'::jsonb WHERE id = $1",
+    )
+    .bind(env.entity_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let entity_get = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/sys-entity/{}", env.entity_id),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(entity_get.status, 200, "{}", entity_get.body);
+    assert_ne!(
+        entity_get.body["data"]["legal_no"], "91110000123456789X",
+        "legal_no 默认必须掩码"
+    );
+    assert!(
+        entity_get.body["data"]["legal_no"]
+            .as_str()
+            .unwrap()
+            .contains("****")
+    );
+    assert_ne!(
+        entity_get.body["data"]["billing"]["bank_account"], "6222021234567890",
+        "billing 内嵌账号默认必须掩码"
+    );
 
     // 状态机前置拒绝留痕（父部门有子部门时关停被拒）
     let child = create_dept(&env, &format!("CH-{}", env.suffix), Some(dept_a)).await;
@@ -1875,10 +2349,14 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     .execute(&env.pool)
     .await;
     assert!(self_review_insert.is_err(), "数据库必须阻止自审");
-    // 未通过审批单
-    let pending = create_approval(
+    let acc1_rv = account_rv(&env.pool, acc1).await;
+    // 未通过审批单（夹具：绑定目标账号 acc1、动作 iam_account.binding、原版本 acc1_rv）
+    let pending = fixture_approval(
         &env.pool,
         "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "processing",
@@ -1887,9 +2365,12 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     let r = bind_role(&env, acc1, role_admin, None, Some(pending)).await;
     assert_eq!(r.status, 422, "{}", r.body);
     // 提交人不是当前操作人
-    let other_applicant = create_approval(
+    let other_applicant = fixture_approval(
         &env.pool,
         "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv,
         env.second_admin_account_id,
         Some(env.admin_account_id),
         "approved",
@@ -1908,9 +2389,12 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
         false,
     )
     .await;
-    let unauth_reviewer = create_approval(
+    let unauth_reviewer = fixture_approval(
         &env.pool,
         "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv,
         env.admin_account_id,
         Some(plain_acc),
         "approved",
@@ -1919,9 +2403,12 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     let r = bind_role(&env, acc1, role_admin, None, Some(unauth_reviewer)).await;
     assert_eq!(r.status, 422, "{}", r.body);
     // 合法复核：另一名有权管理员
-    let good = create_approval(
+    let good = fixture_approval(
         &env.pool,
         "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "approved",
@@ -1929,6 +2416,47 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     .await;
     let ok = bind_role(&env, acc1, role_admin, Some(asg1), Some(good)).await;
     assert_eq!(ok.status, 200, "{}", ok.body);
+    // R03：审批单一次性消费，重复使用被拒
+    let consumed_at: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(good)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(consumed_at.is_some(), "审批单使用后必须登记消费时间");
+    let reuse = bind_role(&env, acc1, role_admin, Some(asg1), Some(good)).await;
+    assert_eq!(reuse.status, 422, "{}", reuse.body);
+    assert_eq!(reuse.body["code"], "09_020_GRANT_EXCESS");
+    // R03：跨对象复用被拒（审批单绑定 acc1，不可用于其他账号）
+    let cross_obj = fixture_approval(
+        &env.pool,
+        "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let cross = bind_role(&env, plain_acc, role_admin, None, Some(cross_obj)).await;
+    assert_eq!(cross.status, 422, "{}", cross.body);
+    assert_eq!(cross.body["code"], "09_020_GRANT_EXCESS");
+    // R03：送审原版本与目标当前版本不一致被拒
+    let stale_approval = fixture_approval(
+        &env.pool,
+        "iam_binding",
+        acc1,
+        "iam_account.binding",
+        acc1_rv + 7,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let stale = bind_role(&env, acc1, role_admin, None, Some(stale_approval)).await;
+    assert_eq!(stale.status, 422, "{}", stale.body);
+    assert_eq!(stale.body["code"], "09_020_GRANT_EXCESS");
 
     // 可授范围：有限权限用户不得授予超出自身范围的角色（org_admin）
     let binder_role = create_role(&env, &format!("binder-{}", env.suffix)).await;
@@ -2113,9 +2641,12 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
         )
         .await;
     assert_eq!(sensitive_no_appr.status, 422, "{}", sensitive_no_appr.body);
-    let pos_approval = create_approval(
+    let pos_approval = fixture_approval(
         &env.pool,
         "iam_role",
+        pos_id,
+        "org_position.config_roles",
+        1,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "approved",
@@ -2348,6 +2879,82 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     assert_eq!(departed2.status, 200, "{}", departed2.body);
     assert_eq!(departed2.body["data"]["state"], "departed");
 
+    // SM0905 A02/A03：休假移出分配池（停接单/不在岗），返岗重算接单资格（B1-R10）
+    let (emp_pool, _) = create_employee_with_assignment(&env, "POOL", dept).await;
+    activate_employee(&env, emp_pool).await;
+    sqlx::query("UPDATE org_employee SET accepts_lead = true, on_duty = true WHERE id = $1")
+        .bind(emp_pool)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let k = key();
+    let h2 = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/handovers",
+            Some(json!({
+                "employee_id": emp_pool,
+                "kind": "vacation",
+                "starts_at": "2026-12-24T07:00:00Z",
+                "owner_id": env.admin_employee_id,
+                "items": []
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(h2.status, 200, "{}", h2.body);
+    let h2_id = Uuid::parse_str(h2.body["data"]["handover_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let h2p = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-handover/{h2_id}/sm0907-1-a01"),
+            Some(json!({"reason": "开始办理"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(h2p.status, 200, "{}", h2p.body);
+    let rv = employee_rv(&env.pool, emp_pool).await;
+    let k = key();
+    let leave = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{emp_pool}/sm0905-1-a02"),
+            Some(json!({"reason": "休假"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(leave.status, 200, "{}", leave.body);
+    let (on_duty, accepts_lead): (bool, bool) =
+        sqlx::query_as("SELECT on_duty, accepts_lead FROM org_employee WHERE id = $1")
+            .bind(emp_pool)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!on_duty && !accepts_lead, "休假必须移出分配池");
+    let rv = employee_rv(&env.pool, emp_pool).await;
+    let k = key();
+    let ret = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{emp_pool}/sm0905-1-a03"),
+            Some(json!({"reason": "返岗"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(ret.status, 200, "{}", ret.body);
+    let (on_duty, accepts_lead): (bool, bool) =
+        sqlx::query_as("SELECT on_duty, accepts_lead FROM org_employee WHERE id = $1")
+            .bind(emp_pool)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(on_duty && accepts_lead, "返岗必须重算接单资格");
+
     // A07 重开：disabled → pending，重新签发激活挑战并可完成激活
     let (emp_re, _) = create_employee_with_assignment(&env, "REOPEN", dept).await;
     activate_employee(&env, emp_re).await;
@@ -2382,11 +2989,18 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
     assert_eq!(reopened.status, 200, "{}", reopened.body);
     assert_eq!(reopened.body["data"]["state"], "pending");
     assert_eq!(reopened.body["data"]["action_code"], "SM0909-1-A07");
-    let re_challenge = reopened.body["data"]["challenge_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let re_proof = reopened.body["data"]["proof"].as_str().unwrap().to_string();
+    // R02：重开重新签发的激活邀请仅经带外投递送达员工本人，响应不含 proof/挑战编号
+    assert!(
+        reopened.body["data"].get("proof").is_none(),
+        "{}",
+        reopened.body
+    );
+    assert!(
+        reopened.body["data"].get("challenge_id").is_none(),
+        "{}",
+        reopened.body
+    );
+    let (re_challenge, re_proof) = outbox_delivery(&env.pool, re_acc, "activate").await;
     let k = key();
     let complete = Req::new(Method::POST, "/api/v1/auth/password/complete")
         .body(json!({"challenge_id": re_challenge, "proof": re_proof, "new_password": "ReopenPass#789"}))
@@ -2639,9 +3253,12 @@ async fn it_15_02_settings_preview_submit_worker() {
         assert_eq!(r.status, 409, "{}", r.body);
         assert_eq!(r.body["code"], "15_004_APPROVAL");
     }
-    let pending = create_approval(
+    let pending = fixture_approval(
         &env.pool,
         "sys_setting",
+        major_id,
+        "sys_setting.submit",
+        1,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "processing",
@@ -2658,9 +3275,12 @@ async fn it_15_02_settings_preview_submit_worker() {
         )
         .await;
     assert_eq!(r.status, 409, "{}", r.body);
-    let wrong_applicant = create_approval(
+    let wrong_applicant = fixture_approval(
         &env.pool,
         "sys_setting",
+        major_id,
+        "sys_setting.submit",
+        1,
         env.second_admin_account_id,
         Some(env.admin_account_id),
         "approved",
@@ -2677,9 +3297,12 @@ async fn it_15_02_settings_preview_submit_worker() {
         )
         .await;
     assert_eq!(r.status, 409, "{}", r.body);
-    let good = create_approval(
+    let good = fixture_approval(
         &env.pool,
         "sys_setting",
+        major_id,
+        "sys_setting.submit",
+        1,
         env.admin_account_id,
         Some(env.second_admin_account_id),
         "approved",
@@ -2697,6 +3320,84 @@ async fn it_15_02_settings_preview_submit_worker() {
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["data"]["state"], "scheduled");
+    // R03：审批单一次性消费，重复使用与跨对象复用被拒
+    let consumed_at: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(good)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(consumed_at.is_some(), "参数审批单使用后必须登记消费时间");
+    let k = key();
+    let p_cross = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "security.login_methods",
+                "scope_key": env.site_id.to_string(),
+                "value": {"methods": ["password"]},
+                "starts_at": "2026-12-24T08:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p_cross.status, 200, "{}", p_cross.body);
+    let p_cross_id = Uuid::parse_str(p_cross.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let reuse_cross = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p_cross_id, "approval_id": good})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(reuse_cross.status, 409, "{}", reuse_cross.body);
+    assert_eq!(reuse_cross.body["code"], "15_004_APPROVAL");
+    // R03：送审原版本与目标当前版本不一致被拒
+    let k = key();
+    let p_stale = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "security.login_methods",
+                "scope_key": env.entity_id.to_string(),
+                "value": {"methods": ["password", "mfa"]},
+                "starts_at": "2026-12-24T08:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p_stale.status, 200, "{}", p_stale.body);
+    let p_stale_id = Uuid::parse_str(p_stale.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let stale_approval = fixture_approval(
+        &env.pool,
+        "sys_setting",
+        p_stale_id,
+        "sys_setting.submit",
+        99,
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let k = key();
+    let stale_submit = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p_stale_id, "approval_id": stale_approval})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(stale_submit.status, 409, "{}", stale_submit.body);
+    assert_eq!(stale_submit.body["code"], "15_004_APPROVAL");
 
     // API-15-046 动作提交：If-Match、reason、evidence_ids、审批
     let k = key();
@@ -2750,6 +3451,23 @@ async fn it_15_02_settings_preview_submit_worker() {
         .await;
     assert_eq!(bad_evidence.status, 422, "{}", bad_evidence.body);
     assert_eq!(bad_evidence.body["code"], "15_046_EVIDENCE");
+    // R10：证据须为本人名下且已就绪文件（他人文件/未就绪文件均拒绝）
+    let foreign_file = insert_file(&env.pool, Some(env.second_admin_account_id), "ready").await;
+    let pending_file = insert_file(&env.pool, Some(env.admin_account_id), "pending").await;
+    for bad_file in [foreign_file, pending_file] {
+        let k = key();
+        let r = env
+            .acall(
+                Method::POST,
+                &format!("/api/v1/ops/actions/sys-setting/{p2_id}/sm1505-1-a01"),
+                Some(json!({"reason": "提交", "evidence_ids": [bad_file]})),
+                Some(&k),
+                Some(1),
+            )
+            .await;
+        assert_eq!(r.status, 422, "{}", r.body);
+        assert_eq!(r.body["code"], "15_046_EVIDENCE");
+    }
     let file = insert_file(&env.pool, Some(env.admin_account_id), "ready").await;
     let k = key();
     let ok_action = env
@@ -3292,6 +4010,22 @@ async fn it_15_03_calendar_profile() {
     assert_eq!(saved.status, 200, "{}", saved.body);
     let ready_at = saved.body["data"]["ready_at"].as_str().unwrap().to_string();
     assert!(ready_at.ends_with("+08:00"));
+    // 默认签约主体不可停用（15_042_GUARD，it_15_03 覆盖）
+    let k = key();
+    let stop_default = env
+        .acall(
+            Method::POST,
+            &format!(
+                "/api/v1/staff/actions/sys-entity/{}/sm1501-1-a01",
+                env.entity_id
+            ),
+            Some(json!({"reason": "停用默认主体"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(stop_default.status, 409, "{}", stop_default.body);
+    assert_eq!(stop_default.body["code"], "15_042_GUARD");
     env.clock.advance(Duration::minutes(10));
     let k = key();
     let saved2 = env
@@ -3521,6 +4255,34 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // 回退脚本演练（第三轮 0003 先行）：outbox/审批消费标记移除、auditor 规则恢复
+    let rollback3 = include_str!("../../../scripts/db/b1_round3_rollback.sql");
+    sqlx::raw_sql(rollback3)
+        .execute(&migrator)
+        .await
+        .expect("round3 rollback script");
+    let has_outbox: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'sys_delivery_outbox')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!has_outbox, "回退后 sys_delivery_outbox 应移除");
+    let has_consumed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'wf_instance' AND column_name = 'consumed_at')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!has_consumed, "回退后 wf_instance.consumed_at 应移除");
+    let auditor_restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'auditor' AND ru.resource = 'iam_member'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(auditor_restored, 2, "回退应恢复 auditor 的 iam_member 规则");
+
     // 回退脚本演练：迁移账号执行补偿脚本 → 新增结构移除、org_admin 规则恢复 → 重新迁移成功
     let rollback = include_str!("../../../scripts/db/b1_remediation_rollback.sql");
     sqlx::raw_sql(rollback)
@@ -3561,6 +4323,23 @@ async fn it_15_04_migration_separation_audit_rollback() {
     .await
     .unwrap();
     assert!(has_col, "重新迁移后结构应恢复");
+    let outbox_restored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'sys_delivery_outbox')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(outbox_restored, "重新迁移后 outbox 应恢复");
+    let auditor_rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'auditor' AND ru.resource = 'iam_member'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(
+        auditor_rules, 0,
+        "重新迁移后 auditor 不得保留 iam_member 规则"
+    );
 
     let _ = runtime.close().await;
     let _ = migrator.close().await;

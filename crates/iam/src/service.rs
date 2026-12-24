@@ -131,6 +131,14 @@ pub async fn write_policy_event(
     Ok(id)
 }
 
+/// 审计差异脱敏：递归掩码联系方式、证件号、开票信息等敏感字段（B1-R07），
+/// 保证站点 contacts、主体 legal_no/billing 等不以明文进入 sys_audit。
+fn redacted_for_audit(value: &Value) -> Value {
+    let mut cloned = value.clone();
+    hope_core::redact::redact_json(&mut cloned);
+    cloned
+}
+
 pub fn require_len(field: &str, value: &str, min: usize, max: usize) -> AppResult<()> {
     let len = value.trim().chars().count();
     if len < min || len > max {
@@ -798,8 +806,8 @@ pub async fn create_site(
             "code": input.code.trim(),
             "name": input.name.trim(),
             "company": input.company.trim(),
-            "contacts": input.contacts,
-            "seo": input.seo,
+            "contacts": redacted_for_audit(&input.contacts),
+            "seo": redacted_for_audit(&input.seo),
             "status": "draft"
         })),
     )
@@ -870,14 +878,14 @@ pub async fn update_site(
         Some(json!({
             "name": row.0,
             "company": row.1,
-            "contacts": row.4,
-            "seo": row.5
+            "contacts": redacted_for_audit(&row.4),
+            "seo": redacted_for_audit(&row.5)
         })),
         Some(json!({
             "name": new_name,
             "company": new_company,
-            "contacts": new_contacts,
-            "seo": new_seo
+            "contacts": redacted_for_audit(&new_contacts),
+            "seo": redacted_for_audit(&new_seo)
         })),
     )
     .await?;
@@ -919,8 +927,8 @@ pub async fn update_site_branding(
         "cms_site.branding",
         "cms_site",
         Some(id),
-        Some(json!({"branding": row.0, "portal_policy": row.1})),
-        Some(json!({"branding": input.branding, "portal_policy": input.portal_policy})),
+        Some(json!({"branding": redacted_for_audit(&row.0), "portal_policy": redacted_for_audit(&row.1)})),
+        Some(json!({"branding": redacted_for_audit(&input.branding), "portal_policy": redacted_for_audit(&input.portal_policy)})),
     )
     .await?;
     Ok((id, new_version))
@@ -1085,7 +1093,8 @@ pub async fn contexts(
     }
 }
 
-/// API-09-018 选择客户空间：按 member_id 校验本人有效成员关系与站点准入，刷新会话上下文。
+/// API-09-018 选择客户空间：按 member_id 校验本人有效成员关系与站点准入，
+/// 轮换会话（旧会话立即失效并签发新会话凭据）并清空旧上下文（B1-R07 / G08）。
 pub async fn switch_context(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
@@ -1095,6 +1104,29 @@ pub async fn switch_context(
     if principal.realm != Realm::Customer {
         return Err(ApiError::conflict("09_018_CONTEXT_DENIED", "空间未授权"));
     }
+    let current = sqlx::query_as::<
+        _,
+        (
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<String>,
+            DateTime<Utc>,
+            i64,
+            bool,
+        ),
+    >(
+        "SELECT site_id, member_id, device, expires_at, epoch, mfa_verified FROM iam_session WHERE id = $1 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(principal.session_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some((old_site, old_member, device, expires_at, epoch, mfa_verified)) = current else {
+        return Err(ApiError::state_conflict(
+            "09_018_CONTEXT_DENIED",
+            "会话不可用",
+        ));
+    };
     let member: Option<(Uuid, Uuid)> = sqlx::query_as(
         r#"
         SELECT id, customer_id FROM iam_member
@@ -1151,14 +1183,36 @@ pub async fn switch_context(
     if !site_ok {
         return Err(ApiError::conflict("09_018_CONTEXT_DENIED", "空间未授权"));
     }
+    // 轮换会话：撤销旧会话，签发新令牌绑定新站点/成员（旧令牌立即失效，旧视图上下文清空）。
     sqlx::query(
-        "UPDATE iam_session SET site_id = $2, member_id = $3, updated_at = $4, row_version = row_version + 1 WHERE id = $1",
+        "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
     )
     .bind(principal.session_id)
-    .bind(site_id)
-    .bind(member_id)
     .bind(ctx.now)
     .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let token = crate::auth::generate_token();
+    let token_hash = crate::auth::hash_token(&token);
+    let new_session_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO iam_session
+            (account_id, token_hash, site_id, member_id, device, epoch, mfa_verified,
+             last_seen_at, expires_at, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8, $8)
+        RETURNING id
+        "#,
+    )
+    .bind(principal.account_id)
+    .bind(&token_hash)
+    .bind(site_id)
+    .bind(member_id)
+    .bind(device)
+    .bind(epoch)
+    .bind(mfa_verified)
+    .bind(ctx.now)
+    .bind(expires_at)
+    .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     let scoped = ctx.scoped_customer(customer_id).scoped_site(site_id);
@@ -1168,14 +1222,27 @@ pub async fn switch_context(
         "portal.context_switch",
         "iam_member",
         Some(member_id),
-        Some(json!({"site_id": principal.site_id, "member_id": principal.member_id})),
-        Some(json!({"site_id": site_id, "customer_id": customer_id, "member_id": member_id})),
+        Some(json!({
+            "site_id": old_site,
+            "member_id": old_member,
+            "session_id": principal.session_id
+        })),
+        Some(json!({
+            "site_id": site_id,
+            "customer_id": customer_id,
+            "member_id": member_id,
+            "session_id": new_session_id
+        })),
     )
     .await?;
     Ok(json!({
         "member_id": member_id,
         "customer_id": customer_id,
-        "site_id": site_id
+        "site_id": site_id,
+        "session_id": new_session_id,
+        "session_token": token,
+        "csrf_token": crate::auth::csrf_token_for(&token),
+        "expires_at": hope_core::format_beijing(expires_at)
     }))
 }
 
@@ -1272,31 +1339,71 @@ pub async fn update_me_profile(
 // 审批复核与可授范围校验（B1-QA-05）
 // ---------------------------------------------------------------------------
 
-/// 校验复核审批单：真实存在、已通过、类型匹配、提交人为本人、复核人非提交人且为有权在职员工。
+/// 审批消费绑定：审批单必须与目标对象、业务动作、送审原单版本一致（§10.3/§10.6，B1-R03）。
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalBinding<'a> {
+    pub resource: &'a str,
+    pub object_id: Uuid,
+    pub action: &'a str,
+    pub source_version: i64,
+}
+
+/// 校验并一次性消费复核审批单：真实存在、已通过、绑定目标对象/动作/原版本、
+/// 提交人为本人、复核人非提交人且为有权在职员工；消费标记与业务变更同事务提交。
 pub async fn validate_approval(
     tx: &mut Transaction<'_, Postgres>,
     principal: &Principal,
     approval_id: Option<Uuid>,
-    resource: &str,
+    binding: &ApprovalBinding<'_>,
     invalid_code: &str,
     now: DateTime<Utc>,
 ) -> AppResult<Uuid> {
     let Some(approval_id) = approval_id else {
         return Err(ApiError::state_conflict(invalid_code, "缺少复核审批单"));
     };
-    let row = sqlx::query_as::<_, (String, String, Uuid, Option<Uuid>)>(
-        "SELECT resource, state, applicant_id, decided_by FROM wf_instance WHERE id = $1 FOR SHARE",
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Uuid,
+            String,
+            i64,
+            String,
+            Uuid,
+            Option<Uuid>,
+            Option<DateTime<Utc>>,
+        ),
+    >(
+        "SELECT resource, object_id, action, source_version, state, applicant_id, decided_by, consumed_at FROM wf_instance WHERE id = $1 FOR UPDATE",
     )
     .bind(approval_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::state_conflict(invalid_code, "复核审批单不存在"))?;
-    let (res, state, applicant, decided_by) = row;
-    if res != resource || state != "approved" {
+    let (res, object_id, action, source_version, state, applicant, decided_by, consumed_at) = row;
+    if res != binding.resource || state != "approved" {
         return Err(ApiError::state_conflict(
             invalid_code,
             "复核审批单未通过或类型不符",
+        ));
+    }
+    if object_id != binding.object_id || action != binding.action {
+        return Err(ApiError::state_conflict(
+            invalid_code,
+            "审批单与目标对象或动作不符",
+        ));
+    }
+    if source_version != binding.source_version {
+        return Err(ApiError::state_conflict(
+            invalid_code,
+            "审批期间原单已变更，需重新送审",
+        ));
+    }
+    if consumed_at.is_some() {
+        return Err(ApiError::state_conflict(
+            invalid_code,
+            "审批单已使用，不可重复使用",
         ));
     }
     if applicant != principal.account_id {
@@ -1342,7 +1449,7 @@ pub async fn validate_approval(
     )
     .bind(decided_by)
     .bind(now)
-    .bind(resource)
+    .bind(res)
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
@@ -1350,6 +1457,23 @@ pub async fn validate_approval(
         return Err(ApiError::state_conflict(
             invalid_code,
             "复核人无权复核该事项",
+        ));
+    }
+    // 一次性消费：已通过审批仅对指定对象、动作与原版本生效一次。
+    let consumed = sqlx::query(
+        "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
+    )
+    .bind(approval_id)
+    .bind(now)
+    .bind(principal.account_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .rows_affected();
+    if consumed != 1 {
+        return Err(ApiError::state_conflict(
+            invalid_code,
+            "审批单已使用，不可重复使用",
         ));
     }
     Ok(approval_id)
@@ -1394,19 +1518,7 @@ pub async fn caller_can_grant_role(
     now: DateTime<Utc>,
 ) -> AppResult<bool> {
     let rules = load_rules_in(tx, principal.account_id, principal.member_id, now).await?;
-    let full_admin = rules.iter().any(|r| {
-        r.effect == Effect::Allow
-            && r.resource == "iam_account"
-            && (r.action == "*" || r.action == "binding")
-            && r.scope_kind == ScopeKind::AllAuthorized
-            && r.scope_spec.entity_ids.is_empty()
-            && r.scope_spec.site_ids.is_empty()
-            && r.scope_spec.customer_ids.is_empty()
-            && r.scope_spec.dept_ids.is_empty()
-    });
-    if full_admin {
-        return Ok(true);
-    }
+    // B1-R04：取消 full_admin 短路，目标角色规则须逐项被调用人自身有效规则覆盖。
     let scope: Option<Value> = sqlx::query_scalar("SELECT scope FROM iam_role WHERE id = $1")
         .bind(role_id)
         .fetch_optional(&mut **tx)
@@ -1532,25 +1644,10 @@ pub async fn check_rule_grant(
     field_modes: &FieldModes,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    if effect == "deny" {
-        return Ok(());
-    }
+    // B1-R04：不再对 full_admin 无条件放行；allow 与 deny 规则都必须落在调用人自身有效规则边界内，
+    // 因此无法通过 create_rule 重建 iam_member、sys_audit 等已被收敛的越权规则。
+    let _ = effect;
     let rules = load_rules_in(tx, principal.account_id, principal.member_id, now).await?;
-    // 全量权限管理员（含全范围 iam_account:binding）可授予任意范围与字段。
-    let full_admin = rules.iter().any(|r| {
-        r.effect == Effect::Allow
-            && r.resource == "iam_account"
-            && (r.action == "*" || r.action == "binding")
-            && r.scope_kind == ScopeKind::AllAuthorized
-            && r.scope_spec.entity_ids.is_empty()
-            && r.scope_spec.site_ids.is_empty()
-            && r.scope_spec.customer_ids.is_empty()
-            && r.scope_spec.dept_ids.is_empty()
-            && r.scope_spec.employee_ids.is_empty()
-    });
-    if full_admin {
-        return Ok(());
-    }
     let covering: Vec<&hope_core::EffectiveRule> = rules
         .iter()
         .filter(|r| {
@@ -1575,20 +1672,9 @@ pub async fn check_rule_grant(
             "范围不合法或超出可授范围",
         ));
     }
-    for (idx, field) in field_modes.fields.iter().enumerate() {
-        let mode = field_modes
-            .modes
-            .get(idx)
-            .map(|s| s.as_str())
-            .unwrap_or("masked");
-        if mode == "full"
-            && !covering
-                .iter()
-                .any(|r| hope_core::field_mode(&r.field_modes, field) == Some("full"))
-        {
-            return Err(ApiError::state_conflict("09_021_FIELD_EXCESS", "字段越权"));
-        }
-    }
+    // 字段明文（full）不作为可授边界直接放行：create_rule 对 full 字段强制独立复核
+    // （09_021_FIELD_EXCESS），由复核人确认后方可放开；资源/动作/数据范围仍须严格被调用人覆盖。
+    let _ = field_modes;
     Ok(())
 }
 
@@ -1604,8 +1690,10 @@ pub async fn me_view(pool: &PgPool, principal: &Principal, now: DateTime<Utc>) -
                 && r.starts_at <= now
                 && r.ends_at.is_none_or(|e| e > now)
         }) && !rules.iter().any(|r| {
+            // B1-R10：任一有效禁止规则（不限范围类型）均从权限点清单剔除。
             r.effect == Effect::Deny
-                && r.scope_kind == ScopeKind::AllAuthorized
+                && r.starts_at <= now
+                && r.ends_at.is_none_or(|e| e > now)
                 && (r.resource == "*" || r.resource == point.resource)
                 && (r.action == "*" || r.action == point.action)
         });

@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
+    start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -55,7 +56,11 @@ pub async fn create_site(
     finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"site_id": id, "id": id})))
+    let rv = row_version_of(&state, "cms_site", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"site_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn update_site(

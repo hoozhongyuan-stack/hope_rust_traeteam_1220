@@ -487,27 +487,66 @@ fn approval_error(code: &str, message: &str) -> ApiError {
     }
 }
 
-/// 校验复核审批单（与 iam 同口径）：真实存在、已通过、类型匹配、提交人本人、复核人非提交人且有权。
+/// 校验并一次性消费复核审批单（与 iam 同口径，B1-R03）：
+/// 真实存在、已通过、类型/目标对象/动作/送审原版本一致、提交人本人、复核人非提交人且有权；
+/// 消费标记与业务变更同事务提交，重复使用与跨对象复用一律拒绝。
+#[allow(clippy::too_many_arguments)]
 async fn validate_setting_approval(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     approval_id: Option<Uuid>,
+    object_id: Uuid,
+    action: &str,
+    source_version: i64,
     invalid_code: &str,
 ) -> AppResult<Uuid> {
     let Some(approval_id) = approval_id else {
         return Err(approval_error(invalid_code, "缺少复核审批单"));
     };
-    let row = sqlx::query_as::<_, (String, String, Uuid, Option<Uuid>)>(
-        "SELECT resource, state, applicant_id, decided_by FROM wf_instance WHERE id = $1 FOR SHARE",
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Uuid,
+            String,
+            i64,
+            String,
+            Uuid,
+            Option<Uuid>,
+            Option<DateTime<Utc>>,
+        ),
+    >(
+        "SELECT resource, object_id, action, source_version, state, applicant_id, decided_by, consumed_at FROM wf_instance WHERE id = $1 FOR UPDATE",
     )
     .bind(approval_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| approval_error(invalid_code, "复核审批单不存在"))?;
-    let (res, state, applicant, decided_by) = row;
+    let (
+        res,
+        target_object,
+        target_action,
+        target_version,
+        state,
+        applicant,
+        decided_by,
+        consumed_at,
+    ) = row;
     if res != "sys_setting" || state != "approved" {
         return Err(approval_error(invalid_code, "复核审批单未通过或类型不符"));
+    }
+    if target_object != object_id || target_action != action {
+        return Err(approval_error(invalid_code, "审批单与目标对象或动作不符"));
+    }
+    if target_version != source_version {
+        return Err(approval_error(
+            invalid_code,
+            "审批期间原单已变更，需重新送审",
+        ));
+    }
+    if consumed_at.is_some() {
+        return Err(approval_error(invalid_code, "审批单已使用，不可重复使用"));
     }
     if applicant != ctx.principal.account_id {
         return Err(approval_error(invalid_code, "审批单提交人与当前操作人不符"));
@@ -552,6 +591,19 @@ async fn validate_setting_approval(
     if !authorized {
         return Err(approval_error(invalid_code, "复核人无权复核该事项"));
     }
+    let consumed = sqlx::query(
+        "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
+    )
+    .bind(approval_id)
+    .bind(ctx.now)
+    .bind(ctx.principal.account_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .rows_affected();
+    if consumed != 1 {
+        return Err(approval_error(invalid_code, "审批单已使用，不可重复使用"));
+    }
     Ok(approval_id)
 }
 
@@ -559,15 +611,19 @@ async fn validate_evidence(
     tx: &mut Transaction<'_, Postgres>,
     ids: Option<&[Uuid]>,
     invalid_code: &str,
+    owner_id: Uuid,
 ) -> AppResult<()> {
     if let Some(ids) = ids {
         for id in ids {
-            let ok: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1)")
-                    .bind(id)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(ApiError::internal)?;
+            // 凭据须为本人名下且已就绪的文件（B1-R10）。
+            let ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1 AND status = 'ready' AND owner_id = $2)",
+            )
+            .bind(id)
+            .bind(owner_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
             if !ok {
                 return Err(ApiError::state_conflict(invalid_code, "凭据或复核无效"));
             }
@@ -594,6 +650,18 @@ pub async fn preview_setting(
         ));
     }
     let scope_type = infer_scope_type(tx, input.scope_key.trim()).await?;
+    // 同键同范围预览串行化，避免并发 MAX(revision)+1 撞唯一约束（B1-R10）。
+    let lock_key = format!(
+        "sys_setting:{}:{}:{}",
+        input.param_key.trim(),
+        scope_type,
+        input.scope_key.trim()
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
     let revision: i32 = sqlx::query_scalar(
         r#"
         SELECT COALESCE(MAX(revision), 0) + 1 FROM sys_setting
@@ -764,7 +832,7 @@ pub async fn submit_setting(
         return Err(ApiError::guard(guard_code, "同键同范围生效区间重叠"));
     }
     if mode == SubmitMode::Action {
-        validate_evidence(tx, evidence_ids, evidence_code).await?;
+        validate_evidence(tx, evidence_ids, evidence_code, ctx.principal.account_id).await?;
     }
     let mut final_approval = approval_id;
     if def.approval_required {
@@ -772,9 +840,29 @@ pub async fn submit_setting(
             SubmitMode::Direct => "15_004_APPROVAL",
             SubmitMode::Action => "15_046_EVIDENCE",
         };
-        final_approval = Some(validate_setting_approval(tx, ctx, approval_id, invalid).await?);
+        final_approval = Some(
+            validate_setting_approval(
+                tx,
+                ctx,
+                approval_id,
+                preview_id,
+                "sys_setting.submit",
+                row.3,
+                invalid,
+            )
+            .await?,
+        );
     } else if let Some(aid) = approval_id {
-        validate_setting_approval(tx, ctx, Some(aid), "15_046_EVIDENCE").await?;
+        validate_setting_approval(
+            tx,
+            ctx,
+            Some(aid),
+            preview_id,
+            "sys_setting.submit",
+            row.3,
+            "15_046_EVIDENCE",
+        )
+        .await?;
     }
     let new_version = row.3 + 1;
     sqlx::query(
@@ -837,12 +925,27 @@ pub async fn cancel_setting(
     check_if_match(if_match, row.1)?;
     let transition = find_transition(&SM1505_1, &row.0, "SM1505-1-A02")
         .ok_or_else(|| ApiError::state_conflict("15_047_STATE", "当前状态无适用状态转换"))?;
-    validate_evidence(tx, evidence_ids, "15_047_EVIDENCE").await?;
+    validate_evidence(
+        tx,
+        evidence_ids,
+        "15_047_EVIDENCE",
+        ctx.principal.account_id,
+    )
+    .await?;
     if let Some(def) = param_def(&row.2)
         && def.approval_required
     {
         if let Some(aid) = approval_id {
-            validate_setting_approval(tx, ctx, Some(aid), "15_047_EVIDENCE").await?;
+            validate_setting_approval(
+                tx,
+                ctx,
+                Some(aid),
+                id,
+                "sys_setting.cancel",
+                row.1,
+                "15_047_EVIDENCE",
+            )
+            .await?;
         } else if row.3.is_none() {
             return Err(ApiError::state_conflict(
                 "15_047_EVIDENCE",
@@ -850,7 +953,16 @@ pub async fn cancel_setting(
             ));
         }
     } else if let Some(aid) = approval_id {
-        validate_setting_approval(tx, ctx, Some(aid), "15_047_EVIDENCE").await?;
+        validate_setting_approval(
+            tx,
+            ctx,
+            Some(aid),
+            id,
+            "sys_setting.cancel",
+            row.1,
+            "15_047_EVIDENCE",
+        )
+        .await?;
     }
     let new_version = row.1 + 1;
     sqlx::query(

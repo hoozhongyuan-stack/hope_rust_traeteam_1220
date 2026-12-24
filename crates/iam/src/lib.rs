@@ -1,14 +1,17 @@
 pub mod auth;
+pub mod delivery;
 pub mod models;
 pub mod org;
 pub mod service;
 pub mod state;
 
 pub use auth::{
-    LoginAttempt, LoginResult, VerifyResult, authenticate, csrf_token_for, generate_token,
-    hash_password, hash_token, issue_challenge_token, load_rules, load_rules_in, login, logout,
-    principal_for_account, revoke_session, verify_mfa, verify_password,
+    LoginAttempt, LoginResult, VerifyResult, account_scope, account_scope_pool, authenticate,
+    csrf_token_for, generate_token, hash_password, hash_token, issue_challenge_token, load_rules,
+    load_rules_in, login, logout, principal_for_account, revoke_session, verify_mfa,
+    verify_password,
 };
+pub use delivery::{DeliveryAdapter, DeliveryMessage, OutboxDelivery};
 pub use org::{
     complete_password, create_account, create_assignment, create_binding, create_dept,
     create_employee, create_handover, create_position, create_role, create_rule, disable_account,

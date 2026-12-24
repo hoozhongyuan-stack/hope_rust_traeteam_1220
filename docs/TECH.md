@@ -53,7 +53,10 @@ cargo run -p hope-migrate -- bootstrap-admin
 
 ## 3 迁移与回退
 
-- 迁移文件：`migrations/20261224000100_b1_platform.sql`（SQLx 命名顺序，只追加）。
+- 迁移文件（SQLx 命名顺序，只追加，不修改已发布迁移）：
+  - `migrations/20261224000100_b1_platform.sql`：B1 基线表与内置角色/规则；
+  - `migrations/20261224000200_b1_remediation.sql`：首轮整改（审计范围列、`mfa_verified`、`sys_file`、`wf_instance`、日历锁定、org_admin 收敛），回退脚本 `scripts/db/b1_remediation_rollback.sql`；
+  - `migrations/20261224000300_b1_round3.sql`：第三轮整改（`sys_delivery_outbox` 带外投递、`wf_instance.consumed_at/consumed_by` 一次性消费、auditor 移除 `iam_member` 规则），回退脚本 `scripts/db/b1_round3_rollback.sql`（须先于 0002 回退执行）。
 - 迁移内容：表 `sys_entity`、`sys_profile`、`sys_setting`、`sys_calendar`、`sys_calendar_day`、`sys_dict_item`、`cms_site`、`org_dept`、`org_position`、`org_employee`、`org_assignment`、`org_head`、`org_position_role`、`org_handover`、`org_handover_item`、`iam_account`、`iam_factor`、`iam_challenge`、`iam_session`、`iam_member`、`iam_member_site`、`iam_invite`、`iam_role`、`iam_binding`、`iam_rule`、`iam_policy_event`、`sys_request`、`sys_audit`；预置 9 个内置角色与 B1 权限规则；`sys_audit` 追加只写触发器。
 - 迁移校验：CI 以迁移账号执行 `hope-migrate migrate`（重复执行幂等），随后执行 `check-separation`。
 - **回退方案**：B1 为新增结构，无历史数据改写；如需回退，优先从迁移前备份恢复（或回退到 `b0/baseline` 对应空库）。若确需在保留库上回退，须负责人逐次批准后执行补偿迁移，按依赖逆序删除表（先删引用方，再删被引用方），并保留 `sys_audit` 备份与迁移记录；不得在业务请求中执行 DDL。已发布迁移不得修改，只能追加新迁移。
@@ -87,7 +90,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 
 - 授权单位：`iam_rule` 每条规则同时携带 `resource`、`action`、`effect(allow/deny)`、`scope_kind`、`scope_spec`、`field_modes`、有效期；判定按规则成组进行，**不把某角色的操作权与另一角色的数据范围拼接**。
 - 数据范围：`self`、`self_and_collab`、`self_and_subordinates`、`all_subordinates`、`dept`、`dept_and_children`、`specified`、`all_authorized`；`scope_spec` 支持 `entity_ids/dept_ids/employee_ids/site_ids/customer_ids`。兼职不扩大主岗“本部门”范围（按主岗任职解析）。
-- 隔离：会话站点与对象站点不一致拒绝；`entity_ids`/`site_ids`/`customer_ids` 限定不匹配拒绝；客户账号仅可访问所属客户企业及 `iam_member_site` 授权站点，切换企业/站点需同时满足成员与站点准入。
+- 隔离：会话站点与对象站点不一致拒绝；`entity_ids`/`site_ids`/`customer_ids` 限定不匹配拒绝；客户账号仅可访问所属客户企业及 `iam_member_site` 授权站点，切换企业/站点需同时满足成员与站点准入并**轮换会话**（旧令牌立即失效）；员工读取带客户归属的对象（如 `iam_member`）须显式在可访问客户清单内，否则一律拒绝（审计员不得跨客户读取客户成员）。
 - 拒绝留痕：鉴权拒绝与前置条件拒绝写 `sys_audit`（`result=deny`，独立事务，不随业务回滚），不向调用方泄露他方对象信息。
 - 客户账号、员工账号独立登录域；员工离职/待入职禁止登录；停用或密码重置递增 `auth_epoch` 并撤销既有会话；锁定到期自动恢复但不恢复已撤销权限。
 
@@ -102,7 +105,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 | API-09-085 | `PUT /api/v1/staff/positions/{id}/roles` | G05 岗位默认角色配置（敏感角色标记） |
 | API-09-005/006/036 | `POST /api/v1/staff/employees`、`POST .../{id}/assignments`、`PATCH /api/v1/staff/records/org-employee/{id}` | 员工建档、任职（主岗不重叠、汇报线防环）、档案维护 |
 | API-09-007/011/027 | `POST .../employees/{id}/account`、`POST .../accounts/{id}/reset`、`POST .../accounts/{id}/disable` | 开通账号（待激活+限时挑战）、密码重置、停用（最后管理员保护、撤销会话、递增代次） |
-| API-09-008/010/028 | `POST /api/v1/auth/sessions`、`POST /api/v1/auth/logout`、`GET /api/v1/auth/me` | 登录（Argon2id、失败锁定、Cookie/Bearer）、注销、身份与权限 |
+| API-09-008/009/010/028 | `POST /api/v1/auth/sessions`、`POST /api/v1/auth/sessions/verify`、`POST /api/v1/auth/logout`、`GET /api/v1/auth/me` | 登录（Argon2id、失败锁定、Cookie/Bearer）、二次验证（MFA 凭据经带外投递适配器送达本人，响应不含 proof）、注销、身份与权限 |
 | API-09-012 | `POST /api/v1/auth/password/complete` | 一次性凭据激活/重设密码（旧会话失效） |
 | API-09-013/086 | `POST /api/v1/staff/sessions/{id}/revoke`、`GET /api/v1/staff/sessions` | G06 有效设备会话与强制退出 |
 | API-09-019/037/053/054 | `POST /api/v1/staff/roles`、`PATCH /records/iam-role/{id}`、`POST /actions/iam-role/{id}/sm0916-1-a01/a02` | 角色建立、维护、停用/恢复（最后管理员保护） |
@@ -119,7 +122,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 |---|---|---|
 | SM0901-1 | `org_dept.state` | A01 启用→停用（子部门、在任任职未迁移则拒绝）；A02 停用→启用（上级可用且无环） |
 | SM0903-1 | `org_position.active` | A01 停用（存在在岗任职则拒绝）；A02 启用 |
-| SM0905-1 | `org_employee.state` | A01 待入职→在职（入职日到且有效主岗）；A02 在职→休假（需办理中交接单）；A03 休假→在职（有效主岗）；A04/A05 →离职（需先停用账号，休假走 A05） |
+| SM0905-1 | `org_employee.state` | A01 待入职→在职（入职日到且有效主岗）；A02 在职→休假（需办理中交接单；移出分配池：`on_duty=false`、`accepts_lead=false`）；A03 休假→在职（有效主岗；重新验证岗位并重算接单资格）；A04/A05 →离职（立即停权、清会话、结束任职；休假走 A05） |
 | SM0907-1 | `org_handover.state` | A01 草稿→办理中；A02 办理中→完成（存在未接收/异常明细则拒绝） |
 | SM0908-1 | `org_handover_item.state` | A01 待接收→已接收（接收人有效）；A03 异常→待接收（重派并指定接收人） |
 | SM0909-1 | `iam_account.state` | A01 激活、A02 失败锁定、A03 到期解锁、A04/A05/A06 停用（最后管理员保护）、A07 重开（待激活） |
@@ -149,21 +152,24 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 
 ## 8 审计
 
-- 表 `sys_audit`：操作请求标识、账号、操作者快照、动作、对象类型/编号、结果（`allow/deny/error`）、脱敏前后差异（`changes.before/after`）、理由、来源、发生时间、保全标记。
-- 关键写操作（组织、账号、角色、绑定、规则、主体、参数、字典、日历、初始化档案、站点、会话注销、登录与拒绝、Worker 配置流转）同事务写审计；`sys_audit` 触发器禁止 `UPDATE/DELETE`，运行账号无法改写历史。
-- 审计差异不包含口令、令牌、挑战摘要、联系方式明文；登录成功/失败仅记录账号标识、站点、会话标识与结果。
+- 表 `sys_audit`：操作请求标识、账号、操作者快照、动作、对象类型/编号、结果（`allow/deny/error`）、脱敏前后差异（`changes.before/after`）、理由、来源、发生时间、站点/主体/客户范围（`site_id`/`entity_id`/`customer_id`）、保全标记。
+- 关键写操作（组织、账号、角色、绑定、规则、主体、参数、字典、日历、初始化档案、站点、会话注销、登录与拒绝、激活/重置、Worker 配置流转）同事务写审计；`sys_audit` 触发器禁止 `UPDATE/DELETE` 与 `TRUNCATE`，运行账号无法改写历史。
+- 审计查询按站点/主体/客户闭合过滤：主体谓词不再放行无主体行（无范围历史行仅对本人可见）；`logout`、`revoke_session`、`complete_password`、登录失败等事件均写入目标账号的实体/客户范围。
+- 审计差异不包含口令、令牌、挑战摘要、联系方式/证件号/开票信息明文（站点 `contacts`、主体 `legal_no/billing` 等在写入审计前脱敏）；登录成功/失败仅记录账号标识、站点、会话标识与结果。
+- 一次性凭据（MFA/激活/重置）经带外投递适配器写入 `sys_delivery_outbox`（本地/CI 模拟渠道，无 API 读取入口）；不写日志、不入审计、不随接口响应返回。
 
 ## 9 测试与验证
 
-- 单元测试（23 项总计中 16 项）：权限判定（显式禁止优先、操作与范围不跨角色拼接、部门子树、主体/站点隔离、客户跨企业与站点隔离）、状态机边、权限点目录唯一性、日志与 JSON 脱敏、北京时间格式、固定时钟、配置脱敏。
-- 集成测试（`apps/api/tests/b1_integration.rs`，7 项，真实 PostgreSQL 18，运行账号连接；固定时钟 `2026-12-24T07:00:00Z`）：
+- 单元测试（16 项：hope-core 13、hope-iam 2、hope-settings 1）：权限判定（显式禁止优先、操作与范围不跨角色拼接、部门子树、主体/站点/客户隔离）、状态机边、权限点目录唯一性、日志与 JSON 脱敏、北京时间格式、固定时钟、配置脱敏。
+- 集成测试（`apps/api/tests/b1_integration.rs`，8 项，真实 PostgreSQL 18，运行账号连接，每用例独立隔离库；固定时钟 `2026-12-24T07:00:00Z`；合计 24 项）：
   - `it_15_01_health_and_readiness` 健康/就绪；
-  - `it_09_01_login_me_logout` 登录、失败锁定、身份权限、注销失效；
-  - `it_09_02_dept_employee_state_and_audit` 幂等重放/冲突、状态机、审计内容（操作人/对象/前后摘要/北京时间）、审计只追加、缺版本拒绝；
-  - `it_09_03_permission_matrix_and_isolation` 权限矩阵与数据范围、显式禁止、跨主体/跨站点/跨客户越权拒绝、拒绝留痕；
-  - `it_09_04_state_guards` 部门子级/岗位/员工/角色/最后管理员/默认主体前置条件；
-  - `it_15_02_settings_dict_calendar_site_worker` 主体、参数版本与 Worker 自动生效、字典、日历例外、站点配置与状态机、初始化档案版本；
-  - `it_15_03_migration_account_separation` 迁移/运行账号不同、运行账号无 DDL。
+  - `it_09_01_account_lifecycle_mfa_csrf_etag` 开通/激活/重置（凭据经 outbox 带外投递，管理员响应无 proof）、MFA 仅凭口令不可完成、CSRF/ETag、锁定失效会话、设备注销、审计范围；
+  - `it_09_02_permission_isolation_audit_fields` 权限矩阵与隔离、显式禁止、字段裁剪与脱敏（含 `legal_no/billing`）、审计范围与脱敏、org_admin 收敛与禁止重建越权规则、审批一次性消费/跨对象复用/版本不符、会话轮换；
+  - `it_09_03_grants_approval_state_machine_concurrency` 授权复核、可授范围、状态机与幂等动作码、SM0905 休假/返岗分配池、离职/重开、并发最后管理员；
+  - `it_15_02_settings_preview_submit_worker` 参数登记/类型/预览绑定/重叠/审批一次性消费与复用拒绝、证据归属与状态、Worker 到期与切换、字典；
+  - `it_15_03_calendar_profile` 日历班次/锁定/复制、初始化档案、默认主体停用保护；
+  - `it_09_04_me_profile_g28` 客户本人展示资料（G28）；
+  - `it_15_04_migration_separation_audit_rollback` 迁移/运行账号分离、审计只追加（含 TRUNCATE）、0003/0002 回退脚本演练与重新迁移。
 - 本地/CI 命令：
 
 ```bash
@@ -179,10 +185,13 @@ python3 scripts/ci/check_docs.py
 
 ## 10 已知边界与后续批次
 
-- B1 未实现：全部 88/135 接口中的其余接口（客户注册/邀请/审核全流程、多因素与 OIDC、员工批量导入、模块开关与收款账户版本、扩展字段、打印模板、导入导出、连接与存储、任务中心与备份恢复等）；将在 B2–B6 按批准批次补充。
+- B1 未实现：全部 88/135 接口中的其余接口（客户注册/邀请/审核全流程、OIDC/短信网关等外部认证渠道、员工批量导入、模块开关与收款账户版本、扩展字段、打印模板、导入导出、连接与存储、任务中心与备份恢复等）；将在 B2–B6 按批准批次补充。
+- 多因素（API-09-008/009）已实现：`mfa_required` 账号登录仅返回 `challenge_id`，一次性凭据经 `DeliveryAdapter` 带外投递送达本人；本地/CI 使用 `OutboxDelivery` 写入 `sys_delivery_outbox` 以便核验，生产替换为短信/邮件/OTP 适配器（`AppState::with_delivery`）。挑战完成前不建立可用会话。
+- 审批消费侧（B1-R03）：B1 不提供模块 10 的审批创建/决定接口（属 B4）；`validate_approval`/`validate_setting_approval` 校验审批单绑定 `object_id`、`action`、`source_version` 且一次性消费（`consumed_at/consumed_by`）。B1 集成测试以 SQL 造数模拟已通过审批单，已在测试中以 `fixture_approval` 明确标注为夹具，不代表审批模块已验收。
+- `cms_site` 的 `contacts`、`sys_entity` 的 `legal_no/billing` 等敏感字段：响应默认掩码（仅显式 full 字段策略返回明文），审计写入前脱敏，日志同样脱敏。
 - 客户企业表 `crm_customer` 属模块 02（B2）；B1 的 `iam_member.customer_id` 暂为无物理外键的 UUID，B2 建表后以追加迁移补外键。
 - `cms_site` 的 `logo_id/dark_logo_id/icon_id/published_id` 暂未建物理外键（对应 `sys_file`/`cms_release` 属 B2/B6）；站点装修、域名、发布在 B2。
-- 字段级加密与脱敏展示（联系方式、成本、底价等）待 B2/B4 结合业务字段落地；B1 已保证日志/审计/响应视图不含凭据与联系方式明文。
+- 字段级加密与脱敏展示（成本、底价等业务字段）待 B2/B4 结合业务字段落地；B1 已保证日志/审计/响应视图不含凭据与联系方式/证件号/开票信息明文（站点 `contacts`、主体 `legal_no/billing` 纳入字段策略与审计脱敏）。
 - 幂等重放返回结果对象当前安全视图（`sys_request` 未新增响应快照列，保持数据库设计 V1.0 字段）；若对象在重放前被再次修改，重放视图以当前状态为准。
 - 状态流转响应的 `history_id`：授权类变更取 `iam_policy_event.id`，其余取同事务审计事件 `sys_audit.id`。
 - 本次未部署、未接生产库、未新增基础设施；CI 仅使用临时 PostgreSQL 18 服务容器执行迁移校验与测试。

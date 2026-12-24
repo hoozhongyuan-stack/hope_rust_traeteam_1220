@@ -10,6 +10,8 @@ use hope_core::{
 };
 use hope_db::audit::{self, AuditEvent};
 use rand::RngCore;
+
+use crate::delivery::{DeliveryAdapter, DeliveryMessage};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -78,8 +80,8 @@ pub fn issue_challenge_token() -> (String, String) {
     (token, digest)
 }
 
-/// 登录结果。B1 无通知渠道：挑战原始凭据通过受控响应字段 `proof` 返回（不写日志），
-/// 接入短信/邮件/OTP 渠道后改为渠道投递并移除该字段。
+/// 登录结果。MFA 挑战的一次性凭据仅经带外投递适配器送达目标本人（B1-R01），
+/// 绝不随登录响应返回给口令持有人。
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginResult {
     pub session_token: Option<String>,
@@ -91,7 +93,6 @@ pub struct LoginResult {
     pub expires_at: String,
     pub authenticated: bool,
     pub challenge_id: Option<Uuid>,
-    pub proof: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -167,9 +168,82 @@ async fn staff_scope(
     (dept_id, entity_id)
 }
 
+/// 解析账号的审计隔离范围 `(entity_id, customer_id)`：
+/// 员工按主岗任职所在部门的主体；客户按有效成员关系所属客户企业（B1-R05）。
+pub async fn account_scope(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<(Option<Uuid>, Option<Uuid>)> {
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT realm, employee_id FROM iam_account WHERE id = $1")
+            .bind(account_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(ApiError::internal)?;
+    let Some((realm, employee_id)) = row else {
+        return Ok((None, None));
+    };
+    if realm == "customer" {
+        let customer_id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT customer_id FROM iam_member
+            WHERE account_id = $1 AND state = 'active'
+              AND (ends_at IS NULL OR ends_at > $2)
+            ORDER BY created_at ASC LIMIT 1
+            "#,
+        )
+        .bind(account_id)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(ApiError::internal)?;
+        return Ok((None, customer_id));
+    }
+    let Some(emp_id) = employee_id else {
+        return Ok((None, None));
+    };
+    let dept_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT dept_id FROM org_assignment
+        WHERE employee_id = $1 AND primary_job
+          AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
+        ORDER BY starts_at DESC LIMIT 1
+        "#,
+    )
+    .bind(emp_id)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(ApiError::internal)?;
+    let entity_id: Option<Uuid> = match dept_id {
+        Some(dept) => {
+            sqlx::query_scalar::<_, Option<Uuid>>("SELECT entity_id FROM org_dept WHERE id = $1")
+                .bind(dept)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(ApiError::internal)?
+                .flatten()
+        }
+        None => None,
+    };
+    Ok((entity_id, None))
+}
+
+/// 连接池版本的范围解析（供登录失败等独立审计写入使用）。
+pub async fn account_scope_pool(
+    pool: &PgPool,
+    account_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<(Option<Uuid>, Option<Uuid>)> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    account_scope(&mut conn, account_id, now).await
+}
+
 pub async fn login(
     pool: &PgPool,
     config: &Config,
+    delivery: &dyn DeliveryAdapter,
     now: DateTime<Utc>,
     attempt: LoginAttempt<'_>,
 ) -> AppResult<LoginResult> {
@@ -238,6 +312,10 @@ pub async fn login(
             "pending" => "account pending activation",
             _ => "account locked",
         };
+        // 拒绝事件必须带实体/客户范围，避免落入无范围行被其他主体读取（B1-R05）。
+        let (scope_entity, scope_customer) = account_scope_pool(pool, acc.id, now)
+            .await
+            .unwrap_or((None, None));
         audit::record_denied(
             pool,
             AuditEvent::allow(
@@ -252,7 +330,7 @@ pub async fn login(
             .with_account(Some(acc.id))
             .with_reason(reason)
             .with_origin("api")
-            .with_scope(site_header, None, None),
+            .with_scope(site_header, scope_entity, scope_customer),
         )
         .await;
         if acc.state == "locked" {
@@ -304,6 +382,9 @@ pub async fn login(
                 .await
                 .map_err(ApiError::internal)?;
         }
+        let (scope_entity, scope_customer) = account_scope(&mut tx, acc.id, now)
+            .await
+            .unwrap_or((None, None));
         let event = AuditEvent::allow(
             trace_key,
             acc.id.to_string(),
@@ -320,7 +401,7 @@ pub async fn login(
             "invalid credentials"
         })
         .with_origin("api")
-        .with_scope(site_header, None, None);
+        .with_scope(site_header, scope_entity, scope_customer);
         let mut event = event;
         event.result = "deny";
         audit::write_tx(&mut tx, &event)
@@ -436,7 +517,8 @@ pub async fn login(
     };
 
     if acc.mfa_required {
-        // 挑战完成前不建立有效会话；原始凭据仅受控返回，不写日志。
+        // 挑战完成前不建立有效会话；一次性凭据仅经带外投递适配器送达本人（B1-R01），
+        // 不写日志、不入审计、不随登录响应返回。
         let (proof, digest) = issue_challenge_token();
         let expires_at = now + Duration::minutes(10);
         let challenge_id: Uuid = sqlx::query_scalar(
@@ -458,6 +540,20 @@ pub async fn login(
         .fetch_one(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
+        delivery
+            .deliver(
+                &mut tx,
+                &DeliveryMessage {
+                    purpose: "mfa",
+                    account_id: acc.id,
+                    challenge_id,
+                    recipient: login_name.trim().to_string(),
+                    proof,
+                    expires_at,
+                },
+                now,
+            )
+            .await?;
         let event = AuditEvent::allow(
             trace_key,
             acc.id.to_string(),
@@ -489,7 +585,6 @@ pub async fn login(
             expires_at: hope_core::format_beijing(expires_at),
             authenticated: false,
             challenge_id: Some(challenge_id),
-            proof: Some(proof),
         });
     }
 
@@ -549,7 +644,6 @@ pub async fn login(
         expires_at: hope_core::format_beijing(expires_at),
         authenticated: true,
         challenge_id: None,
-        proof: None,
     })
 }
 
@@ -565,15 +659,15 @@ pub struct VerifyResult {
 }
 
 /// API-09-009 完成二次验证：成功一次即失效并签发会话；挑战完成前无有效会话。
+/// 业务写入在调用方幂等事务内完成（B1-R07）；失败时由调用方提交 attempts 递增与失败标记。
 pub async fn verify_mfa(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     config: &Config,
     now: DateTime<Utc>,
     challenge_id: Uuid,
     proof: &str,
     trace_key: &str,
 ) -> AppResult<VerifyResult> {
-    let mut tx = pool.begin().await.map_err(ApiError::internal)?;
     let row = sqlx::query_as::<
         _,
         (
@@ -592,7 +686,7 @@ pub async fn verify_mfa(
         "#,
     )
     .bind(challenge_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     let Some((account_id, purpose, digest, expires_at, used_at, attempts, context)) = row else {
@@ -614,11 +708,10 @@ pub async fn verify_mfa(
         )
         .bind(challenge_id)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-        // 失败尝试数必须落库（独立提交），不能被错误回滚。
-        tx.commit().await.map_err(ApiError::internal)?;
+        // 失败尝试数与幂等失败标记由调用方 fail_write 同事务提交，不会被错误回滚。
         return Err(ApiError::conflict(
             "09_009_CHALLENGE_INVALID",
             "验证失败或已失效",
@@ -628,7 +721,7 @@ pub async fn verify_mfa(
         "SELECT realm, state, employee_id, auth_epoch FROM iam_account WHERE id = $1 FOR UPDATE",
     )
     .bind(account_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::conflict("09_009_CHALLENGE_INVALID", "验证失败或已失效"))?;
@@ -652,14 +745,14 @@ pub async fn verify_mfa(
         .and_then(|s| Uuid::parse_str(s).ok());
     let device = context.get("device").and_then(|v| v.as_str());
     let (dept_id, entity_id) = match realm {
-        Realm::Staff => staff_scope(&mut tx, acc.2, now).await,
+        Realm::Staff => staff_scope(tx, acc.2, now).await,
         Realm::Customer => (None, None),
     };
     let customer_id: Option<Uuid> = match (realm, member_id) {
         (Realm::Customer, Some(mid)) => {
             sqlx::query_scalar("SELECT customer_id FROM iam_member WHERE id = $1")
                 .bind(mid)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(ApiError::internal)?
         }
@@ -670,7 +763,7 @@ pub async fn verify_mfa(
     )
     .bind(challenge_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     let token = generate_token();
@@ -693,7 +786,7 @@ pub async fn verify_mfa(
     .bind(acc.3)
     .bind(now)
     .bind(expires_at)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     let event = AuditEvent::allow(
@@ -708,10 +801,9 @@ pub async fn verify_mfa(
     .with_account(Some(account_id))
     .with_origin("api")
     .with_scope(site_id, entity_id, customer_id);
-    audit::write_tx(&mut tx, &event)
+    audit::write_tx(tx, &event)
         .await
         .map_err(ApiError::internal)?;
-    tx.commit().await.map_err(ApiError::internal)?;
     let _ = dept_id;
     Ok(VerifyResult {
         csrf_token: csrf_token_for(&token),
@@ -724,20 +816,20 @@ pub async fn verify_mfa(
     })
 }
 
+/// API-09-010 结束当前会话：业务写入在调用方幂等事务内完成（B1-R07），
+/// 审计带站点/主体/客户范围（B1-R05）。
 pub async fn logout(
-    pool: &PgPool,
-    session_id: Uuid,
-    account_id: Uuid,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &Principal,
     now: DateTime<Utc>,
     trace_key: &str,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await.map_err(ApiError::internal)?;
     let affected = sqlx::query(
         "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND revoked_at IS NULL",
     )
-    .bind(session_id)
+    .bind(principal.session_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .rows_affected();
@@ -748,22 +840,26 @@ pub async fn logout(
         ));
     }
     audit::write_tx(
-        &mut tx,
+        tx,
         &AuditEvent::allow(
             trace_key,
-            account_id.to_string(),
+            principal.account_id.to_string(),
             "auth.logout",
             "iam_session",
-            Some(session_id),
+            Some(principal.session_id),
             Some(json!({"before": {"revoked": false}, "after": {"revoked": true}})),
             now,
         )
-        .with_account(Some(account_id))
-        .with_origin("api"),
+        .with_account(Some(principal.account_id))
+        .with_origin("api")
+        .with_scope(
+            principal.site_id,
+            principal.entity_id,
+            principal.customer_id,
+        ),
     )
     .await
     .map_err(ApiError::internal)?;
-    tx.commit().await.map_err(ApiError::internal)?;
     Ok(())
 }
 
@@ -783,14 +879,14 @@ pub async fn revoke_session(
             "退出原因必填且不超过 300 字符",
         ));
     }
-    let row = sqlx::query_as::<_, (Uuid, Option<DateTime<Utc>>, i64)>(
-        "SELECT account_id, revoked_at, row_version FROM iam_session WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (Uuid, Option<DateTime<Utc>>, i64, Option<Uuid>)>(
+        "SELECT account_id, revoked_at, row_version, site_id FROM iam_session WHERE id = $1 FOR UPDATE",
     )
     .bind(target_session_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let Some((owner, revoked_at, row_version)) = row else {
+    let Some((owner, revoked_at, row_version, session_site)) = row else {
         return Err(ApiError::not_found());
     };
     crate::service::check_if_match(true, if_match, row_version)?;
@@ -808,6 +904,8 @@ pub async fn revoke_session(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let (scope_entity, scope_customer) =
+        account_scope(tx, owner, now).await.unwrap_or((None, None));
     audit::write_tx(
         tx,
         &AuditEvent::allow(
@@ -824,7 +922,8 @@ pub async fn revoke_session(
         )
         .with_account(Some(actor_account_id))
         .with_reason(reason.trim())
-        .with_origin("api"),
+        .with_origin("api")
+        .with_scope(session_site, scope_entity, scope_customer),
     )
     .await
     .map_err(ApiError::internal)?;

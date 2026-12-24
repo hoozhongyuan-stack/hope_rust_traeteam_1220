@@ -1,5 +1,6 @@
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::IntoResponse;
 use hope_core::{ApiError, TargetObject};
 use hope_iam::models::{
     AccessCheck, AssignHead, ContextSwitch, CreateAccount, CreateAssignment, CreateBinding,
@@ -14,7 +15,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, ApiQuery, Auth, RequestCtx};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
+    start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -71,7 +73,11 @@ pub async fn create_dept(
     finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"dept_id": id, "id": id})))
+    let rv = row_version_of(&state, "org_dept", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"dept_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn update_dept(
@@ -184,9 +190,10 @@ pub async fn set_head(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
+    let rv = row_version_of(&state, "org_head", head_id).await;
     Ok(ApiOk::new(
         &req_id,
-        json!({"head_id": head_id, "id": head_id}),
+        json!({"head_id": head_id, "id": head_id, "row_version": rv}),
     ))
 }
 
@@ -236,7 +243,11 @@ pub async fn create_position(
     finish_write(&state, tx, &principal, action, &headers, "org_position", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"position_id": id, "id": id})))
+    let rv = row_version_of(&state, "org_position", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"position_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn position_roles(
@@ -427,7 +438,11 @@ pub async fn create_employee(
     finish_write(&state, tx, &principal, action, &headers, "org_employee", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"employee_id": id, "id": id})))
+    let rv = row_version_of(&state, "org_employee", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"employee_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn update_employee(
@@ -516,7 +531,11 @@ pub async fn create_assignment(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"assignment_id": id, "id": id})))
+    let rv = row_version_of(&state, "org_assignment", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"assignment_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn create_handover(
@@ -566,7 +585,11 @@ pub async fn create_handover(
     finish_write(&state, tx, &principal, action, &headers, "org_handover", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"handover_id": id, "id": id})))
+    let rv = row_version_of(&state, "org_handover", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"handover_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn transition_handover(
@@ -781,7 +804,15 @@ pub async fn create_account(
         action,
         "iam_account",
         None,
-        hope_iam::create_account(&mut tx, &wctx, employee_id, if_match(&headers), &body).await
+        hope_iam::create_account(
+            &mut tx,
+            &wctx,
+            state.delivery.as_ref(),
+            employee_id,
+            if_match(&headers),
+            &body
+        )
+        .await
     );
     let account_id = data["account_id"]
         .as_str()
@@ -840,6 +871,7 @@ pub async fn reset_account(
         hope_iam::issue_reset_challenge(
             &mut tx,
             &wctx,
+            state.delivery.as_ref(),
             account_id,
             if_match(&headers),
             &body.reason
@@ -967,6 +999,7 @@ pub async fn transition_account(
         hope_iam::reopen_account(
             &mut tx,
             &wctx,
+            state.delivery.as_ref(),
             account_id,
             if_match(&headers),
             &body.reason,
@@ -1036,9 +1069,10 @@ pub async fn create_binding(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
+    let rv = row_version_of(&state, "iam_binding", binding_id).await;
     Ok(ApiOk::new(
         &req_id,
-        json!({"binding_id": binding_id, "id": binding_id}),
+        json!({"binding_id": binding_id, "id": binding_id, "row_version": rv}),
     ))
 }
 
@@ -1080,7 +1114,11 @@ pub async fn create_role(
     finish_write(&state, tx, &principal, action, &headers, "iam_role", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"role_id": id, "id": id})))
+    let rv = row_version_of(&state, "iam_role", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"role_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn update_role(
@@ -1202,7 +1240,11 @@ pub async fn create_rule(
     finish_write(&state, tx, &principal, action, &headers, "iam_rule", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"rule_id": id, "id": id})))
+    let rv = row_version_of(&state, "iam_rule", id).await;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"rule_id": id, "id": id, "row_version": rv}),
+    ))
 }
 
 pub async fn access_check(
@@ -1405,7 +1447,7 @@ pub async fn switch_context(
     headers: HeaderMap,
     Auth(principal): Auth,
     ApiJson(body): ApiJson<ContextSwitch>,
-) -> ApiResult {
+) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
     if principal.realm != hope_core::Realm::Customer {
         return Err(api_err(
@@ -1418,7 +1460,7 @@ pub async fn switch_context(
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
-        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v).into_response()),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
@@ -1432,6 +1474,10 @@ pub async fn switch_context(
         Some(body.member_id),
         hope_iam::switch_context(&mut tx, &wctx, &body).await
     );
+    let new_token = data
+        .get("session_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     finish_write(
         &state,
         tx,
@@ -1443,7 +1489,12 @@ pub async fn switch_context(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
+    // 轮换后的新会话凭据经安全 Cookie 下发，旧会话令牌立即失效（B1-R07）。
+    let resp = ApiOk::new(&req_id, data).into_response();
+    Ok(crate::handlers::auth::with_cookie(
+        resp,
+        new_token.as_deref(),
+    ))
 }
 
 pub async fn me_profile(

@@ -5,15 +5,16 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::auth::{hash_password, hash_token, issue_challenge_token};
+use crate::auth::{account_scope, hash_password, hash_token, issue_challenge_token};
+use crate::delivery::{DeliveryAdapter, DeliveryMessage};
 use crate::models::{
     AssignHead, CompletePassword, CreateAccount, CreateAssignment, CreateBinding, CreateDept,
     CreateEmployee, CreateHandover, CreatePosition, CreateRole, CreateRule, PositionRoles,
     ReassignItem, TransitionOutcome, UpdateDept, UpdateEmployee, UpdateRole,
 };
 use crate::service::{
-    WriteCtx, caller_can_grant_role, caller_can_manage_dept, check_if_match, check_rule_grant,
-    require_len, validate_approval, write_audit, write_policy_event,
+    ApprovalBinding, WriteCtx, caller_can_grant_role, caller_can_manage_dept, check_if_match,
+    check_rule_grant, require_len, validate_approval, write_audit, write_policy_event,
 };
 use crate::state::{SM0901_1, SM0903_1, SM0905_1, SM0907_1, SM0908_1, SM0909_1, SM0916_1};
 
@@ -519,11 +520,17 @@ pub async fn update_position_roles(
         }
     }
     if !sensitive_ids.is_empty() {
+        let binding = ApprovalBinding {
+            resource: "iam_role",
+            object_id: position_id,
+            action: "org_position.config_roles",
+            source_version: pos.0,
+        };
         validate_approval(
             tx,
             ctx.principal,
             input.approval_id,
-            "iam_role",
+            &binding,
             "09_085_ROLE_INVALID",
             ctx.now,
         )
@@ -1092,11 +1099,35 @@ pub async fn transition_employee(
         _ => {}
     }
     let new_version = row.1 + 1;
+    // B1-R10：休假移出分配池（停接单/不在岗）；返岗重新验证岗位并重算接单资格；离职同样移出。
+    let is_leave = transition.code == "SM0905-1-A02";
+    let is_return = transition.code == "SM0905-1-A03";
+    let return_eligible = if is_return {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM org_assignment a
+                JOIN org_position p ON p.id = a.position_id
+                WHERE a.employee_id = $1 AND a.primary_job AND p.active
+                  AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            )
+            "#,
+        )
+        .bind(id)
+        .bind(ctx.now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+    } else {
+        false
+    };
     sqlx::query(
         r#"
         UPDATE org_employee
         SET state = $2,
             resigned_on = CASE WHEN $2 = 'departed' THEN COALESCE(resigned_on, $3) ELSE resigned_on END,
+            on_duty = CASE WHEN $2 = 'departed' OR $6 THEN false WHEN $7 THEN true ELSE on_duty END,
+            accepts_lead = CASE WHEN $2 = 'departed' OR $6 THEN false WHEN $7 THEN $8 ELSE accepts_lead END,
             updated_at = $4, row_version = $5
         WHERE id = $1
         "#,
@@ -1106,10 +1137,19 @@ pub async fn transition_employee(
     .bind(today_beijing(ctx.now))
     .bind(ctx.now)
     .bind(new_version)
+    .bind(is_leave)
+    .bind(is_return)
+    .bind(return_eligible)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let mut side_effects = json!({});
+    let mut side_effects = if is_leave {
+        json!({"removed_from_pool": true, "on_duty": false, "accepts_lead": false})
+    } else if is_return {
+        json!({"on_duty": true, "accepts_lead": return_eligible, "recomputed_eligibility": true})
+    } else {
+        json!({})
+    };
     if transition.to == "departed" {
         // 1) 结束全部有效任职
         let ended: Vec<Uuid> = sqlx::query_scalar(
@@ -1451,6 +1491,7 @@ pub async fn transition_handover_item(
 pub async fn create_account(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
+    delivery: &dyn DeliveryAdapter,
     employee_id: Uuid,
     if_match: Option<&str>,
     input: &CreateAccount,
@@ -1521,6 +1562,26 @@ pub async fn create_account(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    // 激活凭据仅经带外投递送达员工本人，管理员接口响应不返回 proof（B1-R02）。
+    delivery
+        .deliver(
+            tx,
+            &DeliveryMessage {
+                purpose: "activate",
+                account_id,
+                challenge_id,
+                recipient: input.login.trim().to_string(),
+                proof,
+                expires_at,
+            },
+            ctx.now,
+        )
+        .await?;
+    let row_version: i64 = sqlx::query_scalar("SELECT row_version FROM iam_account WHERE id = $1")
+        .bind(account_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
     write_policy_event(
         tx,
         ctx,
@@ -1550,23 +1611,24 @@ pub async fn create_account(
     Ok(json!({
         "account_id": account_id,
         "id": account_id,
-        "challenge_id": challenge_id,
-        "proof": proof,
+        "row_version": row_version,
         "expires_at": hope_core::format_beijing(expires_at)
     }))
 }
 
-/// 发起密码重置：返回挑战编号、到期时间与受控一次性凭据（不写日志、不落明文）。
+/// 发起密码重置：一次性凭据仅经带外投递送达目标员工本人（B1-R02），
+/// 响应仅返回到期时间，管理员不得取得 proof 代设密码。
 pub async fn issue_reset_challenge(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
+    delivery: &dyn DeliveryAdapter,
     account_id: Uuid,
     if_match: Option<&str>,
     reason: &str,
 ) -> AppResult<Value> {
     require_len("reason", reason, 1, 300)?;
-    let row = sqlx::query_as::<_, (String, i64)>(
-        "SELECT state, row_version FROM iam_account WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT state, row_version, login FROM iam_account WHERE id = $1 FOR UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut **tx)
@@ -1593,6 +1655,20 @@ pub async fn issue_reset_challenge(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    delivery
+        .deliver(
+            tx,
+            &DeliveryMessage {
+                purpose: "reset",
+                account_id,
+                challenge_id,
+                recipient: row.2.clone(),
+                proof,
+                expires_at,
+            },
+            ctx.now,
+        )
+        .await?;
     write_audit(
         tx,
         ctx,
@@ -1608,9 +1684,6 @@ pub async fn issue_reset_challenge(
     )
     .await?;
     Ok(json!({
-        "account_id": account_id,
-        "challenge_id": challenge_id,
-        "proof": proof,
         "expires_at": hope_core::format_beijing(expires_at)
     }))
 }
@@ -1655,14 +1728,21 @@ pub async fn complete_password(
             "失效或不匹配",
         ));
     }
-    let account = sqlx::query_as::<_, (String, i64)>(
-        "SELECT state, auth_epoch FROM iam_account WHERE id = $1 FOR UPDATE",
+    let account = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT state, auth_epoch, realm FROM iam_account WHERE id = $1 FOR UPDATE",
     )
     .bind(challenge.0)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::state_conflict("09_012_RESET_INVALID", "失效或不匹配"))?;
+    // 凭据持有人无会话上下文：按目标账号解析实体/客户范围写入审计（B1-R05）。
+    let (scope_entity, scope_customer) = account_scope(tx, challenge.0, ctx.now)
+        .await
+        .unwrap_or((None, None));
+    let mut scoped = ctx.clone();
+    scoped.entity_id = scope_entity;
+    scoped.customer_id = scope_customer;
     if account.0 == "disabled" {
         return Err(ApiError::state_conflict(
             "09_012_RESET_INVALID",
@@ -1709,7 +1789,7 @@ pub async fn complete_password(
     .map_err(ApiError::internal)?;
     write_policy_event(
         tx,
-        ctx,
+        &scoped,
         "account",
         challenge.0,
         Some(json!({"state": account.0})),
@@ -1719,7 +1799,7 @@ pub async fn complete_password(
     .await?;
     write_audit(
         tx,
-        ctx,
+        &scoped,
         "auth.password.complete",
         "iam_account",
         Some(challenge.0),
@@ -1755,14 +1835,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub async fn reopen_account(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
+    delivery: &dyn DeliveryAdapter,
     account_id: Uuid,
     if_match: Option<&str>,
     reason: &str,
     evidence_ids: Option<&[Uuid]>,
 ) -> AppResult<Value> {
     require_len("reason", reason, 1, 500)?;
-    let row = sqlx::query_as::<_, (String, i64, Option<Uuid>)>(
-        "SELECT state, row_version, employee_id FROM iam_account WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (String, i64, Option<Uuid>, String)>(
+        "SELECT state, row_version, employee_id, login FROM iam_account WHERE id = $1 FOR UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut **tx)
@@ -1788,12 +1869,15 @@ pub async fn reopen_account(
         && !ids.is_empty()
     {
         for id in ids {
-            let ok: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1)")
-                    .bind(id)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(ApiError::internal)?;
+            // 凭据须为本人名下且已就绪的文件（B1-R10）。
+            let ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1 AND status = 'ready' AND owner_id = $2)",
+            )
+            .bind(id)
+            .bind(ctx.principal.account_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
             if !ok {
                 return Err(ApiError::state_conflict(
                     "09_051_EVIDENCE",
@@ -1842,6 +1926,21 @@ pub async fn reopen_account(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    // 重开重新签发的激活邀请仅经带外投递送达员工本人（B1-R02）。
+    delivery
+        .deliver(
+            tx,
+            &DeliveryMessage {
+                purpose: "activate",
+                account_id,
+                challenge_id,
+                recipient: row.3.clone(),
+                proof,
+                expires_at,
+            },
+            ctx.now,
+        )
+        .await?;
     let history_id = write_policy_event(
         tx,
         ctx,
@@ -1878,10 +1977,7 @@ pub async fn reopen_account(
         "state": transition.to,
         "row_version": new_version,
         "action_code": transition.code,
-        "history_id": history_id,
-        "challenge_id": challenge_id,
-        "proof": proof,
-        "expires_at": hope_core::format_beijing(expires_at)
+        "history_id": history_id
     }))
 }
 
@@ -2343,6 +2439,12 @@ pub async fn create_binding(
         .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    let binding_approval = ApprovalBinding {
+        resource: "iam_binding",
+        object_id: account_id,
+        action: "iam_account.binding",
+        source_version: acc.2,
+    };
     let mut approval_id = input.approval_id;
     if role_sensitive {
         approval_id = Some(
@@ -2350,19 +2452,19 @@ pub async fn create_binding(
                 tx,
                 ctx.principal,
                 input.approval_id,
-                "iam_binding",
+                &binding_approval,
                 "09_020_GRANT_EXCESS",
                 ctx.now,
             )
             .await?,
         );
     } else if let Some(aid) = input.approval_id {
-        // 非敏感角色若提交审批单，也须真实有效
+        // 非敏感角色若提交审批单，也须真实有效并绑定目标对象与原版本
         validate_approval(
             tx,
             ctx.principal,
             Some(aid),
-            "iam_binding",
+            &binding_approval,
             "09_020_GRANT_EXCESS",
             ctx.now,
         )
@@ -2475,42 +2577,42 @@ pub async fn create_rule(
             "截止时间必须晚于开始时间",
         ));
     }
-    let (role_id, account_id, member_id) = match input.subject_kind.as_str() {
+    let (role_id, account_id, member_id, subject_version) = match input.subject_kind.as_str() {
         "role" => {
-            let ok: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM iam_role WHERE id = $1)")
+            let rv: Option<i64> =
+                sqlx::query_scalar("SELECT row_version FROM iam_role WHERE id = $1")
                     .bind(input.subject_id)
-                    .fetch_one(&mut **tx)
+                    .fetch_optional(&mut **tx)
                     .await
                     .map_err(ApiError::internal)?;
-            if !ok {
+            let Some(rv) = rv else {
                 return Err(ApiError::invalid_field("subject_id", "角色不存在"));
-            }
-            (Some(input.subject_id), None, None)
+            };
+            (Some(input.subject_id), None, None, rv)
         }
         "account" => {
-            let ok: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM iam_account WHERE id = $1)")
+            let rv: Option<i64> =
+                sqlx::query_scalar("SELECT row_version FROM iam_account WHERE id = $1")
                     .bind(input.subject_id)
-                    .fetch_one(&mut **tx)
+                    .fetch_optional(&mut **tx)
                     .await
                     .map_err(ApiError::internal)?;
-            if !ok {
+            let Some(rv) = rv else {
                 return Err(ApiError::invalid_field("subject_id", "账号不存在"));
-            }
-            (None, Some(input.subject_id), None)
+            };
+            (None, Some(input.subject_id), None, rv)
         }
         _ => {
-            let ok: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM iam_member WHERE id = $1)")
+            let rv: Option<i64> =
+                sqlx::query_scalar("SELECT row_version FROM iam_member WHERE id = $1")
                     .bind(input.subject_id)
-                    .fetch_one(&mut **tx)
+                    .fetch_optional(&mut **tx)
                     .await
                     .map_err(ApiError::internal)?;
-            if !ok {
+            let Some(rv) = rv else {
                 return Err(ApiError::invalid_field("subject_id", "客户成员不存在"));
-            }
-            (None, None, Some(input.subject_id))
+            };
+            (None, None, Some(input.subject_id), rv)
         }
     };
     // 09_021_RULE_SCOPE / 09_021_FIELD_EXCESS：范围与字段不得超出调用人自身权限
@@ -2526,9 +2628,16 @@ pub async fn create_rule(
         ctx.now,
     )
     .await?;
-    // 敏感规则（通配资源、显式禁止、放开敏感字段明文）须独立复核
+    // 敏感规则（通配资源、显式禁止、越界敏感资源、放开敏感字段明文）须独立复核（B1-R04）
     let has_full_field = input.field_modes.modes.iter().any(|m| m == "full");
-    let sensitive = input.resource.trim() == "*" || has_full_field;
+    let sensitive_resource = matches!(input.resource.trim(), "*" | "iam_member" | "sys_audit");
+    let sensitive = sensitive_resource || input.effect == "deny" || has_full_field;
+    let binding_approval = ApprovalBinding {
+        resource: "iam_rule",
+        object_id: input.subject_id,
+        action: "iam_rule.create",
+        source_version: subject_version,
+    };
     let mut approval_id = input.approval_id;
     if sensitive {
         let code = if has_full_field {
@@ -2541,7 +2650,7 @@ pub async fn create_rule(
                 tx,
                 ctx.principal,
                 input.approval_id,
-                "iam_rule",
+                &binding_approval,
                 code,
                 ctx.now,
             )
@@ -2552,7 +2661,7 @@ pub async fn create_rule(
             tx,
             ctx.principal,
             Some(aid),
-            "iam_rule",
+            &binding_approval,
             "09_021_RULE_SCOPE",
             ctx.now,
         )
