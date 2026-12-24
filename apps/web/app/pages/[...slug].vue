@@ -32,6 +32,7 @@ import ConsultToolbar from '../components/ConsultToolbar.vue'
 const route = useRoute()
 const reqFetch = useRequestFetch()
 const reqHeaders = useRequestHeaders(['user-agent'])
+const ssrInternalHeaders = import.meta.server ? useRequestHeaders(['cookie', 'host', 'user-agent']) : {}
 const blocksCompRef = ref<InstanceType<typeof SnapshotBlocks> | null>(null)
 
 const pagePath = computed(() => {
@@ -67,10 +68,9 @@ function isUuid(v: string): boolean {
 const { data: loaded } = await useAsyncData<LoaderPayload>(
   () => `render:${pagePath.value}:${terminal.value}`,
   async () => {
-    const ssrHeaders = import.meta.server ? useRequestHeaders(['cookie', 'host']) : {}
     const api = (await reqFetch('/api/public/render', {
       query: { path: pagePath.value, terminal: terminal.value },
-      headers: ssrHeaders,
+      headers: import.meta.server ? ssrInternalHeaders : {},
     }).catch(() => null)) as PageRenderApiResponse | null
 
     const fallbackApi: PageRenderApiResponse = api || {
@@ -100,6 +100,7 @@ const { data: loaded } = await useAsyncData<LoaderPayload>(
       try {
         const r = (await reqFetch(`/api/public/forms/${encodeURIComponent(fid)}`, {
           query: { page_path: pagePath.value, terminal: terminal.value },
+          headers: import.meta.server ? ssrInternalHeaders : {},
         })) as Record<string, unknown>
         if (r && r.data && typeof r.data === 'object') return r.data as PublicFormDefinition
         return null
@@ -127,10 +128,13 @@ const { data: loaded } = await useAsyncData<LoaderPayload>(
       const kw = queryString('keyword')
       const kind = queryString('kind')
       const cursor = queryString('cursor')
+      const limitRaw = Number(queryString('limit'))
+      const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 100 ? String(limitRaw) : '20'
       if (kw || cursor) {
         try {
           const sr = (await reqFetch('/api/public/search', {
-            query: { keyword: kw, kind: kind || undefined, cursor: cursor || undefined, limit: '20' },
+            query: { keyword: kw, kind: kind || undefined, cursor: cursor || undefined, limit },
+            headers: import.meta.server ? ssrInternalHeaders : {},
           })) as Record<string, unknown>
           if (sr && sr.data && typeof sr.data === 'object') searchResult = sr.data as SearchResponse
         } catch (err: unknown) {
@@ -367,9 +371,18 @@ const backToListHref = computed(() => {
 
 const articleMeta = computed(() => {
   const seo = render.value?.seo || {}
-  const author = str(seo.author, 60)
-  const source = str(seo.source, 80)
-  const dateRaw = str(seo.published_at || seo.date, 40)
+  // 正式 seo 仅含 description/canonical/robots；作者与发布时间由发布快照区块 props 提供（缺省回退 seo 兼容字段）
+  let bAuthor = ''
+  let bSource = ''
+  let bDate = ''
+  for (const b of nonChromeBlocks.value) {
+    if (!bAuthor) bAuthor = str(b.props.author, 60)
+    if (!bSource) bSource = str(b.props.source, 80)
+    if (!bDate) bDate = str(b.props.published_at || b.props.date, 40)
+  }
+  const author = str(seo.author, 60) || bAuthor
+  const source = str(seo.source, 80) || bSource
+  const dateRaw = str(seo.published_at || seo.date, 40) || bDate
   return {
     author,
     source,
@@ -430,6 +443,10 @@ const statusVariant = computed<'site_unavailable' | 'page_unavailable' | 'upstre
 
 const searchKind = computed(() => queryString('kind'))
 const searchCursor = computed(() => queryString('cursor'))
+const searchLimit = computed(() => {
+  const n = Number(queryString('limit'))
+  return Number.isInteger(n) && n >= 1 && n <= 100 ? String(n) : ''
+})
 
 const showToolbar = computed(
   () => api.value.status === 'ok' && chrome.value.consultEnabled && uiCode.value !== 'UI-01-11' && !audienceBlocked.value,
@@ -452,6 +469,7 @@ const showToolbar = computed(
           :host="api.host"
           :path="pagePath"
           :http-status="api.httpStatus"
+          :code="api.code"
           :show-home-link="false"
         />
       </main>
@@ -804,6 +822,7 @@ const showToolbar = computed(
                   :error-code="loaded?.searchError?.code || ''"
                   :error-message="loaded?.searchError?.message || ''"
                   :cursor="searchCursor"
+                  :limit="searchLimit"
                 />
               </div>
             </section>

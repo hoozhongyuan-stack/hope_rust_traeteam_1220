@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// UI-01-09 / API-01-002：站内搜索（GET 表单无脚本可提交，真实分页链接，XSS 安全文本回显）
+// UI-01-09 / API-01-002：站内搜索（直连后端公开检索，o:<offset> 真实游标分页，无降级提示，XSS 安全文本回显）
 import { computed, ref } from 'vue'
 import type { SearchResponse } from '#shared/types/cms'
 
@@ -12,6 +12,7 @@ const props = withDefaults(
     errorMessage?: string
     basePath?: string
     cursor?: string
+    limit?: string
   }>(),
   {
     initialKeyword: '',
@@ -21,6 +22,7 @@ const props = withDefaults(
     errorMessage: '',
     basePath: '/search',
     cursor: '',
+    limit: '',
   },
 )
 
@@ -40,6 +42,7 @@ function buildHref(kw: string, kind: string, cursor?: string): string {
   if (kw.trim()) q.set('keyword', kw.trim())
   if (kind) q.set('kind', kind)
   if (cursor) q.set('cursor', cursor)
+  if (props.limit) q.set('limit', props.limit)
   const qs = q.toString()
   return qs ? `${props.basePath}?${qs}` : props.basePath
 }
@@ -55,6 +58,11 @@ function onSubmit(e: SubmitEvent) {
 }
 
 const hasKeyword = computed(() => props.initialKeyword.trim().length > 0)
+const errorText = computed(() => {
+  if (props.errorMessage) return props.errorMessage
+  if (props.errorCode === '01_002_KEYWORD') return '检索词无效（01_002_KEYWORD）：请输入 1 至 100 个字符的检索词，或检查分页游标。'
+  return '检索服务暂不可用，请稍后重试。'
+})
 </script>
 
 <template>
@@ -73,9 +81,10 @@ const hasKeyword = computed(() => props.initialKeyword.trim().length > 0)
         aria-describedby="site-search-hint"
       />
       <input v-if="initialKind" type="hidden" name="kind" :value="initialKind" />
+      <input v-if="limit" type="hidden" name="limit" :value="limit" />
       <button type="submit" class="btn btn-primary">搜索</button>
     </form>
-    <p id="site-search-hint" class="req-note" style="margin-top: 8px">检索范围：当前域名站点已发布的公开内容，不包含草稿、客户中心与未授权资料。</p>
+    <p id="site-search-hint" class="req-note" style="margin-top: 8px">检索范围：当前域名站点生效发布批次中的公开内容（API-01-002），不包含草稿、客户中心与未授权资料。</p>
     <p v-if="inputError" class="field-error" role="alert" style="margin-top: 4px">{{ inputError }}</p>
 
     <nav class="chip-row" aria-label="内容类型筛选" style="margin-top: 20px; margin-bottom: 24px">
@@ -89,15 +98,12 @@ const hasKeyword = computed(() => props.initialKeyword.trim().length > 0)
       >{{ k.label }}</a>
     </nav>
 
-    <div v-if="errorMessage || errorCode === '01_002_KEYWORD'" class="alert alert-warn" role="alert" data-testid="search-error">
-      {{ errorMessage || '检索词无效，请输入 1 至 100 个字符的检索词。' }}
+    <div v-if="errorMessage || errorCode" class="alert alert-warn" role="alert" data-testid="search-error">
+      <span v-if="errorCode" class="status-code-badge" style="margin-right: 8px">{{ errorCode }}</span>
+      {{ errorText }}
     </div>
 
-    <div v-if="initialResult && !errorMessage" class="search-results" data-testid="search-results">
-      <p v-if="!initialResult.upstreamAvailable" class="alert alert-info" data-testid="search-degraded-note">
-        {{ initialResult.sourceNote }}
-      </p>
-
+    <div v-else-if="initialResult" class="search-results" data-testid="search-results">
       <template v-if="initialResult.items.length">
         <p style="color: #52617a; margin-bottom: 16px">
           找到与「<strong style="color: #17253d">{{ initialKeyword }}</strong>」相关的公开内容{{ initialResult.has_more ? '（当前分页如下）' : ` ${initialResult.items.length} 条` }}：
@@ -125,7 +131,7 @@ const hasKeyword = computed(() => props.initialKeyword.trim().length > 0)
       </nav>
     </div>
 
-    <div v-else-if="!hasKeyword && !errorMessage" class="empty-state" data-testid="search-guide">
+    <div v-else-if="!hasKeyword" class="empty-state" data-testid="search-guide">
       <h3 style="color: #17253d">输入关键词开始检索本站公开内容</h3>
       <p>热门入口：</p>
       <div style="display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-top: 12px">

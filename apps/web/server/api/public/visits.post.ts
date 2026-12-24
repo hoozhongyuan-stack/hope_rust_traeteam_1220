@@ -1,16 +1,17 @@
-import { reportPublicVisit, resolveHostFromHeaders } from '../../utils/public-core'
+import { reportPublicVisit, resolveAuthorityFromHeaders } from '../../utils/public-core'
 
 // API-01-005 访问事件登记代理（失败不影响阅读）
 export default defineEventHandler(async (event) => {
   setResponseHeader(event, 'Cache-Control', 'no-store, private, max-age=0')
   const config = useRuntimeConfig()
-  const host = resolveHostFromHeaders(event.node.req.headers, config.trustProxy)
-  if (!host) {
-    setResponseStatus(event, 422)
-    return { code: '01_001_SITE', message: '无法识别请求域名' }
-  }
+  const authority = resolveAuthorityFromHeaders(event.node.req.headers, config.trustProxy)
   const body = await readBody(event)
-  const res = await reportPublicVisit(config.apiBaseUrl, { host, body })
+  const res = await reportPublicVisit(config.apiBaseUrl, {
+    authority,
+    originHeader: getHeader(event, 'origin'),
+    refererHeader: getHeader(event, 'referer'),
+    body,
+  })
   setResponseStatus(event, res.status)
   return res.body
 })

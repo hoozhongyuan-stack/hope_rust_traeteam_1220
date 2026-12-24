@@ -19,9 +19,9 @@ export default defineEventHandler(async (event) => {
   if (!host) {
     const payload: PageRenderApiResponse = {
       status: 'site_unavailable',
-      httpStatus: 503,
-      code: '01_001_SITE',
-      message: '域名不可用',
+      httpStatus: 403,
+      code: 'ORIGIN_FORBIDDEN',
+      message: '请求 Host 非法或缺失',
       host: '',
       path,
       terminal,
@@ -53,7 +53,8 @@ export default defineEventHandler(async (event) => {
   if (main.kind === 'ok') {
     const policy = resolvePortalPolicy(main.data, normalizeBlocks(main.data.blocks))
     renderOut = sanitizeRenderForTransport(main.data, policy, false)
-    // 检查 audience：仅服务端核验为 customer 会话后才把正文块下发给浏览器（含 SSR HTML 与 __NUXT_DATA__）
+    // 检查 audience（正式 seo 只含 description/canonical/robots，受限范围声明在区块 props.audience）：
+    // 仅服务端核验为 customer 会话后才把正文块下发给浏览器（含 SSR HTML 与 __NUXT_DATA__）
     let audience = str(main.data.seo?.audience, 24)
     if (!audience) {
       for (const b of normalizeBlocks(main.data.blocks)) {

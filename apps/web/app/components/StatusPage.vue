@@ -10,6 +10,7 @@ const props = withDefaults(
     brandName?: string
     contacts?: { phones?: string[]; emails?: string[]; addresses?: string[] } | null
     httpStatus?: number
+    code?: string
     showHomeLink?: boolean
   }>(),
   {
@@ -17,6 +18,7 @@ const props = withDefaults(
     brandName: '',
     contacts: null,
     httpStatus: 404,
+    code: '',
     showHomeLink: false,
   },
 )
@@ -38,8 +40,8 @@ const statusDesc = computed(() => {
 })
 
 const badgeText = computed(() => {
-  if (props.variant === 'page_unavailable') return 'HTTP 404 · 页面不可用'
-  return `HTTP ${props.httpStatus || 503} · 暂停访问`
+  if (props.variant === 'page_unavailable') return `HTTP 404 · ${props.code || '01_001_PAGE'}`
+  return `HTTP ${props.httpStatus || 409} · ${props.code || 'SITE_UNAVAILABLE'}`
 })
 
 const showBrandHeader = computed(() => props.variant === 'page_unavailable' && Boolean(props.brandName))

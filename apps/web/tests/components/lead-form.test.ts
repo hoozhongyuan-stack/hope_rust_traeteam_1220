@@ -253,6 +253,24 @@ describe('版本升级、停用、错误定位、限频与附件边界（S18-F01
     expect(wrapper.html()).toContain('tel:01088889999')
   })
 
+  it('422 INVALID_FIELD 非字段级错误（如 field=payload 缺少有效联系方式）展示具体原因与真实码且不丢字段细节', async () => {
+    const http = makeHttp(async () =>
+      new Response(
+        JSON.stringify({ code: 'INVALID_FIELD', message: '业务参数校验失败', errors: [{ field: 'payload', message: '缺少有效联系方式' }] }),
+        { status: 422 },
+      ),
+    )
+    const wrapper = await mountForm(http)
+    await fillValid(wrapper)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const text = wrapper.find('[data-testid="form-banner"]').text()
+    expect(text).toContain('缺少有效联系方式')
+    expect(text).toContain('422')
+    expect(text).toContain('INVALID_FIELD')
+    expect(wrapper.find('[data-testid="form-receipt"]').exists()).toBe(false)
+  })
+
   it('422 字段错误定位到具体字段下方并聚焦，保留非敏感输入', async () => {
     const http = makeHttp(async () =>
       new Response(
@@ -326,17 +344,167 @@ describe('版本升级、停用、错误定位、限频与附件边界（S18-F01
     expect(wrapper.text()).toContain('已受理')
   })
 
-  it('file 字段禁用上传并说明契约缺口；必传附件字段禁用整体提交', async () => {
+  it('403 ORIGIN_FORBIDDEN 真实码展示并保留已填输入、不生成回执', async () => {
+    const http = makeHttp(async () =>
+      new Response(JSON.stringify({ code: 'ORIGIN_FORBIDDEN', message: 'Origin/Referer 与站点域名不匹配' }), { status: 403 }),
+    )
+    const wrapper = await mountForm(http)
+    await fillValid(wrapper)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="form-banner"]').text()).toContain('403 ORIGIN_FORBIDDEN')
+    expect(wrapper.find('[data-testid="origin-forbidden-code"]').text()).toContain('ORIGIN_FORBIDDEN')
+    expect(wrapper.find('[data-testid="form-receipt"]').exists()).toBe(false)
+    expect((wrapper.findAll('input.form-input')[0].element as HTMLInputElement).value).toBe('张三')
+  })
+
+  it('提交命中 409 SITE_UNAVAILABLE 显示真实站点运行态不可用，表单读取命中 SITE_UNAVAILABLE 亦同', async () => {
+    const http = makeHttp(async (_url, init) => {
+      if (init?.method === 'POST') {
+        return new Response(JSON.stringify({ code: 'SITE_UNAVAILABLE', message: '站点当前不可用' }), { status: 409 })
+      }
+      return new Response(JSON.stringify(baseDefinition), { status: 200 })
+    })
+    const wrapper = await mountForm(http)
+    await fillValid(wrapper)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="form-site-unavailable"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="form-site-unavailable"]').text()).toContain('HTTP 409 · SITE_UNAVAILABLE')
+    expect(wrapper.find('[data-testid="form-submit"]').exists()).toBe(false)
+
+    const loadHttp = makeHttp(async () => new Response(JSON.stringify({ code: 'SITE_UNAVAILABLE', message: '站点当前不可用' }), { status: 409 }))
+    const w2 = await mountForm(loadHttp, { initialDefinition: null })
+    expect(w2.find('[data-testid="form-site-unavailable"]').exists()).toBe(true)
+  })
+
+  it('file 字段启用上传：未上传/未核验必填文件拦截提交，API-01-026→027→028 核验通过后写入 file_id 并提交，不展示公开链接', async () => {
+    const UPLOAD_ID = '44444444-4444-4444-8444-444444444444'
+    const FILE_ID = '55555555-5555-4555-8555-555555555555'
     const def: PublicFormDefinition = {
       revision: 1,
-      fields: [{ key: 'attachment', type: 'file', required: true, options: [] }],
+      fields: [
+        { key: 'person', type: 'text', required: true, options: [] },
+        { key: 'phone', type: 'mobile', required: true, options: [] },
+        { key: 'attachment', type: 'file', required: true, options: [] },
+      ],
     }
-    const http = makeHttp(async () => new Response('{}'))
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown>; headers?: Record<string, string> }> = []
+    const http = makeHttp(async (url, init) => {
+      const method = init?.method || 'GET'
+      const headers = (init?.headers || {}) as Record<string, string>
+      const body = method === 'POST' && typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, method, body, headers })
+
+      if (url === '/api/public/visitor-sessions') return new Response(JSON.stringify({ code: 'OK', data: { expires_at: 'exp' } }), { status: 200 })
+      if (url === '/api/public/uploads' && method === 'POST') {
+        return new Response(JSON.stringify({ code: 'OK', data: { id: UPLOAD_ID, url: `/api/v1/public/uploads/${UPLOAD_ID}/complete`, expires_at: 'exp' } }), { status: 200 })
+      }
+      if (url === `/api/public/uploads/${UPLOAD_ID}/complete` && method === 'POST') {
+        return new Response(JSON.stringify({ code: 'OK', data: { file_id: FILE_ID, status: 'ready' } }), { status: 200 })
+      }
+      if (url === `/api/public/uploads/${UPLOAD_ID}/result`) {
+        return new Response(JSON.stringify({ code: 'OK', data: { ready: true, file_id: FILE_ID } }), { status: 200 })
+      }
+      if (url.includes('/submissions')) {
+        return new Response(JSON.stringify({ code: 'OK', data: { receipt: 'rec-file-1', message: '附件已随表单受理' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
     const wrapper = await mountForm(http, { initialDefinition: def })
     const fileInput = wrapper.find('input[type="file"]')
     expect(fileInput.exists()).toBe(true)
-    expect((fileInput.element as HTMLInputElement).disabled).toBe(true)
-    expect(wrapper.find('[data-testid="required-file-blocked"]').exists()).toBe(true)
-    expect((wrapper.find('[data-testid="form-submit"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((fileInput.element as HTMLInputElement).disabled).toBe(false)
+
+    // 未选择附件先提交 → 前端必填拦截，不发任何请求
+    const inputs = wrapper.findAll('input.form-input:not([type="file"])')
+    await inputs[0].setValue('附件测试人')
+    await inputs[1].setValue('13800138000')
+    await wrapper.find('.consent-box input[type="checkbox"]').setValue(true)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(http).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('核验')
+
+    // 选择合规 PDF 文件触发完整上传与核验
+    const content = new TextEncoder().encode('synthetic pdf payload')
+    const file = new File([content], '需求说明.pdf', { type: 'application/pdf' })
+    Object.defineProperty(fileInput.element, 'files', { value: [file], configurable: true })
+    await fileInput.trigger('change')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="file-verified-attachment"]').exists()).toBe(true), { timeout: 2000 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="file-verified-attachment"]').text()).toContain('附件已核验通过')
+    expect(wrapper.find('[data-testid="file-id-attachment"]').text()).toBe(FILE_ID)
+    expect(wrapper.html()).not.toContain('href="/api/v1/public/uploads')
+    const stages = calls.map((c) => `${c.method} ${c.url}`)
+    const initCall = calls.find((c) => c.url === '/api/public/uploads' && c.method === 'POST')
+    expect(initCall?.body).toMatchObject({ form_id: FORM_ID, name: '需求说明.pdf', mime: 'application/pdf', size: content.length })
+    const compCall = calls.find((c) => c.url.endsWith('/complete'))
+    expect(compCall?.headers?.['If-Match']).toBe('"1"')
+    expect(String(compCall?.body?.digest)).toMatch(/^[0-9a-f]{64}$/)
+    expect(compCall?.body?.content_base64).toBeTruthy()
+    expect(stages.some((s) => s.includes('visitor-sessions'))).toBe(true)
+    expect(stages.some((s) => s.includes('/complete'))).toBe(true)
+    expect(stages.some((s) => s.includes('/result'))).toBe(true)
+
+    // 提交表单：payload.attachment 为已核验 file_id
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const submitCall = calls.find((c) => c.url.includes('/submissions'))
+    expect(submitCall).toBeTruthy()
+    expect((submitCall!.body!.payload as Record<string, unknown>).attachment).toBe(FILE_ID)
+    expect(wrapper.find('[data-testid="receipt-code"]').text()).toBe('rec-file-1')
+  })
+
+  it('超 2MB 与非法 MIME 在前端直接拒绝且不发起任何上传请求', async () => {
+    const def: PublicFormDefinition = {
+      revision: 1,
+      fields: [{ key: 'attachment', type: 'file', required: false, options: [] }],
+    }
+    const http = makeHttp(async () => new Response('{}'))
+    const wrapper = await mountForm(http, { initialDefinition: def })
+    const el = wrapper.find('input[type="file"]').element as HTMLInputElement
+
+    Object.defineProperty(el, 'files', { value: [{ name: 'oversize.pdf', size: 2097153, type: 'application/pdf' }], configurable: true })
+    await wrapper.find('input[type="file"]').trigger('change')
+    await flushPromises()
+    expect(wrapper.text()).toContain('2MB')
+    expect(http).not.toHaveBeenCalled()
+
+    Object.defineProperty(el, 'files', { value: [{ name: 'evil.exe', size: 100, type: 'application/x-msdownload' }], configurable: true })
+    await wrapper.find('input[type="file"]').trigger('change')
+    await flushPromises()
+    expect(wrapper.text()).toContain('01_026_FILE')
+    expect(http).not.toHaveBeenCalled()
+  })
+
+  it('complete 返回 01_027_FILE 或 result 返回 ready=false 时不写入 file_id、不视为已核验', async () => {
+    const UPLOAD_ID = '44444444-4444-4444-8444-444444444444'
+    const FILE_ID = '55555555-5555-4555-8555-555555555555'
+    const def: PublicFormDefinition = { revision: 1, fields: [{ key: 'attachment', type: 'file', required: true, options: [] }] }
+
+    for (const scenario of ['complete_fail', 'not_ready'] as const) {
+      const http = makeHttp(async (url, init) => {
+        const method = init?.method || 'GET'
+        if (url === '/api/public/visitor-sessions') return new Response(JSON.stringify({ code: 'OK', data: {} }), { status: 200 })
+        if (url === '/api/public/uploads') return new Response(JSON.stringify({ code: 'OK', data: { id: UPLOAD_ID, url: 'u' } }), { status: 200 })
+        if (url.includes('/complete')) {
+          if (scenario === 'complete_fail') return new Response(JSON.stringify({ code: '01_027_FILE', message: '附件不匹配' }), { status: 422 })
+          return new Response(JSON.stringify({ code: 'OK', data: { file_id: FILE_ID, status: 'ready' } }), { status: 200 })
+        }
+        if (url.includes('/result')) return new Response(JSON.stringify({ code: 'OK', data: { ready: false } }), { status: 200 })
+        return new Response('{}', { status: 404 })
+      })
+      const wrapper = await mountForm(http, { initialDefinition: def })
+      const input = wrapper.find('input[type="file"]')
+      const file = new File(['abc'], 'a.png', { type: 'image/png' })
+      Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+      await input.trigger('change')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="file-uploading-attachment"]').exists()).toBe(false), { timeout: 2000 })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="file-verified-attachment"]').exists()).toBe(false)
+      expect(wrapper.text()).toMatch(/核验失败|未核验/)
+    }
   })
 })

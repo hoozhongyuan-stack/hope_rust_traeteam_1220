@@ -55,6 +55,7 @@ const URL_B = `http://b.example.test:${NUXT_PORT}`
 const checks = []
 const screenshots = []
 const contractGapProbes = {}
+const backendSecurityVerified = {}
 const mockedResponses = []
 let mockedRouteHandlersRegistered = 0
 const runtimeErrors = []
@@ -287,11 +288,11 @@ try {
     { id: 'UI-01-05', path: '/cases/mfg-equip', must: ['项目背景与需求', '实施方案', '项目成效', '/cases'], forbid: [] },
     { id: 'UI-01-06', path: '/news', must: ['置顶', 'page=2', '协同云 CRM 标准版 2026'], forbid: ['/api/v1/staff/files/'] },
     { id: 'UI-01-07', path: '/about', must: ['企业简介', 'toc-panel', 'UTC+8', '"@type":"Article"'], forbid: [] },
-    { id: 'UI-01-07b', path: '/news/2026-product-launch', must: ['协同云 CRM 标准版 2026 正式发布', '"@type":"Article"'], forbid: [], expectUi: 'UI-01-07' },
+    { id: 'UI-01-07b', path: '/news/2026-product-launch', must: ['Alpha云智正式发布协同云 CRM 标准版 2026', '"@type":"Article"'], forbid: [], expectUi: 'UI-01-07' },
     { id: 'UI-01-08', path: '/lp/spring-demo?utm_source=baidu&utm_campaign=spring2026', must: ['春季数字化体验季', '<form', 'type="tel"', 'data-form-id'], forbid: [] },
-    { id: 'UI-01-09', path: '/search?keyword=%E5%8D%8F%E5%90%8C%E4%BA%91', must: ['API-01-002', '产品中心', 'href="/products"'], forbid: [] },
+    { id: 'UI-01-09', path: '/search?keyword=%E5%8D%8F%E5%90%8C%E4%BA%91', must: ['data-testid="search-results"', '产品中心', 'href="/products"', 'API-01-002'], forbid: ['search-degraded-note', '快照降级', '降级检索', '快照（经'] },
     { id: 'UI-01-10', path: '/contact', must: ['<form', '姓名', '手机号码', '提交预约与咨询', '隐私政策'], forbid: [] },
-    { id: 'UI-01-11', path: '/service', must: ['人工服务 / 离线留言', 'AI 自动应答未启用'], forbid: [] },
+    { id: 'UI-01-11', path: '/service', must: ['人工服务 / 留言留资', 'AI 自动应答未启用', '不伪造在线坐席'], forbid: [] },
   ]
 
   for (const item of pageExpectations) {
@@ -342,7 +343,7 @@ try {
   await runCheck('ssr-search-validation-and-cross-site-isolation', '站内搜索', 'UI-01-09 / API-01-002 错误与站点隔离', async () => {
     const longKw = 'a'.repeat(101)
     const rBad = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/search?keyword=' + longKw })
-    assert(rBad.status === 200 && rBad.text.includes('检索词需为 1 至 100 个字符'), '超长检索词未显示 01_002_KEYWORD 提示')
+    assert(rBad.status === 200 && rBad.text.includes('01_002_KEYWORD') && rBad.text.includes('检索词无效'), `超长检索词未显示后端真实 01_002_KEYWORD 提示`)
 
     const nojsCtx = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 1280, height: 900 } })
     const np = await nojsCtx.newPage()
@@ -369,17 +370,17 @@ try {
     saveSsr('12-status-404.html', r404.text)
 
     const rUnknown = await rawHttp({ hostHeader: `unknown.example.test:${NUXT_PORT}`, path: '/' })
-    assert(rUnknown.status === 503, `未知域名 HTTP=${rUnknown.status}`)
+    assert(rUnknown.status === 409 && rUnknown.text.includes('01_001_SITE'), `未知域名 HTTP=${rUnknown.status}（期望 409 与真实 render 状态码 01_001_SITE）`)
     assert(!rUnknown.text.includes('Alpha') && !rUnknown.text.includes('Beta'), '未知域名展示了他站品牌内容')
     assert((rUnknown.text.match(/<form\b/g) || []).length === 0, '未知域名状态页存在表单')
     assert(String(rUnknown.headers['cache-control']).includes('no-store'), '状态页未 no-store')
 
     const rDraft = await rawHttp({ hostHeader: `draft.example.test:${NUXT_PORT}`, path: '/' })
-    assert(rDraft.status === 503 && !rDraft.text.includes('Alpha云智科技'), '未发布草稿站展示异常')
+    assert(rDraft.status === 409 && !rDraft.text.includes('Alpha云智科技'), '未发布草稿站展示异常')
 
     const rUnreg = await rawHttp({ hostHeader: `unregistered.site.test:${NUXT_PORT}`, path: '/' })
-    assert(rUnreg.status === 503 && !rUnreg.text.includes('Beta'), '未注册其他后缀域名异常')
-    return '路径不存在 HTTP 404（带本站品牌与电话，无首页正文、noindex）；未知域名/未发布草稿站 HTTP 503（无他站品牌、无表单、no-store）'
+    assert(rUnreg.status === 409 && !rUnreg.text.includes('Beta'), '未注册其他后缀域名异常')
+    return '路径不存在 HTTP 404（带本站品牌与电话，无首页正文、noindex）；未知域名/未发布草稿站 HTTP 409（UI-01-12、显示 render 真实码 01_001_SITE、无他站品牌、无表单、no-store）'
   })
 
   await runCheck('robots-and-sitemap-verified', 'SEO 抓取', 'REQ-01-1.9 地图与 Robots 排除私密/草稿', async () => {
@@ -604,21 +605,27 @@ try {
     return `订阅/资料表单（to_crm=false）提交成功留存原始记录 process_state=success，crm_inquiry=0、crm_lead=0`
   })
 
-  await runCheck('S18-N02-missing-contact-keeps-record-no-lead', '表单业务规则', 'S18-N02 / B2-D-09 缺联系方式留存不建普通线索', async () => {
+  await runCheck('S18-N02-route-crm-missing-contact-rejected-422', '表单业务规则', 'S18-N02 / B2-D-09 与 edc55a9 行为变化实测：route_crm 缺联系方式 422 回滚', async () => {
     const page = await newPage(desktopCtx, 'loose')
     await page.goto(`${URL_A}/loose-register`, { waitUntil: 'networkidle' })
     await page.locator('input.form-input').first().fill('缺联系方式合成企业')
     await page.locator('.consent-box input[type="checkbox"]').check()
     await page.locator('[data-testid="form-submit"]').click()
-    await page.locator('[data-testid="form-receipt"]').waitFor({ state: 'visible' })
-    const receiptText = await page.locator('[data-testid="form-receipt"]').innerText()
-    assert(!receiptText.includes('缺少有效联系方式') && !receiptText.toLowerCase().includes('failed'), '向访客泄露了 CRM 流转失败内部原因')
-    const receipt = (await page.locator('[data-testid="receipt-code"]').innerText()).trim()
-    const sub = sqlJson(`SELECT process_state FROM cms_submission WHERE id = '${receipt}'`)[0]
-    assert(sub?.process_state === 'failed', `无联系方式原始记录应保留 failed 待处理，实际 ${sub?.process_state}`)
+    await page.locator('[data-testid="form-banner"]').filter({ hasText: '缺少有效联系方式' }).waitFor({ state: 'visible', timeout: 10000 })
+    const bannerText = await page.locator('[data-testid="form-banner"]').innerText()
+    assert(bannerText.includes('INVALID_FIELD') && bannerText.includes('422'), `错误条未显示真实 422 INVALID_FIELD 码: ${bannerText}`)
+    assert(!(await page.locator('[data-testid="form-receipt"]').count()), '缺联系方式仍返回了成功回执')
+    const subCnt = Number(psql(`SELECT count(*) FROM cms_submission WHERE payload->>'company' = '缺联系方式合成企业';`))
     const leadCnt = Number(psql(`SELECT count(*) FROM crm_lead WHERE company = '缺联系方式合成企业';`))
-    assert(leadCnt === 0, `无联系方式产生了 ${leadCnt} 条普通线索`)
-    return '缺联系方式原始提交独立保存（process_state=failed），不建普通销售线索，访客回执不泄露内部原因（符合 B2-D-09）'
+    assert(subCnt === 0 && leadCnt === 0, `后端回滚不彻底 sub=${subCnt} lead=${leadCnt}`)
+    await shot(page, '03d-loose-missing-contact-422-1440.png')
+    contractGapProbes.submitFormContactRuleChange = {
+      backendCommit: 'edc55a9',
+      observed: 'submit_form 在 route_crm=true（success_action.to_crm=true）且提取不到非空 phone 与 email 时直接返回 422 INVALID_FIELD（field=payload，message=缺少有效联系方式）并回滚事务，cms_submission 落库 0 行。',
+      previousFrontendBaseline: '上一轮 b2/backend（f391f67）同场景返回 200 回执并写入 cms_submission process_state=failed（S18-N02 / B2-D-09 留存原始记录不建线索）。',
+      impact: '若正式需求 B2-D-09/S18-N02 仍要求“原始咨询独立留存（failed）但不建普通线索”，需 03/02/负责人确认是否恢复留存语义；前端已如实按新后端 422 错误展示并提示访客补充电话/邮箱。',
+    }
+    return `后端 edc55a9 新行为实测：route_crm=true 表单无 phone/email 返回 422 INVALID_FIELD（缺少有效联系方式），前端显示真实码且无回执，DB cms_submission=${subCnt}、crm_lead=${leadCnt}（与旧 S18-N02 留存 failed 口径差异已登记）`
   })
 
   await runCheck('form-challenge-422-then-accepted-and-trial-not-opened', '风控与试用边界', 'UI-01-10 / S18-F03 / S18-N03', async () => {
@@ -650,16 +657,91 @@ try {
   // =====================================================================
   // 4. 咨询入口与坐席留资（UI-01-11 + 悬浮咨询入口）
   // =====================================================================
-  await runCheck('ui-01-11-offline-lead-to-agent-message-crm', '咨询与坐席留资', 'UI-01-11 / PRODUCT TBD-04 / REQ-01-1.7/1.10', async () => {
-    const page = await newPage(desktopCtx, 'service-page')
+  await runCheck('ui-01-11-visitor-session-chat-socket-426-rest-polling-real-messages', '在线咨询会话', 'UI-01-11 / API-01-025/006/007/008/024/029, TECH §13.2/§13.3', async () => {
+    const chatCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
+    try {
+      const page = await chatCtx.newPage()
+      attachPageListeners(page, 'chat-real')
+      let socketHttpStatus = null
+      let createdChatId = ''
+      page.on('response', (res) => {
+        const u = res.url()
+        if (u.includes('/api/public/chats/') && u.endsWith('/socket')) socketHttpStatus = res.status()
+        if (u.endsWith('/api/public/chats') && res.request().method() === 'POST') {
+          res.json().then((j) => { if (j?.data?.chat_id) createdChatId = j.data.chat_id }).catch(() => {})
+        }
+      })
+
+      await page.goto(`${URL_A}/service`, { waitUntil: 'networkidle' })
+      await page.getByRole('button', { name: '接入人工咨询会话' }).click()
+      await page.locator('[data-testid="chat-rest-polling-note"]').waitFor({ state: 'visible', timeout: 15000 })
+
+      assert(socketHttpStatus === 426, `浏览器请求 /socket 实际 HTTP=${socketHttpStatus}（期望真实 426）`)
+      assert(/^[0-9a-f-]{36}$/i.test(createdChatId), `未捕获真实 chat_id: ${createdChatId}`)
+      const noteText = await page.locator('[data-testid="chat-rest-polling-note"]').innerText()
+      assert(noteText.includes('实时性受限') && (noteText.includes('426') || noteText.includes('01_024_REST_POLLING')), `轮询提示不明确: ${noteText}`)
+      const pollNotice = await page.locator('[data-testid="chat-notice"]').innerText()
+      assert(pollNotice.includes('实时性受限') && pollNotice.includes('01_024_REST_POLLING'), `notice 未说明实时性受限: ${pollNotice}`)
+
+      const cookies = await chatCtx.cookies(URL_A)
+      const visitorCookie = cookies.find((c) => c.name === 'hope_visitor')
+      assert(visitorCookie && visitorCookie.value.length >= 32 && visitorCookie.httpOnly, `浏览器未持有真实 HttpOnly hope_visitor Cookie: ${JSON.stringify(cookies.map(c => c.name))}`)
+
+      const bodyText = await page.innerText('body')
+      const pillText = await page.locator('[data-testid="service-mode-pill"]').innerText()
+      assert(!bodyText.includes('人工坐席服务中') && !bodyText.includes('坐席已上线'), '页面伪造了在线坐席状态')
+      assert(!pillText.includes('服务中') && pillText.includes('人工通道') && pillText.includes('非 AI'), `会话状态徽标伪造坐席在线: ${pillText}`)
+      const honesty = await page.locator('[data-testid="chat-agent-honesty-note"]').innerText()
+      assert(honesty.includes('不代表人工坐席已在线') && honesty.includes('非 AI'), `未如实说明坐席未在线: ${honesty}`)
+
+      const msgText = `咨询私有化报价与周期-${Date.now()}`
+      await page.locator('#chat-text-input').fill(msgText)
+      await page.getByRole('button', { name: '发送', exact: true }).click()
+      await page.locator('.chat-bubble.visitor', { hasText: msgText }).first().waitFor({ state: 'visible', timeout: 10000 })
+
+      const lines = sqlJson(`SELECT seq, sender, body FROM cms_chat_line WHERE chat_id = '${createdChatId}' AND sender = 'visitor' AND body = '${msgText}'`)
+      assert(lines.length === 1, `cms_chat_line 未落库访客消息或重复落库: ${JSON.stringify(lines)}`)
+      await page.waitForTimeout(300)
+      assert((await page.locator('.chat-bubble.agent').count()) === 0, '坐席未回复时出现了伪造的坐席气泡')
+      await shot(page, '11-service-chat-rest-polling-1440.png')
+
+      // 转人工：human=true 触发后端 open→routing
+      await page.getByRole('button', { name: '转人工', exact: true }).click()
+      await page.locator('[data-testid="service-mode-pill"]').filter({ hasText: '路由中' }).waitFor({ state: 'visible', timeout: 10000 })
+      const chatState = psql(`SELECT state FROM cms_chat WHERE id = '${createdChatId}';`)
+      assert(chatState === 'routing', `转人工后 cms_chat.state=${chatState}（期望 routing）`)
+      const afterHumanText = await page.locator('[data-testid="consult-service"]').innerText()
+      assert(afterHumanText.includes('坐席尚未接入') || afterHumanText.includes('不代表人工坐席已在线'), '转人工后未保持坐席未接入诚实说明')
+      await shot(page, '11b-service-routing-honest-1440.png')
+
+      // BFF socket 直连验证与越权防护：无访客 Cookie 拉取他人会话消息被拒（后端 01_008_CHAT_SCOPE）
+      const noCookiePull = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/chats/${createdChatId}/messages?after_seq=0` })
+      assert(noCookiePull.status === 422 && noCookiePull.json?.code === '01_008_CHAT_SCOPE', `无 hope_visitor 拉消息未被拒: ${noCookiePull.status} ${noCookiePull.text}`)
+      await chatCtx.close()
+
+      // 独立重开浏览器上下文（无原 Cookie）确认他人无法拉取该会话
+      const strangerCtx = await browser.newContext()
+      const sp = await strangerCtx.newPage()
+      await sp.goto(`${URL_A}/service`, { waitUntil: 'domcontentloaded' })
+      const strangerPull = await sp.evaluate(async (id) => {
+        const r = await fetch(`/api/public/chats/${id}/messages?after_seq=0`)
+        return { status: r.status, code: (await r.json()).code }
+      }, createdChatId)
+      await strangerCtx.close()
+      assert(strangerPull.status === 422 && strangerPull.code === '01_008_CHAT_SCOPE', `他人访客会话越权拉取未拒: ${JSON.stringify(strangerPull)}`)
+
+      return `真实浏览器 API-01-025 hope_visitor（HttpOnly，本地 HTTP 由 BFF 按协议去 Secure）→ API-01-006 chat_id=${createdChatId.slice(0, 8)}… → socket 实测 HTTP 426（01_024_REST_POLLING）→ 页面显示实时性受限并切 REST 轮询；消息发送落库 cms_chat_line(sender=visitor) 1 行、无伪造坐席气泡；转人工 human=true 后 DB state=routing 且提示坐席尚未接入；无 Cookie/他人 Cookie 拉取返回 422 01_008_CHAT_SCOPE`
+    } finally {
+      await chatCtx.close().catch(() => {})
+    }
+  })
+
+  await runCheck('ui-01-11-direct-offline-lead-to-agent-message-crm', '咨询与坐席留资', 'UI-01-11 / PRODUCT TBD-04 / REQ-01-1.7/1.10 留言留资补充通道', async () => {
+    const page = await newPage(desktopCtx, 'service-message')
     await page.goto(`${URL_A}/service`, { waitUntil: 'networkidle' })
-    await page.getByRole('button', { name: '接入人工咨询会话' }).click()
+    await page.getByRole('button', { name: '直接留言留资' }).click()
     await page.locator('[data-testid="offline-lead-form"]').waitFor({ state: 'visible', timeout: 15000 })
-    const notice = await page.locator('[data-testid="chat-notice"]').innerText()
-    assert(notice.includes('留言留资') || notice.includes('留言'), `未说明降级留言: ${notice}`)
-    // 确认没有伪造聊天会话号或机器人回复
     assert(!(await page.locator('.chat-bubble.agent').count()), '出现了伪造机器人气泡')
-    await shot(page, '11-service-offline-notice-1440.png')
 
     const formRoot = page.locator('[data-testid="offline-lead-form"]')
     await formRoot.locator('input[type="tel"]').fill('13855556666')
@@ -668,18 +750,14 @@ try {
     await formRoot.locator('[data-testid="form-submit"]').click()
     await formRoot.locator('[data-testid="form-receipt"]').waitFor({ state: 'visible' })
     const receipt = (await formRoot.locator('[data-testid="receipt-code"]').innerText()).trim()
-    await shot(page, '11b-service-lead-receipt-1440.png')
+    await shot(page, '11c-service-lead-receipt-1440.png')
 
     const sub = sqlJson(`SELECT site_id::text, attribution FROM cms_submission WHERE id = '${receipt}'`)[0]
     assert(sub && sub.site_id === seed.siteA.id, '坐席留资未归属到当前站点')
     assert(sub.attribution.entry_source === 'agent_message', `坐席留资归因 entry_source=${sub.attribution.entry_source}`)
     const leads = Number(psql(`SELECT count(*) FROM crm_lead WHERE mobile = '13855556666';`))
     assert(leads === 1, `坐席留资未生成线索: ${leads}`)
-
-    // 直连后端 API-01-025/006 状态探测（仅记录，用于报告契约缺口）
-    const vs = await rawHttp({ port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, path: '/api/v1/public/visitor-sessions', method: 'POST', headers: { 'Idempotency-Key': 'probe-vs-1' }, body: {} })
-    contractGapProbes.api01_025_visitorSessions = { status: vs.status, note: 'b2/backend routes.rs 未注册该路由' }
-    return `UI-01-11 点击接入人工会话后真实命中后端接口未开放并如实提示（无假机器人气泡、无假会话号），降级坐席留言表单提交 200，DB attribution.entry_source=agent_message 且生成 1 条线索`
+    return `UI-01-11 补充留言留资表单走真实 API-01-004 提交 200，DB attribution.entry_source=agent_message 且生成 1 条线索`
   })
 
   await runCheck('home-consult-toolbar-opens-real-service', '咨询入口', 'UI-01-01 / REQ-01-1.8 悬浮咨询入口', async () => {
@@ -696,8 +774,8 @@ try {
   // =====================================================================
   // 5. 跨站隔离、Host/Origin 伪造与后端绕过探针
   // =====================================================================
-  await runCheck('S18-I03-and-F04-cross-site-form-blocked-at-edge', '跨站隔离', 'S18-I03 / S18-F04 跨站表单盗提交防护', async () => {
-    // 1) 在 b.example.test 页面上用浏览器 fetch 提交 A 站 form_id
+  await runCheck('S18-I03-and-F04-origin-forbidden-and-form-site-real-codes', '跨站与同源隔离', 'S18-I03 / S18-F04 / TECH §13.1/§13.3 真实 ORIGIN_FORBIDDEN 与 01_003_FORM', async () => {
+    // 1) 在 b.example.test 页面上用浏览器 fetch 提交 A 站 form_id（Host/Origin 均 B，表单属 A → submit_form 事务内拒绝）
     const page = await newPage(desktopCtx, 'b-site')
     await page.goto(`${URL_B}/`, { waitUntil: 'networkidle' })
     const bResult = await page.evaluate(async (fid) => {
@@ -708,31 +786,54 @@ try {
       })
       return { status: r.status, body: await r.json() }
     }, seed.formsA.demo)
-    assert(bResult.status >= 400, `跨站盗提交竟成功 HTTP=${bResult.status}`)
+    assert(bResult.status === 403 && bResult.body?.code === 'ORIGIN_FORBIDDEN', `跨站盗提交未返回真实 403 ORIGIN_FORBIDDEN: HTTP=${bResult.status} code=${bResult.body?.code}`)
 
     const crossKeyCnt = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key = 'E2E-CROSS-SITE-BY-BROWSER';`))
     assert(crossKeyCnt === 0, '跨站盗提交在数据库产生了记录')
 
-    // 2) Origin 伪造（请求发到 a 站但 Origin 写 b 站）
+    // 2) 伪造 Origin（请求发到 a 站 Host 但 Origin 写 b 站）→ 后端 verify_public_request 直接 403 ORIGIN_FORBIDDEN
     const forged = await rawHttp({
       hostHeader: HEAD_HOST_A,
       path: `/api/public/forms/${seed.formsA.demo}/submissions`,
       method: 'POST',
-      headers: { Origin: 'https://b.example.test', Referer: 'https://b.example.test/' },
+      headers: { Origin: 'https://b.example.test', Referer: 'https://b.example.test/', 'Idempotency-Key': 'E2E-FORGED-ORIGIN-1' },
       body: { revision: 1, payload: { person: '伪造来源', phone: '13800002222' }, consent: true },
     })
-    assert(forged.status === 403 && forged.json?.code === '01_025_ORIGIN', `伪造 Origin 返回 ${forged.status} ${forged.text}`)
+    assert(forged.status === 403 && forged.json?.code === 'ORIGIN_FORBIDDEN', `伪造 Origin 返回 ${forged.status} ${forged.text}`)
 
-    // 3) 在 B 站域名下读取 A 站 form_id 表单定义也被拒绝
+    // 无 Origin/Referer 直连 BFF 提交 → 后端返回真实 403 ORIGIN_FORBIDDEN（不再依赖 BFF 自造码）
+    const noOrigin = await rawHttp({
+      hostHeader: HEAD_HOST_A,
+      path: `/api/public/forms/${seed.formsA.demo}/submissions`,
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'E2E-NO-ORIGIN-1' },
+      body: { revision: 1, payload: { person: '无来源提交', phone: '13800003333' }, consent: true },
+    })
+    assert(noOrigin.status === 403 && noOrigin.json?.code === 'ORIGIN_FORBIDDEN', `无来源提交返回 ${noOrigin.status} ${noOrigin.text}`)
+
+    // Origin: null 同样拒绝
+    const nullOrigin = await rawHttp({
+      hostHeader: HEAD_HOST_A,
+      path: `/api/public/forms/${seed.formsA.demo}/submissions`,
+      method: 'POST',
+      headers: { Origin: 'null', 'Idempotency-Key': 'E2E-NULL-ORIGIN-1' },
+      body: { revision: 1, payload: { person: 'null来源', phone: '13800003334' }, consent: true },
+    })
+    assert(nullOrigin.status === 403 && nullOrigin.json?.code === 'ORIGIN_FORBIDDEN', `Origin:null 返回 ${nullOrigin.status}`)
+
+    // 3) 在 B 站域名下读取 A 站 form_id 表单定义：后端 public_form 按 site_id 隔离返回真实 409 01_003_FORM
     const getForeign = await rawHttp({ hostHeader: HEAD_HOST_B, path: `/api/public/forms/${seed.formsA.demo}?page_path=/` })
-    assert(getForeign.status === 403, `B 站域名读取 A 站表单定义返回 ${getForeign.status}`)
+    assert(getForeign.status === 409 && getForeign.json?.code === '01_003_FORM', `B 站域名读取 A 站表单定义返回 ${getForeign.status} ${getForeign.text}`)
 
     // 4) B 站自己的真实表单仍可正常读取（对照）
     const getOwnB = await rawHttp({ hostHeader: HEAD_HOST_B, path: `/api/public/forms/${seed.formB}?page_path=/` })
     assert(getOwnB.status === 200, `B 站读取自己的表单返回 ${getOwnB.status}`)
 
+    const zeroRows = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key IN ('E2E-FORGED-ORIGIN-1', 'E2E-NO-ORIGIN-1', 'E2E-NULL-ORIGIN-1');`))
+    assert(zeroRows === 0, '伪造/无来源请求产生了提交行')
+
     await shot(page, '13-site-b-portal-closed-1440.png')
-    return `浏览器在 B 站提交 A 表单 ID 被拒（DB 0 行）；伪造 Origin 返回 403 01_025_ORIGIN；B 域名读取 A 表单返回 403，读取 B 自有表单 200`
+    return `浏览器在 B 站提交 A 表单返回真实 403 ORIGIN_FORBIDDEN（DB 0 行）；伪造 Origin / 无 Origin / Origin:null 经 Nuxt BFF 透传后端均返回 403 ORIGIN_FORBIDDEN（DB 0 行）；B 域名读取 A 表单返回后端真实 409 01_003_FORM，读取 B 自有表单 200`
   })
 
   await runCheck('browser-cross-site-session-storage-isolated', '跨站隔离', 'S18-I02 本站上下文存储不串站', async () => {
@@ -750,35 +851,58 @@ try {
     return '浏览器同源隔离 + 首次归因键名包含 hostname，B 站 sessionStorage 与 DOM 均不含 A 站来源数据'
   })
 
-  // 后端直连契约缺口探针（绕过 Nuxt 直连 hope-api；隔离库显式记录，不用于前端功能判过）
-  await (async () => {
-    const searchProbe = await rawHttp({ port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, path: '/api/v1/public/search?keyword=crm', method: 'GET' })
-    contractGapProbes.api01_002_publicSearch = { status: searchProbe.status, note: 'b2/backend routes.rs 未注册 /api/v1/public/search' }
-    const chatsProbe = await rawHttp({ port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, path: '/api/v1/public/chats', method: 'POST', headers: { 'Idempotency-Key': 'probe-chat-direct' }, body: { path: '/' } })
-    contractGapProbes.api01_006_publicChats = { status: chatsProbe.status, note: 'b2/backend routes.rs 未注册 /api/v1/public/chats' }
-    const uploadProbe = await rawHttp({ port: API_PORT, hostHeader: `127.0.0.1:${API_PORT}`, path: '/api/v1/public/uploads', method: 'POST', headers: { 'Idempotency-Key': 'probe-upload-direct' }, body: { form_id: seed.formsA.demo, name: 'a.pdf', size: 10, mime: 'application/pdf' } })
-    contractGapProbes.api01_026_visitorUpload = { status: uploadProbe.status, note: 'b2/backend 仅实现员工 /staff/uploads，访客 API-01-026~028 未注册' }
-
-    // 直连后端以 B 站 Host / Origin 提交 A 站表单（验证后端 API-01-004 自身是否核验来源域名）
-    const bypassKey = `PROBE-DIRECT-BYPASS-${Date.now()}`
-    const direct = await rawHttp({
+  // 后端直连安全正向核验（绕过 Nuxt 直连 hope-api，验证后端自身 verify_public_request 已能拒绝跨站/无来源/无访客令牌直连）
+  await runCheck('backend-direct-security-guard-verified-without-bff', '后端自身防线', 'TECH §13.1 后端 verify_public_request 独立防绕过', async () => {
+    const directCross = await rawHttp({
       port: API_PORT,
       hostHeader: `b.example.test:${API_PORT}`,
       path: `/api/v1/public/forms/${seed.formsA.demo}/submissions`,
       method: 'POST',
-      headers: { Origin: 'https://b.example.test', 'Idempotency-Key': bypassKey },
-      body: { revision: 1, payload: { person: '直连绕过探针', phone: '13899990000' }, consent: true },
+      headers: { Origin: `http://b.example.test:${API_PORT}`, 'Idempotency-Key': 'PROBE-DIRECT-CROSS-SELF' },
+      body: { revision: 1, payload: { person: '直连绕过', phone: '13899990000' }, consent: true },
     })
-    const rows = sqlJson(`SELECT site_id::text FROM cms_submission WHERE request_key = '${bypassKey}'`)
-    contractGapProbes.directBackendCrossOriginSubmit = {
-      httpStatus: direct.status,
-      responseCode: direct.json?.code || null,
-      rowsInsertedInDb: rows.length,
-      insertedSiteId: rows[0]?.site_id || null,
-      expectedFormSiteId: seed.siteA.id,
-      note: '绕过 Nuxt 直连 hope-api 发送 Host=b.example.test / Origin=https://b.example.test，验证后端 API-01-004 本身是否核验来源域名与表单 site_id',
+    const directNoOrigin = await rawHttp({
+      port: API_PORT,
+      hostHeader: `a.example.test:${API_PORT}`,
+      path: `/api/v1/public/forms/${seed.formsA.demo}/submissions`,
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'PROBE-DIRECT-NOORIGIN-SELF' },
+      body: { revision: 1, payload: { person: '直连无来源', phone: '13899990001' }, consent: true },
+    })
+    const directUnknownHost = await rawHttp({
+      port: API_PORT,
+      hostHeader: `unknown.example.test:${API_PORT}`,
+      path: `/api/v1/public/forms/${seed.formsA.demo}/submissions`,
+      method: 'POST',
+      headers: { Origin: 'http://unknown.example.test', 'Idempotency-Key': 'PROBE-DIRECT-UNKNOWHOST-SELF' },
+      body: { revision: 1, payload: { person: '未知域', phone: '13899990002' }, consent: true },
+    })
+    const uploadNoVisitor = await rawHttp({
+      port: API_PORT,
+      hostHeader: `a.example.test:${API_PORT}`,
+      path: '/api/v1/public/uploads',
+      method: 'POST',
+      headers: { Origin: `http://a.example.test:${API_PORT}`, 'Idempotency-Key': 'PROBE-UPLOAD-NOVISITOR' },
+      body: { form_id: seed.formsA.demo, name: 'a.pdf', size: 10, mime: 'application/pdf' },
+    })
+    const inserted = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key IN ('PROBE-DIRECT-CROSS-SELF', 'PROBE-DIRECT-NOORIGIN-SELF', 'PROBE-DIRECT-UNKNOWHOST-SELF');`))
+
+    assert(directCross.status === 403 && directCross.json?.code === 'ORIGIN_FORBIDDEN', `直连跨站 Host/Origin 返回 ${directCross.status}`)
+    assert(directNoOrigin.status === 403 && directNoOrigin.json?.code === 'ORIGIN_FORBIDDEN', `直连无 Origin 返回 ${directNoOrigin.status}`)
+    assert(directUnknownHost.status === 403 && directUnknownHost.json?.code === 'ORIGIN_FORBIDDEN', `直连未绑定 Host 返回 ${directUnknownHost.status}`)
+    assert(uploadNoVisitor.status === 401 && uploadNoVisitor.json?.code === 'VISITOR_SESSION_REQUIRED', `无 hope_visitor 上传申请返回 ${uploadNoVisitor.status}`)
+    assert(inserted === 0, `直连后端绕过产生脏数据 ${inserted} 行`)
+
+    backendSecurityVerified.directBackend = {
+      crossHostOriginSubmit: { status: directCross.status, code: directCross.json?.code },
+      missingOriginSubmit: { status: directNoOrigin.status, code: directNoOrigin.json?.code },
+      unboundHostSubmit: { status: directUnknownHost.status, code: directUnknownHost.json?.code },
+      uploadWithoutVisitorCookie: { status: uploadNoVisitor.status, code: uploadNoVisitor.json?.code },
+      rowsInsertedInDb: inserted,
+      note: '绕过 Nuxt 直连 hope-api（127.0.0.1:' + API_PORT + '）实测：后端自身已拒绝跨站 Host/Origin、无 Origin 写入、未绑定 Host 与无 hope_visitor 上传，BFF 不再承担兜底安全边界（生产仍须按 TECH §13.1 保持 hope-api 不直接暴露公网）',
     }
-  })()
+    return `直连后端自身校验全部生效：他站 Host/Origin 403 ORIGIN_FORBIDDEN、无 Origin/Referer 403 ORIGIN_FORBIDDEN、未绑定 Host 403 ORIGIN_FORBIDDEN、无 hope_visitor 附件申请 401 VISITOR_SESSION_REQUIRED，DB 落库 0 行`
+  })
 
   // =====================================================================
   // 6. 客户中心路由守卫、no-store 缓存与 audience 受限页
@@ -930,40 +1054,63 @@ try {
 
   const beforeStopFingerprint = crmSnapshot()
 
-  await runCheck('S18-08-maintenance-blocks-page-and-writes-at-edge', '维护与停站', 'UI-01-12 维护态关闭表单与写入', async () => {
+  await runCheck('S18-08-maintenance-blocks-page-and-writes-with-real-codes', '维护与停站', 'UI-01-12 / TECH §13.1/§13.3 维护态 SITE_UNAVAILABLE 真实码与前后端双防线', async () => {
+   const revDemo = await getFormRevision(seed.formsA.demo, '/contact')
+   // 维护前先打开 /contact 让表单定义加载到浏览器页面中，进入维护后直接在该页面提交以观察 LeadForm 的 SITE_UNAVAILABLE 真实码卡片
+   const openPage = await newPage(desktopCtx, 'pre-maint-contact')
+   await openPage.goto(`${URL_A}/contact`, { waitUntil: 'networkidle' })
+   await openPage.locator('.lead-form-block [data-testid="form-submit"]').waitFor({ state: 'visible' })
+
    try {
     await siteTransition(seed.siteA.id, 'sm0101-1-a04', 'B2 前端联调进入维护态')
     const r = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/' })
-    assert(r.status === 503, `维护站首页 HTTP=${r.status}（期望 503 状态页）`)
+    assert(r.status === 409, `维护站首页 HTTP=${r.status}（期望 409 状态页）`)
     assert(r.text.includes('data-ui-code="UI-01-12"'), '维护页未标记 UI-01-12')
     assert(!r.text.includes('版本二宣传语 V2') && !r.text.includes('版本一宣传语 V1'), '维护页泄露已发布首页正文')
     assert((r.text.match(/<form\b/g) || []).length === 0, '维护页渲染了表单')
 
-    // 后端 site_active 放行 maintenance：BFF 必须拦截维护站写入
+    // 表单提交经 Nuxt BFF 原样转后端 → 后端返回真实 409 SITE_UNAVAILABLE（不是旧 BFF 自造 01_003_FORM）
     const subTry = await rawHttp({
       hostHeader: HEAD_HOST_A,
       path: `/api/public/forms/${seed.formsA.demo}/submissions`,
       method: 'POST',
       headers: { Origin: `http://${HEAD_HOST_A}`, 'Idempotency-Key': 'E2E-MAINT-SUBMIT-001' },
-      body: { revision: 1, payload: { person: '维护期提交测试', phone: '13722223333' }, consent: true },
+      body: { revision: revDemo, payload: { person: '维护期提交测试', phone: '13722223333' }, consent: true },
     })
-    assert(subTry.status >= 400, `维护期经 Nuxt 提交竟成功: ${subTry.status}`)
+    assert(subTry.status === 409 && subTry.json?.code === 'SITE_UNAVAILABLE', `维护期经 Nuxt 提交返回 ${subTry.status} ${subTry.text}（期望 409 SITE_UNAVAILABLE）`)
 
-    // 直连后端探针：记录后端本身在 maintenance 下是否放行写入（仅事实记录）
+    // 表单读取与搜索接口在维护态同样返回真实 409 SITE_UNAVAILABLE
+    const formRead = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/forms/${seed.formsA.demo}` })
+    assert(formRead.status === 409 && formRead.json?.code === 'SITE_UNAVAILABLE', `维护期读取表单返回 ${formRead.status} ${formRead.text}`)
+    const searchTry = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=CRM' })
+    assert(searchTry.status === 409 && searchTry.json?.code === 'SITE_UNAVAILABLE', `维护期检索返回 ${searchTry.status} ${searchTry.text}`)
+
+    // 已打开页面的 LeadForm 真实点击提交 → 展示 SITE_UNAVAILABLE 错误卡片
+    await openPage.locator('.lead-form-block input.form-input').nth(0).fill('维护态页面提交访客')
+    await openPage.locator('.lead-form-block input[type="tel"]').fill('13722223335')
+    await openPage.locator('.lead-form-block .consent-box input[type="checkbox"]').check()
+    await openPage.locator('.lead-form-block [data-testid="form-submit"]').click()
+    await openPage.locator('[data-testid="form-site-unavailable"]').waitFor({ state: 'visible', timeout: 10000 })
+    const suText = await openPage.locator('[data-testid="form-site-unavailable"]').innerText()
+    assert(suText.includes('SITE_UNAVAILABLE') && suText.includes('409'), `LeadForm 未展示真实 SITE_UNAVAILABLE 码: ${suText}`)
+    await shot(openPage, '12c-leadform-site-unavailable-real-code-1440.png')
+
+    // 直连后端探针（带正确 Host 与同源 Origin）：后端自身维护态校验同样拒绝 409 SITE_UNAVAILABLE
     const directMaint = await rawHttp({
       port: API_PORT,
-      hostHeader: `127.0.0.1:${API_PORT}`,
+      hostHeader: `a.example.test:${API_PORT}`,
       path: `/api/v1/public/forms/${seed.formsA.demo}/submissions`,
       method: 'POST',
-      headers: { 'Idempotency-Key': 'PROBE-DIRECT-MAINT-001' },
-      body: { revision: 1, payload: { person: '直连维护探针', phone: '13722224444' }, consent: true },
+      headers: { Origin: `http://a.example.test:${API_PORT}`, 'Idempotency-Key': 'PROBE-DIRECT-MAINT-001' },
+      body: { revision: revDemo, payload: { person: '直连维护探针', phone: '13722224444' }, consent: true },
     })
     const directMaintRows = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key = 'PROBE-DIRECT-MAINT-001';`))
-    contractGapProbes.directBackendMaintenanceSubmit = {
+    assert(directMaint.status === 409 && directMaint.json?.code === 'SITE_UNAVAILABLE' && directMaintRows === 0, `直连后端维护态未拒: ${directMaint.status} ${directMaint.text}`)
+    backendSecurityVerified.maintenanceDirectBackend = {
       httpStatus: directMaint.status,
-      responseCode: directMaint.json?.code || null,
+      responseCode: directMaint.json?.code,
       rowsInsertedInDb: directMaintRows,
-      note: 'cms.rs site_active() 把 maintenance 也视为 true（Some("active") | Some("maintenance")），故后端本身在维护态接受提交；UI-01-12 要求维护态服务端同样拒绝写入——Nuxt BFF 已在边缘阻断，直连后端端口需由部署隔离/后端修复兜底',
+      note: '维护态下带合法 Host 与同源 Origin 直连 hope-api 提交仍返回 409 SITE_UNAVAILABLE 且零落库（后端自身运行态防线已生效）',
     }
 
     await shotStatusPage(desktopCtx, URL_A, '12-maintenance-site-1440.png')
@@ -971,9 +1118,9 @@ try {
     const after = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/' })
     assert(after.status === 200 && after.text.includes('版本二宣传语 V2'), '维护恢复后未重新开放已发布 V2')
     const edgeRows = Number(psql(`SELECT count(*) FROM cms_submission WHERE request_key = 'E2E-MAINT-SUBMIT-001';`))
-    assert(edgeRows === 0, '维护期边缘拦截后仍产生了提交行')
-    return `维护态首页 503 UI-01-12（无正文无表单、no-store）；经 Nuxt 提交被拒且零落库；恢复 sm0101-1-a03 后重新开放 V2（直连后端维护写入探针结果已单独记录）`
-   } finally { await ensureSiteActive(seed.siteA.id).catch(() => {}) }
+    assert(edgeRows === 0, '维护期提交仍产生了记录')
+    return `维护态首页 409 UI-01-12（无正文无表单、no-store）；表单提交/表单读取/搜索经 BFF 均返回后端真实 409 SITE_UNAVAILABLE；已打开页面 LeadForm 展示 SITE_UNAVAILABLE 错误卡片；直连后端同源维护写入同样 409 SITE_UNAVAILABLE 且零落库；恢复 sm0101-1-a03 后开放 V2`
+   } finally { await openPage.close().catch(() => {}); await ensureSiteActive(seed.siteA.id).catch(() => {}) }
   })
 
   async function shotStatusPage(ctx, url, filename) {
@@ -987,7 +1134,7 @@ try {
     await siteTransition(seed.siteA.id, 'sm0101-1-a05', '联动验收主动停用站点')
     for (const p of ['/', '/lp/spring-demo', '/contact']) {
       const r = await rawHttp({ hostHeader: HEAD_HOST_A, path: p })
-      assert(r.status === 503 && r.text.includes('data-ui-code="UI-01-12"'), `停用站路径 ${p} HTTP=${r.status}`)
+      assert(r.status === 409 && r.text.includes('data-ui-code="UI-01-12"'), `停用站路径 ${p} HTTP=${r.status}（期望 409）`)
       assert(!r.text.includes('版本二宣传语 V2') && !r.text.includes('春季数字化体验季'), `停用页 ${p} 仍展示已发布正文`)
       assert((r.text.match(/<form\b/g) || []).length === 0, `停用页 ${p} 渲染了表单`)
     }
@@ -998,27 +1145,26 @@ try {
       headers: { Origin: `http://${HEAD_HOST_A}`, 'Idempotency-Key': 'E2E-DISABLED-SUBMIT-001' },
       body: { revision: 1, payload: { person: '停用期提交测试', phone: '13733334444' }, consent: true },
     })
-    assert(subTry.status >= 400, '停用期经 Nuxt 提交成功')
+    assert(subTry.status === 409 && subTry.json?.code === 'SITE_UNAVAILABLE', `停用期经 Nuxt 提交返回 ${subTry.status} code=${subTry.json?.code}`)
 
     // 其他站不受影响
     const bOk = await rawHttp({ hostHeader: HEAD_HOST_B, path: '/' })
     assert(bOk.status === 200 && bOk.text.includes('Beta品牌独立首页专属标题'), '停用 A 影响了 B 站')
 
-    // CRM 资产与历史来源零丢失（线索、客户、商机、原始提交与归因）
-    const afterFingerprint = crmSnapshot()
-    const lostLead = Number(psql(`SELECT count(*) FROM crm_lead WHERE mobile IN ('13812340001', '13711112222');`))
-    assert(lostLead === 2, '停用站点后既有线索丢失')
-    // 严格逐行校验：维护/停站前所有既有线索、客户与原始提交（含 payload 与来源归因）在恢复后仍逐行存在且字段未被改动
-    await siteTransition(seed.siteA.id, 'sm0101-1-a02', '恢复启用站点（在CRM校验后显式确认）').catch(async () => { await ensureSiteActive(seed.siteA.id) })
-
+    // 停用状态截图必须在恢复启用前拍摄
     await shotStatusPage(desktopCtx, `${URL_A}/`, '12b-disabled-site-ui01-12-1440.png')
 
-    // 恢复站点（若上方已恢复则跳过）
+    const afterFingerprint = crmSnapshot()
+    assertSnapshotPreserved(beforeStopFingerprint, afterFingerprint)
+    const lostLead = Number(psql(`SELECT count(*) FROM crm_lead WHERE mobile IN ('13812340001', '13711112222');`))
+    assert(lostLead === 2, '停用站点后既有线索丢失')
+
+    await siteTransition(seed.siteA.id, 'sm0101-1-a02', '恢复启用站点（在CRM校验后显式确认）').catch(async () => { await ensureSiteActive(seed.siteA.id) })
     await ensureSiteActive(seed.siteA.id)
     const restored = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/' })
     assert(restored.status === 200 && restored.text.includes('版本二宣传语 V2'), '恢复启用后未重新开放已发布版本')
 
-    return `停用（sm0101-1-a05）后全部公开路径返回 503 UI-01-12（无正文无表单）、表单提交被拒、B 站正常；线索/客户/商机及历史来源完整保留（停用前后 md5 一致）；sm0101-1-a02 恢复后重新开放 V2`
+    return `停用（sm0101-1-a05）后全部公开路径返回 409 UI-01-12（无正文无表单）、表单提交返回真实 409 SITE_UNAVAILABLE、B 站正常；线索/客户/商机及历史来源逐行完整保留；sm0101-1-a02 恢复后重新开放 V2`
    } finally { await ensureSiteActive(seed.siteA.id).catch(() => {}) }
   })
 
@@ -1191,6 +1337,215 @@ try {
     return `真实后端返回 409 01_003_FORM（旧 form_id 被停用，而非文档预期的 01_004_REVISION），前端显示停止受理与公开电话、隐藏提交按钮、零落库；差异已登记 contractGapProbes`
   })
 
+  // =====================================================================
+  // 9. 收口适配专项实测：API-01-002 游标分页、G05 301/302、G02 code 块与正式 SEO、API-01-026~028 附件核验
+  // =====================================================================
+  await runCheck('api-01-002-cursor-pagination-kind-filter-and-no-degradation', '站内搜索收口', 'API-01-002 / TECH §13.2/§13.3 游标分页、kind 过滤、01_002_KEYWORD 与去降级', async () => {
+    const kw = encodeURIComponent('协同云分页检索样本')
+    const r1 = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/search?keyword=${kw}&kind=news&limit=3` })
+    assert(r1.status === 200 && r1.json?.code === 'OK', `第 1 页搜索失败 ${r1.status} ${r1.text}`)
+    const d1 = r1.json.data
+    assert(Array.isArray(d1.items) && d1.items.length === 3, `第 1 页条数=${d1.items?.length}（期望 3）`)
+    assert(d1.has_more === true && d1.next_cursor === 'o:3', `第 1 页游标不符: ${JSON.stringify({ has_more: d1.has_more, next_cursor: d1.next_cursor })}`)
+    assert(!('sourceNote' in d1) && !('upstreamAvailable' in d1) && !r1.text.includes('降级'), '搜索结果仍包含快照降级提示字段或文案')
+    assert(d1.items.every((it) => it.title.includes('协同云分页检索样本') && it.path.startsWith('/news/')), '搜索结果混入非匹配页面')
+
+    const r2 = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/search?keyword=${kw}&kind=news&limit=3&cursor=${encodeURIComponent(d1.next_cursor)}` })
+    assert(r2.status === 200 && r2.json.data.items.length === 3 && r2.json.data.next_cursor === 'o:6', `第 2 页游标分页异常: ${r2.text}`)
+    const p1Paths = d1.items.map((i) => i.path).join(',')
+    const p2Paths = r2.json.data.items.map((i) => i.path).join(',')
+    assert(p1Paths !== p2Paths && !r2.json.data.items.some((i) => d1.items.some((x) => x.path === i.path)), '两页结果重复')
+
+    const r3 = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/search?keyword=${kw}&kind=news&limit=3&cursor=o%3A6` })
+    assert(r3.status === 200 && r3.json.data.items.length === 2 && r3.json.data.has_more === false, `第 3 页尾页异常: ${r3.text}`)
+
+    // kind 过滤与非法关键词 01_002_KEYWORD（真实后端码经 BFF 透传）
+    const kindFiltered = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/search?keyword=${kw}&kind=product&limit=3` })
+    assert(kindFiltered.status === 200 && kindFiltered.json.data.items.length === 0, 'kind=product 过滤未生效（命中了 kind=news 样本）')
+    const emptyKw = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=' })
+    assert(emptyKw.status === 422 && emptyKw.json?.code === '01_002_KEYWORD', `空关键词未返回真实 422 01_002_KEYWORD: ${emptyKw.status} ${emptyKw.text}`)
+
+    // 浏览器 SSR + 真实 <a href> 下一页/返回第一页导航（无任何路由拦截）
+    const page = await newPage(desktopCtx, 'search-cursor')
+    await page.goto(`${URL_A}/search?keyword=${kw}&kind=news&limit=3`, { waitUntil: 'networkidle' })
+    assert((await page.locator('.search-result-item').count()) === 3, '浏览器第 1 页结果卡片数不为 3')
+    assert(!(await page.locator('[data-testid="search-degraded-note"]').count()), '页面仍渲染降级提示节点')
+    assert(!(await page.locator('#main-content').innerText()).includes('快照降级'), '页面文案仍含快照降级')
+    await shot(page, '09a-search-cursor-page1-1440.png')
+
+    await page.locator('a[rel="next"]').click()
+    await page.waitForURL(/cursor=/)
+    await page.locator('.search-result-item').first().waitFor()
+    const page2Text = await page.locator('.search-results').innerText()
+    assert(page2Text.includes('协同云分页检索样本第 4 期') && !page2Text.includes('协同云分页检索样本第 1 期'), `点击下一页未翻到第 4~6 条: ${page2Text.slice(0, 200)}`)
+    assert(page.url().includes('limit=3') && page.url().includes('kind=news'), `分页链接未保留 limit/kind 参数: ${page.url()}`)
+    await shot(page, '09b-search-cursor-page2-1440.png')
+
+    await page.locator('a[rel="prev"]').click()
+    await page.waitForURL((u) => !u.searchParams.has('cursor'))
+    assert((await page.locator('.search-results').innerText()).includes('协同云分页检索样本第 1 期'), '返回第一页失败')
+
+    // 观察并登记后端 public_search audience 过滤列与 release payload 顶层键是否对齐（不冒充已通过项）
+    const audProbe = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/search?keyword=' + encodeURIComponent('伙伴专刊') })
+    contractGapProbes.searchAudienceFilterObservation = {
+      probeKeyword: '伙伴专刊',
+      httpStatus: audProbe.status,
+      matchedPaths: Array.isArray(audProbe.json?.data?.items) ? audProbe.json.data.items.map((i) => i.path) : [],
+      detail: 'public_search SQL 过滤条件为 COALESCE(i.payload->>\'audience\', \'public\')=\'public\'，而 create_release 写入 cms_release_item.payload 的结构为 {title,path,kind,blocks,seo}（未写入顶层 audience 键；受限页 audience 在区块 props.audience / seo）。若命中受限页标题或区块文本，搜索结果仍可能返回其 title/path/摘要。前端已对受限页 SSR 正文做 customer 会话拦截与 noindex，但检索条目过滤建议 03 在 create_release 写入顶层 audience 或 public_search 改按 cms_page.audience 过滤。',
+    }
+
+    return `API-01-002 直连与经 BFF 实测：8 条样本按 limit=3 分为 3/3/2 页，next_cursor 依次 o:3、o:6、null，页间零重叠；kind=product 过滤后 0 条；空关键词 422 01_002_KEYWORD；浏览器真实 <a href> 翻页/回首页正常、零降级提示（audience 过滤列差异已如实登记 contractGapProbes）`
+  })
+
+  await runCheck('g05-public-redirects-301-302-ssr-and-site-isolation', '重定向收口', 'G05 / TECH §13.2 GET /public/redirects 301/302 与站点隔离', async () => {
+    const r301 = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/old-products' })
+    assert(r301.status === 301 && r301.headers.location === '/products', `/old-products 返回 ${r301.status} Location=${r301.headers.location}`)
+    assert(String(r301.headers['cache-control'] || '').includes('no-store'), `301 响应未禁缓存: ${r301.headers['cache-control']}`)
+
+    const rChain = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/old-crm' })
+    assert(rChain.status === 301 && rChain.headers.location === '/products', `链式跳转 /old-crm -> /old-products -> /products 返回 ${rChain.status} Location=${rChain.headers.location}`)
+
+    const r302 = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/promo-temp' })
+    assert(r302.status === 302 && r302.headers.location === '/lp/spring-demo', `/promo-temp 返回 ${r302.status} Location=${r302.headers.location}`)
+
+    // 站点隔离：同一 path 在 B 站域名下无重定向规则，不得跳到 A 站目标（应渲染 B 站 404）
+    const rB = await rawHttp({ hostHeader: HEAD_HOST_B, path: '/old-products' })
+    assert(rB.status === 404 && !rB.headers.location, `B 站 /old-products 跨站重定向泄露: ${rB.status} ${rB.headers.location}`)
+
+    // 非规则页面不受影响，robots/sitemap 静态路由不被中间件截走
+    const normal = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/products' })
+    assert(normal.status === 200 && normal.text.includes('产品中心'), '正常页 /products 受重定向中间件影响')
+    const rob = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/robots.txt' })
+    assert(rob.status === 200 && rob.text.startsWith('User-agent:'), 'robots.txt 受中间件影响')
+
+    // 真实浏览器导航 /old-products 跟随 301 落地 /products
+    const page = await newPage(desktopCtx, 'redirect-browser')
+    const resp = await page.goto(`${URL_A}/old-products`, { waitUntil: 'networkidle' })
+    assert(resp && resp.status() === 200 && new URL(page.url()).pathname === '/products', `浏览器未跟随 301 到 /products: ${page.url()}`)
+    await shot(page, 'g05-after-301-products-1440.png')
+
+    return `Nuxt SSR 中间件调 GET /api/v1/public/redirects 实测：/old-products → 301 Location:/products（no-store），链式 /old-crm → 301 直达最终目标 /products，/promo-temp → 302 Location:/lp/spring-demo；B 站同路径不跳 A 规则（404）；浏览器跟随 301 落地 200`
+  })
+
+  await runCheck('g02-render-code-blocks-and-formal-seo-fields', '快照与SEO收口', 'G02 / TECH §13.3 render_page blocks[{code,revision,props}] 与 seo 三键', async () => {
+    const rJson = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/api/public/render?path=/products/crm&terminal=pc' })
+    assert(rJson.status === 200 && rJson.json?.status === 'ok', `render BFF 失败 ${rJson.status}`)
+    const rdata = rJson.json.render
+    assert(Array.isArray(rdata.blocks) && rdata.blocks.length > 0, 'render.blocks 为空')
+    for (const b of rdata.blocks) {
+      assert(typeof b.code === 'string' && b.code.length > 0 && typeof b.revision === 'number' && b.props && typeof b.props === 'object', `块不是正式 {code,revision,props} 结构: ${JSON.stringify(Object.keys(b))}`)
+      assert(!('component' in b), '下发 transport 仍含旧 component 字段')
+    }
+    assert(typeof rdata.seo.description === 'string' && typeof rdata.seo.canonical === 'string' && typeof rdata.seo.robots === 'string', 'seo 未包含正式三键')
+
+    const html = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/products/crm' })
+    assert(html.status === 200 && html.text.includes('data-ui-code="UI-01-03"'), '按 code 块渲染产品详情页失败')
+    assert(html.text.includes('全渠道线索统一归集') && html.text.includes('公海保护与跟进计时'), 'code=rich 块正文未渲染')
+    assert(html.text.includes('<meta name="description" content="面向软件与技术服务企业的线索'), 'seo.description 未正确写入 meta description')
+    assert(html.text.includes('name="robots" content="index,follow"') || html.text.includes('content="index,follow"'), 'seo.robots 未写入 robots meta')
+    assert(html.text.includes('rel="canonical"') && html.text.includes('og:title') && html.text.includes('twitter:card'), 'canonical/分享卡缺失')
+
+    // audience 取自区块 props.audience（正式 seo 已不含 audience），受限正文不泄露
+    const partHtml = await rawHttp({ hostHeader: HEAD_HOST_A, path: '/partner-only' })
+    assert(partHtml.status === 200 && partHtml.text.includes('需登录访问') && !partHtml.text.includes('SECRET-PARTNER-BODY-9911'), '区块 props.audience=customer 未生效拦截')
+
+    return `API-01-001 适配正式结构：transport blocks 每项为 {code,revision,props}（无 component 键）并完整渲染 rich/hero 区块；seo{description,canonical,robots} 正确生成 meta description/robots/canonical/OG/Twitter；audience 改读区块 props.audience 后匿名受限正文零泄露`
+  })
+
+  await runCheck('api-01-026-027-028-browser-upload-verified-and-private-submit', '附件核验收口', 'UI-01-10 / API-01-026/027/028 附件三步核验、类型大小校验与未核验拒绝', async () => {
+    const upCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    try {
+      const page = await newPage(upCtx, 'attachment-flow')
+      const uploadRequests = []
+      const apiStatuses = {}
+      page.on('request', (req) => {
+        if (req.url().includes('/api/public/uploads')) uploadRequests.push(`${req.method()} ${new URL(req.url()).pathname}`)
+      })
+      page.on('response', (res) => {
+        const p = new URL(res.url()).pathname
+        if (p === '/api/public/uploads') apiStatuses.init = res.status()
+        if (p.endsWith('/complete')) {
+          apiStatuses.complete = res.status()
+          res.json().then((j) => { if (j?.data?.file_id) apiStatuses.completeFileId = j.data.file_id }).catch(() => {})
+        }
+        if (p.endsWith('/result')) apiStatuses.result = res.status()
+      })
+
+      await page.goto(`${URL_A}/contact?form_id=${encodeURIComponent(seed.formsA.attachment)}`, { waitUntil: 'networkidle' })
+      const fileInput = page.locator('input[type="file"]')
+      await fileInput.waitFor({ state: 'visible', timeout: 10000 })
+      assert(!(await fileInput.isDisabled()), '附件输入框仍处于禁用状态')
+      assert(!(await page.locator('[data-testid="required-file-blocked"]').count()), '仍显示必传附件不可用拦截条')
+
+      // 1) 超 2MB 文件前端拦截，零上传网络请求
+      const tooBig = Buffer.alloc(2 * 1024 * 1024 + 64, 65)
+      await fileInput.setInputFiles({ name: 'oversize.pdf', mimeType: 'application/pdf', buffer: tooBig })
+      await page.locator('.lead-form-block .field-error').filter({ hasText: '2MB' }).waitFor({ state: 'visible', timeout: 5000 })
+      assert(uploadRequests.length === 0, `超 2MB 附件竟发起了上传请求: ${uploadRequests.join(', ')}`)
+      await shot(page, '10c-upload-oversize-rejected-1440.png')
+
+      // 2) 非法 MIME（.exe）前端拦截，零上传网络请求
+      await fileInput.setInputFiles({ name: 'evil.exe', mimeType: 'application/x-msdownload', buffer: Buffer.from('MZ-synthetic-not-executable') })
+      await page.locator('.lead-form-block .field-error').filter({ hasText: '01_026_FILE' }).waitFor({ state: 'visible', timeout: 5000 })
+      assert(uploadRequests.length === 0, `非法 MIME 附件竟发起了上传请求: ${uploadRequests.join(', ')}`)
+
+      // 3) 合法 PDF：API-01-026 init → API-01-027 complete（digest+content_base64+If-Match）→ API-01-028 result
+      const pdfBytes = Buffer.from('%PDF-1.4\n% Synthetic B2 acceptance document\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'utf8')
+      await fileInput.setInputFiles({ name: 'synthetic-requirement.pdf', mimeType: 'application/pdf', buffer: pdfBytes })
+      await page.locator('[data-testid="file-verified-attachment"]').waitFor({ state: 'visible', timeout: 15000 })
+
+      const fileId = (await page.locator('[data-testid="file-id-attachment"]').innerText()).trim()
+      assert(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(fileId), `file_id 非 UUID: ${fileId}`)
+      assert(apiStatuses.init === 200 && apiStatuses.complete === 200 && apiStatuses.result === 200, `三步核验 HTTP 状态非全 200: ${JSON.stringify(apiStatuses)}`)
+      assert(apiStatuses.completeFileId === fileId, 'complete 返回的 file_id 与页面展示核验编号不一致')
+      const verifiedText = await page.locator('[data-testid="file-verified-attachment"]').innerText()
+      assert(verifiedText.includes('附件已核验通过') && verifiedText.includes('不提供任何公开下载地址'), `已核验提示文案不符: ${verifiedText}`)
+      const downloadLinks = await page.locator('[data-file-field="attachment"] a[href*="file"], [data-file-field="attachment"] a[href*="download"], [data-file-field="attachment"] a[href*="uploads"]').count()
+      assert(downloadLinks === 0, '附件区域出现了可下载链接地址')
+      await shot(page, '10a-attachment-verified-1440.png')
+
+      // 未核验文件不可提交对照：移除已核验附件后尝试提交必填表单 → 前端必填拦截且 0 提交
+      await page.getByRole('button', { name: '移除并重新选择' }).click()
+      const personInput = page.locator('.lead-form-block input.form-input:not([type="file"])').nth(0)
+      const phoneInput = page.locator('.lead-form-block input[type="tel"]').first()
+      await personInput.fill('附件验收访客')
+      await phoneInput.fill('13866668888')
+      await page.locator('.lead-form-block .consent-box input[type="checkbox"]').check()
+      const subBefore = Number(psql(`SELECT count(*) FROM cms_submission WHERE payload->>'phone' = '13866668888';`))
+      await page.locator('.lead-form-block [data-testid="form-submit"]').click()
+      await page.locator('.lead-form-block .field-error').filter({ hasText: '核验' }).first().waitFor({ state: 'visible' })
+      const subAfterRemove = Number(psql(`SELECT count(*) FROM cms_submission WHERE payload->>'phone' = '13866668888';`))
+      assert(subBefore === subAfterRemove, '移除附件后必填表单仍提交了')
+
+      // 重新选择同一文件完成核验后正式提交（重新读取新一次核验返回的 file_id）
+      await fileInput.setInputFiles({ name: 'synthetic-requirement.pdf', mimeType: 'application/pdf', buffer: pdfBytes })
+      await page.locator('[data-testid="file-verified-attachment"]').waitFor({ state: 'visible', timeout: 15000 })
+      const fileIdFinal = (await page.locator('[data-testid="file-id-attachment"]').innerText()).trim()
+      await page.locator('.lead-form-block [data-testid="form-submit"]').click()
+      await page.locator('[data-testid="form-receipt"]').waitFor({ state: 'visible', timeout: 15000 })
+      const receipt = (await page.locator('[data-testid="receipt-code"]').innerText()).trim()
+
+      const subRow = sqlJson(`SELECT payload->>'attachment' AS attachment_id, site_id::text FROM cms_submission WHERE id = '${receipt}'`)[0]
+      assert(subRow && subRow.attachment_id === fileIdFinal, `cms_submission.payload 未写入已核验 file_id: ${JSON.stringify(subRow)}（期望 ${fileIdFinal}）`)
+      const sysFile = sqlJson(`SELECT security_class, status, byte_size, digest FROM sys_file WHERE id = '${fileIdFinal}'`)[0]
+      assert(sysFile && sysFile.security_class === 'private' && sysFile.status === 'ready' && Number(sysFile.byte_size) === pdfBytes.length, `sys_file 记录非私有或大小不符: ${JSON.stringify(sysFile)}`)
+      const blobLen = Number(psql(`SELECT octet_length(content) FROM sys_file_blob WHERE file_id = '${fileIdFinal}';`))
+      assert(blobLen === pdfBytes.length, `sys_file_blob 内容长度=${blobLen}（期望 ${pdfBytes.length}）`)
+      const uploadState = psql(`SELECT status FROM sys_upload WHERE file_id = '${fileIdFinal}' AND site_id = '${seed.siteA.id}';`)
+      assert(uploadState === 'ready', `sys_upload 状态=${uploadState}`)
+
+      // 越权查询 result：无 hope_visitor Cookie 调 BFF /result 返回后端真实 422 01_028_FILE
+      const uploadRow = sqlJson(`SELECT id::text FROM sys_upload WHERE file_id = '${fileIdFinal}' LIMIT 1`)[0]
+      const foreignResult = await rawHttp({ hostHeader: HEAD_HOST_A, path: `/api/public/uploads/${uploadRow.id}/result` })
+      assert(foreignResult.status === 422 && foreignResult.json?.code === '01_028_FILE', `无访客 Cookie 查询附件结果未拒: ${foreignResult.status} ${foreignResult.text}`)
+      await shot(page, '10b-attachment-submit-receipt-1440.png')
+
+      return `浏览器真实 setInputFiles 走 API-01-026→027（SHA-256 digest + content_base64 + If-Match "1"）→028 三步全 200；超 2MB 与 .exe 前端拦截且 0 上传请求；移除附件后必填文件禁提交；核验后 payload.attachment=file_id 落库，sys_file(security_class=private,ready) 与 sys_file_blob(${blobLen}B) 一致，无任何公开下载链接；无 hope_visitor 查 result 返回 422 01_028_FILE`
+    } finally {
+      await upCtx.close().catch(() => {})
+    }
+  })
+
 } catch (harnessErr) {
   record('e2e-harness-unexpected-error', '测试执行框架', '测试执行完整性', false, `测试脚本未预期中断: ${String(harnessErr?.stack || harnessErr)}`)
 } finally {
@@ -1249,6 +1604,7 @@ const summary = {
     'AI 客服自动应答属模块 12（B5），前端不显示假 AI 气泡，仅保留人工/留言模式',
   ],
   contractGapProbes,
+  backendSecurityVerified,
   failedChecks,
   checks,
   screenshots,

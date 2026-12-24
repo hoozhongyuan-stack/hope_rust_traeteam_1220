@@ -4,7 +4,8 @@
  * 页面、装修草稿、提审待发布、发布批次、表单定义/启用、域名绑定、站点启停全部调用真实 hope-api。
  * 仅以下无对应后端 HTTP 接口的前置事实使用 SQL 夹具（并在输出中显式登记）：
  *   1) cms_domain.verify_state -> 'verified'（DNS 外部核验动作未在 b2/backend 注册路由，与 b2_integration.rs 一致）；
- *   2) 客户账号密码哈希复用/iam_member/iam_member_site（客户注册审核属 TBD-05 顺延范围，仅用于验证客户域会话守卫）。
+ *   2) 客户账号密码哈希复用/iam_member（客户注册审核属 TBD-05 顺延范围，仅用于验证客户域会话守卫）；
+ *   3) cms_seo_rule 301/302 重定向规则行（routes.rs 未注册 cms_seo_rule 的员工写入 HTTP 路由，仅插入规则数据，跳转执行走真实 GET /public/redirects）。
  *
  * 运行环境变量：
  *   SEED_API_BASE          默认 http://127.0.0.1:19381
@@ -158,7 +159,9 @@ function chromeBlocks(brand, portalPolicy, extraNav = []) {
         portal_policy: portalPolicy,
         nav: [
           { label: '首页', href: '/' },
-          { label: '产品中心', href: '/products', children: [{ label: '协同云 CRM 标准版', href: '/products/crm' }, { label: '数据分析旗舰版', href: '/products/bi' }] },
+          isB
+            ? { label: '产品中心', href: '/products', children: [{ label: 'Beta主数据平台', href: '/products' }, { label: '数据资产管理方案', href: '/products' }] }
+            : { label: '产品中心', href: '/products', children: [{ label: '协同云 CRM 标准版', href: '/products/crm' }, { label: '数据分析旗舰版', href: '/products/bi' }] },
           { label: '行业案例', href: '/cases' },
           { label: '新闻动态', href: '/news' },
           { label: '关于我们', href: '/about' },
@@ -269,6 +272,32 @@ const formLooseContactA = await createActiveForm(siteA, {
   success_action: { message: '登记信息已保存，感谢您的关注', to_crm: true },
 })
 
+// 附件核验表单（含必填 file 字段，验证 API-01-026~028 三步核验通过后写入 file_id 提交）
+const formAttachmentA = await createActiveForm(siteA, {
+  code: 'attachment-apply',
+  title: '资料附件核验申请',
+  kind: 'consult',
+  fields: [
+    { key: 'person', type: 'text', required: true, mapping: 'person' },
+    { key: 'phone', type: 'mobile', required: true, mapping: 'mobile' },
+    { key: 'attachment', type: 'file', required: true },
+  ],
+  guard: { limit: 50, window_seconds: 60, challenge: false },
+  success_action: { message: '附件申请已核验受理', to_crm: true },
+})
+
+// 301/302 规则 SQL 夹具（cms_seo_rule 无员工写入 HTTP 路由，仅造规则事实，执行走真实 /api/v1/public/redirects）
+for (const [key, target, code] of [
+  ['/old-products', '/products', 301],
+  ['/old-crm', '/old-products', 301],
+  ['/promo-temp', '/lp/spring-demo', 302],
+]) {
+  sql(`INSERT INTO cms_seo_rule (site_id, kind, rule_key, target, http_code, enabled, created_at, updated_at)
+       VALUES ('${siteA}', 'redirect', '${key}', '${target}', ${code}, true, now(), now())
+       ON CONFLICT (site_id, kind, rule_key) DO UPDATE SET target = EXCLUDED.target, http_code = EXCLUDED.http_code, enabled = true, updated_at = now();`)
+  fixtures.push({ table: 'cms_seo_rule', action: `insert redirect rule ${key} -> ${target} (${code})`, reason: 'cms_seo_rule 员工写入路由未在 routes.rs 注册；仅插入规则数据，301/302 执行由后端 GET /api/v1/public/redirects 与 Nuxt 中间件真实完成' })
+}
+
 const navA = chromeBlocks('Alpha云智科技', { ...portalA, menus: { hidden_portal_promo: false } }, [{ label: '快照隐藏菜单项', href: '/portal/hidden-promo', portal_key: 'hidden_portal_promo' }])
 const footA = footerBlock('Alpha云智科技', '400-800-1001', 'contact-a@example.test', '京ICP备2026000001号-1（合成）')
 
@@ -360,7 +389,7 @@ const pagesA = [
     ],
   },
   {
-    path: '/products/crm', kind: 'product_detail', title: '协同云 CRM 标准版',
+    path: '/products/crm', kind: 'product', title: '协同云 CRM 标准版',
     seo: { title: '协同云 CRM 标准版 - 功能与商业版本', description: '面向软件与技术服务企业的线索、客户、商机、演示与报价全流程 CRM。', share_title: '协同云 CRM 标准版', share_image: '/share-crm.png' },
     layout: [
       ...navA,
@@ -372,7 +401,7 @@ const pagesA = [
     ],
   },
   {
-    path: '/products/bi', kind: 'product_detail', title: '数据分析旗舰版',
+    path: '/products/bi', kind: 'product', title: '数据分析旗舰版',
     seo: { title: '数据分析旗舰版 - 经营指标与多维分析', description: '统一口径经营驾驶舱与权限行列级数据隔离分析。' },
     layout: [
       ...navA,
@@ -382,12 +411,12 @@ const pagesA = [
     ],
   },
   {
-    path: '/cases', kind: 'case_list', title: '行业方案与客户案例',
+    path: '/cases', kind: 'case', title: '行业方案与客户案例',
     seo: { title: '行业解决方案与客户案例库', description: '按行业与业务场景浏览 Alpha云智 客户案例；未获公开授权的案例均匿名展示。', share_title: 'Alpha云智 行业方案与案例库' },
     layout: [...navA, { component: 'case_list', revision: 1, props: { title: '精选案例', items: casesA } }, ...[footA]],
   },
   {
-    path: '/cases/mfg-equip', kind: 'case_detail', title: '大型装备制造集团营销服一体化',
+    path: '/cases/mfg-equip', kind: 'case', title: '大型装备制造集团营销服一体化',
     seo: { title: '制造业营销服一体化案例详情', description: '背景目标、实施方案与成效指标全解析。' },
     layout: [
       ...navA,
@@ -398,12 +427,12 @@ const pagesA = [
     ],
   },
   {
-    path: '/news', kind: 'list', title: '新闻动态与资料下载',
+    path: '/news', kind: 'news', title: '新闻动态与资料下载',
     seo: { title: '新闻动态与资料中心', description: 'Alpha云智 企业新闻、产品版本发布与公开白皮书资料。' },
     layout: [...navA, { component: 'news_list', revision: 1, props: { title: '最新发布', categories: ['企业动态', '产品资讯', '资料下载'], items: newsArticles } }, ...[footA]],
   },
   {
-    path: '/news/2026-product-launch', kind: 'article', title: 'Alpha云智正式发布协同云 CRM 标准版 2026',
+    path: '/news/2026-product-launch', kind: 'news', title: 'Alpha云智正式发布协同云 CRM 标准版 2026',
     seo: { title: '协同云 CRM 标准版 2026 正式发布', description: '新一代官网获客与销售协同引擎发布，支持多站点快照渲染与字段级权限。', author: 'Alpha品牌市场部', published_at: '2026-12-20T02:00:00Z', share_title: '协同云 CRM 标准版 2026 正式发布' },
     layout: [
       ...navA,
@@ -413,18 +442,18 @@ const pagesA = [
     ],
   },
   {
-    path: '/about', kind: 'single', title: '关于 Alpha云智',
-    seo: { title: '关于我们 - Alpha云智科技', description: '专注软件与技术服务企业经营管理数字化的产品团队。', author: 'Alpha云智品牌中心', published_at: '2026-12-01T01:00:00Z' },
+    path: '/about', kind: 'page', title: '关于 Alpha云智',
+    seo: { title: '关于我们 - Alpha云智科技', description: '专注软件与技术服务企业经营管理数字化的产品团队。' },
     layout: [
       ...navA,
-      { component: 'rich', revision: 1, props: { title: '企业简介', html: '<p>Alpha云智科技（合成演示品牌）是一家面向软件与技术服务企业提供经营管理平台的产品公司。我们围绕 CRM、项目交付、财务对账与组织权限构建可私有化部署的一体化系统。</p><p>坚持数据主权归属客户企业，支持完全内网离线运行。</p>' } },
+      { component: 'rich', revision: 1, props: { title: '企业简介', author: 'Alpha云智品牌中心', published_at: '2026-12-01T01:00:00Z', html: '<p>Alpha云智科技（合成演示品牌）是一家面向软件与技术服务企业提供经营管理平台的产品公司。我们围绕 CRM、项目交付、财务对账与组织权限构建可私有化部署的一体化系统。</p><p>坚持数据主权归属客户企业，支持完全内网离线运行。</p>' } },
       { component: 'rich', revision: 1, props: { title: '服务理念', html: '<p>以真实业务事实为依据，所有关键流程留痕可追溯，用工程确定性换取企业长期信任。</p>' } },
       { component: 'contact', revision: 1, props: { title: '联系我们' } },
       ...[footA],
     ],
   },
   {
-    path: '/lp/spring-demo', kind: 'landing', title: '2026 春季产品体验季 · 专属演示预约',
+    path: '/lp/spring-demo', kind: 'page', title: '2026 春季产品体验季 · 专属演示预约',
     seo: { title: '春季产品体验季 - 预约专属顾问演示', description: '限时体验季推广落地页，预约协同云 CRM 一对一产品演示。', share_title: '春季产品体验季预约通道' },
     layout: [
       ...navA,
@@ -435,7 +464,7 @@ const pagesA = [
     ],
   },
   {
-    path: '/lp/expired-promo', kind: 'landing', title: '新春限时体验活动（已结束）',
+    path: '/lp/expired-promo', kind: 'page', title: '新春限时体验活动（已结束）',
     seo: { title: '历史活动专题（已结束）', description: '本活动已结束，表单停止收集。' },
     layout: [
       ...navA,
@@ -445,35 +474,43 @@ const pagesA = [
     ],
   },
   {
-    path: '/search', kind: 'search', title: '站内搜索',
+    path: '/search', kind: 'page', title: '站内搜索',
     seo: { title: '站内搜索', ui_code: 'UI-01-09', robots: 'index,follow' },
     layout: [...navA, ...[footA]],
   },
   {
-    path: '/contact', kind: 'single', title: '咨询与演示预约',
+    path: '/contact', kind: 'page', title: '咨询与演示预约',
     seo: { title: '联系我们 - 预约演示与方案咨询', description: '预约产品演示、申请方案咨询或留下您的业务需求。' },
     layout: [...navA, { component: 'form_block', revision: 1, props: { form_id: formDemoA, kind: 'demo', title: '预约演示与方案咨询' } }, ...[footA]],
   },
   {
-    path: '/service', kind: 'single', title: '在线客服与人工咨询',
+    path: '/service', kind: 'page', title: '在线客服与人工咨询',
     seo: { title: '在线客服与人工留言', description: '联系人工坐席或提交离线留言。', ui_code: 'UI-01-11' },
     layout: [...navA, { component: 'form_block', revision: 1, props: { form_id: formMessageA, title: '坐席留言与回访请求' } }, ...[footA]],
   },
   {
-    path: '/trial-challenge', kind: 'single', title: '申请试用（安全验证通道）',
+    path: '/trial-challenge', kind: 'page', title: '申请试用（安全验证通道）',
     seo: { title: '申请产品试用', description: '提交产品试用申请。' },
     layout: [...navA, { component: 'form_block', revision: 1, props: { form_id: formTrialChallengeA, kind: 'trial', title: '申请产品试用' } }, ...[footA]],
   },
   {
-    path: '/loose-register', kind: 'single', title: '合作意向预登记',
+    path: '/loose-register', kind: 'page', title: '合作意向预登记',
     seo: { title: '合作意向预登记', description: '预登记企业合作意向。' },
     layout: [...navA, { component: 'form_block', revision: 1, props: { form_id: formLooseContactA, title: '需求预登记' } }, ...[footA]],
   },
   {
-    path: '/partner-only', kind: 'single', title: '合作伙伴内部专刊',
-    seo: { title: '合作伙伴内部专刊', audience: 'customer', robots: 'noindex, nofollow' },
-    layout: [...navA, { component: 'rich', revision: 1, props: { title: '伙伴专刊正文', html: '<p>仅限登录客户可见的内部政策正文 SECRET-PARTNER-BODY-9911。</p>' } }, ...[footA]],
+    path: '/partner-only', kind: 'page', title: '合作伙伴内部专刊',
+    seo: { title: '合作伙伴内部专刊', description: '合作伙伴专刊（需客户登录）', robots: 'noindex, nofollow' },
+    layout: [...navA, { component: 'rich', revision: 1, props: { title: '伙伴专刊正文', audience: 'customer', html: '<p>仅限登录客户可见的内部政策正文 SECRET-PARTNER-BODY-9911。</p>' } }, ...[footA]],
   },
+  // 8 篇标题含唯一短语「协同云分页检索样本」的公开资讯页：用于 API-01-002 o:<offset> 游标分页确定性实测（kind=news）
+  ...Array.from({ length: 8 }, (_, i) => ({
+    path: `/news/search-page-${i + 1}`,
+    kind: 'news',
+    title: `协同云分页检索样本第 ${i + 1} 期`,
+    seo: { title: `协同云分页检索样本第 ${i + 1} 期`, description: `公开检索游标分页样本 ${i + 1}，协同云公开资讯。`, robots: 'index,follow' },
+    layout: [...navA, { component: 'rich', revision: 1, props: { title: '样本说明', html: `<p>第 ${i + 1} 期公开资讯样本，介绍官网协同管理实践。</p>` } }, ...[footA]],
+  })),
 ]
 
 const versionIdsA = []
@@ -589,7 +626,7 @@ const summary = {
   siteA: { id: siteA, host: 'a.example.test', release1: releaseA1, homePageId: homeV1.pageId, homeV1VersionId: homeV1.versionId, draftV2VersionId: draftV2.body.data.version_id },
   siteB: { id: siteB, host: 'b.example.test', altHost: 'b-alt.example.test', release1: releaseB1 },
   siteDraft: { id: siteDraft, host: 'draft.example.test' },
-  formsA: { demo: formDemoA, message: formMessageA, trialChallenge: formTrialChallengeA, newsletter: formNewsletterA, looseContact: formLooseContactA },
+  formsA: { demo: formDemoA, message: formMessageA, trialChallenge: formTrialChallengeA, newsletter: formNewsletterA, looseContact: formLooseContactA, attachment: formAttachmentA },
   formB,
   customerFixture: { login: 'cust_guard_demo', password: ADMIN_PASSWORD, customerId, accountId: custAccId },
   fixtures,

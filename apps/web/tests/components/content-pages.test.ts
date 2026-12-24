@@ -179,19 +179,25 @@ describe('SnapshotBlocks 装修快照渲染（REQ-01-1.4 防 XSS、降级可读�
 
 describe('UI-01-09 站内搜索（API-01-002）', () => {
   const result: SearchResponse = {
-    items: [{ title: '协同云 CRM', path: '/products/crm', excerpt: '客户协同管理', kind: 'product' }],
+    items: [{ title: '协同云 CRM', path: '/products/crm', excerpt: '客户协同管理' }],
     has_more: true,
-    next_cursor: '20',
-    upstreamAvailable: false,
-    sourceNote: 'API-01-002 未开放，降级快照检索',
+    next_cursor: 'o:20',
   }
 
-  it('渲染真实结果链接、降级来源说明与下一页真实链接', () => {
-    const w = mount(SiteSearch, { props: { initialKeyword: '协同云', initialResult: result, cursor: '' } })
+  it('渲染真实结果链接、无快照降级提示，下一页链接保留 o: 游标与 limit', () => {
+    const w = mount(SiteSearch, { props: { initialKeyword: '协同云', initialResult: result, cursor: '', limit: '20' } })
     expect(w.find('form').attributes('method')).toBe('get')
     expect(w.find('a[href="/products/crm"]').text()).toBe('协同云 CRM')
-    expect(w.find('[data-testid="search-degraded-note"]').text()).toContain('API-01-002')
-    expect(w.find('a[rel="next"]').attributes('href')).toContain('cursor=20')
+    expect(w.find('[data-testid="search-degraded-note"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('降级')
+    expect(w.find('a[rel="next"]').attributes('href')).toContain('cursor=o%3A20')
+    expect(w.find('a[rel="next"]').attributes('href')).toContain('limit=20')
+  })
+
+  it('后端真实错误码展示（01_002_KEYWORD / SITE_UNAVAILABLE）且不渲染伪结果', () => {
+    const w = mount(SiteSearch, { props: { initialKeyword: '   ', errorCode: 'SITE_UNAVAILABLE', errorMessage: '站点当前不可用' } })
+    expect(w.find('[data-testid="search-error"]').text()).toContain('SITE_UNAVAILABLE')
+    expect(w.find('[data-testid="search-results"]').exists()).toBe(false)
   })
 
   it('搜索词 XSS 仅作为文本显示；零结果给出换词建议；空检索词拦截提交', async () => {
@@ -199,7 +205,7 @@ describe('UI-01-09 站内搜索（API-01-002）', () => {
     const w = mount(SiteSearch, {
       props: {
         initialKeyword: xss,
-        initialResult: { items: [], has_more: false, upstreamAvailable: true, sourceNote: 'ok' },
+        initialResult: { items: [], has_more: false, next_cursor: null },
       },
     })
     expect(w.html()).not.toContain('<script>alert(1)</script>')

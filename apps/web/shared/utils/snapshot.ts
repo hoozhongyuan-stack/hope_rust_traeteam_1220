@@ -291,7 +291,13 @@ export function extractSiteChrome(
 }
 
 export function classifyUiPage(path: string, render: RenderData): PublicUiCode {
-  const explicit = render.seo?.ui_code || (Array.isArray(render.blocks) && isRecord(render.blocks[0]?.props) ? str(render.blocks[0]?.props?.ui_code, 20) : '')
+  let explicit = str(render.seo?.ui_code, 20)
+  if (!explicit) {
+    for (const b of normalizeBlocks(render.blocks)) {
+      const code = str(b.props.ui_code, 20)
+      if (code) { explicit = code; break }
+    }
+  }
   if (PUBLIC_UI_CODES.includes(explicit as PublicUiCode)) return explicit as PublicUiCode
 
   const p = (path.split('?')[0] || '/').replace(/\/+$/, '') || '/'
@@ -422,7 +428,7 @@ export function sanitizeRenderForTransport(render: RenderData, policy?: PortalPo
     if (!comp) continue
     if (chromeOnly && !CHROME_COMPONENTS.has(comp) && comp !== 'portal_entry') continue
     const cleaned = cleanPropsForPublic(isRecord(raw.props) ? raw.props : {}, resolvedPolicy, 0)
-    blocks.push({ component: comp, revision: typeof raw.revision === 'number' ? raw.revision : 1, props: cleaned })
+    blocks.push({ code: comp, revision: typeof raw.revision === 'number' ? raw.revision : 1, props: cleaned })
   }
   return { release_id: render.release_id, title: render.title, blocks, seo: { ...render.seo } }
 }

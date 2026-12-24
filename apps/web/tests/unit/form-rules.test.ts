@@ -55,23 +55,36 @@ describe('公开表单字段校验（API-01-004 / S18-F01）', () => {
     expect(validateFormValues(fields, baseValues, true, { challengeRequired: true, challenge: 'tok' }).challenge).toBeUndefined()
   })
 
-  it('buildPayload 仅输出声明键、省略可空空白字段、consent 转字符串且不包含 file', () => {
+  it('buildPayload 仅输出声明键与已核验 file_id、省略可空空白字段与未核验 file、consent 转字符串', () => {
+    const fileId = '55555555-5555-4555-8555-555555555555'
+    const unverified = buildPayload(fields, {
+      ...baseValues,
+      email: '   ',
+      file_attachment: 'unverified-arbitrary-text',
+    }) as Record<string, unknown>
+    expect('email' in unverified).toBe(false)
+    expect('file_attachment' in unverified).toBe(false)
+
     const payload = buildPayload(fields, {
       ...baseValues,
-      email: '   ', // 空字符串若传给后端会触发 !v.contains('@') 422
-      phone: '13800138000',
-      file_attachment: 'uuid-of-unverified-file',
+      file_attachment: fileId,
       undeclared_key: 'hack',
       interests: ['产品'],
     }) as Record<string, unknown>
-    expect('email' in payload).toBe(false)
     expect('undeclared_key' in payload).toBe(false)
-    expect('file_attachment' in payload).toBe(false)
+    expect(payload.file_attachment).toBe(fileId)
     expect(payload.phone).toBe('13800138000')
     expect(payload.interests).toEqual(['产品'])
 
     const cf = normalizeFormFields([{ key: 'privacy', type: 'consent', required: true }])
     expect(buildPayload(cf, { privacy: true })).toEqual({ privacy: 'true' })
+  })
+
+  it('file 字段必填校验：空值拦截、未核验非 file_id 字符串拦截、已核验 UUID 通过', () => {
+    const fFields = normalizeFormFields([{ key: 'attachment', type: 'file', required: true }])
+    expect(validateFormValues(fFields, { attachment: '' }, true).attachment).toContain('核验')
+    expect(validateFormValues(fFields, { attachment: 'raw-path-or-name.pdf' }, true).attachment).toBeTruthy()
+    expect(validateFormValues(fFields, { attachment: '55555555-5555-4555-8555-555555555555' }, true)).toEqual({})
   })
 })
 

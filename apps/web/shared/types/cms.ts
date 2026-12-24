@@ -200,8 +200,6 @@ export interface SearchResponse {
   items: SearchItem[]
   has_more: boolean
   next_cursor?: string | null
-  upstreamAvailable: boolean
-  sourceNote: string
 }
 
 export interface ChatMessage {

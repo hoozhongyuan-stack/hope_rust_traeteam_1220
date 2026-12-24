@@ -41,7 +41,12 @@ export const FIELD_LABELS: Record<string, string> = {
   consent: '隐私政策与授权同意',
   agreement: '服务协议与授权同意',
   captcha: '验证码',
+  attachment: '附件资料',
+  attachment_file: '附件资料',
+  file: '附件',
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export function labelForField(field: FormFieldDef, labels?: Record<string, string>): string {
   if (field.label) return field.label
@@ -108,7 +113,12 @@ export function validateFormValues(
       continue
     }
     if (f.type === 'file') {
-      if (f.required) errors[f.key] = '附件上传接口暂未开放，无法提交必传附件'
+      // 文件字段仅在 API-01-026~028 三步核验完成后把后端返回的 file_id（UUID）写入 values[key]
+      if (isBlank(v)) {
+        if (f.required) errors[f.key] = `请上传${labelForField(f)}并完成服务端核验`
+      } else if (typeof v !== 'string' || !UUID_RE.test(v.trim())) {
+        errors[f.key] = '附件尚未完成核验，请重新上传并通过核验后再提交'
+      }
       continue
     }
     if (isBlank(v)) {
@@ -152,8 +162,12 @@ export function validateFormValues(
 export function buildPayload(fields: FormFieldDef[], values: Record<string, unknown>): Record<string, unknown> {
   const payload: Record<string, unknown> = {}
   for (const f of fields) {
-    if (f.type === 'file') continue // 附件未核验不可绑定（API-01-026~028 未开放）
     const v = values[f.key]
+    if (f.type === 'file') {
+      // 仅写入已通过服务端核验返回的 file_id，未核验文件绝不进入 payload
+      if (typeof v === 'string' && UUID_RE.test(v.trim())) payload[f.key] = v.trim().toLowerCase()
+      continue
+    }
     if (f.type === 'consent') {
       if (v === true || v === 'true' || v === '1' || v === '是') payload[f.key] = 'true'
       continue
@@ -172,8 +186,6 @@ export function buildPayload(fields: FormFieldDef[], values: Record<string, unkn
   }
   return payload
 }
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function cleanMeta(value: unknown, maxLen: number): string {
   if (typeof value !== 'string' && typeof value !== 'number') return ''

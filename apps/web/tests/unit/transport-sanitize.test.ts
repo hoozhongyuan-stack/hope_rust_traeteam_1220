@@ -55,6 +55,10 @@ describe('公开快照下发前传输清洗（HTML 源码与 JSON 双零泄露�
     expect(full).toContain('公开客户有限公司') // 明确授权公开客户保留
     expect(full).toContain('保留菜单')
     expect(full).toContain('首页专属正文宣传语 XYZ')
+    const cleanedObj = sanitizeRenderForTransport(render)
+    // G02：下发 transport 块使用正式 code 字段，同时兼容 normalizeBlocks
+    expect(Object.prototype.hasOwnProperty.call(cleanedObj.blocks[0] as object, 'code')).toBe(true)
+    expect((cleanedObj.blocks[0] as Record<string, unknown>).code).toBe('product_list')
 
     // chromeOnly 仅保留全局页头页脚，不携带首页正文
     const chromeOnly = JSON.stringify(sanitizeRenderForTransport(render, undefined, true))

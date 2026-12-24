@@ -14,6 +14,7 @@ import {
 } from '#shared/utils/form'
 import { safeHref } from '#shared/utils/html'
 import { str } from '#shared/utils/snapshot'
+import { PUBLIC_UPLOAD_ACCEPT, bytesToBase64, readFileBytes, sha256Hex, validateUploadCandidate } from '#shared/utils/upload'
 
 interface ContactsLike {
   phones?: string[]
@@ -82,7 +83,19 @@ const definition = ref<PublicFormDefinition | null>(props.initialDefinition)
 const fields = computed<FormFieldDef[]>(() => normalizeFormFields(definition.value?.fields || []))
 const formFieldsGrid = computed(() => fields.value.filter((f) => f.type !== 'consent'))
 const consentField = computed(() => fields.value.find((f) => f.type === 'consent'))
-const hasRequiredFileField = computed(() => fields.value.some((f) => f.type === 'file' && f.required))
+interface FileUploadState {
+  uploading: boolean
+  verified: boolean
+  fileName: string
+  size: number
+  fileId: string
+  error: string
+}
+
+const fileStates = reactive<Record<string, FileUploadState>>({})
+const hasUploadingFile = computed(() => Object.values(fileStates).some((s) => s.uploading))
+const siteUnavailable = ref<{ code: string; message: string } | null>(null)
+const originForbidden = ref<{ code: string; message: string } | null>(null)
 
 const values = reactive<Record<string, unknown>>({})
 const consent = ref(false)
@@ -103,6 +116,7 @@ let retryTimer: ReturnType<typeof setInterval> | null = null
 
 function resetValuesFromDefaults(prefillHint = props.productHint) {
   for (const key of Object.keys(values)) delete values[key]
+  for (const key of Object.keys(fileStates)) delete fileStates[key]
   for (const f of fields.value) {
     if (f.type === 'checkbox' && f.options.length > 0) values[f.key] = []
     else if (f.type === 'consent') values[f.key] = false
@@ -247,12 +261,28 @@ async function loadDefinition(showSkeleton = true) {
       }
       defError.value = null
       formClosed.value = false
+      siteUnavailable.value = null
+      originForbidden.value = null
       return true
     }
     const code = json && typeof json.code === 'string' ? json.code : 'UPSTREAM_ERROR'
     const message = json && typeof json.message === 'string' ? json.message : '表单加载失败'
-    if (res.status === 409 && code === '01_003_FORM') formClosed.value = true
-    else defError.value = { code, message }
+    if (res.status === 409 && code === '01_003_FORM') {
+      formClosed.value = true
+      siteUnavailable.value = null
+      originForbidden.value = null
+    } else if (res.status === 409 && code === 'SITE_UNAVAILABLE') {
+      siteUnavailable.value = { code, message }
+      formClosed.value = false
+      defError.value = null
+    } else if (res.status === 403 && code === 'ORIGIN_FORBIDDEN') {
+      originForbidden.value = { code, message }
+      formClosed.value = false
+      siteUnavailable.value = null
+      defError.value = null
+    } else {
+      defError.value = { code, message }
+    }
     return false
   } catch {
     defError.value = { code: 'NETWORK_ERROR', message: '网络连接异常，暂时无法读取表单' }
@@ -349,8 +379,132 @@ function parseRetryAfter(header: string | null, fallback = 30): number {
   return fallback
 }
 
+let visitorSessionReady = false
+
+async function ensureVisitorSession(): Promise<{ ok: boolean; code?: string; message?: string }> {
+  if (visitorSessionReady) return { ok: true }
+  try {
+    const res = await requestFetch('/api/public/visitor-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `vs-${uuid()}` },
+      body: '{}',
+    })
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    if (res.status === 200) {
+      visitorSessionReady = true
+      return { ok: true }
+    }
+    return { ok: false, code: typeof json.code === 'string' ? json.code : String(res.status), message: str(json.message, 200) || '访客会话初始化失败' }
+  } catch {
+    return { ok: false, code: 'NETWORK_ERROR', message: '网络异常，无法初始化访客会话' }
+  }
+}
+
+function setFileError(key: string, fileName: string, size: number, msg: string) {
+  fileStates[key] = { uploading: false, verified: false, fileName, size, fileId: '', error: msg }
+  values[key] = ''
+  fieldErrors.value = { ...fieldErrors.value, [key]: msg }
+}
+
+function clearFileField(key: string) {
+  values[key] = ''
+  delete fileStates[key]
+  clearFieldError(key)
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  return `${(bytes / 1024).toFixed(1)} KB`
+}
+
+// API-01-026 → 027（digest + content_base64 + If-Match）→ 028 三步核验：
+// 仅 result 返回 ready=true 且与 complete file_id 一致时才把 file_id 写入表单值，绝不提供公开附件链接。
+async function onFileSelected(f: FormFieldDef, ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  const candidate = validateUploadCandidate({ name: file.name, size: file.size, type: file.type })
+  if (!candidate.ok) {
+    setFileError(f.key, file.name, file.size, candidate.error)
+    return
+  }
+
+  fileStates[f.key] = { uploading: true, verified: false, fileName: file.name, size: file.size, fileId: '', error: '' }
+  values[f.key] = ''
+  clearFieldError(f.key)
+
+  const sess = await ensureVisitorSession()
+  if (!sess.ok) {
+    const code = sess.code || 'UPSTREAM_ERROR'
+    setFileError(f.key, file.name, file.size, `访客会话初始化失败（${code}）：${sess.message || ''}`)
+    if (code === 'SITE_UNAVAILABLE' || code === 'ORIGIN_FORBIDDEN') {
+      banner.value = { type: 'error', text: `附件上传被拒绝（${code}）：${sess.message || ''}` }
+    }
+    return
+  }
+
+  const doInit = () =>
+    requestFetch('/api/public/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `up-init-${uuid()}` },
+      body: JSON.stringify({ form_id: props.formId, name: file.name, size: file.size, mime: candidate.mime }),
+    })
+
+  try {
+    let initRes = await doInit()
+    if (initRes.status === 401) {
+      visitorSessionReady = false
+      const again = await ensureVisitorSession()
+      if (again.ok) initRes = await doInit()
+    }
+    const initJson = (await initRes.json().catch(() => ({}))) as Record<string, unknown>
+    const initData = initJson.data && typeof initJson.data === 'object' ? (initJson.data as Record<string, unknown>) : null
+    if (initRes.status !== 200 || !initData || typeof initData.id !== 'string' || !initData.id) {
+      const code = str(initJson.code, 64) || String(initRes.status)
+      setFileError(f.key, file.name, file.size, `附件上传申请被拒绝（HTTP ${initRes.status} ${code}）：${str(initJson.message, 160) || '不接受该附件'}`)
+      return
+    }
+    const uploadId = initData.id
+    const bytes = await readFileBytes(file)
+    const digest = sha256Hex(bytes)
+    const contentBase64 = bytesToBase64(bytes)
+    const idemComplete = `up-comp-${uuid()}`
+
+    const compRes = await requestFetch(`/api/public/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemComplete, 'If-Match': '"1"' },
+      body: JSON.stringify({ digest, content_base64: contentBase64 }),
+    })
+    const compJson = (await compRes.json().catch(() => ({}))) as Record<string, unknown>
+    const compData = compJson.data && typeof compJson.data === 'object' ? (compJson.data as Record<string, unknown>) : null
+    const completeFileId = compData && typeof compData.file_id === 'string' ? compData.file_id : ''
+    if (compRes.status !== 200 || !compData || compData.status !== 'ready' || !/^[0-9a-f-]{36}$/i.test(completeFileId)) {
+      const code = str(compJson.code, 64) || String(compRes.status)
+      setFileError(f.key, file.name, file.size, `附件摘要/内容核验失败（HTTP ${compRes.status} ${code}）：${str(compJson.message, 160) || '核验未通过'}，未核验文件不可提交`)
+      return
+    }
+
+    const resultRes = await requestFetch(`/api/public/uploads/${encodeURIComponent(uploadId)}/result`, { method: 'GET' })
+    const resultJson = (await resultRes.json().catch(() => ({}))) as Record<string, unknown>
+    const resultData = resultJson.data && typeof resultJson.data === 'object' ? (resultJson.data as Record<string, unknown>) : null
+    if (resultRes.status !== 200 || !resultData || resultData.ready !== true || resultData.file_id !== completeFileId) {
+      const code = str(resultJson.code, 64) || String(resultRes.status)
+      setFileError(f.key, file.name, file.size, `附件核验结果确认未通过（HTTP ${resultRes.status} ${code}），未核验文件不可提交`)
+      return
+    }
+
+    values[f.key] = completeFileId.toLowerCase()
+    fileStates[f.key] = { uploading: false, verified: true, fileName: file.name, size: file.size, fileId: completeFileId.toLowerCase(), error: '' }
+    clearFieldError(f.key)
+  } catch {
+    setFileError(f.key, file.name, file.size, '附件上传网络异常，未完成核验，请勿重复提交；可重新选择文件重试')
+  }
+}
+
 async function onSubmit() {
-  if (submitting.value || retrySeconds.value > 0 || receipt.value || formClosed.value || hasRequiredFileField.value) return
+  if (submitting.value || retrySeconds.value > 0 || receipt.value || formClosed.value || siteUnavailable.value || hasUploadingFile.value) return
 
   const errs = validateFormValues(fields.value, values, consent.value, {
     challenge: challenge.value,
@@ -434,6 +588,21 @@ async function onSubmit() {
       return
     }
 
+    // 运行态与同源真实码透传展示：后端 409 SITE_UNAVAILABLE / 403 ORIGIN_FORBIDDEN，不再用 BFF 自造码解释
+    if (res.status === 409 && code === 'SITE_UNAVAILABLE') {
+      siteUnavailable.value = { code, message: str(json.message, 200) || '站点当前不可用' }
+      revisionBanner.value = ''
+      return
+    }
+
+    if (res.status === 403 && code === 'ORIGIN_FORBIDDEN') {
+      originForbidden.value = { code, message: str(json.message, 200) || '请求来源未通过校验' }
+      banner.value = { type: 'error', text: '提交被拒绝：请求来源或域名未通过后端同源校验（HTTP 403 ORIGIN_FORBIDDEN），本次未写入。您的填写内容已保留。' }
+      return
+    }
+
+    originForbidden.value = null
+
     if (res.status === 409 && (code === 'KEY_CONFLICT' || code === '01_004_DUPLICATE')) {
       idemState = null // 同键内容冲突：需新动作键，但不自动重发，由用户点击重试
       banner.value = { type: 'warn', text: '检测到重复或冲突的提交标识，您的填写内容已保留。请核对后点击「重新提交」以新标识发送。' }
@@ -451,13 +620,14 @@ async function onSubmit() {
 
     if (res.status === 422) {
       const nextErrs: Record<string, string> = {}
+      const nonFieldMessages: string[] = []
       if (Array.isArray(json.errors)) {
         for (const raw of json.errors as FieldErrorItem[]) {
           if (!raw || typeof raw.field !== 'string') continue
           const key = raw.field.includes('.') ? raw.field.split('.').pop()! : raw.field
           if (key === 'consent') nextErrs.consent = raw.message || '需同意授权'
           else if (fields.value.some((f) => f.key === key)) nextErrs[key] = raw.message || '字段格式不正确'
-          else banner.value = { type: 'error', text: raw.message || '提交内容未通过校验' }
+          else if (raw.message && !nonFieldMessages.includes(raw.message)) nonFieldMessages.push(raw.message)
         }
       }
       if (code === '01_004_CHALLENGE') {
@@ -466,10 +636,11 @@ async function onSubmit() {
       }
       if (Object.keys(nextErrs).length) {
         fieldErrors.value = nextErrs
-        banner.value = { type: 'error', text: '部分填写内容未通过服务端校验，请核对标红字段后重试。' }
+        banner.value = { type: 'error', text: `部分填写内容未通过服务端校验（${code || 'INVALID_FIELD'}），请核对标红字段后重试。` }
         focusFirstError(nextErrs)
-      } else if (!banner.value) {
-        banner.value = { type: 'error', text: str(json.message, 200) || '提交内容未通过校验，请核对后重试。' }
+      } else {
+        const detail = nonFieldMessages.join('；') || str(json.message, 200) || '提交内容未通过校验，请核对后重试'
+        banner.value = { type: 'error', text: `${detail}（HTTP ${res.status} ${code || 'INVALID_FIELD'}）` }
       }
       return
     }
@@ -501,6 +672,8 @@ function resetForAnother() {
   revisionBanner.value = ''
   banner.value = null
   fieldErrors.value = {}
+  siteUnavailable.value = null
+  originForbidden.value = null
   idemState = null
   consent.value = false
   challenge.value = ''
@@ -523,6 +696,21 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
     <div v-if="loading && !fields.length" class="form-card" aria-busy="true">
       <h2 class="section-title" style="font-size: 24px; line-height: 34px">{{ formTitle }}</h2>
       <p>正在读取已发布表单版本…</p>
+    </div>
+
+    <div v-else-if="siteUnavailable" class="form-card" data-testid="form-site-unavailable" role="status">
+      <span class="status-pill status-warn">站点状态不可用</span>
+      <h2 style="margin-top: 12px">站点当前处于维护、停用或未发布状态</h2>
+      <p>后端返回真实状态码：<strong>HTTP 409 · SITE_UNAVAILABLE</strong>（{{ siteUnavailable.message }}）。站点恢复开放前本表单不可提交。</p>
+      <div style="margin-top: 12px">
+        <button type="button" class="btn btn-outline btn-sm" @click="loadDefinition()">重新加载表单</button>
+      </div>
+    </div>
+
+    <div v-else-if="originForbidden && !fields.length" class="form-card" data-testid="form-origin-forbidden" role="alert">
+      <span class="status-pill status-warn">来源校验未通过</span>
+      <h2 style="margin-top: 12px">请求来源未通过同源校验</h2>
+      <p>后端返回真实状态码：<strong>HTTP 403 · ORIGIN_FORBIDDEN</strong>（{{ originForbidden.message }}）。请通过本站正常页面访问并提交。</p>
     </div>
 
     <div v-else-if="defError && !fields.length" class="alert alert-warn" role="status">
@@ -578,10 +766,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
 
       <div v-if="banner" class="alert" :class="`alert-${banner.type === 'error' ? 'error' : banner.type}`" role="alert" data-testid="form-banner">
         <div>{{ banner.text }}</div>
-      </div>
-
-      <div v-if="hasRequiredFileField" class="alert alert-warn" data-testid="required-file-blocked">
-        当前表单含必传附件字段，但访客附件核验接口（API-01-026～028）尚未在后端开放。为避免提交未核验附件，暂不可提交。
+        <div v-if="originForbidden" class="req-note" style="margin-top: 4px" data-testid="origin-forbidden-code">真实响应码：HTTP 403 · ORIGIN_FORBIDDEN（{{ originForbidden.message }}）</div>
       </div>
 
       <div v-if="Object.keys(fieldErrors).length > 1" class="alert alert-error" aria-label="错误汇总">
@@ -701,11 +886,34 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
               </label>
             </div>
 
-            <div v-else-if="f.type === 'file'">
-              <input :id="fieldDomId(f.key)" type="file" class="form-input" disabled />
+            <div v-else-if="f.type === 'file'" :data-file-field="f.key">
+              <input
+                :id="fieldDomId(f.key)"
+                type="file"
+                class="form-input"
+                :accept="PUBLIC_UPLOAD_ACCEPT"
+                :disabled="Boolean(fileStates[f.key]?.uploading) || submitting"
+                :data-testid="`file-input-${f.key}`"
+                @change="onFileSelected(f, $event)"
+              />
               <p class="req-note" style="margin: 4px 0 0">
-                附件上传接口（API-01-026～028）当前未在后端开放，暂不接收未核验文件。
+                支持 PNG / JPG / TXT / PDF，单个不超过 2MB；上传后由服务端核验摘要与内容，核验通过方可随表单提交。
               </p>
+              <div v-if="fileStates[f.key]?.uploading" class="req-note" style="margin-top: 6px" :data-testid="`file-uploading-${f.key}`" role="status">
+                正在上传并进行服务端摘要核验，请稍候…
+              </div>
+              <div
+                v-if="fileStates[f.key]?.verified"
+                class="alert alert-info"
+                style="margin-top: 8px"
+                :data-testid="`file-verified-${f.key}`"
+                data-verified="true"
+              >
+                <div>✓ 附件已核验通过：<strong>{{ fileStates[f.key]?.fileName }}</strong>（{{ formatFileSize(fileStates[f.key]?.size || 0) }}）</div>
+                <div class="req-note" style="margin-top: 4px; word-break: break-all">核验编号（file_id）：<code :data-testid="`file-id-${f.key}`">{{ fileStates[f.key]?.fileId }}</code></div>
+                <div class="req-note">附件为私有受控存储，本页不提供任何公开下载地址。</div>
+                <button type="button" class="btn btn-outline btn-sm" style="margin-top: 6px" @click="clearFileField(f.key)">移除并重新选择</button>
+              </div>
             </div>
 
             <p v-if="fieldErrors[f.key]" :id="fieldDomId(f.key) + '-err'" class="field-error" role="alert">
@@ -751,11 +959,11 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
         <button
           type="submit"
           class="btn btn-primary"
-          :disabled="submitting || retrySeconds > 0 || hasRequiredFileField"
+          :disabled="submitting || retrySeconds > 0 || hasUploadingFile"
           :aria-busy="submitting || undefined"
           data-testid="form-submit"
         >
-          {{ submitting ? '提交中，请勿重复点击…' : retrySeconds > 0 ? `请 ${retrySeconds} 秒后重试` : '提交预约与咨询' }}
+          {{ submitting ? '提交中，请勿重复点击…' : hasUploadingFile ? '附件核验中…' : retrySeconds > 0 ? `请 ${retrySeconds} 秒后重试` : '提交预约与咨询' }}
         </button>
         <span class="req-note" role="status">
           {{ submitting ? '正在提交，请稍候' : '重复点击不会重复提交；网络重试自动沿用原提交标识。' }}
