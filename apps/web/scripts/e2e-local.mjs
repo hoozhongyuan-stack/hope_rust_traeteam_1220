@@ -60,6 +60,7 @@ const mockedResponses = []
 let mockedRouteHandlersRegistered = 0
 const runtimeErrors = []
 const hydrationErrors = []
+const hydrationWarnings = []
 
 function record(id, group, requirement, pass, detail = '', stack = '') {
   checks.push({ id, group, requirement, pass: Boolean(pass), detail: typeof detail === 'string' ? detail : JSON.stringify(detail), ...(stack ? { stack } : {}) })
@@ -190,7 +191,8 @@ async function newPage(context, label) {
 function attachPageListeners(page, label) {
   page.on('pageerror', (err) => runtimeErrors.push({ label, url: page.url(), error: String(err) }))
   page.on('console', (m) => {
-    if (m.type() === 'error' && /hydration/i.test(m.text())) hydrationErrors.push({ label, text: m.text().slice(0, 200) })
+    if (m.type() === 'error' && /hydration/i.test(m.text())) hydrationErrors.push({ label, url: page.url(), text: m.text().slice(0, 300) })
+    if ((m.type() === 'warning' || m.type() === 'warn') && /hydration|mismatch/i.test(m.text())) hydrationWarnings.push({ label, url: page.url(), text: m.text().slice(0, 1200) })
   })
 }
 
@@ -1294,7 +1296,7 @@ try {
     await rmCtx.close()
     assert(state.animDuration === '0s' || state.animDuration === '', `减少动态下动画未关闭: ${state.animDuration}`)
     assert(state.copyOpacity === '1' && state.h1Visible, `减少动态下正文立即可见性异常: ${JSON.stringify(state)}`)
-    assert(hydrationErrors.length === 0, `浏览器发生 hydration mismatch: ${JSON.stringify(hydrationErrors.slice(0, 2))}`)
+    assert(hydrationErrors.length === 0, `浏览器发生 hydration mismatch: ${JSON.stringify({ errors: hydrationErrors.slice(0, 2), warnings: hydrationWarnings.slice(0, 3) })}`)
     assert(runtimeErrors.length === 0, `浏览器运行期出现未捕获异常 ${runtimeErrors.length} 个: ${JSON.stringify(runtimeErrors.slice(0, 3))}`)
     return 'prefers-reduced-motion: reduce 下动画时长为 0、正文首屏立即可见；全流程浏览器 pageerror 未捕获异常 = 0'
   })
@@ -1596,6 +1598,7 @@ const summary = {
   routeInterceptCountNote: '脚本未调用任何 page.route / context.route；simulatedHttpResponses 取 mockedResponses.length 数组实际长度（非硬编码常量）',
   uncaughtPageErrors: runtimeErrors,
   hydrationErrors,
+  hydrationWarnings,
   sqlFixturesUsed: seed.fixtures,
   publicPagesCovered: pageCoverageList,
   deferredOutOfScope: [

@@ -62,6 +62,7 @@ const props = withDefaults(
 )
 
 // 使用 Vue 内置确定性 useId，保证 SSR 与客户端 hydration DOM id 完全一致（聚焦定位与无障碍关联依赖此）
+// 输入控件带 data-allow-mismatch：浏览器自动填充在 hydration 期间注入内联 style（如 caret-color），Vue 官方该属性仅豁免本元素属性样式比对，文本与结构仍严格比对
 const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
 
 function requestFetch(url: string, init?: RequestInit): Promise<Response> {
@@ -791,6 +792,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <input
               v-if="['text', 'mobile', 'phone', 'email'].includes(f.type) || (!['textarea', 'select', 'radio', 'checkbox', 'date', 'file', 'consent'].includes(f.type))"
               :id="fieldDomId(f.key)"
+              data-allow-mismatch="style,attribute,class"
               :type="f.type === 'email' ? 'email' : f.type === 'mobile' || f.type === 'phone' ? 'tel' : 'text'"
               :inputmode="f.type === 'mobile' || f.type === 'phone' || f.type === 'number' ? 'tel' : undefined"
               :autocomplete="f.type === 'email' ? 'email' : f.type === 'mobile' || f.type === 'phone' ? 'tel' : f.key === 'name' || f.key === 'person' ? 'name' : f.key.includes('company') ? 'organization' : undefined"
@@ -807,6 +809,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <textarea
               v-else-if="f.type === 'textarea'"
               :id="fieldDomId(f.key)"
+              data-allow-mismatch="style,attribute,class"
               class="form-textarea"
               :value="typeof values[f.key] === 'string' ? values[f.key] as string : ''"
               :required="f.required"
@@ -821,6 +824,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <select
               v-else-if="f.type === 'select'"
               :id="fieldDomId(f.key)"
+              data-allow-mismatch="style,attribute,class"
               class="form-select"
               :value="typeof values[f.key] === 'string' ? values[f.key] as string : ''"
               :aria-invalid="fieldErrors[f.key] ? 'true' : undefined"
@@ -834,6 +838,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <input
               v-else-if="f.type === 'date'"
               :id="fieldDomId(f.key)"
+              data-allow-mismatch="style,attribute,class"
               type="date"
               class="form-input"
               :value="typeof values[f.key] === 'string' ? values[f.key] as string : ''"
@@ -848,6 +853,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             >
               <label v-for="opt in f.options" :key="opt.value" class="check-label">
                 <input
+                  data-allow-mismatch="style,attribute,class"
                   type="radio"
                   :name="fieldDomId(f.key)"
                   :value="opt.value"
@@ -866,6 +872,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             >
               <label v-for="opt in f.options" :key="opt.value" class="check-label">
                 <input
+                  data-allow-mismatch="style,attribute,class"
                   type="checkbox"
                   :value="opt.value"
                   :checked="Array.isArray(values[f.key]) && (values[f.key] as unknown[]).map(String).includes(opt.value)"
@@ -878,6 +885,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <div v-else-if="f.type === 'checkbox' && f.options.length === 0" class="checkbox-group">
               <label class="check-label">
                 <input
+                  data-allow-mismatch="style,attribute,class"
                   type="checkbox"
                   :checked="values[f.key] === true || values[f.key] === 'true'"
                   @change="values[f.key] = ($event.target as HTMLInputElement).checked"
@@ -889,6 +897,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
             <div v-else-if="f.type === 'file'" :data-file-field="f.key">
               <input
                 :id="fieldDomId(f.key)"
+                data-allow-mismatch="style,attribute,class"
                 type="file"
                 class="form-input"
                 :accept="PUBLIC_UPLOAD_ACCEPT"
@@ -927,6 +936,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
         <label class="form-label" :for="fieldDomId('__challenge')">安全验证票据<span class="required-star">*</span></label>
         <input
           :id="fieldDomId('__challenge')"
+          data-allow-mismatch="style,attribute,class"
           v-model="challenge"
           type="text"
           class="form-input"
@@ -943,6 +953,7 @@ const formLinkHref = (f: FormFieldDef, suffix?: string) => (suffix ? `${suffix}#
         <label class="check-label" style="align-items: flex-start; text-align: left">
           <input
             :id="fieldDomId('__consent')"
+            data-allow-mismatch="style,attribute,class"
             type="checkbox"
             style="margin-top: 3px"
             :checked="consent || isConsentChecked(consentField ? values[consentField.key] : false)"

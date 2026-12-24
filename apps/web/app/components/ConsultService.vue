@@ -348,7 +348,7 @@ onBeforeUnmount(() => stopPolling())
       </p>
       <div class="form-field" style="margin-top: 12px">
         <label class="form-label" for="consult-contact-input">您的联系方式（选填，便于坐席回呼）</label>
-        <input id="consult-contact-input" v-model="contact" type="text" class="form-input" maxlength="120" placeholder="手机号 / 微信号 / 邮箱" />
+        <input id="consult-contact-input" v-model="contact" data-allow-mismatch="style,attribute,class" type="text" class="form-input" maxlength="120" placeholder="手机号 / 微信号 / 邮箱" />
       </div>
       <div style="display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px">
         <button type="button" class="btn btn-primary" :disabled="starting" @click="startChat">
@@ -401,6 +401,7 @@ onBeforeUnmount(() => stopPolling())
           <label for="chat-text-input" class="sr-only">咨询内容</label>
           <input
             id="chat-text-input"
+            data-allow-mismatch="style,attribute,class"
             v-model="draft"
             type="text"
             class="form-input"
