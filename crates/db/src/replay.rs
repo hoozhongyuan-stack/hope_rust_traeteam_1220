@@ -32,6 +32,13 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("cms_release_item", "cms_release_item", "item_id"),
     ("cms_form", "cms_form", "form_id"),
     ("cms_submission", "cms_submission", "submission_id"),
+    (
+        "cms_visitor_session",
+        "cms_visitor_session",
+        "visitor_session_id",
+    ),
+    ("cms_chat", "cms_chat", "chat_id"),
+    ("cms_chat_line", "cms_chat_line", "line_id"),
     ("crm_lead", "crm_lead", "lead_id"),
     ("crm_customer", "crm_customer", "customer_id"),
     ("crm_contact", "crm_contact", "contact_id"),
@@ -65,12 +72,21 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("sys_upload", "sys_upload", "upload_id"),
 ];
 
-/// 幂等重放：按结果对象读取当前安全视图（不含凭据摘要），返回同一对象标识。
+/// 幂等重放（BE-B2-IDEM-REPLAY-01）：优先返回首响应 data 快照，确保与首响应同形，
+/// 不再整行回放对象（避免返回首响应未投影/未掩码的字段）。仅未记录快照的旧对象
+/// （如认证令牌类响应刻意不落快照）回落到对象安全视图。
 pub async fn load_replay(
     pool: &PgPool,
     object_type: Option<&str>,
     object_id: Option<Uuid>,
+    response_snapshot: Option<&Value>,
 ) -> AppResult<Value> {
+    if let Some(snapshot) = response_snapshot {
+        // 快照本身即首响应 data，已按首响应 DTO 字段投影与掩码生成；仅做凭据键兜底剔除。
+        let mut value = snapshot.clone();
+        scrub_public(&mut value);
+        return Ok(value);
+    }
     let (Some(object_type), Some(object_id)) = (object_type, object_id) else {
         return Err(ApiError::conflict("KEY_CONFLICT", "幂等重放缺少结果对象"));
     };
@@ -89,6 +105,9 @@ pub async fn load_replay(
     scrub_public(&mut value);
     // 重放默认按最保守字段策略掩码联系方式，不返回未授权明文。
     apply_field_modes(&mut value, &FieldModes::default());
+    if object_type == "crm_contact_method" {
+        hope_core::apply_contact_method_modes(&mut value, &FieldModes::default());
+    }
     if let Some(map) = value.as_object_mut() {
         map.insert("replayed".into(), Value::Bool(true));
         if *alias != "id" {

@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod b2;
+pub mod b2_ops;
 pub mod iam;
+pub mod public;
 pub mod records;
 pub mod settings;
 pub mod sites;
@@ -52,36 +54,68 @@ pub async fn start_write<T: Serialize>(
         Claim::Replay {
             object_type,
             object_id,
+            response_snapshot,
         } => {
             tx.rollback().await.map_err(ApiError::internal)?;
-            let value =
-                hope_db::replay::load_replay(&state.pool, object_type.as_deref(), object_id)
-                    .await?;
+            let value = hope_db::replay::load_replay(
+                &state.pool,
+                object_type.as_deref(),
+                object_id,
+                response_snapshot.as_ref(),
+            )
+            .await?;
             Ok(WriteStart::Replay(value))
         }
     }
 }
 
+/// 旧版完成写事务（不记录响应快照）：仅用于认证令牌/上下文轮换等自定义重放语义的处理器。
 pub async fn finish_write(
     state: &AppState,
-    mut tx: Transaction<'_, Postgres>,
+    tx: Transaction<'_, Postgres>,
     principal: &Principal,
     action: &str,
     headers: &HeaderMap,
     object_type: &str,
     object_id: Uuid,
 ) -> AppResult<()> {
+    finish_write_snapshot(
+        state,
+        tx,
+        principal,
+        action,
+        headers,
+        (object_type, object_id),
+        None,
+    )
+    .await
+}
+
+/// 完成写事务并把首响应 data 快照与幂等凭据同事务落库（BE-B2-IDEM-REPLAY-01）。
+/// 调用方须将 `response` 与最终返回给客户端的 `data` 保持同一对象，确保回放与首响应同形。
+pub async fn finish_write_snapshot(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    principal: &Principal,
+    action: &str,
+    headers: &HeaderMap,
+    target: (&str, Uuid),
+    response: Option<&Value>,
+) -> AppResult<()> {
     let key = header_str(headers, "Idempotency-Key")
         .ok_or_else(|| ApiError::bad_request("写操作必须携带 Idempotency-Key"))?
         .trim();
     idempotency::complete(
         &mut tx,
-        &principal.principal_key(),
-        action,
-        key,
-        object_type,
-        object_id,
-        state.now(),
+        idempotency::Completion {
+            principal_key: &principal.principal_key(),
+            action,
+            request_key: key,
+            object_type: target.0,
+            object_id: target.1,
+            response_snapshot: response,
+            now: state.now(),
+        },
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
@@ -157,10 +191,8 @@ pub fn if_match(headers: &HeaderMap) -> Option<&str> {
     header_str(headers, "If-Match")
 }
 
-/// 读取新建对象的初始版本号，供单对象成功响应输出 ETag（B1-R07）。
-/// 表名来自固定白名单，不接受外部输入。
-pub async fn row_version_of(state: &AppState, table: &str, id: Uuid) -> i64 {
-    let sql = match table {
+fn row_version_sql(table: &str) -> Option<&'static str> {
+    Some(match table {
         "org_dept" => "SELECT row_version FROM org_dept WHERE id = $1",
         "org_position" => "SELECT row_version FROM org_position WHERE id = $1",
         "org_head" => "SELECT row_version FROM org_head WHERE id = $1",
@@ -175,11 +207,33 @@ pub async fn row_version_of(state: &AppState, table: &str, id: Uuid) -> i64 {
         "sys_entity" => "SELECT row_version FROM sys_entity WHERE id = $1",
         "sys_calendar" => "SELECT row_version FROM sys_calendar WHERE id = $1",
         "sys_setting" => "SELECT row_version FROM sys_setting WHERE id = $1",
-        _ => return 1,
+        _ => return None,
+    })
+}
+
+/// 读取新建对象的初始版本号，供单对象成功响应输出 ETag（B1-R07）。
+/// 表名来自固定白名单，不接受外部输入。
+pub async fn row_version_of(state: &AppState, table: &str, id: Uuid) -> i64 {
+    let Some(sql) = row_version_sql(table) else {
+        return 1;
     };
     sqlx::query_scalar(sql)
         .bind(id)
         .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+}
+
+/// 事务内读取行版本：新建行尚未提交时也能写入幂等响应快照，避免首响应与重放版本不一致。
+pub async fn row_version_tx(tx: &mut Transaction<'_, Postgres>, table: &str, id: Uuid) -> i64 {
+    let Some(sql) = row_version_sql(table) else {
+        return 1;
+    };
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(&mut **tx)
         .await
         .ok()
         .flatten()

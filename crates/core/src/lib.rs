@@ -10,7 +10,7 @@ pub mod state_machine;
 
 pub use authz::{
     Decision, Effect, EffectiveRule, FieldModes, Principal, Realm, ScopeKind, ScopeSpec,
-    TargetObject, apply_field_modes, evaluate, field_mode,
+    TargetObject, apply_contact_method_modes, apply_field_modes, evaluate, field_mode,
 };
 pub use clock::{Clock, FixedClock, SystemClock, format_beijing, today_beijing};
 pub use config::{Config, MigrateConfig};

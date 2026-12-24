@@ -458,10 +458,282 @@ pub struct ReviewActionReq {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct VisitorSessionReq {
+    #[serde(default)]
+    pub challenge: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateChatReq {
+    pub path: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageReq {
+    pub text: String,
+    #[serde(default)]
+    pub human: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicUploadInit {
+    #[serde(default)]
+    pub form_id: Option<Uuid>,
+    #[serde(default)]
+    pub conversation_id: Option<Uuid>,
+    pub name: String,
+    pub size: i64,
+    pub mime: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicUploadComplete {
+    pub digest: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InquiryActionReq {
     pub reason: String,
     #[serde(default)]
     pub lead_id: Option<Uuid>,
     #[serde(default)]
     pub customer_id: Option<Uuid>,
+}
+
+// ---------------- P2 页面必需写接口（模块 01/02/09 页面闭环） ----------------
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchDomain {
+    pub primary_flag: Option<bool>,
+    pub redirect_main: Option<bool>,
+    #[serde(default)]
+    pub certificate_ref: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDirectory {
+    pub title: String,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+    pub position: i64,
+    pub terminal: String,
+    #[serde(default)]
+    pub page_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchDirectory {
+    pub title: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+    pub position: Option<i64>,
+    pub terminal: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMedia {
+    pub file_id: Uuid,
+    pub folder: String,
+    pub name: String,
+    #[serde(default)]
+    pub alt_text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCampaign {
+    pub channel: String,
+    pub plan: String,
+    pub page_id: Uuid,
+    pub starts_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCampaignCost {
+    pub cost_no: String,
+    pub start_on: NaiveDate,
+    pub end_on: NaiveDate,
+    pub amount: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeoScanReq {
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSeoRule {
+    pub site_id: Uuid,
+    pub kind: String,
+    pub rule_key: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub http_code: Option<i32>,
+    #[serde(default)]
+    pub settings: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub receiver_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatReplyReq {
+    pub body: String,
+    #[serde(default)]
+    pub file_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomerActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub evidence_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub receiver_id: Option<Uuid>,
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomerMergeReq {
+    pub duplicate_id: Uuid,
+    pub field_choices: Value,
+    #[serde(default)]
+    pub evidence_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchContact {
+    pub name: Option<String>,
+    pub preferred: Option<String>,
+    #[serde(default)]
+    pub methods: Option<Vec<ContactMethodInput>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactEmploymentReq {
+    pub reason: String,
+    #[serde(default)]
+    pub left_on: Option<NaiveDate>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRoutingRule {
+    pub code: String,
+    pub priority: i32,
+    pub method: String,
+    pub criteria: Value,
+    pub members: Vec<RoutingMemberInput>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingMemberInput {
+    pub employee_id: Uuid,
+    #[serde(default)]
+    pub weight: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRouteMember {
+    pub rule_id: Uuid,
+    pub employee_id: Uuid,
+    #[serde(default)]
+    pub weight: Option<i32>,
+    #[serde(default)]
+    pub daily_cap: Option<i32>,
+    #[serde(default)]
+    pub holding_cap: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePipeline {
+    pub code: String,
+    pub name: String,
+    pub criteria: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateStage {
+    pub pipeline_id: Uuid,
+    pub name: String,
+    pub sort: i32,
+    pub probability: String,
+    pub required_data: Value,
+    #[serde(default)]
+    pub skip_allowed: Option<bool>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDemo {
+    pub opportunity_id: Uuid,
+    pub product_id: Uuid,
+    pub presenter_id: Uuid,
+    pub begin_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub attendees: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemoRescheduleReq {
+    pub begins_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemoActionReq {
+    pub reason: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalMemberPatch {
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub job_title: Option<String>,
 }

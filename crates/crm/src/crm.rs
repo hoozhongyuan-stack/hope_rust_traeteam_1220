@@ -3409,18 +3409,11 @@ pub async fn confirm_quote(
     if Some(quote.0) != principal.customer_id {
         return Err(ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"));
     }
-    if quote.1 == "confirmed" {
-        return Ok(json!({
-            "confirmed_at": quote.4.map(hope_core::format_beijing),
-            "row_version": quote.3
-        }));
-    }
-    if quote.1 != "active" || !quote.2 {
-        return Err(ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"));
-    }
-    let delivery: Option<(Uuid,)> = match input.delivery_id {
+    // BE-B2-CONFIRM-AUTHZ-01：先校验接收人投递归属，再判断重复确认状态，
+    // 防止非接收人（同客户其他成员或他客户成员）在报价已确认后拿到 200。
+    let delivery: Option<(Uuid, Option<DateTime<Utc>>)> = match input.delivery_id {
         Some(did) => sqlx::query_as(
-            "SELECT id FROM crm_quote_delivery WHERE id = $1 AND quote_id = $2 AND member_id = $3 AND revoked_at IS NULL",
+            "SELECT id, expire_at FROM crm_quote_delivery WHERE id = $1 AND quote_id = $2 AND member_id = $3 AND revoked_at IS NULL",
         )
         .bind(did)
         .bind(quote_id)
@@ -3430,22 +3423,33 @@ pub async fn confirm_quote(
         .map_err(ApiError::internal)?,
         None => sqlx::query_as(
             r#"
-            SELECT id FROM crm_quote_delivery
+            SELECT id, expire_at FROM crm_quote_delivery
             WHERE quote_id = $1 AND member_id = $2 AND revoked_at IS NULL
-              AND (expire_at IS NULL OR expire_at > $3)
-            ORDER BY sent_at DESC, id DESC LIMIT 1
+            ORDER BY (confirmed_at IS NULL) ASC, sent_at DESC, id DESC LIMIT 1
             "#,
         )
         .bind(quote_id)
         .bind(principal.member_id)
-        .bind(ctx.now)
         .fetch_optional(&mut **tx)
         .await
         .map_err(ApiError::internal)?,
     };
-    let Some((delivery_id,)) = delivery else {
+    let Some((delivery_id, expire_at)) = delivery else {
         return Err(ApiError::conflict("02_021_STALE_QUOTE", "无有效投递接收人"));
     };
+    if quote.1 == "confirmed" {
+        return Ok(json!({
+            "confirmed_at": quote.4.map(hope_core::format_beijing),
+            "delivery_id": delivery_id,
+            "row_version": quote.3
+        }));
+    }
+    if quote.1 != "active" || !quote.2 {
+        return Err(ApiError::conflict("02_021_STALE_QUOTE", "版本已被替代"));
+    }
+    if expire_at.is_some_and(|t| t <= ctx.now) {
+        return Err(ApiError::conflict("02_021_STALE_QUOTE", "投递已过期"));
+    }
     let rv = quote.3 + 1;
     sqlx::query(
         "UPDATE crm_quote SET status = 'confirmed', confirmed_at = $2, updated_at = $2, row_version = $3 WHERE id = $1",
@@ -3600,8 +3604,17 @@ pub async fn transition_review(
             ));
         }
     };
-    if to == "withdrawn" && Some(ctx.principal.account_id) != row.6 {
-        // 申请人按员工账号撤销：允许本人或主管（入口已鉴权）
+    // 归属校验（P1-3）：申请人只能撤回本人申请，且不得裁定本人申请；
+    // 主管（all_authorized）非申请人可正常裁定。
+    let applicant_emp = row.6;
+    if to == "withdrawn" && applicant_emp.is_some() && applicant_emp != ctx.principal.employee_id {
+        return Err(ApiError::forbidden("仅申请人可撤回申请"));
+    }
+    if matches!(to, "approved" | "rejected")
+        && applicant_emp.is_some()
+        && applicant_emp == ctx.principal.employee_id
+    {
+        return Err(ApiError::forbidden("申请人不得裁定本人申请"));
     }
     if to == "approved" {
         match row.0.as_str() {
@@ -3652,6 +3665,21 @@ pub async fn transition_review(
                 .execute(&mut **tx)
                 .await
                 .map_err(ApiError::internal)?;
+            }
+            "merge" => {
+                // 客户合并申请批准后在同一事务执行关系迁移并写 merged_to（审批前不迁移）。
+                let master = row
+                    .3
+                    .ok_or_else(|| ApiError::invalid_field("customer_id", "缺少主档"))?;
+                let dup = row
+                    .4
+                    .get("duplicate_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| {
+                        ApiError::invalid_field("evidence.duplicate_id", "缺少重复档")
+                    })?;
+                crate::ops::execute_customer_merge(tx, ctx, master, dup).await?;
             }
             "ownership" => {
                 if let Some(cid) = row.3 {

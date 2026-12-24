@@ -2,7 +2,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, b2, iam, records, settings, sites};
+use crate::handlers::{auth, b2, b2_ops, iam, public, records, settings, sites};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -169,6 +169,28 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/public/forms/{id}/submissions",
             post(b2::public_submit),
         )
+        .route("/api/v1/public/search", get(public::search))
+        .route(
+            "/api/v1/public/visitor-sessions",
+            post(public::visitor_session),
+        )
+        .route("/api/v1/public/chats", post(public::create_chat))
+        .route(
+            "/api/v1/public/chats/{id}/messages",
+            get(public::chat_messages).post(public::chat_message),
+        )
+        .route("/api/v1/public/chats/{id}", get(public::chat_version))
+        .route("/api/v1/public/chats/{id}/socket", get(public::chat_socket))
+        .route("/api/v1/public/uploads", post(public::upload_init))
+        .route(
+            "/api/v1/public/uploads/{id}/complete",
+            post(public::upload_complete),
+        )
+        .route(
+            "/api/v1/public/uploads/{id}/result",
+            get(public::upload_result),
+        )
+        .route("/api/v1/public/redirects", get(public::redirect))
         .route("/api/v1/staff/sites/{id}/copies", post(b2::copy_site))
         .route("/api/v1/staff/sites/{id}/domains", post(b2::create_domain))
         .route(
@@ -330,6 +352,139 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/actions/crm-inquiry/{id}/{action}",
             post(b2::transition_inquiry),
+        )
+        // P2 页面必需写接口：域名/栏目/页面/素材/活动费用/SEO/坐席/客户流转/配置/演示
+        .route(
+            "/api/v1/staff/records/cms-domain/{id}",
+            patch(b2_ops::patch_domain),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-domain/{id}/{action}",
+            post(b2_ops::transition_domain),
+        )
+        .route(
+            "/api/v1/staff/sites/{id}/directories",
+            post(b2_ops::create_directory),
+        )
+        .route(
+            "/api/v1/staff/records/cms-directory/{id}",
+            patch(b2_ops::patch_directory),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-directory/{id}/{action}",
+            post(b2_ops::transition_directory),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-page/{id}/{action}",
+            post(b2_ops::transition_page),
+        )
+        .route("/api/v1/staff/media", post(b2_ops::create_media))
+        .route(
+            "/api/v1/staff/sites/{id}/campaigns",
+            post(b2_ops::create_campaign),
+        )
+        .route(
+            "/api/v1/staff/campaigns/{id}/costs",
+            post(b2_ops::create_campaign_cost),
+        )
+        .route(
+            "/api/v1/staff/definitions/cms-seo-rule",
+            post(b2_ops::create_seo_rule),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-seo-rule/{id}/{action}",
+            post(b2_ops::transition_seo_rule),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-seo-issue/{id}/{action}",
+            post(b2_ops::transition_seo_issue),
+        )
+        .route(
+            "/api/v1/staff/sites/{id}/seo-scans",
+            post(b2_ops::create_seo_scan),
+        )
+        .route(
+            "/api/v1/staff/jobs/{job_id}/progress",
+            get(b2_ops::seo_scan_progress),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-prompt/{id}/{action}",
+            post(b2_ops::transition_prompt),
+        )
+        .route(
+            "/api/v1/staff/actions/cms-chat/{id}/{action}",
+            post(b2_ops::transition_chat),
+        )
+        .route("/api/v1/staff/chats/{id}/replies", post(b2_ops::chat_reply))
+        .route(
+            "/api/v1/staff/chats/{id}/transcript",
+            get(b2_ops::chat_transcript),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-customer/{id}/{action}",
+            post(b2_ops::transition_customer),
+        )
+        .route(
+            "/api/v1/staff/customers/{id}/merge-requests",
+            post(b2_ops::create_customer_merge_request),
+        )
+        .route(
+            "/api/v1/staff/records/crm-contact/{id}",
+            patch(b2_ops::patch_contact),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-customer-contact/{id}/{action}",
+            post(b2_ops::transition_customer_contact),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-collaborator/{id}/{action}",
+            post(b2_ops::transition_collaborator),
+        )
+        .route(
+            "/api/v1/staff/routing-rules",
+            post(b2_ops::create_routing_rule),
+        )
+        .route(
+            "/api/v1/staff/definitions/crm-route-member",
+            post(b2_ops::create_route_member),
+        )
+        .route(
+            "/api/v1/staff/definitions/crm-pipeline",
+            post(b2_ops::create_pipeline),
+        )
+        .route(
+            "/api/v1/staff/definitions/crm-stage",
+            post(b2_ops::create_stage),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-route-rule/{id}/{action}",
+            post(b2_ops::transition_route_rule),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-route-member/{id}/{action}",
+            post(b2_ops::transition_route_member),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-pipeline/{id}/{action}",
+            post(b2_ops::transition_pipeline),
+        )
+        .route("/api/v1/staff/demos", post(b2_ops::create_demo))
+        .route(
+            "/api/v1/staff/demos/{id}/reschedule",
+            post(b2_ops::reschedule_demo),
+        )
+        .route(
+            "/api/v1/staff/actions/crm-demo/{id}/{action}",
+            post(b2_ops::transition_demo),
+        )
+        .route("/api/v1/portal/members", get(b2_ops::portal_members))
+        .route(
+            "/api/v1/portal/members/{id}",
+            patch(b2_ops::patch_portal_member),
+        )
+        .route(
+            "/api/v1/portal/members/{id}/disable",
+            post(b2_ops::disable_portal_member),
         )
         // 模块 13 工作台待办（B2 CRM 子集）
         .route("/api/v1/staff/desk/todos", get(b2::list_todos))

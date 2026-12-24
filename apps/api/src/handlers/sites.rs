@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx};
 use crate::handlers::{
-    WriteStart, authorize_existing, authorize_target, finish_write, if_match, row_version_of,
-    start_write,
+    WriteStart, authorize_existing, authorize_target, finish_write_snapshot, if_match,
+    row_version_tx, start_write,
 };
 use crate::state::AppState;
 use crate::svc_try;
@@ -54,14 +54,20 @@ pub async fn create_site(
         None,
         hope_iam::create_site(&mut tx, &wctx, &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    let rv = row_version_of(&state, "cms_site", id).await;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"site_id": id, "id": id, "row_version": rv}),
-    ))
+    let rv = row_version_tx(&mut tx, "cms_site", id).await;
+    let response_data = json!({"site_id": id, "id": id, "row_version": rv});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_site", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn update_site(
@@ -94,13 +100,19 @@ pub async fn update_site(
         Some(id),
         hope_iam::update_site(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_site", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn branding(
@@ -133,13 +145,19 @@ pub async fn branding(
         Some(id),
         hope_iam::update_site_branding(&mut tx, &wctx, id, if_match(&headers), &body).await
     );
-    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({"id": id, "row_version": version}),
-    ))
+    let response_data = json!({"id": id, "row_version": version});
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("cms_site", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }
 
 pub async fn transition_site(
@@ -180,17 +198,23 @@ pub async fn transition_site(
         Some(id),
         hope_iam::transition_site(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
     );
-    finish_write(&state, tx, &principal, &action, &headers, "cms_site", id)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "id": id,
-            "status": status,
-            "row_version": version,
-            "action_code": code,
-            "history_id": history_id
-        }),
-    ))
+    let response_data = json!({
+        "id": id,
+        "status": status,
+        "row_version": version,
+        "action_code": code,
+        "history_id": history_id
+    });
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        ("cms_site", id),
+        Some(&response_data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, response_data))
 }

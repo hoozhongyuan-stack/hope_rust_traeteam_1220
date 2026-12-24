@@ -1861,9 +1861,16 @@ async fn it_09_02_permission_isolation_audit_fields() {
         )
         .await;
     assert_eq!(replay.status, 200, "{}", replay.body);
-    assert_eq!(replay.body["data"]["replayed"], true);
-    assert_eq!(replay.body["data"]["phone"], "139****9000");
-    assert_eq!(replay.body["data"]["email"], "r***@example.com");
+    // BE-B2-IDEM-REPLAY-01：重放返回首响应 DTO 快照，不再返回整行（不泄露 phone/email）。
+    assert_eq!(replay.body["data"], first.body["data"]);
+    assert!(
+        replay.body["data"].get("phone").is_none(),
+        "重放不得返回未在首响应中的联系方式"
+    );
+    assert!(
+        replay.body["data"].get("email").is_none(),
+        "重放不得返回未在首响应中的联系方式"
+    );
 
     // 任职到期即失权（绑定关联任职有效期）
     let (emp_tmp, asg_tmp) = create_employee_with_assignment(&env, "EXP", dept_a).await;
@@ -3155,7 +3162,10 @@ async fn it_09_03_grants_approval_state_machine_concurrency() {
         )
         .await;
     assert_eq!(replay.status, 200, "{}", replay.body);
-    assert_eq!(replay.body["data"]["replayed"], true);
+    assert_eq!(
+        replay.body["data"], a02.body["data"],
+        "重放必须与首响应 DTO 同形"
+    );
 
     // 离职 A04：立即停权清会话并结束任职
     let (emp_leave, _) = create_employee_with_assignment(&env, "LEAVE", dept).await;
@@ -4825,6 +4835,48 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .await
             .is_err()
     );
+
+    // B2 页面写接口补充迁移回退（须先于幂等快照与公开运行时回退，移除 cms_seo_scan）
+    let rollback_b2_ops = include_str!("../../../scripts/db/b2_ops_jobs_rollback.sql");
+    sqlx::raw_sql(rollback_b2_ops)
+        .execute(&migrator)
+        .await
+        .expect("b2 ops jobs rollback script");
+    let seo_scan_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'cms_seo_scan')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!seo_scan_left, "B2 页面写接口回退后 cms_seo_scan 应移除");
+
+    // B2 幂等响应快照回退（须先于公开运行时回退，移除 sys_request.response_snapshot）
+    let rollback_b2_idem = include_str!("../../../scripts/db/b2_idem_snapshot_rollback.sql");
+    sqlx::raw_sql(rollback_b2_idem)
+        .execute(&migrator)
+        .await
+        .expect("b2 idempotency snapshot rollback script");
+    let snapshot_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'sys_request' AND column_name = 'response_snapshot')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!snapshot_left, "幂等快照回退后 response_snapshot 列应移除");
+
+    // B2 公开运行时回退（须先于 B2 补充回退，移除访客会话与 sys_upload 匿名列）
+    let rollback_b2_public = include_str!("../../../scripts/db/b2_public_runtime_rollback.sql");
+    sqlx::raw_sql(rollback_b2_public)
+        .execute(&migrator)
+        .await
+        .expect("b2 public runtime rollback script");
+    let visitor_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'cms_visitor_session')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!visitor_left, "公开运行时回退后 cms_visitor_session 应移除");
 
     // B2 补充回退（须先于 B2 主回退，移除 pr_product/sys_upload/sys_file_blob 与补充外键）
     let rollback_b2_sup = include_str!("../../../scripts/db/b2_supplement_rollback.sql");

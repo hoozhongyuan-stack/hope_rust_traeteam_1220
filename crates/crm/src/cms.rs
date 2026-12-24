@@ -64,26 +64,19 @@ pub async fn create_domain(
     if exists {
         return Err(ApiError::conflict("01_012_DOMAIN", "域名已被绑定"));
     }
-    let primary = input.primary_flag.unwrap_or(false);
-    if primary {
-        sqlx::query("UPDATE cms_domain SET primary_flag = false, updated_at = $2, row_version = row_version + 1 WHERE site_id = $1 AND primary_flag AND released_at IS NULL")
-            .bind(site_id)
-            .bind(ctx.now)
-            .execute(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    }
+    // 主域名仅在验证完成后切换：新绑定域名初态 pending，不直接成为主域，也不取消同站既有主域；
+    // 待核验通过后由域名“设/切主域”动作（sm0102-1-a08）原子切换。
+    let primary_requested = input.primary_flag.unwrap_or(false);
     let id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO cms_domain
             (site_id, host, primary_flag, redirect_main, verify_state, certificate_ref, bound_at, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, 'pending', $5, $6, $6, $6)
+        VALUES ($1, $2, false, $3, 'pending', $4, $5, $5, $5)
         RETURNING id
         "#,
     )
     .bind(site_id)
     .bind(&host)
-    .bind(primary)
     .bind(input.redirect_main.unwrap_or(true))
     .bind(input.certificate_ref.as_deref())
     .bind(ctx.now)
@@ -98,7 +91,7 @@ pub async fn create_domain(
         "cms_domain",
         Some(id),
         None,
-        Some(json!({"site_id": site_id, "host": host, "primary_flag": primary, "verify_state": "pending"})),
+        Some(json!({"site_id": site_id, "host": host, "primary_flag": false, "primary_requested": primary_requested, "verify_state": "pending"})),
     )
     .await?;
     Ok((id, 1))
@@ -149,9 +142,32 @@ pub async fn render_page(
     let Some((release_id, payload)) = row else {
         return Err(ApiError::state_conflict("01_001_PAGE", "页面不可公开"));
     };
-    let title = payload.get("title").cloned().unwrap_or(json!(""));
-    let seo = payload.get("seo").cloned().unwrap_or(json!({}));
-    let blocks = if terminal == "h5" {
+    let title: String = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let raw_seo = payload.get("seo").cloned().unwrap_or(json!({}));
+    let indexable = raw_seo.get("indexable").and_then(Value::as_bool);
+    let robots = raw_seo
+        .get("robots")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if indexable.unwrap_or(true) {
+                "index,follow".into()
+            } else {
+                "noindex,nofollow".into()
+            }
+        });
+    let seo = json!({
+        "description": raw_seo.get("description").and_then(Value::as_str).unwrap_or("").chars().take(500).collect::<String>(),
+        "canonical": raw_seo.get("canonical").or_else(|| raw_seo.get("canonical_url")).and_then(Value::as_str).unwrap_or("").chars().take(2048).collect::<String>(),
+        "robots": robots.chars().take(80).collect::<String>()
+    });
+    let raw_blocks = if terminal == "h5" {
         payload
             .get("h5_blocks")
             .cloned()
@@ -160,6 +176,24 @@ pub async fn render_page(
     } else {
         payload.get("blocks").cloned().unwrap_or(json!([]))
     };
+    // G02 对齐正式契约：每项 block 输出 code/revision/props。
+    let blocks: Vec<Value> = raw_blocks
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            let code = b
+                .get("code")
+                .or_else(|| b.get("component"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let revision = b.get("revision").and_then(Value::as_i64).unwrap_or(1);
+            let props = b.get("props").cloned().unwrap_or_else(|| json!({}));
+            json!({"code": code, "revision": revision, "props": props})
+        })
+        .collect();
     Ok(json!({
         "release_id": release_id,
         "title": title,
@@ -841,9 +875,9 @@ pub async fn create_release(
     let mut pages = Vec::new();
     let mut home_count = 0;
     for vid in &input.versions {
-        let row = sqlx::query_as::<_, (String, Uuid, String, String, String, Value, Value, Option<Value>, Value)>(
+        let row = sqlx::query_as::<_, (String, Uuid, String, String, String, Value, Value, Option<Value>, Value, String)>(
             r#"
-            SELECT v.state, v.page_id, p.title, p.path, p.kind, v.layout, v.seo, NULL::jsonb, v.layout
+            SELECT v.state, v.page_id, p.title, p.path, p.kind, v.layout, v.seo, NULL::jsonb, v.layout, p.audience
             FROM cms_page_version v JOIN cms_page p ON p.id = v.page_id
             WHERE v.id = $1 AND p.site_id = $2 AND p.status <> 'recycled'
             FOR UPDATE OF v
@@ -862,6 +896,24 @@ pub async fn create_release(
             home_count += 1;
         }
         let blocks: Vec<Value> = row.5.as_array().cloned().unwrap_or_default();
+        // 生效受众：页面受众非 public 时取页面受众；否则若存在区块 props.audience 非 public，
+        // 取该受限受众并写入 payload 顶层，供公开搜索按 audience 过滤（防止匿名搜索泄露受限页）。
+        let effective_audience = if !row.9.trim().is_empty() && row.9.trim() != "public" {
+            row.9.trim().to_string()
+        } else {
+            blocks
+                .iter()
+                .filter_map(|b| {
+                    b.get("props")
+                        .and_then(|p| p.get("audience"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty() && *a != "public")
+                })
+                .next()
+                .unwrap_or("public")
+                .to_string()
+        };
         pages.push((
             *vid,
             row.1,
@@ -872,6 +924,7 @@ pub async fn create_release(
                 "title": row.2,
                 "path": row.3,
                 "kind": row.4,
+                "audience": effective_audience,
                 "blocks": blocks,
                 "seo": row.6,
             }),
@@ -1187,17 +1240,15 @@ fn validate_form_fields(fields: &Value) -> AppResult<Vec<Value>> {
     Ok(out)
 }
 
+/// 公开写入运行态：仅 active 且已发布的站点可接收写入；维护/停用/未发布一律拒绝。
 async fn site_active(tx: &mut Transaction<'_, Postgres>, site_id: Uuid) -> AppResult<bool> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cms_site WHERE id = $1 FOR SHARE")
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT status, published_id FROM cms_site WHERE id = $1 FOR SHARE")
             .bind(site_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
-    Ok(matches!(
-        status.as_deref(),
-        Some("active") | Some("maintenance")
-    ))
+    Ok(matches!(row, Some((ref s, Some(_))) if s == "active"))
 }
 
 /// API-01-018 定义获客表单版本（草稿）。
@@ -1352,7 +1403,12 @@ pub async fn transition_form(
 }
 
 /// API-01-003 读取公开表单（仅启用且在有效期内）。
-pub async fn public_form(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> AppResult<Value> {
+pub async fn public_form(
+    pool: &PgPool,
+    id: Uuid,
+    site_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<Value> {
     let row =
         sqlx::query_as::<
             _,
@@ -1363,8 +1419,9 @@ pub async fn public_form(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> AppResu
                 Option<DateTime<Utc>>,
                 Option<DateTime<Utc>>,
             ),
-        >("SELECT revision, fields, status, starts_at, ends_at FROM cms_form WHERE id = $1")
+        >("SELECT revision, fields, status, starts_at, ends_at FROM cms_form WHERE id = $1 AND site_id = $2")
         .bind(id)
+        .bind(site_id)
         .fetch_optional(pool)
         .await
         .map_err(ApiError::internal)?
@@ -1531,7 +1588,10 @@ pub async fn route_submission_to_crm(
         email.filter(|s| !s.is_empty()),
     );
     if phone.is_none() && email.is_none() {
-        return Err(ApiError::invalid_field("payload", "缺少有效联系方式"));
+        return Err(ApiError::state_conflict(
+            "02_002_CONTACT",
+            "缺少有效联系方式",
+        ));
     }
     // 1) 匹配已有客户：信用代码（payload 显式）或联系人渠道匹配
     let credit_code = payload
@@ -1808,6 +1868,7 @@ pub async fn submit_form(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     form_id: Uuid,
+    expected_site_id: Uuid,
     if_match: Option<&str>,
     request_key: &str,
     input: &PublicSubmit,
@@ -1821,8 +1882,15 @@ pub async fn submit_form(
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::conflict("01_003_FORM", "表单未开放"))?;
     let site_id = form.0;
+    if site_id != expected_site_id {
+        return Err(ApiError::new(
+            403,
+            "ORIGIN_FORBIDDEN",
+            "表单不属于当前站点来源",
+        ));
+    }
     if !site_active(tx, site_id).await? {
-        return Err(ApiError::conflict("01_003_FORM", "表单未开放"));
+        return Err(ApiError::conflict("SITE_UNAVAILABLE", "站点当前不可写入"));
     }
     let open = form.6 == "active"
         && form.7.is_none_or(|t| t <= ctx.now)
@@ -1843,6 +1911,9 @@ pub async fn submit_form(
         return Err(ApiError::invalid_field("consent", "需同意授权"));
     }
     validate_submission(&form.2, &input.payload)?;
+    // 01 正式需求 §1.7/§2.4 + SRS §1.7/§2.3：通过字段/验证码/频率校验后先独立保存原始咨询；
+    // route_crm=true 但缺少有效 phone/email 时记录为 process_state=failed（不建普通线索、可重试），
+    // 由 route_submission_to_crm 返回 422 后在本函数内落 failed，不向访客泄露原因、不回滚原始记录。
     let guard_challenge = form
         .4
         .get("challenge")

@@ -2,6 +2,8 @@ pub mod cms;
 pub mod crm;
 pub mod files;
 pub mod models;
+pub mod ops;
+pub mod public;
 
 use chrono::{DateTime, Utc};
 use hope_core::{ApiError, AppResult};

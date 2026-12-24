@@ -1289,6 +1289,77 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "sm0209-1-a03",
         "咨询交接结果·判无效",
     ),
+    // ---- B2 公开访客运行时补充（API-01-002/006/007/008/024~029） ----
+    p(
+        "API-01-006",
+        "api.01.006",
+        "cms_chat",
+        "create",
+        "接入官网咨询",
+    ),
+    p(
+        "API-01-007",
+        "api.01.007",
+        "cms_chat",
+        "message",
+        "提交访客消息",
+    ),
+    p(
+        "API-01-008",
+        "api.01.008",
+        "cms_chat",
+        "read",
+        "拉取访客消息",
+    ),
+    p(
+        "API-01-024",
+        "api.01.024",
+        "cms_chat",
+        "socket",
+        "人工客服双向会话（B2 REST 轮询降级）",
+    ),
+    p(
+        "API-01-025",
+        "api.01.025",
+        "cms_visitor_session",
+        "create",
+        "创建访客会话",
+    ),
+    p(
+        "API-01-026",
+        "api.01.026",
+        "sys_upload",
+        "create",
+        "申请访客附件",
+    ),
+    p(
+        "API-01-027",
+        "api.01.027",
+        "sys_upload",
+        "update",
+        "提交访客附件",
+    ),
+    p(
+        "API-01-028",
+        "api.01.028",
+        "sys_upload",
+        "read",
+        "查询访客附件核验",
+    ),
+    p(
+        "API-01-029",
+        "api.01.029",
+        "cms_chat",
+        "read",
+        "读取公开会话版本",
+    ),
+    p(
+        "API-01-002",
+        "api.01.002",
+        "cms_page",
+        "read",
+        "检索公开内容",
+    ),
 ];
 
 pub fn catalog() -> &'static [PermissionPoint] {

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use hope_core::{
     ApiError, AppResult, Decision, Effect, FieldModes, Principal, Realm, ScopeKind, TargetObject,
-    apply_field_modes, evaluate, find_transition,
+    apply_contact_method_modes, apply_field_modes, evaluate, find_transition,
 };
 use hope_db::audit::{self, AuditEvent};
 use serde_json::{Value, json};
@@ -190,6 +190,32 @@ pub async fn dept_ancestors_in(
     .fetch_all(&mut *conn)
     .await
     .map_err(ApiError::internal)
+}
+
+/// 把客户协作人加入目标对象，供 self_and_collab 范围判定。
+pub async fn attach_customer_collab(
+    pool: &PgPool,
+    t: &mut TargetObject,
+    customer_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let Some(cid) = customer_id else {
+        return Ok(());
+    };
+    let collaborators: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT employee_id FROM crm_collaborator WHERE customer_id = $1 AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2) AND revoked_at IS NULL",
+    )
+    .bind(cid)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    for emp in collaborators {
+        if !t.collaborator_employee_ids.contains(&emp) {
+            t.collaborator_employee_ids.push(emp);
+        }
+    }
+    Ok(())
 }
 
 pub struct EmployeeContext {
@@ -790,8 +816,8 @@ pub async fn load_target(
             }
         }
         "crm_lead" => {
-            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
-                "SELECT owner_id, dept_id FROM crm_lead WHERE id = $1",
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, String)>(
+                "SELECT owner_id, dept_id, assignment FROM crm_lead WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(pool)
@@ -800,13 +826,18 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             t.owner_employee_id = row.0;
             t.dept_id = row.1;
+            // G20：待分配或公海线索无个人归属，读/列表对已授权销售（self_and_collab）可见，
+            // 写操作仍按线索负责人/协作范围校验。
+            if row.0.is_none() && matches!(row.2.as_str(), "pending" | "pool") {
+                t.shared = true;
+            }
             if let Some(d) = row.1 {
                 t.dept_ancestors = dept_ancestors(pool, d).await?;
             }
         }
         "crm_customer" => {
-            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
-                "SELECT owner_id, dept_id FROM crm_customer WHERE id = $1",
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, String)>(
+                "SELECT owner_id, dept_id, ownership FROM crm_customer WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(pool)
@@ -816,6 +847,10 @@ pub async fn load_target(
             t.owner_employee_id = row.0;
             t.dept_id = row.1;
             t.customer_id = Some(id);
+            // 公海客户同 G20：读/列表对已授权销售可见，写操作仍需领取/主管权限。
+            if row.0.is_none() && row.2 == "pool" {
+                t.shared = true;
+            }
             if let Some(d) = row.1 {
                 t.dept_ancestors = dept_ancestors(pool, d).await?;
             }
@@ -1022,21 +1057,10 @@ pub async fn load_target(
             t.customer_id = row.1;
             t.dept_id = row.2;
         }
-        "crm_pool"
-        | "crm_route_rule"
-        | "crm_route_member"
-        | "crm_tag"
-        | "crm_inquiry"
-        | "crm_conversion"
-        | "crm_review"
-        | "crm_pipeline"
-        | "crm_stage"
-        | "crm_opp_contact"
-        | "crm_opp_product"
-        | "crm_stage_event"
-        | "crm_demo"
-        | "crm_demo_participant"
-        | "crm_quote_delivery" => {
+        // P1-3：共享 CRM 配置（公海池、销售流程/阶段、分配规则、标签）无个人归属，
+        // 标记 shared 使 self_and_collab 角色可读/列表，写操作仍限管理者 all_authorized。
+        "crm_pool" | "crm_pipeline" | "crm_stage" | "crm_route_rule" | "crm_route_member"
+        | "crm_tag" => {
             let sql = format!("SELECT EXISTS (SELECT 1 FROM {resource} WHERE id = $1)");
             let exists: bool = sqlx::query_scalar(&sql)
                 .bind(id)
@@ -1046,6 +1070,219 @@ pub async fn load_target(
             if !exists {
                 return Err(ApiError::not_found());
             }
+            t.shared = true;
+        }
+        // P1-3：复核单按申请人归属，并纳入来源/目标客户与线索的负责人及协作人，
+        // 申请人、客户负责人与协作人可按 self_and_collab 读取/撤回；主管按 all_authorized 裁定。
+        "crm_review" => {
+            let row = sqlx::query_as::<
+                _,
+                (
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                r#"
+                SELECT COALESCE(r.applicant_id, c.owner_id, l.owner_id, tc.owner_id, tl.owner_id),
+                       COALESCE(r.customer_id, r.target_customer_id),
+                       COALESCE(r.lead_id, r.target_lead_id),
+                       COALESCE(c.dept_id, tc.dept_id, l.dept_id, tl.dept_id),
+                       c.owner_id, l.owner_id, tc.owner_id, tl.owner_id
+                FROM crm_review r
+                LEFT JOIN crm_customer c ON c.id = r.customer_id
+                LEFT JOIN crm_lead l ON l.id = r.lead_id
+                LEFT JOIN crm_customer tc ON tc.id = r.target_customer_id
+                LEFT JOIN crm_lead tl ON tl.id = r.target_lead_id
+                WHERE r.id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.1;
+            t.dept_id = row.3;
+            if let Some(d) = row.3 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            // P1-3：复核单按申请人归属，并纳入来源/目标客户与线索负责人及协作人。
+            for owner in [row.4, row.5, row.6, row.7].into_iter().flatten() {
+                if !t.collaborator_employee_ids.contains(&owner) {
+                    t.collaborator_employee_ids.push(owner);
+                }
+            }
+            attach_customer_collab(pool, &mut t, row.1, now).await?;
+        }
+        "crm_inquiry" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT COALESCE(i.employee_id, c.owner_id, l.owner_id), i.customer_id, i.lead_id, COALESCE(c.dept_id, l.dept_id), i.employee_id
+                 FROM crm_inquiry i
+                 LEFT JOIN crm_customer c ON c.id = i.customer_id
+                 LEFT JOIN crm_lead l ON l.id = i.lead_id
+                 WHERE i.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.1;
+            t.dept_id = row.3;
+            if let Some(d) = row.3 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            if let Some(emp) = row.4 {
+                t.collaborator_employee_ids.push(emp);
+            }
+            if let Some(lid) = row.2 {
+                let lead_owner: Option<Uuid> =
+                    sqlx::query_scalar("SELECT owner_id FROM crm_lead WHERE id = $1")
+                        .bind(lid)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .flatten();
+                if let Some(o) = lead_owner
+                    && !t.collaborator_employee_ids.contains(&o)
+                {
+                    t.collaborator_employee_ids.push(o);
+                }
+            }
+            attach_customer_collab(pool, &mut t, row.1, now).await?;
+        }
+        "crm_conversion" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT COALESCE(cv.employee_id, c.owner_id), cv.customer_id, cv.lead_id, COALESCE(c.dept_id, l.dept_id), cv.employee_id
+                 FROM crm_conversion cv
+                 LEFT JOIN crm_customer c ON c.id = cv.customer_id
+                 LEFT JOIN crm_lead l ON l.id = cv.lead_id
+                 WHERE cv.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = Some(row.1);
+            t.dept_id = row.3;
+            if let Some(d) = row.3 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            if let Some(emp) = row.4 {
+                t.collaborator_employee_ids.push(emp);
+            }
+            attach_customer_collab(pool, &mut t, Some(row.1), now).await?;
+        }
+        "crm_demo" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+                "SELECT COALESCE(c.owner_id, l.owner_id, d.presenter_id), d.customer_id, d.lead_id, COALESCE(c.dept_id, l.dept_id), d.presenter_id,
+                        (SELECT owner_id FROM crm_lead WHERE id = d.lead_id)
+                 FROM crm_demo d
+                 LEFT JOIN crm_customer c ON c.id = d.customer_id
+                 LEFT JOIN crm_lead l ON l.id = d.lead_id
+                 WHERE d.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = row.1;
+            t.dept_id = row.3;
+            if let Some(d) = row.3 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            for emp in [row.4, row.5].into_iter().flatten() {
+                if !t.collaborator_employee_ids.contains(&emp) {
+                    t.collaborator_employee_ids.push(emp);
+                }
+            }
+            attach_customer_collab(pool, &mut t, row.1, now).await?;
+        }
+        "crm_demo_participant" => {
+            let row = sqlx::query_as::<
+                _,
+                (
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                "SELECT p.employee_id, d.presenter_id, d.customer_id, c.owner_id,
+                        (SELECT owner_id FROM crm_lead WHERE id = d.lead_id)
+                 FROM crm_demo_participant p JOIN crm_demo d ON d.id = p.demo_id
+                 LEFT JOIN crm_customer c ON c.id = d.customer_id
+                 WHERE p.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0.or(row.1);
+            t.customer_id = row.2;
+            for emp in [row.0, row.1, row.3, row.4].into_iter().flatten() {
+                if !t.collaborator_employee_ids.contains(&emp) {
+                    t.collaborator_employee_ids.push(emp);
+                }
+            }
+            attach_customer_collab(pool, &mut t, row.2, now).await?;
+        }
+        "crm_quote_delivery" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
+                "SELECT q.seller_id, q.customer_id, c.dept_id
+                 FROM crm_quote_delivery d JOIN crm_quote q ON q.id = d.quote_id
+                 LEFT JOIN crm_customer c ON c.id = q.customer_id
+                 WHERE d.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = Some(row.0);
+            t.customer_id = Some(row.1);
+            t.dept_id = row.2;
+            if let Some(d) = row.2 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            attach_customer_collab(pool, &mut t, Some(row.1), now).await?;
+        }
+        "crm_opp_contact" | "crm_opp_product" | "crm_stage_event" => {
+            let table = match resource {
+                "crm_opp_contact" => "crm_opp_contact",
+                "crm_opp_product" => "crm_opp_product",
+                _ => "crm_stage_event",
+            };
+            let sql = format!(
+                "SELECT o.owner_id, o.customer_id, c.dept_id FROM {table} x JOIN crm_opportunity o ON o.id = x.opportunity_id LEFT JOIN crm_customer c ON c.id = o.customer_id WHERE x.id = $1"
+            );
+            let row = sqlx::query_as::<_, (Option<Uuid>, Uuid, Option<Uuid>)>(&sql)
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.owner_employee_id = row.0;
+            t.customer_id = Some(row.1);
+            t.dept_id = row.2;
+            if let Some(d) = row.2 {
+                t.dept_ancestors = dept_ancestors(pool, d).await?;
+            }
+            attach_customer_collab(pool, &mut t, Some(row.1), now).await?;
         }
         "desk_todo" => {
             let row =
@@ -1335,6 +1572,10 @@ pub async fn list_records(
         if decision.allowed {
             hope_db::replay::scrub_public(&mut value);
             apply_field_modes(&mut value, &decision.fields);
+            if resource == "crm_contact_method" {
+                // P1-4：联系人方式行的 value 属联系方式，按字段策略默认掩码，不输出明文。
+                apply_contact_method_modes(&mut value, &decision.fields);
+            }
             out.push(value);
         }
     }
@@ -1373,6 +1614,10 @@ pub async fn get_record(
     let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
     hope_db::replay::scrub_public(&mut value);
     apply_field_modes(&mut value, &decision.fields);
+    if resource == "crm_contact_method" {
+        // P1-4：联系人方式行的 value 属联系方式，按字段策略默认掩码，不输出明文。
+        apply_contact_method_modes(&mut value, &decision.fields);
+    }
     Ok(value)
 }
 
