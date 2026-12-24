@@ -97,7 +97,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 
 | API 编号 | 方法与路径 | 说明 |
 |---|---|---|
-| API-09-001/002/003 | `POST /api/v1/staff/departments`、`PATCH .../{id}/parent`、`POST .../{id}/heads` | 部门建档、层级调整（防环）、负责人任期（主责不重叠、代管须截止） |
+| API-09-001/002/003/035 | `POST /api/v1/staff/departments`、`PATCH /api/v1/staff/records/org-dept/{id}`、`PATCH .../{id}/parent`、`POST .../{id}/heads` | 部门建档、基础资料维护、层级调整（防环）、负责人任期（主责不重叠、代管须截止） |
 | API-09-004 | `POST /api/v1/staff/positions` | 岗位建档 |
 | API-09-085 | `PUT /api/v1/staff/positions/{id}/roles` | G05 岗位默认角色配置（敏感角色标记） |
 | API-09-005/006/036 | `POST /api/v1/staff/employees`、`POST .../{id}/assignments`、`PATCH /api/v1/staff/records/org-employee/{id}` | 员工建档、任职（主岗不重叠、汇报线防环）、档案维护 |
@@ -111,7 +111,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
 | API-09-018/087 | `POST /api/v1/portal/context`、`GET /api/v1/portal/contexts` | G08 客户空间与站点准入切换 |
 | API-09-088 | `PATCH /api/v1/portal/me/profile` | G28 修改本人展示资料 |
 | API-09-038/039/040/041/042/043/044/045 | `POST /api/v1/staff/actions/org-dept|org-position|org-employee/{id}/{action}` | 部门/岗位/员工状态机 |
-| API-09-055/057/059/063/064/067/068/069/070/074/078/079/082/083/084 | `GET /api/v1/staff/records/{resource}` 与 `/{id}` | 组织、账号、角色、绑定、规则、客户成员列表与详情（逐对象过滤/鉴权） |
+| API-09-055/057/059/063/064/067/068/069/070/072/074/078/079/082/083/084 | `GET /api/v1/staff/records/{resource}` 与 `/{id}` | 组织、账号、角色、绑定、规则、客户成员列表与详情（逐对象过滤/鉴权） |
 
 状态机（`crates/iam/src/state.rs`，动作编码与《专项操作权限与状态机矩阵》一致）：
 
@@ -175,7 +175,7 @@ python3 scripts/ci/check_docs.py
 (cd docs/requirements && sha256sum -c SHA256SUMS.txt)
 ```
 
-集成测试需设置 `DATABASE_URL`（运行账号）与 `MIGRATE_DATABASE_URL`（迁移账号）；未设置 `DATABASE_URL` 时集成测试跳过（CI 必设，不得跳过）。测试使用合成数据与固定时钟。
+集成测试需设置 `ADMIN_DATABASE_URL`（建库账号，每用例创建隔离库）、`MIGRATE_DATABASE_URL`（迁移账号）与 `DATABASE_URL`（运行账号）；任一项缺失测试直接失败，不得静默跳过（CI 必设）。测试使用合成数据与固定时钟。
 
 ## 10 已知边界与后续批次
 

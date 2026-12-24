@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiOk, ApiResult, map_err};
 use crate::extract::{ApiQuery, Auth, RequestCtx};
-use crate::handlers::{authorize_existing, authorize_target};
+use crate::handlers::authorize_target;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +46,16 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
     })
 }
 
+fn audit_scope_filter(principal: &hope_core::Principal) -> AuditFilter {
+    AuditFilter {
+        site_id: principal.site_id,
+        entity_id: principal.entity_id,
+        customer_id: principal.customer_id,
+        self_account_id: Some(principal.account_id),
+        ..Default::default()
+    }
+}
+
 pub async fn list_records(
     State(state): State<AppState>,
     ctx: RequestCtx,
@@ -61,17 +71,18 @@ pub async fn list_records(
             resource: "sys_audit",
             id: Uuid::nil(),
             site_id: principal.site_id,
+            entity_id: principal.entity_id,
+            customer_id: principal.customer_id,
             ..Default::default()
         };
         authorize_target(&state, &req_id, &principal, &target, "sys_audit", "list").await?;
-        let filter = AuditFilter {
-            account_id: query.account_id,
-            object_type: query.object_type,
-            object_id: query.object_id,
-            action: query.action,
-            result: query.result,
-            limit: query.limit.unwrap_or(20),
-        };
+        let mut filter = audit_scope_filter(&principal);
+        filter.account_id = query.account_id;
+        filter.object_type = query.object_type;
+        filter.object_id = query.object_id;
+        filter.action = query.action;
+        filter.result = query.result;
+        filter.limit = query.limit.unwrap_or(20);
         let items = audit::list(&state.pool, &filter)
             .await
             .map_err(|e| map_err(&req_id, e))?;
@@ -106,8 +117,19 @@ async fn get_record_impl(
     let req_id = ctx.request_id;
     let now = state.now();
     if resource == "sys-audit" {
-        authorize_existing(state, &req_id, principal, "sys_audit", id, "read").await?;
-        let item = audit::get(&state.pool, id)
+        // 审计详情与列表一致：先用会话自身范围做通用读权限校验，
+        // 再由 audit::get 的范围谓词过滤；越界对象返回 404，不泄露存在性（B1-QA-04）。
+        let target = TargetObject {
+            resource: "sys_audit",
+            id: Uuid::nil(),
+            site_id: principal.site_id,
+            entity_id: principal.entity_id,
+            customer_id: principal.customer_id,
+            ..Default::default()
+        };
+        authorize_target(state, &req_id, principal, &target, "sys_audit", "read").await?;
+        let filter = audit_scope_filter(principal);
+        let item = audit::get(&state.pool, id, &filter)
             .await
             .map_err(|e| map_err(&req_id, e))?;
         return Ok(ApiOk::new(
@@ -146,7 +168,9 @@ macro_rules! record_get_wrapper {
     };
 }
 
+record_get_wrapper!(get_org_dept, "org-dept");
 record_get_wrapper!(get_org_employee, "org-employee");
+record_get_wrapper!(get_org_position, "org-position");
 record_get_wrapper!(get_iam_role, "iam-role");
 record_get_wrapper!(get_sys_dict_item, "sys-dict-item");
 record_get_wrapper!(get_cms_site, "cms-site");

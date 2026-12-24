@@ -98,12 +98,21 @@ async fn main() {
             let ddl = hope_db::migrate::runtime_has_ddl(&rpool)
                 .await
                 .unwrap_or(true);
-            println!("migrator={m_user} runtime={r_user} runtime_ddl={ddl}");
+            let violations = hope_db::migrate::runtime_privilege_violations(&rpool)
+                .await
+                .unwrap_or_else(|e| vec![format!("权限面检查失败: {e}")]);
+            println!(
+                "migrator={m_user} runtime={r_user} runtime_ddl={ddl} violations={}",
+                violations.len()
+            );
             if m_user == r_user || r_user.is_empty() {
                 fail("迁移账号与运行账号必须不同");
             }
             if ddl {
                 fail("运行账号不得具备 DDL 权限");
+            }
+            if !violations.is_empty() {
+                fail(&format!("运行账号权限面不合规: {}", violations.join("; ")));
             }
             println!("account separation ok");
         }

@@ -108,6 +108,8 @@ pub struct Principal {
     pub member_id: Option<Uuid>,
     pub session_id: Uuid,
     pub site_id: Option<Uuid>,
+    /// 员工主岗部门所属签约主体；用于跨主体隔离与审计范围过滤。
+    pub entity_id: Option<Uuid>,
     pub display_name: String,
     pub primary_dept_id: Option<Uuid>,
     pub subordinate_employee_ids: Vec<Uuid>,
@@ -169,6 +171,39 @@ fn contains<T: PartialEq>(items: &[T], value: &T) -> bool {
     items.iter().any(|i| i == value)
 }
 
+/// 合并多条允许规则的字段模式：同字段取最宽权限（full > masked > hidden）。
+fn merge_field_modes(target: &mut FieldModes, source: &FieldModes) {
+    let rank = |m: &str| match m {
+        "full" => 3,
+        "masked" => 2,
+        "hidden" => 1,
+        _ => 0,
+    };
+    for (idx, field) in source.fields.iter().enumerate() {
+        let mode = source
+            .modes
+            .get(idx)
+            .map(|s| s.as_str())
+            .unwrap_or("masked");
+        match target.fields.iter().position(|f| f == field) {
+            Some(pos) => {
+                let existing = target.modes.get(pos).map(|s| s.as_str()).unwrap_or("");
+                if rank(mode) > rank(existing) {
+                    if pos < target.modes.len() {
+                        target.modes[pos] = mode.to_string();
+                    } else {
+                        target.modes.push(mode.to_string());
+                    }
+                }
+            }
+            None => {
+                target.fields.push(field.clone());
+                target.modes.push(mode.to_string());
+            }
+        }
+    }
+}
+
 fn rule_applies_to_principal(principal: &Principal, rule: &EffectiveRule) -> bool {
     if let Some(acc) = rule.subject_account_id
         && acc != principal.account_id
@@ -212,6 +247,12 @@ fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
             if let Some(session_site) = principal.site_id
                 && let Some(target_site) = target.site_id
                 && session_site != target_site
+            {
+                return false;
+            }
+            if let Some(entity) = principal.entity_id
+                && let Some(target_entity) = target.entity_id
+                && entity != target_entity
             {
                 return false;
             }
@@ -364,9 +405,7 @@ pub fn evaluate(
         match rule.effect {
             Effect::Deny => deny_rules.push(rule.rule_id),
             Effect::Allow => {
-                if allowed_rules.is_empty() {
-                    fields = rule.field_modes.clone();
-                }
+                merge_field_modes(&mut fields, &rule.field_modes);
                 allowed_rules.push(rule.rule_id);
             }
         }
@@ -399,10 +438,65 @@ pub fn evaluate(
     }
 }
 
+/// 字段可见模式：full 明文、masked 掩码、hidden 移除；未授权字段默认掩码，避免明文泄露。
+pub fn field_mode<'a>(fields: &'a FieldModes, field: &str) -> Option<&'a str> {
+    fields
+        .fields
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(field))
+        .and_then(|idx| fields.modes.get(idx))
+        .map(|m| m.as_str())
+}
+
+/// 按字段权限裁剪响应视图：联系方式等敏感字段默认掩码，仅 full 模式返回明文。
+pub fn apply_field_modes(value: &mut serde_json::Value, fields: &FieldModes) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    const SENSITIVE: &[&str] = &["phone", "mobile", "email", "contact", "contacts"];
+    for key in SENSITIVE {
+        let Some(current) = map.get(*key).cloned() else {
+            continue;
+        };
+        match field_mode(fields, key) {
+            Some("full") => {}
+            Some("hidden") => {
+                map.remove(*key);
+            }
+            _ => {
+                let masked = match &current {
+                    serde_json::Value::String(s) if key.contains("email") => {
+                        serde_json::Value::String(crate::redact::mask_email(s))
+                    }
+                    serde_json::Value::String(s)
+                        if key.contains("phone") || key.contains("mobile") =>
+                    {
+                        serde_json::Value::String(crate::redact::mask_phone(s))
+                    }
+                    serde_json::Value::Null => serde_json::Value::Null,
+                    serde_json::Value::String(s) => {
+                        serde_json::Value::String(crate::redact::redact_text(s))
+                    }
+                    other => {
+                        let mut cloned = other.clone();
+                        crate::redact::redact_json(&mut cloned);
+                        cloned
+                    }
+                };
+                map.insert((*key).to_string(), masked);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn fixed_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 24, 7, 0, 0).unwrap()
+    }
 
     fn principal() -> Principal {
         Principal {
@@ -413,6 +507,7 @@ mod tests {
             member_id: None,
             session_id: Uuid::from_u128(100),
             site_id: None,
+            entity_id: Some(Uuid::from_u128(50)),
             display_name: "tester".into(),
             primary_dept_id: Some(Uuid::from_u128(20)),
             subordinate_employee_ids: vec![Uuid::from_u128(12)],
@@ -458,7 +553,7 @@ mod tests {
     #[test]
     fn explicit_deny_overrides_allow_in_same_scope() {
         let p = principal();
-        let now = Utc::now();
+        let now = fixed_now();
         let spec = ScopeSpec {
             employee_ids: vec![Uuid::from_u128(11)],
             ..Default::default()
@@ -494,7 +589,7 @@ mod tests {
     #[test]
     fn operation_and_scope_do_not_mix_across_roles() {
         let p = principal();
-        let now = Utc::now();
+        let now = fixed_now();
         let rules = vec![
             rule(
                 "org_employee",
@@ -539,7 +634,7 @@ mod tests {
     #[test]
     fn dept_and_children_matches_descendant_ancestor_chain() {
         let p = principal();
-        let now = Utc::now();
+        let now = fixed_now();
         let rules = vec![rule(
             "org_employee",
             "read",
@@ -555,7 +650,7 @@ mod tests {
     #[test]
     fn entity_and_site_scope_isolate() {
         let p = principal();
-        let now = Utc::now();
+        let now = fixed_now();
         let spec = ScopeSpec {
             entity_ids: vec![Uuid::from_u128(50)],
             site_ids: vec![Uuid::from_u128(60)],
@@ -590,13 +685,14 @@ mod tests {
             member_id: Some(Uuid::from_u128(71)),
             session_id: Uuid::from_u128(101),
             site_id: Some(Uuid::from_u128(60)),
+            entity_id: None,
             display_name: "customer".into(),
             primary_dept_id: None,
             subordinate_employee_ids: Vec::new(),
             allowed_site_ids: vec![Uuid::from_u128(60)],
             allowed_customer_ids: vec![Uuid::from_u128(70)],
         };
-        let now = Utc::now();
+        let now = fixed_now();
         let rules = vec![rule(
             "portal",
             "contexts",

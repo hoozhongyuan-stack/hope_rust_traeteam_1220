@@ -11,6 +11,7 @@ use crate::handlers::{
     WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
 };
 use crate::state::AppState;
+use crate::svc_try;
 
 fn api_err(req_id: &str, e: ApiError) -> ApiErr {
     map_err(req_id, e)
@@ -28,10 +29,12 @@ pub async fn create_site(
         resource: "cms_site",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "cms_site", "create").await?;
-    let mut tx = match start_write(&state, &principal, "cms_site.create", &headers, &body)
+    let action = "cms_site.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -40,20 +43,18 @@ pub async fn create_site(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_site(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "cms_site",
+        None,
+        hope_iam::create_site(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "cms_site.create",
-        &headers,
-        "cms_site",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"site_id": id, "id": id})))
 }
 
@@ -66,8 +67,9 @@ pub async fn update_site(
     ApiJson(body): ApiJson<UpdateSite>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "cms_site.update";
     authorize_existing(&state, &req_id, &principal, "cms_site", id, "update").await?;
-    let mut tx = match start_write(&state, &principal, "cms_site.update", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -76,20 +78,18 @@ pub async fn update_site(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) = hope_iam::update_site(&mut tx, &wctx, id, if_match(&headers), &body)
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "cms_site",
+        Some(id),
+        hope_iam::update_site(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "cms_site.update",
-        &headers,
-        "cms_site",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({"id": id, "row_version": version}),
@@ -105,8 +105,9 @@ pub async fn branding(
     ApiJson(body): ApiJson<UpdateSiteBranding>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "cms_site.branding";
     authorize_existing(&state, &req_id, &principal, "cms_site", id, "branding").await?;
-    let mut tx = match start_write(&state, &principal, "cms_site.branding", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -115,41 +116,22 @@ pub async fn branding(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) =
-        hope_iam::update_site_branding(&mut tx, &wctx, id, if_match(&headers), &body)
-            .await
-            .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "cms_site.branding",
-        &headers,
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
         "cms_site",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        Some(id),
+        hope_iam::update_site_branding(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "cms_site", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({"id": id, "row_version": version}),
     ))
-}
-
-fn family_for(action: &str) -> Option<&'static str> {
-    if action.ends_with("a01") || action.ends_with("a02") || action.ends_with("a03") {
-        Some("enable")
-    } else if action.ends_with("a04") {
-        Some("maintenance")
-    } else if action.ends_with("a05") || action.ends_with("a06") {
-        Some("disable")
-    } else if action.ends_with("a07") || action.ends_with("a08") {
-        Some("recycle")
-    } else if action.ends_with("a09") {
-        Some("restore")
-    } else {
-        None
-    }
 }
 
 pub async fn transition_site(
@@ -157,19 +139,21 @@ pub async fn transition_site(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "cms_site", id, &act).await?;
-    let Some(family) = family_for(&act) else {
-        return Err(api_err(
-            &req_id,
-            ApiError::state_conflict("01_000_STATE", "未定义状态动作"),
-        ));
-    };
-    let mut tx = match start_write(&state, &principal, "cms_site.transition", &headers, &body)
+    let action = format!("cms_site.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -178,21 +162,18 @@ pub async fn transition_site(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, status, version, code, history_id) =
-        hope_iam::transition_site(&mut tx, &wctx, id, family, if_match(&headers), &body.reason)
-            .await
-            .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "cms_site.transition",
-        &headers,
+    let (id, status, version, code, history_id) = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
         "cms_site",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        Some(id),
+        hope_iam::transition_site(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "cms_site", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({

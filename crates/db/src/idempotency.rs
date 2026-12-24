@@ -99,6 +99,31 @@ pub async fn claim(
     }
 }
 
+/// 业务校验失败时登记失败状态（与失败尝试的副作用同提交，避免同键卡在 accepted）。
+pub async fn mark_failed(
+    tx: &mut Transaction<'_, Postgres>,
+    principal_key: &str,
+    action: &str,
+    request_key: &str,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE sys_request
+        SET status = 'failed', updated_at = $4, row_version = row_version + 1
+        WHERE principal_key = $1 AND action = $2 AND request_key = $3 AND status = 'accepted'
+        "#,
+    )
+    .bind(principal_key)
+    .bind(action)
+    .bind(request_key)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(())
+}
+
 /// 业务事务内完成幂等凭据，记录结果对象；与业务写入同提交。
 pub async fn complete(
     tx: &mut Transaction<'_, Postgres>,

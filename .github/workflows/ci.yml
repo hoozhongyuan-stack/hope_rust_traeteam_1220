@@ -68,6 +68,7 @@ jobs:
           --health-retries 12
     env:
       RUSTUP_TOOLCHAIN: stable
+      ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       DATABASE_URL: postgres://hope_runtime:runtime_ci_pw@localhost:5432/hope
       MIGRATE_DATABASE_URL: postgres://hope_migrator:migrator_ci_pw@localhost:5432/hope
     steps:

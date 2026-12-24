@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hope_core::{ApiError, AppResult, Principal, find_transition, format_beijing};
 use hope_db::audit::{self, AuditEvent};
 use serde_json::{Value, json};
@@ -7,15 +7,22 @@ use uuid::Uuid;
 
 use crate::models::{
     CalendarException, CompanyProfile, CreateCalendar, CreateDictItem, CreateEntity,
-    SettingPreview, SettingSubmit, UpdateDictItem,
+    SettingPreview, Shift, UpdateDictItem,
 };
 use crate::state::{SM1501_1, SM1505_1, SM1510_1};
 
+/// 预览凭据有效期（分钟）：绑定操作者，超时失效（API-15-004 15_004_PREVIEW）。
+pub const PREVIEW_TTL_MINUTES: i64 = 30;
+
+#[derive(Clone)]
 pub struct WriteCtx<'a> {
     pub trace_key: &'a str,
     pub principal: &'a Principal,
     pub now: DateTime<Utc>,
     pub origin: &'a str,
+    pub site_id: Option<Uuid>,
+    pub entity_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
 }
 
 impl<'a> WriteCtx<'a> {
@@ -30,7 +37,22 @@ impl<'a> WriteCtx<'a> {
             principal,
             now,
             origin,
+            site_id: principal.site_id,
+            entity_id: principal.entity_id,
+            customer_id: principal.customer_id,
         }
+    }
+
+    pub fn scoped_site(&self, site_id: Uuid) -> Self {
+        let mut c = self.clone();
+        c.site_id = Some(site_id);
+        c
+    }
+
+    pub fn scoped_entity(&self, entity_id: Uuid) -> Self {
+        let mut c = self.clone();
+        c.entity_id = Some(entity_id);
+        c
     }
 }
 
@@ -79,7 +101,8 @@ async fn write_audit(
         ctx.now,
     )
     .with_account(Some(ctx.principal.account_id))
-    .with_origin(ctx.origin);
+    .with_origin(ctx.origin)
+    .with_scope(ctx.site_id, ctx.entity_id, ctx.customer_id);
     audit::write_tx(tx, &event)
         .await
         .map_err(ApiError::internal)
@@ -119,9 +142,10 @@ pub async fn create_entity(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let scoped = ctx.scoped_entity(id);
     write_audit(
         tx,
-        ctx,
+        &scoped,
         "sys_entity.create",
         "sys_entity",
         Some(id),
@@ -199,14 +223,15 @@ pub async fn transition_entity(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let scoped = ctx.scoped_entity(id);
     let history_id = write_audit(
         tx,
-        ctx,
+        &scoped,
         "sys_entity.transition",
         "sys_entity",
         Some(id),
         Some(json!({"active": row.0})),
-        Some(json!({"active": new_active, "action_code": transition.code})),
+        Some(json!({"active": new_active, "action_code": transition.code, "reason": reason})),
     )
     .await?;
     Ok((
@@ -219,8 +244,204 @@ pub async fn transition_entity(
 }
 
 // ---------------------------------------------------------------------------
-// 参数版本（sys_setting）
+// 参数登记与类型校验（API-15-003 409 15_003_PARAM）
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    NodeDays,
+    RemindRatio,
+    EscalateHours,
+    BankAccountRef,
+    LoginMethods,
+    MfaRequired,
+    ExportScope,
+    RestoreSourceRef,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParamDef {
+    pub key: &'static str,
+    pub kind: ParamKind,
+    pub sensitive: bool,
+    pub approval_required: bool,
+}
+
+const PARAMS: &[ParamDef] = &[
+    ParamDef {
+        key: "approval.node_days",
+        kind: ParamKind::NodeDays,
+        sensitive: false,
+        approval_required: false,
+    },
+    ParamDef {
+        key: "approval.remind_ratio",
+        kind: ParamKind::RemindRatio,
+        sensitive: false,
+        approval_required: false,
+    },
+    ParamDef {
+        key: "approval.escalate_hours",
+        kind: ParamKind::EscalateHours,
+        sensitive: false,
+        approval_required: false,
+    },
+    ParamDef {
+        key: "finance.bank_account",
+        kind: ParamKind::BankAccountRef,
+        sensitive: true,
+        approval_required: true,
+    },
+    ParamDef {
+        key: "security.login_methods",
+        kind: ParamKind::LoginMethods,
+        sensitive: false,
+        approval_required: true,
+    },
+    ParamDef {
+        key: "security.mfa_required",
+        kind: ParamKind::MfaRequired,
+        sensitive: false,
+        approval_required: true,
+    },
+    ParamDef {
+        key: "data.export_scope",
+        kind: ParamKind::ExportScope,
+        sensitive: false,
+        approval_required: true,
+    },
+    ParamDef {
+        key: "restore.source",
+        kind: ParamKind::RestoreSourceRef,
+        sensitive: true,
+        approval_required: true,
+    },
+];
+
+pub fn param_def(param_key: &str) -> Option<&'static ParamDef> {
+    PARAMS.iter().find(|p| p.key == param_key)
+}
+
+fn decimal_ratio_ok(raw: &str) -> bool {
+    let raw = raw.trim();
+    let (whole, frac) = match raw.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (raw, None),
+    };
+    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(f) = frac
+        && (f.is_empty() || !f.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let whole_val: u32 = whole.parse().unwrap_or(999);
+    whole_val <= 1 && !(whole_val == 1 && frac.is_some_and(|f| f.chars().any(|c| c != '0')))
+}
+
+fn validate_param_value(def: &ParamDef, value: &Value) -> AppResult<()> {
+    let Some(map) = value.as_object() else {
+        return Err(ApiError::invalid_field("value", "value 必须为对象"));
+    };
+    let only_key = |expected: &str| -> AppResult<&Value> {
+        if map.len() != 1 || !map.contains_key(expected) {
+            return Err(ApiError::invalid_field(
+                "value",
+                format!("仅允许配置键 {expected}"),
+            ));
+        }
+        Ok(&map[expected])
+    };
+    match def.kind {
+        ParamKind::NodeDays => {
+            let v = only_key("days")?;
+            let n = v
+                .as_i64()
+                .ok_or_else(|| ApiError::invalid_field("value.days", "必须为整数"))?;
+            if !(1..=30).contains(&n) {
+                return Err(ApiError::invalid_field("value.days", "需在 1..=30"));
+            }
+        }
+        ParamKind::EscalateHours => {
+            let v = only_key("hours")?;
+            let n = v
+                .as_i64()
+                .ok_or_else(|| ApiError::invalid_field("value.hours", "必须为整数"))?;
+            if !(1..=168).contains(&n) {
+                return Err(ApiError::invalid_field("value.hours", "需在 1..=168"));
+            }
+        }
+        ParamKind::RemindRatio => {
+            let v = only_key("ratio")?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_field("value.ratio", "必须为十进制字符串"))?;
+            if !decimal_ratio_ok(s) {
+                return Err(ApiError::invalid_field(
+                    "value.ratio",
+                    "需在 0..=1 的十进制",
+                ));
+            }
+        }
+        ParamKind::BankAccountRef | ParamKind::RestoreSourceRef => {
+            let v = only_key("credential_ref")?;
+            let s = v.as_str().ok_or_else(|| {
+                ApiError::invalid_field("value.credential_ref", "敏感值仅允许凭据引用")
+            })?;
+            if s.trim().is_empty() || s.chars().count() > 200 {
+                return Err(ApiError::invalid_field(
+                    "value.credential_ref",
+                    "凭据引用必填且不超过 200 字符",
+                ));
+            }
+        }
+        ParamKind::LoginMethods => {
+            let v = only_key("methods")?;
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ApiError::invalid_field("value.methods", "必须为数组"))?;
+            if arr.is_empty() {
+                return Err(ApiError::invalid_field("value.methods", "至少一种登录方式"));
+            }
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| ApiError::invalid_field("value.methods", "元素必须为字符串"))?;
+                if !matches!(s, "password" | "mfa" | "sso" | "oidc") {
+                    return Err(ApiError::invalid_field("value.methods", "未知登录方式"));
+                }
+            }
+        }
+        ParamKind::MfaRequired => {
+            let v = only_key("enabled")?;
+            if !v.is_boolean() {
+                return Err(ApiError::invalid_field("value.enabled", "必须为布尔"));
+            }
+        }
+        ParamKind::ExportScope => {
+            let v = only_key("scope")?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_field("value.scope", "必须为字符串"))?;
+            if !matches!(s, "self" | "dept" | "all") {
+                return Err(ApiError::invalid_field(
+                    "value.scope",
+                    "仅允许 self/dept/all",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redact_param_value(def: &ParamDef, value: &Value) -> Value {
+    if def.sensitive {
+        json!({"credential_ref": "[REDACTED]"})
+    } else {
+        value.clone()
+    }
+}
 
 async fn infer_scope_type(
     tx: &mut Transaction<'_, Postgres>,
@@ -258,15 +479,101 @@ async fn infer_scope_type(
     Ok("object".to_string())
 }
 
-fn approval_required(param_key: &str) -> bool {
-    matches!(
-        param_key,
-        "finance.bank_account"
-            | "security.login_methods"
-            | "security.mfa_required"
-            | "data.export_scope"
-            | "restore.source"
+fn approval_error(code: &str, message: &str) -> ApiError {
+    if code == "15_004_APPROVAL" {
+        ApiError::guard(code, message)
+    } else {
+        ApiError::state_conflict(code, message)
+    }
+}
+
+/// 校验复核审批单（与 iam 同口径）：真实存在、已通过、类型匹配、提交人本人、复核人非提交人且有权。
+async fn validate_setting_approval(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    approval_id: Option<Uuid>,
+    invalid_code: &str,
+) -> AppResult<Uuid> {
+    let Some(approval_id) = approval_id else {
+        return Err(approval_error(invalid_code, "缺少复核审批单"));
+    };
+    let row = sqlx::query_as::<_, (String, String, Uuid, Option<Uuid>)>(
+        "SELECT resource, state, applicant_id, decided_by FROM wf_instance WHERE id = $1 FOR SHARE",
     )
+    .bind(approval_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| approval_error(invalid_code, "复核审批单不存在"))?;
+    let (res, state, applicant, decided_by) = row;
+    if res != "sys_setting" || state != "approved" {
+        return Err(approval_error(invalid_code, "复核审批单未通过或类型不符"));
+    }
+    if applicant != ctx.principal.account_id {
+        return Err(approval_error(invalid_code, "审批单提交人与当前操作人不符"));
+    }
+    let Some(decided_by) = decided_by else {
+        return Err(approval_error(invalid_code, "复核审批单缺少复核人"));
+    };
+    if decided_by == applicant || decided_by == ctx.principal.account_id {
+        return Err(approval_error(invalid_code, "复核人不得为提交人"));
+    }
+    let reviewer: Option<(String, String)> =
+        sqlx::query_as("SELECT realm, state FROM iam_account WHERE id = $1")
+            .bind(decided_by)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    if reviewer.as_ref().map(|(r, s)| (r.as_str(), s.as_str())) != Some(("staff", "active")) {
+        return Err(approval_error(invalid_code, "复核人无效"));
+    }
+    let authorized: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM iam_binding b
+            JOIN iam_role r ON r.id = b.role_id
+            JOIN iam_rule ru ON ru.role_id = r.id
+            WHERE b.account_id = $1
+              AND b.revoked_at IS NULL AND b.starts_at <= $2
+              AND (b.ends_at IS NULL OR b.ends_at > $2)
+              AND r.active AND ru.effect = 'allow'
+              AND ru.starts_at <= $2 AND (ru.ends_at IS NULL OR ru.ends_at > $2)
+              AND (ru.resource = 'sys_setting' OR ru.resource = '*')
+              AND ru.action IN ('*', 'sm1505-1-a01', 'create')
+        )
+        "#,
+    )
+    .bind(decided_by)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !authorized {
+        return Err(approval_error(invalid_code, "复核人无权复核该事项"));
+    }
+    Ok(approval_id)
+}
+
+async fn validate_evidence(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: Option<&[Uuid]>,
+    invalid_code: &str,
+) -> AppResult<()> {
+    if let Some(ids) = ids {
+        for id in ids {
+            let ok: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            if !ok {
+                return Err(ApiError::state_conflict(invalid_code, "凭据或复核无效"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn preview_setting(
@@ -276,8 +583,15 @@ pub async fn preview_setting(
 ) -> AppResult<Value> {
     require_len("param_key", &input.param_key, 1, 96)?;
     require_len("scope_key", &input.scope_key, 1, 80)?;
-    if !input.value.is_object() {
-        return Err(ApiError::invalid_field("value", "value 必须为对象"));
+    let Some(def) = param_def(input.param_key.trim()) else {
+        return Err(ApiError::conflict("15_003_PARAM", "未登记参数"));
+    };
+    validate_param_value(def, &input.value)?;
+    if input.starts_at < ctx.now {
+        return Err(ApiError::invalid_field(
+            "starts_at",
+            "预定开始不得早于当前时间",
+        ));
     }
     let scope_type = infer_scope_type(tx, input.scope_key.trim()).await?;
     let revision: i32 = sqlx::query_scalar(
@@ -305,7 +619,6 @@ pub async fn preview_setting(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let approval = approval_required(input.param_key.trim());
     let id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO sys_setting
@@ -332,63 +645,144 @@ pub async fn preview_setting(
     if let Some((active_id, _)) = &current {
         impact_ids.push(*active_id);
     }
+    let mut scoped = ctx.clone();
+    match scope_type.as_str() {
+        "site" => scoped.site_id = Uuid::parse_str(input.scope_key.trim()).ok(),
+        "entity" => scoped.entity_id = Uuid::parse_str(input.scope_key.trim()).ok(),
+        _ => {}
+    }
+    let redacted_after = redact_param_value(def, &input.value);
+    let redacted_before = current.as_ref().map(|(_, v)| redact_param_value(def, v));
     write_audit(
         tx,
-        ctx,
+        &scoped,
         "sys_setting.preview",
         "sys_setting",
         Some(id),
-        current.as_ref().map(|(_, v)| json!({"value": v})),
+        redacted_before.as_ref().map(|v| json!({"value": v})),
         Some(json!({
             "param_key": input.param_key.trim(),
             "scope_type": scope_type,
             "scope_key": input.scope_key.trim(),
             "revision": revision,
-            "value": input.value,
-            "state": "draft"
+            "value": redacted_after,
+            "state": "draft",
+            "sensitive": def.sensitive
         })),
     )
     .await?;
     Ok(json!({
         "preview_id": id,
-        "id": id,
         "revision": revision,
         "scope_type": scope_type,
         "impact_ids": impact_ids,
-        "approval_required": approval,
-        "before": current.as_ref().map(|(_, v)| v),
-        "after": input.value,
+        "approval_required": def.approval_required,
+        "before": redacted_before,
+        "after": redacted_after,
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitMode {
+    /// API-15-004 提交配置版本
+    Direct,
+    /// API-15-046 参数版本·提交（状态机动作）
+    Action,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_setting(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
-    input: &SettingSubmit,
+    mode: SubmitMode,
+    preview_id: Uuid,
+    if_match: Option<&str>,
+    reason: &str,
+    evidence_ids: Option<&[Uuid]>,
+    approval_id: Option<Uuid>,
 ) -> AppResult<Value> {
-    let row = sqlx::query_as::<_, (String, i32, String, i64)>(
-        "SELECT state, revision, param_key, row_version FROM sys_setting WHERE id = $1 FOR UPDATE",
+    let (state_code, guard_code, evidence_code) = match mode {
+        SubmitMode::Direct => ("15_004_PREVIEW", "15_004_APPROVAL", "15_004_PREVIEW"),
+        SubmitMode::Action => ("15_046_STATE", "15_046_GUARD", "15_046_EVIDENCE"),
+    };
+    let row = sqlx::query_as::<_, (String, i32, String, i64, Option<Uuid>, DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>)>(
+        "SELECT state, revision, param_key, row_version, operator_id, created_at, starts_at, ends_at FROM sys_setting WHERE id = $1 FOR UPDATE",
     )
-    .bind(input.preview_id)
+    .bind(preview_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
-    let transition = find_transition(&SM1505_1, &row.0, "SM1505-1-A01")
-        .ok_or_else(|| ApiError::state_conflict("15_046_STATE", "当前状态无适用状态转换"))?;
-    if approval_required(&row.2) && input.approval_id.is_none() {
-        return Err(ApiError::guard(
-            "15_046_GUARD",
-            "重大变更需另一名有权人员复核",
+    if row.0 != "draft" {
+        return Err(ApiError::state_conflict(
+            state_code,
+            "当前状态无适用状态转换",
         ));
+    }
+    let transition = find_transition(&SM1505_1, &row.0, "SM1505-1-A01")
+        .ok_or_else(|| ApiError::state_conflict(state_code, "当前状态无适用状态转换"))?;
+    if mode == SubmitMode::Action {
+        check_if_match(if_match, row.3)?;
+        require_len("reason", reason, 1, 500)?;
+    }
+    // 预览凭据绑定操作者与有效期
+    if row.4 != Some(ctx.principal.account_id)
+        || row.5 + Duration::minutes(PREVIEW_TTL_MINUTES) <= ctx.now
+    {
+        return Err(ApiError::state_conflict("15_004_PREVIEW", "预览失效"));
+    }
+    let Some(def) = param_def(&row.2) else {
+        return Err(ApiError::conflict("15_003_PARAM", "未登记参数"));
+    };
+    // 同键同范围生效区间不重叠（仅 scheduled/active 参与）；
+    // 对无结束时间的当前生效版本，允许以更晚开始的新版本在其后切换（SM1505-1-A03 结束旧版并切换）。
+    let overlap: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM sys_setting s2
+            WHERE s2.param_key = (SELECT param_key FROM sys_setting WHERE id = $1)
+              AND s2.scope_type = (SELECT scope_type FROM sys_setting WHERE id = $1)
+              AND s2.scope_key = (SELECT scope_key FROM sys_setting WHERE id = $1)
+              AND s2.id <> $1
+              AND s2.state IN ('scheduled', 'active')
+              AND (
+                (s2.ends_at IS NULL AND $2 <= s2.starts_at)
+                OR (s2.ends_at IS NOT NULL
+                    AND s2.starts_at < COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                    AND s2.ends_at > $2)
+              )
+        )
+        "#,
+    )
+    .bind(preview_id)
+    .bind(row.6)
+    .bind(row.7)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if overlap {
+        return Err(ApiError::guard(guard_code, "同键同范围生效区间重叠"));
+    }
+    if mode == SubmitMode::Action {
+        validate_evidence(tx, evidence_ids, evidence_code).await?;
+    }
+    let mut final_approval = approval_id;
+    if def.approval_required {
+        let invalid = match mode {
+            SubmitMode::Direct => "15_004_APPROVAL",
+            SubmitMode::Action => "15_046_EVIDENCE",
+        };
+        final_approval = Some(validate_setting_approval(tx, ctx, approval_id, invalid).await?);
+    } else if let Some(aid) = approval_id {
+        validate_setting_approval(tx, ctx, Some(aid), "15_046_EVIDENCE").await?;
     }
     let new_version = row.3 + 1;
     sqlx::query(
         "UPDATE sys_setting SET state = $2, approval_id = COALESCE($3, approval_id), updated_at = $4, row_version = $5 WHERE id = $1",
     )
-    .bind(input.preview_id)
+    .bind(preview_id)
     .bind(transition.to)
-    .bind(input.approval_id)
+    .bind(final_approval)
     .bind(ctx.now)
     .bind(new_version)
     .execute(&mut **tx)
@@ -399,13 +793,20 @@ pub async fn submit_setting(
         ctx,
         "sys_setting.submit",
         "sys_setting",
-        Some(input.preview_id),
-        Some(json!({"state": row.0})),
-        Some(json!({"state": transition.to, "action_code": transition.code, "approval_id": input.approval_id})),
+        Some(preview_id),
+        Some(json!({"state": row.0, "approval_id": null})),
+        Some(json!({
+            "state": transition.to,
+            "action_code": transition.code,
+            "approval_id": final_approval,
+            "evidence_ids": evidence_ids,
+            "reason": reason,
+            "revision": row.1
+        })),
     )
     .await?;
     Ok(json!({
-        "id": input.preview_id,
+        "id": preview_id,
         "revision": row.1,
         "state": transition.to,
         "row_version": new_version,
@@ -414,16 +815,19 @@ pub async fn submit_setting(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cancel_setting(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
     if_match: Option<&str>,
     reason: &str,
+    evidence_ids: Option<&[Uuid]>,
+    approval_id: Option<Uuid>,
 ) -> AppResult<Value> {
     require_len("reason", reason, 1, 500)?;
-    let row = sqlx::query_as::<_, (String, i64)>(
-        "SELECT state, row_version FROM sys_setting WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (String, i64, String, Option<Uuid>)>(
+        "SELECT state, row_version, param_key, approval_id FROM sys_setting WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -433,6 +837,21 @@ pub async fn cancel_setting(
     check_if_match(if_match, row.1)?;
     let transition = find_transition(&SM1505_1, &row.0, "SM1505-1-A02")
         .ok_or_else(|| ApiError::state_conflict("15_047_STATE", "当前状态无适用状态转换"))?;
+    validate_evidence(tx, evidence_ids, "15_047_EVIDENCE").await?;
+    if let Some(def) = param_def(&row.2)
+        && def.approval_required
+    {
+        if let Some(aid) = approval_id {
+            validate_setting_approval(tx, ctx, Some(aid), "15_047_EVIDENCE").await?;
+        } else if row.3.is_none() {
+            return Err(ApiError::state_conflict(
+                "15_047_EVIDENCE",
+                "缺少复核审批单",
+            ));
+        }
+    } else if let Some(aid) = approval_id {
+        validate_setting_approval(tx, ctx, Some(aid), "15_047_EVIDENCE").await?;
+    }
     let new_version = row.1 + 1;
     sqlx::query(
         "UPDATE sys_setting SET state = $2, cancelled_at = $3, updated_at = $3, row_version = $4 WHERE id = $1",
@@ -451,7 +870,13 @@ pub async fn cancel_setting(
         "sys_setting",
         Some(id),
         Some(json!({"state": row.0})),
-        Some(json!({"state": transition.to, "action_code": transition.code, "reason": reason})),
+        Some(json!({
+            "state": transition.to,
+            "action_code": transition.code,
+            "reason": reason,
+            "evidence_ids": evidence_ids,
+            "approval_id": approval_id
+        })),
     )
     .await?;
     Ok(json!({
@@ -621,7 +1046,7 @@ pub async fn transition_dict_item(
         "sys_dict_item",
         Some(id),
         Some(json!({"active": row.0})),
-        Some(json!({"active": new_active, "action_code": transition.code})),
+        Some(json!({"active": new_active, "action_code": transition.code, "reason": reason})),
     )
     .await?;
     Ok((
@@ -637,71 +1062,23 @@ pub async fn transition_dict_item(
 // 工作日历
 // ---------------------------------------------------------------------------
 
-pub async fn create_calendar(
-    tx: &mut Transaction<'_, Postgres>,
-    ctx: &WriteCtx<'_>,
-    input: &CreateCalendar,
-) -> AppResult<(Uuid, i32)> {
-    require_len("code", &input.code, 1, 48)?;
-    require_len("timezone", &input.timezone, 1, 64)?;
-    if input.shifts.is_empty() {
-        return Err(ApiError::invalid_field("shifts", "至少需要一条班次"));
-    }
-    for s in &input.shifts {
-        if !(1..=7).contains(&s.weekday) {
-            return Err(ApiError::invalid_field(
-                "shifts.weekday",
-                "weekday 需在 1..=7",
-            ));
-        }
-        if !valid_hhmm(&s.start) || !valid_hhmm(&s.end) || s.start >= s.end {
-            return Err(ApiError::invalid_field("shifts", "班次时间格式或区间非法"));
-        }
-    }
-    let revision: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(revision), 0) + 1 FROM sys_calendar WHERE code = $1",
+pub fn valid_timezone(tz: &str) -> bool {
+    matches!(
+        tz.trim(),
+        "UTC"
+            | "Asia/Shanghai"
+            | "Asia/Hong_Kong"
+            | "Asia/Tokyo"
+            | "Asia/Singapore"
+            | "Asia/Seoul"
+            | "Europe/London"
+            | "Europe/Paris"
+            | "America/New_York"
+            | "America/Los_Angeles"
     )
-    .bind(input.code.trim())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?;
-    let week_plan = serde_json::to_value(&input.shifts).map_err(ApiError::internal)?;
-    let id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO sys_calendar (code, revision, timezone, week_plan, valid_from, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $6)
-        RETURNING id
-        "#,
-    )
-    .bind(input.code.trim())
-    .bind(revision)
-    .bind(input.timezone.trim())
-    .bind(&week_plan)
-    .bind(input.valid_from)
-    .bind(ctx.now)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?;
-    write_audit(
-        tx,
-        ctx,
-        "sys_calendar.create",
-        "sys_calendar",
-        Some(id),
-        None,
-        Some(json!({
-            "code": input.code.trim(),
-            "revision": revision,
-            "timezone": input.timezone.trim(),
-            "valid_from": input.valid_from,
-            "shifts": input.shifts.len()
-        })),
-    )
-    .await?;
-    Ok((id, revision))
 }
 
-fn valid_hhmm(s: &str) -> bool {
+pub fn valid_hhmm(s: &str) -> bool {
     let mut parts = s.split(':');
     let (Some(h), Some(m), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
@@ -715,6 +1092,123 @@ fn valid_hhmm(s: &str) -> bool {
     h < 24 && m < 60
 }
 
+/// 校验班次：weekday 1..=7、HH:MM、start<end，同一 weekday 内按时间升序互不重叠。
+fn validate_shifts(shifts: &[Shift], code: &str) -> AppResult<()> {
+    let err = |msg: &str| {
+        if code == "15_006_SHIFT" {
+            ApiError::conflict(code, msg)
+        } else {
+            ApiError::state_conflict(code, msg)
+        }
+    };
+    for s in shifts {
+        if !(1..=7).contains(&s.weekday)
+            || !valid_hhmm(&s.start)
+            || !valid_hhmm(&s.end)
+            || s.start >= s.end
+        {
+            return Err(err("班次时间格式或区间非法"));
+        }
+    }
+    for weekday in 1..=7 {
+        let mut day: Vec<&Shift> = shifts.iter().filter(|s| s.weekday == weekday).collect();
+        day.sort_by(|a, b| a.start.cmp(&b.start));
+        for pair in day.windows(2) {
+            if pair[1].start < pair[0].end {
+                return Err(err("班次时间重叠"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn create_calendar(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    input: &CreateCalendar,
+) -> AppResult<(Uuid, i32)> {
+    require_len("code", &input.code, 1, 48)?;
+    require_len("timezone", &input.timezone, 1, 64)?;
+    if !valid_timezone(&input.timezone) {
+        return Err(ApiError::invalid_field("timezone", "时区不合法"));
+    }
+    if input.shifts.is_empty() {
+        return Err(ApiError::invalid_field("shifts", "至少需要一条班次"));
+    }
+    validate_shifts(&input.shifts, "15_006_SHIFT")?;
+    let prev = sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT id, revision FROM sys_calendar WHERE code = $1 ORDER BY revision DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(input.code.trim())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let revision = prev.as_ref().map(|(_, r)| r + 1).unwrap_or(1);
+    let week_plan = serde_json::to_value(&input.shifts).map_err(ApiError::internal)?;
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO sys_calendar (code, revision, timezone, week_plan, valid_from, based_on, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+        RETURNING id
+        "#,
+    )
+    .bind(input.code.trim())
+    .bind(revision)
+    .bind(input.timezone.trim())
+    .bind(&week_plan)
+    .bind(input.valid_from)
+    .bind(prev.as_ref().map(|(id, _)| *id))
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    // G19：旧版本锁定，新版本复制既有例外日（保留既有时限）
+    let mut copied = 0i64;
+    if let Some((prev_id, _)) = prev {
+        sqlx::query(
+            "UPDATE sys_calendar SET locked = true, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+        )
+        .bind(prev_id)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        copied = sqlx::query(
+            r#"
+            INSERT INTO sys_calendar_day (calendar_id, work_date, is_workday, shifts, reason, created_at, updated_at)
+            SELECT $1, work_date, is_workday, shifts, reason, $3, $3
+            FROM sys_calendar_day WHERE calendar_id = $2
+            "#,
+        )
+        .bind(id)
+        .bind(prev_id)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+        .rows_affected() as i64;
+    }
+    write_audit(
+        tx,
+        ctx,
+        "sys_calendar.create",
+        "sys_calendar",
+        Some(id),
+        None,
+        Some(json!({
+            "code": input.code.trim(),
+            "revision": revision,
+            "timezone": input.timezone.trim(),
+            "valid_from": input.valid_from,
+            "shifts": input.shifts,
+            "based_on": prev.map(|(pid, _)| pid),
+            "copied_exceptions": copied
+        })),
+    )
+    .await?;
+    Ok((id, revision))
+}
+
 pub async fn set_calendar_exception(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
@@ -723,31 +1217,46 @@ pub async fn set_calendar_exception(
     input: &CalendarException,
 ) -> AppResult<Value> {
     require_len("reason", &input.reason, 1, 180)?;
-    let cal = sqlx::query_as::<_, (i64,)>(
-        "SELECT row_version FROM sys_calendar WHERE id = $1 FOR UPDATE",
+    let cal = sqlx::query_as::<_, (i64, bool)>(
+        "SELECT row_version, locked FROM sys_calendar WHERE id = $1 FOR UPDATE",
     )
     .bind(calendar_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
-    check_if_match(if_match, cal.0)?;
-    if input.is_workday && input.shifts.as_ref().is_none_or(|s| s.is_empty()) {
-        return Err(ApiError::invalid_field("shifts", "工作日例外必须提供班次"));
+    if cal.1 {
+        return Err(ApiError::guard("15_129_CALENDAR_LOCKED", "版本锁定"));
     }
-    if let Some(shifts) = &input.shifts {
-        for s in shifts {
-            if !valid_hhmm(&s.start) || !valid_hhmm(&s.end) || s.start >= s.end {
-                return Err(ApiError::invalid_field("shifts", "班次时间格式或区间非法"));
-            }
+    check_if_match(if_match, cal.0)?;
+    if !input.is_workday {
+        if input.shifts.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Err(ApiError::state_conflict(
+                "15_129_SHIFT_INVALID",
+                "休息日无班次",
+            ));
         }
+    } else {
+        let Some(shifts) = input.shifts.as_ref() else {
+            return Err(ApiError::state_conflict(
+                "15_129_SHIFT_INVALID",
+                "工作日必须提供班次",
+            ));
+        };
+        if shifts.is_empty() {
+            return Err(ApiError::state_conflict(
+                "15_129_SHIFT_INVALID",
+                "工作日必须提供班次",
+            ));
+        }
+        validate_shifts(shifts, "15_129_SHIFT_INVALID")?;
     }
     let shifts_json = match &input.shifts {
         Some(s) => Some(serde_json::to_value(s).map_err(ApiError::internal)?),
         None => None,
     };
-    let existing = sqlx::query_as::<_, (Uuid, bool, i64)>(
-        "SELECT id, is_workday, row_version FROM sys_calendar_day WHERE calendar_id = $1 AND work_date = $2 FOR UPDATE",
+    let existing = sqlx::query_as::<_, (Uuid, bool, Value, i64)>(
+        "SELECT id, is_workday, shifts, row_version FROM sys_calendar_day WHERE calendar_id = $1 AND work_date = $2 FOR UPDATE",
     )
     .bind(calendar_id)
     .bind(input.work_date)
@@ -755,7 +1264,7 @@ pub async fn set_calendar_exception(
     .await
     .map_err(ApiError::internal)?;
     let (day_id, day_version, before) = match existing {
-        Some((id, is_workday, rv)) => {
+        Some((id, is_workday, prev_shifts, rv)) => {
             let new_version = rv + 1;
             sqlx::query(
                 "UPDATE sys_calendar_day SET is_workday = $2, shifts = $3, reason = $4, updated_at = $5, row_version = $6 WHERE id = $1",
@@ -769,7 +1278,15 @@ pub async fn set_calendar_exception(
             .execute(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
-            (id, new_version, Some(json!({"is_workday": is_workday})))
+            (
+                id,
+                new_version,
+                Some(json!({
+                    "is_workday": is_workday,
+                    "shifts": prev_shifts,
+                    "reason": input.reason.trim()
+                })),
+            )
         }
         None => {
             let id: Uuid = sqlx::query_scalar(
@@ -810,6 +1327,7 @@ pub async fn set_calendar_exception(
             "calendar_id": calendar_id,
             "work_date": input.work_date,
             "is_workday": input.is_workday,
+            "shifts": shifts_json,
             "reason": input.reason.trim()
         })),
     )
@@ -832,6 +1350,9 @@ pub async fn save_profile(
 ) -> AppResult<Value> {
     require_len("brand", &input.brand, 1, 120)?;
     require_len("timezone", &input.timezone, 1, 64)?;
+    if !valid_timezone(&input.timezone) {
+        return Err(ApiError::invalid_field("timezone", "时区不合法"));
+    }
     if input.locale != "zh-CN" {
         return Err(ApiError::invalid_field("locale", "一期仅支持 zh-CN"));
     }
@@ -845,39 +1366,62 @@ pub async fn save_profile(
             .await
             .map_err(ApiError::internal)?;
     if entity_active != Some(true) {
-        return Err(ApiError::invalid_field(
-            "default_entity_id",
+        return Err(ApiError::state_conflict(
+            "15_128_ENTITY_INVALID",
             "默认主体无效或已停用",
         ));
     }
-    let existing = sqlx::query_as::<_, (Uuid, String, String, String, String, i64)>(
-        "SELECT id, brand, timezone, locale, currency, row_version FROM sys_profile ORDER BY created_at ASC LIMIT 1 FOR UPDATE",
+    if let Some(logo_id) = input.logo_id {
+        let file = sqlx::query_as::<_, (String, Option<Uuid>)>(
+            "SELECT status, owner_id FROM sys_file WHERE id = $1",
+        )
+        .bind(logo_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        match file {
+            Some((status, owner))
+                if status == "ready" && owner == Some(ctx.principal.account_id) => {}
+            _ => {
+                return Err(ApiError::invalid_field(
+                    "logo_id",
+                    "标识文件不可用或归属不符",
+                ));
+            }
+        }
+    }
+    let existing = sqlx::query_as::<_, (Uuid, String, String, String, String, i64, Option<Uuid>, Option<DateTime<Utc>>)>(
+        "SELECT id, brand, timezone, locale, currency, row_version, logo_id, ready_at FROM sys_profile ORDER BY created_at ASC LIMIT 1 FOR UPDATE",
     )
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let (id, version, before, after) = match existing {
-        Some((id, brand, tz, locale, currency, rv)) => {
+    let (id, version, before, after, ready_at) = match existing {
+        Some((id, brand, tz, locale, currency, rv, logo_id, ready_at)) => {
             if input.expected_version != rv {
-                return Err(ApiError::stale_version());
+                return Err(ApiError::conflict("15_128_PROFILE_CHANGED", "档案版本冲突"));
             }
             let new_version = rv + 1;
+            let new_logo = input.logo_id.or(logo_id);
+            // 必备项齐全（主体、品牌、时区、语言、币种）→ 首次记录 ready_at，后续保留原值
+            let new_ready_at = ready_at.unwrap_or(ctx.now);
             sqlx::query(
                 r#"
                 UPDATE sys_profile
-                SET default_entity_id = $2, brand = $3, logo_id = COALESCE($4, logo_id),
+                SET default_entity_id = $2, brand = $3, logo_id = $4,
                     timezone = $5, locale = $6, currency = $7,
-                    ready_at = COALESCE(ready_at, $8), updated_at = $8, row_version = $9
+                    ready_at = $8, updated_at = $9, row_version = $10
                 WHERE id = $1
                 "#,
             )
             .bind(id)
             .bind(input.default_entity_id)
             .bind(input.brand.trim())
-            .bind(input.logo_id)
+            .bind(new_logo)
             .bind(input.timezone.trim())
             .bind(&input.locale)
             .bind(&input.currency)
+            .bind(new_ready_at)
             .bind(ctx.now)
             .bind(new_version)
             .execute(&mut **tx)
@@ -887,20 +1431,22 @@ pub async fn save_profile(
                 id,
                 new_version,
                 Some(json!({
-                    "brand": brand, "timezone": tz, "locale": locale, "currency": currency
+                    "brand": brand, "timezone": tz, "locale": locale, "currency": currency, "logo_id": logo_id
                 })),
                 Some(json!({
                     "brand": input.brand.trim(),
                     "timezone": input.timezone.trim(),
                     "locale": input.locale,
                     "currency": input.currency,
+                    "logo_id": new_logo,
                     "default_entity_id": input.default_entity_id
                 })),
+                new_ready_at,
             )
         }
         None => {
             if input.expected_version != 0 {
-                return Err(ApiError::stale_version());
+                return Err(ApiError::conflict("15_128_PROFILE_CHANGED", "档案版本冲突"));
             }
             let id: Uuid = sqlx::query_scalar(
                 r#"
@@ -929,8 +1475,10 @@ pub async fn save_profile(
                     "timezone": input.timezone.trim(),
                     "locale": input.locale,
                     "currency": input.currency,
+                    "logo_id": input.logo_id,
                     "default_entity_id": input.default_entity_id
                 })),
+                ctx.now,
             )
         }
     };
@@ -946,7 +1494,7 @@ pub async fn save_profile(
     .await?;
     Ok(json!({
         "id": id,
-        "ready_at": format_beijing(ctx.now),
+        "ready_at": format_beijing(ready_at),
         "row_version": version
     }))
 }
@@ -954,6 +1502,24 @@ pub async fn save_profile(
 // ---------------------------------------------------------------------------
 // Worker：配置版本到期/生效自动流转（SM1505-1-A03/A04/A05）
 // ---------------------------------------------------------------------------
+
+async fn setting_audit_scope(
+    tx: &mut Transaction<'_, Postgres>,
+    setting_id: Uuid,
+) -> (Option<Uuid>, Option<Uuid>) {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT scope_type, scope_key FROM sys_setting WHERE id = $1")
+            .bind(setting_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .ok()
+            .flatten();
+    match row {
+        Some((st, key)) if st == "site" => (Uuid::parse_str(&key).ok(), None),
+        Some((st, key)) if st == "entity" => (None, Uuid::parse_str(&key).ok()),
+        _ => (None, None),
+    }
+}
 
 pub async fn run_due_setting_transitions(
     pool: &PgPool,
@@ -993,6 +1559,7 @@ pub async fn run_due_setting_transitions(
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
+        let (site_id, entity_id) = setting_audit_scope(&mut tx, id).await;
         let event = AuditEvent::allow(
             format!("worker:setting:{id}"),
             "system:worker",
@@ -1006,7 +1573,8 @@ pub async fn run_due_setting_transitions(
             now,
         )
         .with_reason("配置版本到期")
-        .with_origin("worker");
+        .with_origin("worker")
+        .with_scope(site_id, entity_id, None);
         audit::write_tx(&mut tx, &event)
             .await
             .map_err(ApiError::internal)?;
@@ -1031,27 +1599,62 @@ pub async fn run_due_setting_transitions(
         let Some(transition) = find_transition(&SM1505_1, &state, "SM1505-1-A03") else {
             continue;
         };
-        // 若同键已有生效版本且未结束，则跳过并记录错误，避免覆盖生效配置。
-        let conflict: bool = sqlx::query_scalar(
+        // SM1505-1-A03：结束同键同范围旧生效版本并切换（不再跳过）
+        let olds: Vec<(Uuid, i32)> = sqlx::query_as(
             r#"
-            SELECT EXISTS (
-                SELECT 1 FROM sys_setting s2, sys_setting s1
-                WHERE s1.id = $1
-                  AND s2.id <> s1.id
-                  AND s2.param_key = s1.param_key
-                  AND s2.scope_type = s1.scope_type
-                  AND s2.scope_key = s1.scope_key
-                  AND s2.state = 'active'
-            )
+            SELECT s2.id, s2.revision FROM sys_setting s2, sys_setting s1
+            WHERE s1.id = $1
+              AND s2.id <> s1.id
+              AND s2.param_key = s1.param_key
+              AND s2.scope_type = s1.scope_type
+              AND s2.scope_key = s1.scope_key
+              AND s2.state = 'active'
+            ORDER BY s2.revision ASC
+            FOR UPDATE OF s2
             "#,
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
-        if conflict {
-            tracing::warn!(setting_id = %id, "skip activating setting: another active version exists");
-            continue;
+        let (site_id, entity_id) = setting_audit_scope(&mut tx, id).await;
+        for (old_id, old_revision) in olds {
+            let Some(expire) = find_transition(&SM1505_1, "active", "SM1505-1-A05") else {
+                continue;
+            };
+            sqlx::query(
+                "UPDATE sys_setting SET state = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(old_id)
+            .bind(expire.to)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::internal)?;
+            let event = AuditEvent::allow(
+                format!("worker:setting:{old_id}"),
+                "system:worker",
+                "sys_setting.transition",
+                "sys_setting",
+                Some(old_id),
+                Some(json!({
+                    "before": {"state": "active"},
+                    "after": {
+                        "state": expire.to,
+                        "action_code": expire.code,
+                        "revision": old_revision,
+                        "replaced_by": id
+                    }
+                })),
+                now,
+            )
+            .with_reason("结束旧版并切换")
+            .with_origin("worker")
+            .with_scope(site_id, entity_id, None);
+            audit::write_tx(&mut tx, &event)
+                .await
+                .map_err(ApiError::internal)?;
+            changed.push(old_id);
         }
         sqlx::query(
             "UPDATE sys_setting SET state = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
@@ -1075,7 +1678,8 @@ pub async fn run_due_setting_transitions(
             now,
         )
         .with_reason("配置版本到达生效")
-        .with_origin("worker");
+        .with_origin("worker")
+        .with_scope(site_id, entity_id, None);
         audit::write_tx(&mut tx, &event)
             .await
             .map_err(ApiError::internal)?;

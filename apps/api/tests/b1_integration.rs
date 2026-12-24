@@ -1,8 +1,8 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use hope_api::routes;
 use hope_api::state::AppState;
@@ -10,182 +10,427 @@ use hope_core::{Config, FixedClock};
 use hope_db::bootstrap::{BootstrapParams, ORG_ADMIN_ROLE_ID, bootstrap_admin};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio::sync::Mutex;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
-static ADMIN_HASH: OnceLock<String> = OnceLock::new();
+const AUDITOR_ROLE_ID: &str = "01900000-0000-7000-8000-000000000008";
 
 fn admin_hash() -> &'static str {
-    ADMIN_HASH.get_or_init(|| hope_iam::hash_password("Admin#12345").expect("hash"))
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| hope_iam::hash_password("Admin#12345").expect("hash"))
 }
 
 fn fixed_now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 24, 7, 0, 0).unwrap()
 }
 
+fn key() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+fn replace_db(url: &str, db: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let idx = base.rfind('/').expect("database url");
+    let mut out = format!("{}/{}", &base[..idx], db);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+struct Resp {
+    status: u16,
+    body: Value,
+    headers: HeaderMap,
+}
+
+impl Resp {
+    fn set_cookie_token(&self) -> String {
+        self.headers
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|c| c.split(';').next())
+            .and_then(|c| c.strip_prefix("hope_session="))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn set_cookie_raw(&self) -> String {
+        self.headers
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn etag(&self) -> Option<String> {
+        self.headers
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    }
+}
+
+struct Req<'a> {
+    method: Method,
+    path: String,
+    bearer: Option<&'a str>,
+    cookie: Option<&'a str>,
+    csrf: Option<&'a str>,
+    body: Option<Value>,
+    idem: Option<&'a str>,
+    if_match: Option<i64>,
+    site: Option<Uuid>,
+    headers: Vec<(String, String)>,
+}
+
+impl<'a> Req<'a> {
+    fn new(method: Method, path: impl Into<String>) -> Self {
+        Self {
+            method,
+            path: path.into(),
+            bearer: None,
+            cookie: None,
+            csrf: None,
+            body: None,
+            idem: None,
+            if_match: None,
+            site: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn bearer(mut self, token: Option<&'a str>) -> Self {
+        self.bearer = token;
+        self
+    }
+
+    fn cookie(mut self, token: Option<&'a str>) -> Self {
+        self.cookie = token;
+        self
+    }
+
+    fn csrf(mut self, token: Option<&'a str>) -> Self {
+        self.csrf = token;
+        self
+    }
+
+    fn body(mut self, body: Value) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    fn body_opt(mut self, body: Option<Value>) -> Self {
+        self.body = body;
+        self
+    }
+
+    fn idem(mut self, k: &'a str) -> Self {
+        self.idem = Some(k);
+        self
+    }
+
+    fn idem_opt(mut self, k: Option<&'a str>) -> Self {
+        self.idem = k;
+        self
+    }
+
+    fn if_match(mut self, v: i64) -> Self {
+        self.if_match = Some(v);
+        self
+    }
+
+    fn if_match_opt(mut self, v: Option<i64>) -> Self {
+        self.if_match = v;
+        self
+    }
+
+    fn site(mut self, site: Uuid) -> Self {
+        self.site = Some(site);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+
+    async fn send(self, app: &Router) -> Resp {
+        let mut builder = Request::builder()
+            .method(self.method)
+            .uri(&self.path)
+            .header("x-request-id", Uuid::new_v4().to_string());
+        if self.body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        if let Some(t) = self.bearer {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(t) = self.cookie {
+            builder = builder.header("cookie", format!("hope_session={t}"));
+        }
+        if let Some(t) = self.csrf {
+            builder = builder.header("x-csrf-token", t);
+        }
+        if let Some(k) = self.idem {
+            builder = builder.header("idempotency-key", k);
+        }
+        if let Some(v) = self.if_match {
+            builder = builder.header("if-match", format!("\"{v}\""));
+        }
+        if let Some(s) = self.site {
+            builder = builder.header("x-site-id", s.to_string());
+        }
+        for (name, value) in &self.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let body = match self.body {
+            Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+            None => Body::empty(),
+        };
+        let req = builder.body(body).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        Resp {
+            status,
+            body,
+            headers,
+        }
+    }
+}
+
 struct TestEnv {
     app: Router,
     pool: PgPool,
+    admin_pool: PgPool,
+    admin_url: String,
+    db_name: String,
+    migrate_url: String,
+    runtime_url: String,
+    clock: Arc<FixedClock>,
     now: DateTime<Utc>,
     admin_token: String,
     admin_account_id: Uuid,
+    admin_employee_id: Uuid,
+    second_admin_account_id: Uuid,
+    second_admin_token: String,
     entity_id: Uuid,
     site_id: Uuid,
     position_id: Uuid,
     suffix: String,
 }
 
-async fn setup() -> Option<TestEnv> {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!("skip integration test: DATABASE_URL 未设置");
-        return None;
-    };
-    if let Ok(migrate_url) = std::env::var("MIGRATE_DATABASE_URL") {
+impl TestEnv {
+    async fn setup() -> Self {
+        // 禁止静默跳过：缺少任一数据库环境变量即失败。
+        let admin_url = std::env::var("ADMIN_DATABASE_URL")
+            .expect("ADMIN_DATABASE_URL 必须设置（独立隔离库管理连接）");
+        let migrate_url_env = std::env::var("MIGRATE_DATABASE_URL")
+            .expect("MIGRATE_DATABASE_URL 必须设置（迁移账号）");
+        let runtime_url_env =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL 必须设置（运行账号）");
+
+        let suffix = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let db_name = format!("hope_it_{suffix}");
+        let admin_pool = hope_db::connect(&admin_url).await.expect("admin connect");
+        sqlx::query(&format!(
+            "CREATE DATABASE \"{db_name}\" OWNER hope_migrator"
+        ))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated db");
+        let admin_db_url = replace_db(&admin_url, &db_name);
+        let admin_db_pool = hope_db::connect(&admin_db_url)
+            .await
+            .expect("admin db connect");
+        sqlx::query("ALTER SCHEMA public OWNER TO hope_migrator")
+            .execute(&admin_db_pool)
+            .await
+            .expect("schema owner");
+        sqlx::query(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO hope_runtime",
+        )
+        .execute(&admin_db_pool)
+        .await
+        .expect("default privileges");
+        sqlx::query(&format!(
+            "GRANT CONNECT ON DATABASE \"{db_name}\" TO hope_runtime"
+        ))
+        .execute(&admin_db_pool)
+        .await
+        .expect("grant connect");
+        sqlx::query("GRANT USAGE ON SCHEMA public TO hope_runtime")
+            .execute(&admin_db_pool)
+            .await
+            .expect("grant usage");
+        admin_db_pool.close().await;
+
+        let migrate_url = replace_db(&migrate_url_env, &db_name);
+        let runtime_url = replace_db(&runtime_url_env, &db_name);
         hope_db::migrate::run_migrations(&migrate_url)
             .await
             .expect("migrations");
-    }
-    let pool = hope_db::connect(&database_url).await.expect("connect");
-    let now = fixed_now();
-    let clock = Arc::new(FixedClock::new(now));
-    let suffix = Uuid::new_v4().simple().to_string()[..8].to_string();
-    let params = BootstrapParams {
-        instance_key: format!("it-{suffix}"),
-        entity_code: format!("E-{suffix}"),
-        entity_name: format!("测试主体-{suffix}"),
-        site_code: format!("S-{suffix}"),
-        site_name: format!("测试站点-{suffix}"),
-        company: format!("测试企业-{suffix}"),
-        admin_login: format!("admin-{suffix}"),
-        admin_password_hash: admin_hash().to_string(),
-        admin_name: format!("管理员-{suffix}"),
-        admin_staff_no: format!("A-{suffix}"),
-        now,
-    };
-    let boot = bootstrap_admin(&pool, &params).await.expect("bootstrap");
-    let config = Config {
-        app_env: "test".into(),
-        database_url: database_url.clone(),
-        api_bind: "127.0.0.1:0".into(),
-        worker_interval_secs: 5,
-        session_ttl_minutes: 60,
-        lock_limit: 5,
-        lock_minutes: 15,
-        probe_token: None,
-        log_level: "warn".into(),
-        log_json: true,
-    };
-    let state = AppState::new(pool.clone(), config, clock.clone());
-    let app = routes::router(state);
-    let (status, body, _) = call(
-        &app,
-        Method::POST,
-        "/api/v1/auth/sessions",
-        None,
-        Some(json!({
-            "realm": "staff",
-            "login": format!("admin-{suffix}"),
-            "password": "Admin#12345"
-        })),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "admin login failed: {body}");
-    // 从 Cookie 中提取会话令牌（接口不把令牌写入正文）
-    let token = extract_cookie_token(&app, &suffix).await;
-    Some(TestEnv {
-        app,
-        pool,
-        now,
-        admin_token: token,
-        admin_account_id: boot.account_id,
-        entity_id: boot.entity_id,
-        site_id: boot.site_id,
-        position_id: boot.position_id,
-        suffix,
-    })
-}
+        let pool = hope_db::connect(&runtime_url)
+            .await
+            .expect("runtime connect");
 
-async fn extract_cookie_token(app: &Router, suffix: &str) -> String {
-    // 重新登录以读取 Set-Cookie（测试专用；令牌不落日志）
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/auth/sessions")
-        .header("content-type", "application/json")
-        .header("x-request-id", Uuid::new_v4().to_string())
-        .body(Body::from(
-            serde_json::to_vec(&json!({
-                "realm": "staff",
-                "login": format!("admin-{suffix}"),
-                "password": "Admin#12345"
-            }))
-            .unwrap(),
-        ))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .expect("set-cookie");
-    cookie
-        .split(';')
-        .next()
-        .unwrap()
-        .strip_prefix("hope_session=")
-        .unwrap()
-        .to_string()
-}
+        let now = fixed_now();
+        let clock = Arc::new(FixedClock::new(now));
+        let params = BootstrapParams {
+            instance_key: format!("it-{suffix}"),
+            entity_code: format!("E-{suffix}"),
+            entity_name: format!("测试主体-{suffix}"),
+            site_code: format!("S-{suffix}"),
+            site_name: format!("测试站点-{suffix}"),
+            company: format!("测试企业-{suffix}"),
+            admin_login: format!("admin-{suffix}"),
+            admin_password_hash: admin_hash().to_string(),
+            admin_name: format!("管理员-{suffix}"),
+            admin_staff_no: format!("A-{suffix}"),
+            now,
+        };
+        let boot = bootstrap_admin(&pool, &params).await.expect("bootstrap");
 
-async fn call(
-    app: &Router,
-    method: Method,
-    path: &str,
-    token: Option<&str>,
-    body: Option<Value>,
-    idem: Option<&str>,
-    if_match: Option<i64>,
-) -> (u16, Value, Option<String>) {
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("x-request-id", Uuid::new_v4().to_string());
-    if body.is_some() {
-        builder = builder.header("content-type", "application/json");
-    }
-    if let Some(t) = token {
-        builder = builder.header("authorization", format!("Bearer {t}"));
-    }
-    if let Some(k) = idem {
-        builder = builder.header("idempotency-key", k);
-    }
-    if let Some(v) = if_match {
-        builder = builder.header("if-match", format!("\"{v}\""));
-    }
-    let body = match body {
-        Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
-        None => Body::empty(),
-    };
-    let req = builder.body(body).unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status().as_u16();
-    let request_id = resp
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        // 第二名管理员（用于复核人非提交人与并发最后管理员）
+        let second_login = format!("admin2-{suffix}");
+        let emp2: Uuid = sqlx::query_scalar(
+            "INSERT INTO org_employee (staff_no, name, hired_on, state) VALUES ($1, '第二管理员', '2026-01-01', 'active') RETURNING id",
+        )
+        .bind(format!("A2-{suffix}"))
+        .fetch_one(&pool)
         .await
-        .unwrap();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
-    (status, value, request_id)
+        .expect("emp2");
+        sqlx::query(
+            "INSERT INTO org_assignment (employee_id, dept_id, position_id, primary_job, starts_at) VALUES ($1, $2, $3, true, $4)",
+        )
+        .bind(emp2)
+        .bind(boot.dept_id)
+        .bind(boot.position_id)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("assign2");
+        let acc2: Uuid = sqlx::query_scalar(
+            "INSERT INTO iam_account (realm, login, employee_id, pwd_hash, state) VALUES ('staff', $1, $2, $3, 'active') RETURNING id",
+        )
+        .bind(&second_login)
+        .bind(emp2)
+        .bind(admin_hash())
+        .fetch_one(&pool)
+        .await
+        .expect("acc2");
+        let auditor_id = Uuid::parse_str(AUDITOR_ROLE_ID).unwrap();
+        for acc in [boot.account_id, acc2] {
+            sqlx::query(
+                "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(acc)
+            .bind(auditor_id)
+            .bind(now)
+            .bind(boot.account_id)
+            .execute(&pool)
+            .await
+            .expect("auditor binding");
+        }
+        sqlx::query(
+            "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(acc2)
+        .bind(ORG_ADMIN_ROLE_ID)
+        .bind(now)
+        .bind(boot.account_id)
+        .execute(&pool)
+        .await
+        .expect("admin2 binding");
+
+        let config = Config {
+            app_env: "test".into(),
+            database_url: runtime_url.clone(),
+            api_bind: "127.0.0.1:0".into(),
+            worker_interval_secs: 5,
+            session_ttl_minutes: 600,
+            lock_limit: 5,
+            lock_minutes: 15,
+            probe_token: None,
+            log_level: "warn".into(),
+            log_json: true,
+        };
+        let state = AppState::new(pool.clone(), config, clock.clone());
+        let app = routes::router(state);
+
+        let (token, status, body, _) =
+            login_staff(&app, &format!("admin-{suffix}"), "Admin#12345", None).await;
+        assert_eq!(status, 200, "admin login failed: {body}");
+        let (token2, status, body, _) = login_staff(&app, &second_login, "Admin#12345", None).await;
+        assert_eq!(status, 200, "second admin login failed: {body}");
+
+        Self {
+            app,
+            pool,
+            admin_pool,
+            admin_url,
+            db_name,
+            migrate_url,
+            runtime_url,
+            clock,
+            now,
+            admin_token: token,
+            admin_account_id: boot.account_id,
+            admin_employee_id: boot.employee_id,
+            second_admin_account_id: acc2,
+            second_admin_token: token2,
+            entity_id: boot.entity_id,
+            site_id: boot.site_id,
+            position_id: boot.position_id,
+            suffix,
+        }
+    }
+
+    async fn cleanup(self) {
+        let _ = self.pool.close().await;
+        if let Ok(conn) = hope_db::connect(&self.admin_url).await {
+            let _ = sqlx::query(&format!(
+                "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                self.db_name
+            ))
+            .execute(&conn)
+            .await;
+            let _ = conn.close().await;
+        }
+        let _ = self.admin_pool.close().await;
+    }
+
+    async fn acall(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        idem: Option<&str>,
+        if_match: Option<i64>,
+    ) -> Resp {
+        Req::new(method, path)
+            .bearer(Some(&self.admin_token))
+            .body_opt(body)
+            .idem_opt(idem)
+            .if_match_opt(if_match)
+            .send(&self.app)
+            .await
+    }
 }
 
 async fn login_staff(
@@ -193,258 +438,188 @@ async fn login_staff(
     login: &str,
     password: &str,
     site: Option<Uuid>,
-) -> (String, u16, Value) {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/auth/sessions")
-        .header("content-type", "application/json")
-        .header("x-request-id", Uuid::new_v4().to_string())
-        .header("x-site-id", site.map(|s| s.to_string()).unwrap_or_default())
-        .body(Body::from(
-            serde_json::to_vec(&json!({"realm":"staff","login":login,"password":password}))
-                .unwrap(),
-        ))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status().as_u16();
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| c.split(';').next())
-        .and_then(|c| c.strip_prefix("hope_session="))
+) -> (String, u16, Value, String) {
+    let mut req = Req::new(Method::POST, "/api/v1/auth/sessions").body(json!({
+        "realm": "staff",
+        "login": login,
+        "password": password
+    }));
+    if let Some(s) = site {
+        req = req.site(s);
+    }
+    let resp = req.send(app).await;
+    let cookie = resp.set_cookie_token();
+    let csrf = resp.body["data"]["csrf_token"]
+        .as_str()
         .unwrap_or("")
         .to_string();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+    (cookie, resp.status, resp.body, csrf)
+}
+
+async fn login_customer(app: &Router, login: &str, password: &str) -> Resp {
+    Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "customer", "login": login, "password": password}))
+        .send(app)
         .await
-        .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (cookie, status, body)
 }
 
-async fn login_customer(app: &Router, login: &str, password: &str) -> (String, u16, Value) {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/auth/sessions")
-        .header("content-type", "application/json")
-        .header("x-request-id", Uuid::new_v4().to_string())
-        .body(Body::from(
-            serde_json::to_vec(&json!({"realm":"customer","login":login,"password":password}))
-                .unwrap(),
-        ))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status().as_u16();
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|c| c.split(';').next())
-        .and_then(|c| c.strip_prefix("hope_session="))
-        .unwrap_or("")
-        .to_string();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+async fn employee_rv(pool: &PgPool, id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT row_version FROM org_employee WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (cookie, status, body)
+        .unwrap()
 }
 
-async fn create_active_account(pool: &PgPool, employee_id: Uuid, login: &str) -> Uuid {
-    sqlx::query_scalar(
-        r#"
-        INSERT INTO iam_account (realm, login, employee_id, pwd_hash, state, created_at, updated_at)
-        VALUES ('staff', $1, $2, $3, 'active', $4, $4)
-        RETURNING id
-        "#,
-    )
-    .bind(login)
-    .bind(employee_id)
-    .bind(admin_hash())
-    .bind(fixed_now())
-    .fetch_one(pool)
-    .await
-    .expect("create account")
+async fn account_rv(pool: &PgPool, id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT row_version FROM iam_account WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
-async fn create_customer_identity(
-    pool: &PgPool,
-    login: &str,
-    customer_id: Uuid,
-    site_id: Uuid,
-) -> (Uuid, Uuid) {
-    let account_id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO iam_account (realm, login, pwd_hash, state, created_at, updated_at)
-        VALUES ('customer', $1, $2, 'active', $3, $3)
-        RETURNING id
-        "#,
-    )
-    .bind(login)
-    .bind(admin_hash())
-    .bind(fixed_now())
-    .fetch_one(pool)
-    .await
-    .expect("customer account");
-    let member_id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO iam_member (account_id, customer_id, state, approved_at, created_at, updated_at)
-        VALUES ($1, $2, 'active', $3, $3, $3)
-        RETURNING id
-        "#,
-    )
-    .bind(account_id)
-    .bind(customer_id)
-    .bind(fixed_now())
-    .fetch_one(pool)
-    .await
-    .expect("member");
-    sqlx::query(
-        r#"
-        INSERT INTO iam_member_site (member_id, site_id, starts_at, created_at, updated_at)
-        VALUES ($1, $2, $3, $3, $3)
-        "#,
-    )
-    .bind(member_id)
-    .bind(site_id)
-    .bind(fixed_now())
-    .execute(pool)
-    .await
-    .expect("member site");
-    (account_id, member_id)
+async fn create_dept(env: &TestEnv, code: &str, parent: Option<Uuid>) -> Uuid {
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/departments",
+            Some(json!({
+                "code": code,
+                "name": format!("部门-{code}"),
+                "parent_id": parent,
+                "entity_id": env.entity_id
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create dept failed: {}", resp.body);
+    Uuid::parse_str(resp.body["data"]["dept_id"].as_str().unwrap()).unwrap()
 }
 
-async fn create_dept(
-    env: &TestEnv,
-    code: &str,
-    name: &str,
-    parent_id: Option<Uuid>,
-    entity_id: Option<Uuid>,
-) -> Uuid {
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/departments",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": code,
-            "name": name,
-            "parent_id": parent_id,
-            "entity_id": entity_id
-        })),
-        Some(&format!("dept-{code}")),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "create dept failed: {body}");
-    Uuid::parse_str(body["data"]["dept_id"].as_str().unwrap()).unwrap()
-}
-
-async fn create_employee_with_assignment(
-    env: &TestEnv,
-    tag: &str,
-    dept_id: Uuid,
-    position_id: Uuid,
-) -> (Uuid, Uuid, Uuid) {
-    let staff_no = format!("ST-{tag}-{}", env.suffix);
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/employees",
-        Some(&env.admin_token),
-        Some(json!({
-            "staff_no": staff_no,
-            "name": format!("员工{tag}"),
-            "phone": "13800138000",
-            "email": "emp@example.com",
-            "hired_on": "2026-01-01",
-            "accepts_lead": false,
-            "on_duty": false
-        })),
-        Some(&format!("emp-{staff_no}")),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "create employee failed: {body}");
-    let employee_id = Uuid::parse_str(body["data"]["employee_id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/employees/{employee_id}/assignments"),
-        Some(&env.admin_token),
-        Some(json!({
-            "dept_id": dept_id,
-            "position_id": position_id,
-            "manager_id": null,
-            "primary_job": true,
-            "starts_at": "2026-12-01T00:00:00Z",
-            "ends_at": null
-        })),
-        Some(&format!("asg-{staff_no}")),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "create assignment failed: {body}");
-    let assignment_id = Uuid::parse_str(body["data"]["assignment_id"].as_str().unwrap()).unwrap();
-    (employee_id, assignment_id, Uuid::nil())
+async fn create_employee_with_assignment(env: &TestEnv, tag: &str, dept_id: Uuid) -> (Uuid, Uuid) {
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/employees",
+            Some(json!({
+                "staff_no": format!("ST-{tag}-{}", env.suffix),
+                "name": format!("员工{tag}"),
+                "phone": "13800138000",
+                "email": "emp@example.com",
+                "hired_on": "2026-01-01",
+                "accepts_lead": false,
+                "on_duty": false
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create employee failed: {}", resp.body);
+    let employee_id = Uuid::parse_str(resp.body["data"]["employee_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/employees/{employee_id}/assignments"),
+            Some(json!({
+                "dept_id": dept_id,
+                "position_id": env.position_id,
+                "manager_id": null,
+                "primary_job": true,
+                "starts_at": "2026-12-01T00:00:00Z",
+                "ends_at": null
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create assignment failed: {}", resp.body);
+    let assignment_id =
+        Uuid::parse_str(resp.body["data"]["assignment_id"].as_str().unwrap()).unwrap();
+    (employee_id, assignment_id)
 }
 
 async fn activate_employee(env: &TestEnv, employee_id: Uuid) {
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{employee_id}/sm0905-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "入职生效"})),
-        Some(&format!("onboard-{employee_id}")),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "activate employee failed: {body}");
+    let rv = employee_rv(&env.pool, employee_id).await;
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{employee_id}/sm0905-1-a01"),
+            Some(json!({"reason": "入职生效"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "activate employee failed: {}", resp.body);
+}
+
+async fn create_activated_account(
+    env: &TestEnv,
+    employee_id: Uuid,
+    login: &str,
+    password: &str,
+    mfa_required: bool,
+) -> (Uuid, Resp) {
+    let rv = employee_rv(&env.pool, employee_id).await;
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/employees/{employee_id}/account"),
+            Some(json!({"login": login, "mfa_required": mfa_required})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create account failed: {}", resp.body);
+    let account_id = Uuid::parse_str(resp.body["data"]["account_id"].as_str().unwrap()).unwrap();
+    let challenge_id = resp.body["data"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proof = resp.body["data"]["proof"].as_str().unwrap().to_string();
+    let k = key();
+    let done = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({
+            "challenge_id": challenge_id,
+            "proof": proof,
+            "new_password": password
+        }))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(done.status, 200, "complete password failed: {}", done.body);
+    assert_eq!(done.body["data"]["completed"], true);
+    (account_id, resp)
 }
 
 async fn create_role(env: &TestEnv, code: &str) -> Uuid {
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/roles",
-        Some(&env.admin_token),
-        Some(json!({
-            "realm": "staff",
-            "code": code,
-            "name": format!("角色-{code}"),
-            "owner_id": env.admin_account_id,
-            "scope": {"entity_ids": [], "dept_ids": []}
-        })),
-        Some(&format!("role-{code}")),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "create role failed: {body}");
-    Uuid::parse_str(body["data"]["role_id"].as_str().unwrap()).unwrap()
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/roles",
+            Some(json!({
+                "realm": "staff",
+                "code": code,
+                "name": format!("角色-{code}"),
+                "owner_id": env.admin_account_id,
+                "scope": {"entity_ids": [], "dept_ids": []}
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create role failed: {}", resp.body);
+    Uuid::parse_str(resp.body["data"]["role_id"].as_str().unwrap()).unwrap()
 }
 
-async fn bind_role(env: &TestEnv, account_id: Uuid, role_id: Uuid) {
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/accounts/{account_id}/bindings"),
-        Some(&env.admin_token),
-        Some(json!({
-            "role_id": role_id,
-            "assignment_id": null,
-            "member_id": null,
-            "starts_at": "2026-12-01T00:00:00Z",
-            "ends_at": null,
-            "approval_id": null
-        })),
-        Some(&format!("bind-{account_id}-{role_id}")),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "bind role failed: {body}");
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn add_rule(
     env: &TestEnv,
     role_id: Uuid,
@@ -453,12 +628,13 @@ async fn add_rule(
     effect: &str,
     scope_kind: &str,
     scope_spec: Value,
-) {
-    let (status, body, _) = call(
-        &env.app,
+    field_modes: Value,
+    approval_id: Option<Uuid>,
+) -> Resp {
+    let k = key();
+    env.acall(
         Method::POST,
         "/api/v1/staff/access-rules",
-        Some(&env.admin_token),
         Some(json!({
             "subject_kind": "role",
             "subject_id": role_id,
@@ -467,16 +643,41 @@ async fn add_rule(
             "effect": effect,
             "scope_kind": scope_kind,
             "scope_spec": scope_spec,
-            "field_modes": {"fields": [], "modes": []},
+            "field_modes": field_modes,
             "starts_at": "2026-12-01T00:00:00Z",
             "ends_at": null,
-            "approval_id": null
+            "approval_id": approval_id
         })),
-        Some(&format!("rule-{}", Uuid::new_v4().simple())),
+        Some(&k),
         None,
     )
-    .await;
-    assert_eq!(status, 200, "add rule failed: {body}");
+    .await
+}
+
+async fn bind_role(
+    env: &TestEnv,
+    account_id: Uuid,
+    role_id: Uuid,
+    assignment_id: Option<Uuid>,
+    approval_id: Option<Uuid>,
+) -> Resp {
+    let rv = account_rv(&env.pool, account_id).await;
+    let k = key();
+    env.acall(
+        Method::POST,
+        &format!("/api/v1/staff/accounts/{account_id}/bindings"),
+        Some(json!({
+            "role_id": role_id,
+            "assignment_id": assignment_id,
+            "member_id": null,
+            "starts_at": "2026-12-01T00:00:00Z",
+            "ends_at": null,
+            "approval_id": approval_id
+        })),
+        Some(&k),
+        Some(rv),
+    )
+    .await
 }
 
 async fn access_check(
@@ -486,23 +687,123 @@ async fn access_check(
     object_id: Uuid,
     action: &str,
 ) -> bool {
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/access-checks",
-        Some(&env.admin_token),
-        Some(json!({
-            "account_id": account_id,
-            "resource": resource,
-            "object_id": object_id,
-            "action": action
-        })),
-        None,
-        None,
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/access-checks",
+            Some(json!({
+                "account_id": account_id,
+                "resource": resource,
+                "object_id": object_id,
+                "action": action
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "access check failed: {}", resp.body);
+    resp.body["data"]["allowed"].as_bool().unwrap()
+}
+
+async fn create_approval(
+    pool: &PgPool,
+    resource: &str,
+    applicant: Uuid,
+    decided_by: Option<Uuid>,
+    state: &str,
+) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO wf_instance (number, resource, object_id, action, applicant_id, state, decided_by, decided_at, submitted_at)
+        VALUES ($1, $2, $3, 'review', $4, $5, $6, $7, $7)
+        RETURNING id
+        "#,
     )
-    .await;
-    assert_eq!(status, 200, "access check failed: {body}");
-    body["data"]["allowed"].as_bool().unwrap()
+    .bind(format!("WF-{}", key()))
+    .bind(resource)
+    .bind(Uuid::new_v4())
+    .bind(applicant)
+    .bind(state)
+    .bind(decided_by)
+    .bind(fixed_now())
+    .fetch_one(pool)
+    .await
+    .expect("create approval");
+    id
+}
+
+async fn insert_file(pool: &PgPool, owner: Option<Uuid>, status: &str) -> Uuid {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO sys_file (logical_no, revision, object_key, original_name, byte_size, media_type, digest, status, owner_id)
+        VALUES ($1, 1, $2, 'avatar.png', 1024, 'image/png', 'digest', $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("F-{}", key()))
+    .bind(format!("obj/{}", key()))
+    .bind(status)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .expect("insert file")
+}
+
+async fn create_customer(
+    pool: &PgPool,
+    login: &str,
+    customer_id: Uuid,
+    site_id: Uuid,
+) -> (Uuid, Uuid) {
+    let account_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, pwd_hash, state) VALUES ('customer', $1, $2, 'active') RETURNING id",
+    )
+    .bind(login)
+    .bind(admin_hash())
+    .fetch_one(pool)
+    .await
+    .expect("customer account");
+    let member_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_member (account_id, customer_id, state, approved_at) VALUES ($1, $2, 'active', $3) RETURNING id",
+    )
+    .bind(account_id)
+    .bind(customer_id)
+    .bind(fixed_now())
+    .fetch_one(pool)
+    .await
+    .expect("member");
+    sqlx::query("INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ($1, $2, $3)")
+        .bind(member_id)
+        .bind(site_id)
+        .bind(fixed_now())
+        .execute(pool)
+        .await
+        .expect("member site");
+    (account_id, member_id)
+}
+
+async fn create_site(env: &TestEnv, code: &str) -> Uuid {
+    let k = key();
+    let resp = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/sites",
+            Some(json!({
+                "code": code,
+                "name": format!("站点-{code}"),
+                "company": "企业",
+                "contacts": {"phone": "010-12345678", "address": "北京"},
+                "branding": {"theme": "blue"},
+                "seo": {"title": "标题", "description": "描述", "indexable": true},
+                "portal_policy": {"enabled": true, "registration": true, "review": true}
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, 200, "create site failed: {}", resp.body);
+    Uuid::parse_str(resp.body["data"]["site_id"].as_str().unwrap()).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -511,275 +812,503 @@ async fn access_check(
 
 #[tokio::test]
 async fn it_15_01_health_and_readiness() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    let (status, body, rid) = call(
-        &env.app,
-        Method::GET,
-        "/api/v1/ops/health",
-        None,
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(body["data"]["healthy"], true);
-    assert!(rid.is_some());
-    let (status, body, _) = call(
-        &env.app,
-        Method::GET,
-        "/api/v1/ops/readiness",
-        None,
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(body["data"]["ready"], true);
+    let env = TestEnv::setup().await;
+    let health = Req::new(Method::GET, "/api/v1/ops/health")
+        .send(&env.app)
+        .await;
+    assert_eq!(health.status, 200);
+    assert_eq!(health.body["data"]["healthy"], true);
+    assert!(health.headers.get("x-request-id").is_some());
+    let ready = Req::new(Method::GET, "/api/v1/ops/readiness")
+        .send(&env.app)
+        .await;
+    assert_eq!(ready.status, 200);
+    assert_eq!(ready.body["data"]["ready"], true);
+    env.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
-// IT-09-01 登录、会话、身份查询与注销
+// IT-09-01 账号激活/重置链路、MFA 强制、CSRF/ETag、锁定失效会话、设备注销
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn it_09_01_login_me_logout() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    let (_, status, _) =
-        login_staff(&env.app, &format!("admin-{}", env.suffix), "wrong", None).await;
-    assert_eq!(status, 401);
-    let (token, status, body) = login_staff(
+async fn it_09_01_account_lifecycle_mfa_csrf_etag() {
+    let env = TestEnv::setup().await;
+    let dept = create_dept(&env, &format!("LIFE-{}", env.suffix), None).await;
+    let (emp, _) = create_employee_with_assignment(&env, "L", dept).await;
+    activate_employee(&env, emp).await;
+
+    // 开通账号：缺 If-Match 拒绝；成功后返回 challenge_id 与受控 proof
+    let k = key();
+    let no_ver = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/employees/{emp}/account"),
+            Some(json!({"login": format!("life-{}", env.suffix), "mfa_required": false})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(no_ver.status, 428, "{}", no_ver.body);
+    let rv = employee_rv(&env.pool, emp).await;
+    let k = key();
+    let created = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/employees/{emp}/account"),
+            Some(json!({"login": format!("life-{}", env.suffix), "mfa_required": false})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let account_id = Uuid::parse_str(created.body["data"]["account_id"].as_str().unwrap()).unwrap();
+    let challenge_id = created.body["data"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proof = created.body["data"]["proof"].as_str().unwrap().to_string();
+    assert!(!proof.is_empty());
+    // 凭据不入日志/审计
+    let audit_leak: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sys_audit WHERE changes::text LIKE $1")
+            .bind(format!("%{proof}%"))
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_leak, 0);
+
+    // 错误凭据：422 09_012_RESET_INVALID 且 attempts 递增落库（不被错误回滚）
+    let k = key();
+    let bad1 = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({"challenge_id": challenge_id, "proof": "wrong-proof", "new_password": "NewPass#123"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(bad1.status, 422, "{}", bad1.body);
+    assert_eq!(bad1.body["code"], "09_012_RESET_INVALID");
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1::uuid")
+            .bind(&challenge_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1, "失败尝试次数必须持久化");
+    let k = key();
+    let bad2 = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({"challenge_id": challenge_id, "proof": "wrong-proof-2", "new_password": "NewPass#123"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(bad2.status, 422);
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM iam_challenge WHERE id = $1::uuid")
+            .bind(&challenge_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 2);
+
+    // 弱口令：422 09_012_PASSWORD_POLICY
+    let k = key();
+    let weak = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({"challenge_id": challenge_id, "proof": proof, "new_password": "short"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(weak.status, 422, "{}", weak.body);
+    assert_eq!(weak.body["code"], "09_012_PASSWORD_POLICY");
+
+    // 正确激活
+    let k = key();
+    let ok = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({"challenge_id": challenge_id, "proof": proof, "new_password": "NewPass#123"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.body["data"]["completed"], true);
+
+    // 登录 + ETag 响应头
+    let (token, status, body, _csrf) = login_staff(
+        &env.app,
+        &format!("life-{}", env.suffix),
+        "NewPass#123",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["authenticated"], true);
+    let me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&token))
+        .send(&env.app)
+        .await;
+    assert_eq!(me.status, 200);
+
+    // 重置密码：缺 If-Match 拒绝；成功后旧会话失效
+    let k = key();
+    let reset_no_ver = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/accounts/{account_id}/reset"),
+            Some(json!({"reason": "员工遗忘口令"})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(reset_no_ver.status, 428, "{}", reset_no_ver.body);
+    let acc_rv = account_rv(&env.pool, account_id).await;
+    let k = key();
+    let reset = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/accounts/{account_id}/reset"),
+            Some(json!({"reason": "员工遗忘口令"})),
+            Some(&k),
+            Some(acc_rv),
+        )
+        .await;
+    assert_eq!(reset.status, 200, "{}", reset.body);
+    let reset_challenge = reset.body["data"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reset_proof = reset.body["data"]["proof"].as_str().unwrap().to_string();
+    let k = key();
+    let done = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({
+            "challenge_id": reset_challenge,
+            "proof": reset_proof,
+            "new_password": "ResetPass#456"
+        }))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    let old_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&token))
+        .send(&env.app)
+        .await;
+    assert_eq!(old_me.status, 401, "重置后旧会话必须失效");
+
+    // MFA：挑战完成前不建立有效会话
+    let (emp2, _) = create_employee_with_assignment(&env, "MFA", dept).await;
+    activate_employee(&env, emp2).await;
+    let mfa_login = format!("mfa-{}", env.suffix);
+    let (mfa_acc, _) = create_activated_account(&env, emp2, &mfa_login, "MfaPass#123", true).await;
+    let mfa_resp = Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "staff", "login": mfa_login, "password": "MfaPass#123"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(mfa_resp.status, 200, "{}", mfa_resp.body);
+    assert_eq!(mfa_resp.body["data"]["authenticated"], false);
+    assert!(
+        mfa_resp.set_cookie_token().is_empty(),
+        "MFA 未完成不得下发会话 Cookie"
+    );
+    let mfa_challenge = mfa_resp.body["data"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mfa_proof = mfa_resp.body["data"]["proof"].as_str().unwrap().to_string();
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_session WHERE account_id = $1")
+            .bind(mfa_acc)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, 0, "MFA 挑战前不得写入会话");
+    // 挑战凭证不能直接当会话令牌
+    let fake_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&mfa_challenge))
+        .send(&env.app)
+        .await;
+    assert_eq!(fake_me.status, 401);
+    // 错误 proof → 409
+    let k = key();
+    let bad_verify = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
+        .body(json!({"challenge_id": mfa_challenge, "proof": "wrong"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(bad_verify.status, 409, "{}", bad_verify.body);
+    assert_eq!(bad_verify.body["code"], "09_009_CHALLENGE_INVALID");
+    // 正确 proof → 签发会话
+    let k = key();
+    let verified = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
+        .body(json!({"challenge_id": mfa_challenge, "proof": mfa_proof}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(verified.status, 200, "{}", verified.body);
+    let mfa_token = verified.set_cookie_token();
+    assert!(!mfa_token.is_empty());
+    assert!(verified.set_cookie_raw().contains("Secure"));
+    let mfa_me = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&mfa_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(mfa_me.status, 200, "{}", mfa_me.body);
+    let verified_flag: bool = sqlx::query_scalar(
+        "SELECT mfa_verified FROM iam_session WHERE account_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(mfa_acc)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(verified_flag);
+    // 挑战一次性：再次使用被拒
+    let k = key();
+    let reuse = Req::new(Method::POST, "/api/v1/auth/sessions/verify")
+        .body(json!({"challenge_id": mfa_challenge, "proof": mfa_proof}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(reuse.status, 409);
+
+    // CSRF：Cookie 会话写操作必须携带 X-CSRF-Token
+    let (cookie_token, status, _, csrf_token) = login_staff(
         &env.app,
         &format!("admin-{}", env.suffix),
         "Admin#12345",
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(!token.is_empty());
-    let (status, body, _) = call(
-        &env.app,
-        Method::GET,
-        "/api/v1/auth/me",
-        Some(&token),
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200);
+    let k = key();
+    let no_csrf = Req::new(Method::POST, "/api/v1/auth/logout")
+        .cookie(Some(&cookie_token))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(no_csrf.status, 403, "{}", no_csrf.body);
+    assert_eq!(no_csrf.body["code"], "CSRF_FAILED");
+    let k = key();
+    let with_csrf = Req::new(Method::POST, "/api/v1/auth/logout")
+        .cookie(Some(&cookie_token))
+        .csrf(Some(&csrf_token))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(with_csrf.status, 200, "{}", with_csrf.body);
+    assert_eq!(with_csrf.body["data"]["revoked"], true);
+
+    // ETag：单对象响应携带基于 row_version 的 ETag
+    let emp_get = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/org-employee/{emp}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(emp_get.status, 200, "{}", emp_get.body);
+    let etag = emp_get.etag().expect("ETag 响应头缺失");
     assert_eq!(
-        body["data"]["account_id"].as_str().unwrap(),
-        env.admin_account_id.to_string()
+        etag,
+        format!(
+            "\"{}\"",
+            emp_get.body["data"]["row_version"].as_i64().unwrap()
+        )
     );
-    assert!(!body["data"]["permissions"].as_array().unwrap().is_empty());
-    let (status, _, _) = call(
+    let rv = employee_rv(&env.pool, emp).await;
+    let k = key();
+    let patched = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/org-employee/{emp}"),
+            Some(json!({"name": "员工L改名"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(patched.status, 200, "{}", patched.body);
+    assert_eq!(patched.etag(), Some(format!("\"{}\"", rv + 1)));
+
+    // 设备注销：If-Match + reason，返回 revoked_at，旧令牌失效
+    let (token2, status, login_body, _) = login_staff(
         &env.app,
-        Method::POST,
-        "/api/v1/auth/logout",
-        Some(&token),
-        None,
-        None,
+        &format!("admin-{}", env.suffix),
+        "Admin#12345",
         None,
     )
     .await;
     assert_eq!(status, 200);
-    let (status, _, _) = call(
-        &env.app,
-        Method::GET,
-        "/api/v1/auth/me",
-        Some(&token),
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 401);
-}
-
-// ---------------------------------------------------------------------------
-// IT-09-02 组织档案写入、幂等重放、状态机与审计留痕
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn it_09_02_dept_employee_state_and_audit() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    let code = format!("DEV-{}", env.suffix);
-    let body = json!({
-        "code": code,
-        "name": "研发部",
-        "parent_id": null,
-        "entity_id": env.entity_id
-    });
-    let (status, first, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/departments",
-        Some(&env.admin_token),
-        Some(body.clone()),
-        Some("idem-dept-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{first}");
-    let dept_id = Uuid::parse_str(first["data"]["dept_id"].as_str().unwrap()).unwrap();
-    // 幂等重放：同键同内容返回同一对象，不重复写审计
-    let (status, replay, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/departments",
-        Some(&env.admin_token),
-        Some(body.clone()),
-        Some("idem-dept-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{replay}");
-    assert_eq!(
-        replay["data"]["dept_id"].as_str().unwrap(),
-        dept_id.to_string()
+    let sid = login_body["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let srv: i64 = sqlx::query_scalar("SELECT row_version FROM iam_session WHERE id = $1::uuid")
+        .bind(&sid)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let k = key();
+    let revoked = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/sessions/{sid}/revoke"),
+            Some(json!({"reason": "设备遗失"})),
+            Some(&k),
+            Some(srv),
+        )
+        .await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert!(
+        revoked.body["data"]["revoked_at"]
+            .as_str()
+            .unwrap()
+            .ends_with("+08:00")
     );
-    // 同键不同内容拒绝
-    let (status, conflict, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/departments",
-        Some(&env.admin_token),
-        Some(json!({"code": code, "name": "改名", "parent_id": null, "entity_id": env.entity_id})),
-        Some("idem-dept-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 409, "{conflict}");
-    assert_eq!(conflict["code"], "KEY_CONFLICT");
+    let after_revoke = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&token2))
+        .send(&env.app)
+        .await;
+    assert_eq!(after_revoke.status, 401);
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sys_audit WHERE object_id = $1 AND action = 'org_dept.create'",
+    // 登录失败锁定：达到阈值后 429 且既有会话失效，解锁后旧会话仍不可用
+    let (emp3, _) = create_employee_with_assignment(&env, "LOCK", dept).await;
+    activate_employee(&env, emp3).await;
+    let lock_login = format!("lock-{}", env.suffix);
+    let (lock_acc, _) =
+        create_activated_account(&env, emp3, &lock_login, "LockPass#123", false).await;
+    let (lock_token, status, _, _) = login_staff(&env.app, &lock_login, "LockPass#123", None).await;
+    assert_eq!(status, 200);
+    for _ in 0..4 {
+        let r = Req::new(Method::POST, "/api/v1/auth/sessions")
+            .body(json!({"realm": "staff", "login": lock_login, "password": "bad-password"}))
+            .send(&env.app)
+            .await;
+        assert_eq!(r.status, 401, "{}", r.body);
+        assert_eq!(r.body["code"], "09_008_LOGIN_FAILED");
+    }
+    let fifth = Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "staff", "login": lock_login, "password": "bad-password"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(fifth.status, 429, "{}", fifth.body);
+    assert_eq!(fifth.body["code"], "09_008_LOGIN_THROTTLED");
+    let state: String = sqlx::query_scalar("SELECT state FROM iam_account WHERE id = $1")
+        .bind(lock_acc)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "locked");
+    let old = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&lock_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(old.status, 401, "锁定必须失效既有会话");
+    // 未知账号登录审计为 deny
+    let unknown = Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "staff", "login": "no-such-user", "password": "whatever"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(unknown.status, 401);
+    let unknown_deny: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'auth.login' AND result = 'deny' AND actor_ref = 'anonymous'",
     )
-    .bind(dept_id)
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(count, 1, "幂等重放不得重复留痕");
+    assert!(unknown_deny >= 1);
 
-    // 审计内容：操作人、对象、前后摘要、北京时间
-    let (status, audit, _) = call(
-        &env.app,
-        Method::GET,
-        &format!("/api/v1/staff/records/sys-audit?object_id={dept_id}&action=org_dept.create"),
-        Some(&env.admin_token),
-        None,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{audit}");
-    let item = &audit["data"]["items"][0];
-    assert_eq!(item["actor_ref"], env.admin_account_id.to_string());
-    assert_eq!(item["object_type"], "org_dept");
-    assert!(item["changes"]["before"].is_null());
-    assert_eq!(item["changes"]["after"]["code"], code);
-    assert!(item["happened_at"].as_str().unwrap().ends_with("+08:00"));
-    assert_eq!(item["happened_at"], item["happened_at_beijing"]);
-
-    // 审计只追加：运行账号无法改写或删除
-    let audit_id = Uuid::parse_str(item["id"].as_str().unwrap()).unwrap();
-    assert!(
-        sqlx::query("UPDATE sys_audit SET reason = 'x' WHERE id = $1")
-            .bind(audit_id)
-            .execute(&env.pool)
-            .await
-            .is_err()
-    );
-    assert!(
-        sqlx::query("DELETE FROM sys_audit WHERE id = $1")
-            .bind(audit_id)
-            .execute(&env.pool)
-            .await
-            .is_err()
-    );
-
-    // 员工 + 任职 + 状态机
-    let (employee_id, _, _) =
-        create_employee_with_assignment(&env, "A", dept_id, env.position_id).await;
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{employee_id}/sm0905-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "入职生效"})),
-        Some("emp-onboard-1"),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["state"], "active");
-    assert_eq!(body["data"]["row_version"], 2);
-    // 非法状态转换：已入职再入职
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{employee_id}/sm0905-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "重复入职"})),
-        Some("emp-onboard-2"),
-        Some(2),
-    )
-    .await;
-    assert_eq!(status, 422, "{body}");
-    // 缺 If-Match 拒绝
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{employee_id}/sm0905-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "休假"})),
-        Some("emp-leave-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 428, "{body}");
+    env.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
-// IT-09-03 权限矩阵、显式禁止优先与数据范围隔离（含跨主体/跨站点/跨客户）
+// IT-09-02 权限矩阵、隔离、审计范围、字段裁剪与脱敏、内置规则收敛
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn it_09_03_permission_matrix_and_isolation() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    let dept_a = create_dept(
-        &env,
-        &format!("DA-{}", env.suffix),
-        "部门A",
-        None,
-        Some(env.entity_id),
-    )
-    .await;
-    let dept_b = create_dept(
-        &env,
-        &format!("DB-{}", env.suffix),
-        "部门B",
-        None,
-        Some(env.entity_id),
-    )
-    .await;
-    let (emp_a, _, _) = create_employee_with_assignment(&env, "PA", dept_a, env.position_id).await;
-    let (emp_b, _, _) = create_employee_with_assignment(&env, "PB", dept_b, env.position_id).await;
+async fn it_09_02_permission_isolation_audit_fields() {
+    let env = TestEnv::setup().await;
+    let dept_a = create_dept(&env, &format!("DA-{}", env.suffix), None).await;
+    let dept_b = create_dept(&env, &format!("DB-{}", env.suffix), None).await;
+    let (emp_a, asg_a) = create_employee_with_assignment(&env, "PA", dept_a).await;
+    let (emp_b, _) = create_employee_with_assignment(&env, "PB", dept_b).await;
     activate_employee(&env, emp_a).await;
     activate_employee(&env, emp_b).await;
-    let acc_a = create_active_account(&env.pool, emp_a, &format!("ea-{}", env.suffix)).await;
-    let _acc_b = create_active_account(&env.pool, emp_b, &format!("eb-{}", env.suffix)).await;
-    let role_id = create_role(&env, &format!("analyst-{}", env.suffix)).await;
-    bind_role(&env, acc_a, role_id).await;
+    let (acc_a, _) = create_activated_account(
+        &env,
+        emp_a,
+        &format!("ea-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
+    let (_acc_b, _) = create_activated_account(
+        &env,
+        emp_b,
+        &format!("eb-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
 
-    // 本部门范围可读同事，仅本人范围可导出
-    add_rule(
+    // org_admin 内置规则已收敛：无通配，无 iam_member/sys_audit 越界放行
+    let wildcard: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'org_admin' AND ru.resource IN ('*', 'iam_member', 'sys_audit', 'portal')",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(wildcard, 0, "org_admin 不得保留通配/越界规则");
+    // 仅持有 org_admin 的账号不能读取客户成员与审计（不依赖 auditor 角色）
+    let emp_a3: Uuid = sqlx::query_scalar(
+        "INSERT INTO org_employee (staff_no, name, hired_on, state) VALUES ($1, '纯管理员', '2026-01-01', 'active') RETURNING id",
+    )
+    .bind(format!("A3-{}", env.suffix))
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO org_assignment (employee_id, dept_id, position_id, primary_job, starts_at) VALUES ($1, $2, $3, true, $4)",
+    )
+    .bind(emp_a3)
+    .bind(dept_a)
+    .bind(env.position_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let a3_login = format!("admin3-{}", env.suffix);
+    let a3_acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, employee_id, pwd_hash, state) VALUES ('staff', $1, $2, $3, 'active') RETURNING id",
+    )
+    .bind(&a3_login)
+    .bind(emp_a3)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(a3_acc)
+    .bind(ORG_ADMIN_ROLE_ID)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (token_a3, status, _, _) = login_staff(&env.app, &a3_login, "Admin#12345", None).await;
+    assert_eq!(status, 200);
+    let member_list = Req::new(Method::GET, "/api/v1/staff/records/iam-member")
+        .bearer(Some(&token_a3))
+        .send(&env.app)
+        .await;
+    assert_eq!(member_list.status, 403, "org_admin 不得越界读取客户成员");
+    let audit_list = Req::new(Method::GET, "/api/v1/staff/records/sys-audit")
+        .bearer(Some(&token_a3))
+        .send(&env.app)
+        .await;
+    assert_eq!(audit_list.status, 403, "org_admin 不得越界读取审计");
+
+    // 角色与规则：本部门读、本人导出、显式禁止优先
+    let role_id = create_role(&env, &format!("analyst-{}", env.suffix)).await;
+    let r1 = add_rule(
         &env,
         role_id,
         "org_employee",
@@ -787,35 +1316,35 @@ async fn it_09_03_permission_matrix_and_isolation() {
         "allow",
         "dept",
         json!({}),
-    )
-    .await;
-    add_rule(
-        &env,
-        role_id,
-        "org_employee",
-        "list",
-        "allow",
-        "dept",
         json!({}),
+        None,
     )
     .await;
-    add_rule(
-        &env,
-        role_id,
-        "org_employee",
-        "export",
-        "allow",
-        "self",
-        json!({}),
-    )
-    .await;
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    for (action, scope) in [("list", "dept"), ("export", "self")] {
+        let r = add_rule(
+            &env,
+            role_id,
+            "org_employee",
+            action,
+            "allow",
+            scope,
+            json!({}),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let b = bind_role(&env, acc_a, role_id, Some(asg_a), None).await;
+    assert_eq!(b.status, 200, "{}", b.body);
     assert!(access_check(&env, acc_a, "org_employee", emp_a, "read").await);
     assert!(!access_check(&env, acc_a, "org_employee", emp_b, "read").await);
     assert!(access_check(&env, acc_a, "org_employee", emp_a, "export").await);
     assert!(!access_check(&env, acc_a, "org_employee", emp_b, "export").await);
 
-    // 显式禁止优先：仅作用于指定对象
-    add_rule(
+    // 显式禁止优先
+    let deny = add_rule(
         &env,
         role_id,
         "org_employee",
@@ -823,67 +1352,178 @@ async fn it_09_03_permission_matrix_and_isolation() {
         "deny",
         "specified",
         json!({"employee_ids": [emp_a]}),
+        json!({}),
+        None,
     )
     .await;
+    assert_eq!(deny.status, 200, "{}", deny.body);
     assert!(!access_check(&env, acc_a, "org_employee", emp_a, "export").await);
 
-    // 实际接口：EA 可读本部门同事，不可读其他部门
-    let (token_a, status, _) =
-        login_staff(&env.app, &format!("ea-{}", env.suffix), "Admin#12345", None).await;
+    // 字段权限：默认掩码；显式 full 才返回明文（需复核）
+    let (token_a, status, _, _) = login_staff(
+        &env.app,
+        &format!("ea-{}", env.suffix),
+        "UserPass#123",
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
-    let (status, body, _) = call(
-        &env.app,
+    let detail = Req::new(
         Method::GET,
-        &format!("/api/v1/staff/records/org-employee/{emp_a}"),
-        Some(&token_a),
-        None,
-        None,
-        None,
+        format!("/api/v1/staff/records/org-employee/{emp_a}"),
+    )
+    .bearer(Some(&token_a))
+    .send(&env.app)
+    .await;
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(detail.body["data"]["phone"], "138****8000");
+    assert_eq!(detail.body["data"]["email"], "e***@example.com");
+    let list = Req::new(Method::GET, "/api/v1/staff/records/org-employee")
+        .bearer(Some(&token_a))
+        .send(&env.app)
+        .await;
+    assert_eq!(list.status, 200);
+    let items = list.body["data"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i["phone"] != "13800138000" && i["email"] != "emp@example.com")
+    );
+    assert!(items.iter().any(|i| i["id"] == emp_a.to_string()));
+    assert!(!items.iter().any(|i| i["id"] == emp_b.to_string()));
+    // 管理员授权字段明文规则（需复核审批）
+    let rule_approval = create_approval(
+        &env.pool,
+        "iam_rule",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    let (status, _, _) = call(
-        &env.app,
-        Method::GET,
-        &format!("/api/v1/staff/records/org-employee/{emp_b}"),
-        Some(&token_a),
-        None,
-        None,
-        None,
+    let full_rule = add_rule(
+        &env,
+        role_id,
+        "org_employee",
+        "read",
+        "allow",
+        "dept",
+        json!({}),
+        json!({"fields": ["phone", "email"], "modes": ["full", "full"]}),
+        Some(rule_approval),
     )
     .await;
-    assert_eq!(status, 403);
-    let (status, body, _) = call(
-        &env.app,
+    assert_eq!(full_rule.status, 200, "{}", full_rule.body);
+    let full_detail = Req::new(
         Method::GET,
-        "/api/v1/staff/records/org-employee",
-        Some(&token_a),
-        None,
-        None,
-        None,
+        format!("/api/v1/staff/records/org-employee/{emp_a}"),
     )
+    .bearer(Some(&token_a))
+    .send(&env.app)
     .await;
-    assert_eq!(status, 200, "{body}");
-    let ids: Vec<String> = body["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(ids.contains(&emp_a.to_string()));
-    assert!(!ids.contains(&emp_b.to_string()));
+    assert_eq!(full_detail.status, 200, "{}", full_detail.body);
+    assert_eq!(full_detail.body["data"]["phone"], "13800138000");
+    assert_eq!(full_detail.body["data"]["email"], "emp@example.com");
+    // 幂等重放仍按默认策略掩码，不泄露明文
+    let k = key();
+    let emp_body = json!({
+        "staff_no": format!("RP-{}", env.suffix),
+        "name": "重放员工",
+        "phone": "13900139000",
+        "email": "replay@example.com",
+        "hired_on": "2026-01-01",
+        "accepts_lead": false,
+        "on_duty": false
+    });
+    let first = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/employees",
+            Some(emp_body.clone()),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let replay = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/employees",
+            Some(emp_body),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.body["data"]["replayed"], true);
+    assert_eq!(replay.body["data"]["phone"], "139****9000");
+    assert_eq!(replay.body["data"]["email"], "r***@example.com");
 
-    // 越权拒绝留痕
-    let denied: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sys_audit WHERE account_id = $1 AND result = 'deny'",
+    // 任职到期即失权（绑定关联任职有效期）
+    let (emp_tmp, asg_tmp) = create_employee_with_assignment(&env, "EXP", dept_a).await;
+    activate_employee(&env, emp_tmp).await;
+    let (acc_tmp, _) = create_activated_account(
+        &env,
+        emp_tmp,
+        &format!("exp-{}", env.suffix),
+        "UserPass#123",
+        false,
     )
-    .bind(acc_a)
+    .await;
+    // 直接登记一个到期时间为固定时钟之后 1 小时的任职，再以该任职绑定角色
+    let asg_short: Uuid = sqlx::query_scalar(
+        "INSERT INTO org_assignment (employee_id, dept_id, position_id, primary_job, starts_at, ends_at) VALUES ($1, $2, $3, false, $4, $5) RETURNING id",
+    )
+    .bind(emp_tmp)
+    .bind(dept_a)
+    .bind(env.position_id)
+    .bind(env.now - Duration::hours(1))
+    .bind(env.now + Duration::hours(1))
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert!(denied >= 1);
+    let exp_role = create_role(&env, &format!("exp-{}", env.suffix)).await;
+    let rr = add_rule(
+        &env,
+        exp_role,
+        "org_employee",
+        "read",
+        "allow",
+        "self",
+        json!({}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(rr.status, 200, "{}", rr.body);
+    let acc_tmp_rv = account_rv(&env.pool, acc_tmp).await;
+    let k = key();
+    let eb = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/accounts/{acc_tmp}/bindings"),
+            Some(json!({
+                "role_id": exp_role,
+                "assignment_id": asg_short,
+                "member_id": null,
+                "starts_at": "2026-12-24T07:00:00Z",
+                "ends_at": "2026-12-24T08:00:00Z",
+                "approval_id": null
+            })),
+            Some(&k),
+            Some(acc_tmp_rv),
+        )
+        .await;
+    assert_eq!(eb.status, 200, "{}", eb.body);
+    assert!(access_check(&env, acc_tmp, "org_employee", emp_tmp, "read").await);
+    env.clock.advance(Duration::hours(2));
+    assert!(
+        !access_check(&env, acc_tmp, "org_employee", emp_tmp, "read").await,
+        "任职结束后绑定权限必须失效"
+    );
+    env.clock.set(env.now);
+    let _ = asg_tmp;
 
-    // 跨主体隔离：规则限定主体 E1，E2 下部门不可见
+    // 跨主体隔离：员工主体 E1 的审计与对象不泄露 E2
     let entity2: Uuid = sqlx::query_scalar(
         "INSERT INTO sys_entity (code, name, billing, active) VALUES ($1, '第二主体', '{}'::jsonb, true) RETURNING id",
     )
@@ -891,15 +1531,14 @@ async fn it_09_03_permission_matrix_and_isolation() {
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    let dept_e2 = create_dept(
-        &env,
-        &format!("DE2-{}", env.suffix),
-        "主体二部门",
-        None,
-        Some(entity2),
-    )
-    .await;
-    add_rule(
+    let dept_e2 = create_dept(&env, &format!("DE2-{}", env.suffix), None).await;
+    sqlx::query("UPDATE org_dept SET entity_id = $2 WHERE id = $1")
+        .bind(dept_e2)
+        .bind(entity2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let e2_rule = add_rule(
         &env,
         role_id,
         "org_dept",
@@ -907,695 +1546,1782 @@ async fn it_09_03_permission_matrix_and_isolation() {
         "allow",
         "all_authorized",
         json!({"entity_ids": [env.entity_id]}),
+        json!({}),
+        None,
     )
     .await;
+    assert_eq!(e2_rule.status, 200, "{}", e2_rule.body);
     assert!(access_check(&env, acc_a, "org_dept", dept_a, "read").await);
     assert!(!access_check(&env, acc_a, "org_dept", dept_e2, "read").await);
 
-    // 跨站点隔离：规则限定站点 S1，S2 不可见；会话站点切换亦受限
-    let (status, s1, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/sites",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": format!("S1-{}", env.suffix),
-            "name": "站点一",
-            "company": "企业一",
-            "contacts": {"phone": "010-12345678", "address": "北京"},
-            "branding": {"theme": "blue"},
-            "seo": {"title": "站点一", "description": "描述", "indexable": true},
-            "portal_policy": {"enabled": true, "registration": true, "review": true}
-        })),
-        Some("site-s1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{s1}");
-    let site1 = Uuid::parse_str(s1["data"]["site_id"].as_str().unwrap()).unwrap();
-    let (status, s2, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/sites",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": format!("S2-{}", env.suffix),
-            "name": "站点二",
-            "company": "企业二",
-            "contacts": {"phone": "010-87654321", "address": "上海"},
-            "branding": {"theme": "green"},
-            "seo": {"title": "站点二", "description": "描述", "indexable": true},
-            "portal_policy": {"enabled": false, "registration": false, "review": false}
-        })),
-        Some("site-s2"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{s2}");
-    let site2 = Uuid::parse_str(s2["data"]["site_id"].as_str().unwrap()).unwrap();
-    add_rule(
+    // 跨站点：会话绑定站点 S1 不可访问 S2
+    let site1 = create_site(&env, &format!("S1-{}", env.suffix)).await;
+    let site2 = create_site(&env, &format!("S2-{}", env.suffix)).await;
+    let site_rule = add_rule(
         &env,
         role_id,
         "cms_site",
         "read",
         "allow",
         "specified",
-        json!({"site_ids": [site1]}),
+        json!({"site_ids": [site1, site2]}),
+        json!({}),
+        None,
     )
     .await;
-    assert!(access_check(&env, acc_a, "cms_site", site1, "read").await);
-    assert!(!access_check(&env, acc_a, "cms_site", site2, "read").await);
-    // 会话站点 S1 访问 S2 对象被拒绝
-    let (token_site, status, _) = login_staff(
+    assert_eq!(site_rule.status, 200, "{}", site_rule.body);
+    let (token_site, status, _, _) = login_staff(
         &env.app,
         &format!("ea-{}", env.suffix),
-        "Admin#12345",
+        "UserPass#123",
         Some(site1),
     )
     .await;
     assert_eq!(status, 200);
-    let (status, _, _) = call(
-        &env.app,
+    let s1_get = Req::new(
         Method::GET,
-        &format!("/api/v1/staff/records/cms-site/{site2}"),
-        Some(&token_site),
-        None,
-        None,
-        None,
+        format!("/api/v1/staff/records/cms-site/{site1}"),
     )
+    .bearer(Some(&token_site))
+    .send(&env.app)
     .await;
-    assert_eq!(status, 403);
-    let (status, _, _) = call(
-        &env.app,
+    assert_eq!(s1_get.status, 200, "{}", s1_get.body);
+    let s2_get = Req::new(
         Method::GET,
-        &format!("/api/v1/staff/records/cms-site/{site1}"),
-        Some(&token_site),
-        None,
-        None,
+        format!("/api/v1/staff/records/cms-site/{site2}"),
+    )
+    .bearer(Some(&token_site))
+    .send(&env.app)
+    .await;
+    assert_eq!(s2_get.status, 403);
+
+    // 员工 contexts：仅授权站点；会话绑定站点时进一步收窄
+    let ctx_staff = Req::new(Method::GET, "/api/v1/portal/contexts")
+        .bearer(Some(&token_site))
+        .send(&env.app)
+        .await;
+    assert_eq!(ctx_staff.status, 200, "{}", ctx_staff.body);
+    let ctx_items = ctx_staff.body["data"]["items"].as_array().unwrap();
+    assert_eq!(ctx_items.len(), 1);
+    assert_eq!(ctx_items[0]["site_id"], site1.to_string());
+    // 有站点规则但未绑定会话站点的员工仅返回授权站点
+    let ctx_b = Req::new(Method::GET, "/api/v1/portal/contexts")
+        .bearer(Some(&token_a))
+        .send(&env.app)
+        .await;
+    assert_eq!(ctx_b.status, 200);
+    let ctx_b_items = ctx_b.body["data"]["items"].as_array().unwrap();
+    assert_eq!(ctx_b_items.len(), 2);
+    assert!(
+        ctx_b_items
+            .iter()
+            .all(|i| i["site_id"] == site1.to_string() || i["site_id"] == site2.to_string())
+    );
+    // 无任何授权站点的员工返回空集
+    let (token_plain, status, _, _) = login_staff(
+        &env.app,
+        &format!("eb-{}", env.suffix),
+        "UserPass#123",
         None,
     )
     .await;
     assert_eq!(status, 200);
+    let ctx_plain = Req::new(Method::GET, "/api/v1/portal/contexts")
+        .bearer(Some(&token_plain))
+        .send(&env.app)
+        .await;
+    assert_eq!(ctx_plain.status, 200);
+    assert!(
+        ctx_plain.body["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
-    // 跨客户隔离：客户 A 不可切换到客户 B 或未授权站点
+    // 跨客户隔离：客户 A 仅本人有效成员关系，不可进入客户 B 空间
     let customer_a = Uuid::new_v4();
     let customer_b = Uuid::new_v4();
-    create_customer_identity(&env.pool, &format!("ca-{}", env.suffix), customer_a, site1).await;
-    create_customer_identity(&env.pool, &format!("cb-{}", env.suffix), customer_b, site2).await;
-    let (token_ca, status, body) =
-        login_customer(&env.app, &format!("ca-{}", env.suffix), "Admin#12345").await;
-    assert_eq!(status, 200, "{body}");
-    let (status, contexts, _) = call(
-        &env.app,
+    let (cust_acc_a, member_a) =
+        create_customer(&env.pool, &format!("ca-{}", env.suffix), customer_a, site1).await;
+    let (_, member_b) =
+        create_customer(&env.pool, &format!("cb-{}", env.suffix), customer_b, site2).await;
+    let cust_login = login_customer(&env.app, &format!("ca-{}", env.suffix), "Admin#12345").await;
+    assert_eq!(cust_login.status, 200, "{}", cust_login.body);
+    let cust_token = cust_login.set_cookie_token();
+    let cust_ctx = Req::new(Method::GET, "/api/v1/portal/contexts")
+        .bearer(Some(&cust_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(cust_ctx.status, 200, "{}", cust_ctx.body);
+    let c_items = cust_ctx.body["data"]["items"].as_array().unwrap();
+    assert_eq!(c_items.len(), 1);
+    assert_eq!(c_items[0]["customer_id"], customer_a.to_string());
+    assert_eq!(c_items[0]["member_id"], member_a.to_string());
+    let k = key();
+    let cross = Req::new(Method::POST, "/api/v1/portal/context")
+        .bearer(Some(&cust_token))
+        .body(json!({"member_id": member_b}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(cross.status, 409, "{}", cross.body);
+    assert_eq!(cross.body["code"], "09_018_CONTEXT_DENIED");
+    let k = key();
+    let own_switch = Req::new(Method::POST, "/api/v1/portal/context")
+        .bearer(Some(&cust_token))
+        .body(json!({"member_id": member_a}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(own_switch.status, 200, "{}", own_switch.body);
+    assert_eq!(
+        own_switch.body["data"]["customer_id"],
+        customer_a.to_string()
+    );
+    assert_eq!(own_switch.body["data"]["site_id"], site1.to_string());
+    // 客户访问员工接口被拒
+    let cust_staff = Req::new(
         Method::GET,
-        "/api/v1/portal/contexts",
-        Some(&token_ca),
-        None,
-        None,
-        None,
+        format!("/api/v1/staff/records/org-employee/{emp_a}"),
+    )
+    .bearer(Some(&cust_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(cust_staff.status, 403);
+    // 客户不可读取审计
+    let cust_audit = Req::new(Method::GET, "/api/v1/staff/records/sys-audit")
+        .bearer(Some(&cust_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(cust_audit.status, 403);
+
+    // 审计按站点/主体过滤：绑定站点 S1 的审计员只能读取 S1 或自有事件
+    let emp_aud: Uuid = sqlx::query_scalar(
+        "INSERT INTO org_employee (staff_no, name, hired_on, state) VALUES ($1, '审计员', '2026-01-01', 'active') RETURNING id",
+    )
+    .bind(format!("AUD-{}", env.suffix))
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO org_assignment (employee_id, dept_id, position_id, primary_job, starts_at) VALUES ($1, $2, $3, true, $4)",
+    )
+    .bind(emp_aud)
+    .bind(dept_b)
+    .bind(env.position_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let auditor_acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, employee_id, pwd_hash, state) VALUES ('staff', $1, $2, $3, 'active') RETURNING id",
+    )
+    .bind(format!("aud-{}", env.suffix))
+    .bind(emp_aud)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(auditor_acc)
+    .bind(Uuid::parse_str(AUDITOR_ROLE_ID).unwrap())
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    // 给 emp_b 激活账号以能登录（直接设置口令哈希）
+    sqlx::query("UPDATE iam_account SET pwd_hash = $2 WHERE id = $1")
+        .bind(auditor_acc)
+        .bind(admin_hash())
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    // 审计员登录绑定 S1；其角色为 auditor（all_authorized），但会话站点 S1 限制审计范围
+    let (aud_token, status, _, _) = login_staff(
+        &env.app,
+        &format!("aud-{}", env.suffix),
+        "Admin#12345",
+        Some(site1),
     )
     .await;
-    assert_eq!(status, 200, "{contexts}");
-    let items = contexts["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["customer_id"], customer_a.to_string());
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/portal/context",
-        Some(&token_ca),
-        Some(json!({"customer_id": customer_b, "site_id": site2})),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/portal/context",
-        Some(&token_ca),
-        Some(json!({"customer_id": customer_a, "site_id": site1})),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    // 客户访问员工档案接口被拒绝
-    let (status, _, _) = call(
-        &env.app,
+    assert_eq!(status, 200, "auditor login: {status}");
+    let aud_list = Req::new(Method::GET, "/api/v1/staff/records/sys-audit?limit=100")
+        .bearer(Some(&aud_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(aud_list.status, 200, "{}", aud_list.body);
+    let aud_items = aud_list.body["data"]["items"].as_array().unwrap();
+    assert!(!aud_items.is_empty());
+    assert!(
+        aud_items
+            .iter()
+            .all(|i| { i["site_id"].is_null() || i["site_id"] == site1.to_string() }),
+        "站点会话不得读取其他站点审计"
+    );
+    assert!(!aud_items.iter().any(|i| i["site_id"] == site2.to_string()));
+    // 管理员无站点限制可读取 S2 审计
+    let admin_audit = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/sys-audit?object_id={site2}&action=cms_site.create"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(admin_audit.status, 200, "{}", admin_audit.body);
+    let site2_audit_id = admin_audit.body["data"]["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        admin_audit.body["data"]["items"][0]["site_id"],
+        site2.to_string()
+    );
+    // 站点 S1 会话读取 S2 审计详情被拒（404 不泄露存在性）
+    let denied_detail = Req::new(
         Method::GET,
-        &format!("/api/v1/staff/records/org-employee/{emp_a}"),
-        Some(&token_ca),
-        None,
-        None,
-        None,
+        format!("/api/v1/staff/records/sys-audit/{site2_audit_id}"),
     )
+    .bearer(Some(&aud_token))
+    .send(&env.app)
     .await;
-    assert_eq!(status, 403);
+    assert_eq!(denied_detail.status, 404);
+    // 跨主体审计不可见
+    let e2_audit: Uuid = sqlx::query_scalar(
+        "INSERT INTO sys_audit (trace_key, actor_ref, action, object_type, result, happened_at, entity_id) VALUES ($1, 't', 'x.test', 'org_dept', 'allow', $2, $3) RETURNING id",
+    )
+    .bind(key())
+    .bind(env.now)
+    .bind(entity2)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let e2_get = env
+        .acall(
+            Method::GET,
+            &format!("/api/v1/staff/records/sys-audit/{e2_audit}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(e2_get.status, 404, "跨主体审计不可见");
+
+    // 状态机前置拒绝留痕（父部门有子部门时关停被拒）
+    let child = create_dept(&env, &format!("CH-{}", env.suffix), Some(dept_a)).await;
+    let k = key();
+    let guard = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-dept/{dept_a}/sm0901-1-a01"),
+            Some(json!({"reason": "关停父部门"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(guard.status, 409, "{}", guard.body);
+    assert_eq!(guard.body["code"], "09_038_GUARD");
+    let deny_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE result = 'deny' AND action LIKE 'org_dept.transition%' AND object_id = $1",
+    )
+    .bind(dept_a)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(deny_audit >= 1, "前置条件拒绝必须留痕");
+    let _ = child;
+    let _ = cust_acc_a;
+
+    env.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
-// IT-09-04 状态机前置条件与最后管理员保护
+// IT-09-03 授权复核与可授范围、状态机动作冲突、离职/重开、并发最后管理员
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn it_09_04_state_guards() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    let parent = create_dept(
+async fn it_09_03_grants_approval_state_machine_concurrency() {
+    let env = TestEnv::setup().await;
+    let dept = create_dept(&env, &format!("G-{}", env.suffix), None).await;
+    let (emp1, asg1) = create_employee_with_assignment(&env, "G1", dept).await;
+    activate_employee(&env, emp1).await;
+    let (acc1, _) = create_activated_account(
         &env,
-        &format!("P-{}", env.suffix),
-        "父部门",
-        None,
-        Some(env.entity_id),
+        emp1,
+        &format!("g1-{}", env.suffix),
+        "UserPass#123",
+        false,
     )
     .await;
-    let child = create_dept(
+
+    // 敏感授权（org_admin）：无复核拒绝；伪造/未通过/自审/无权复核均拒绝
+    let role_admin = ORG_ADMIN_ROLE_ID;
+    let no_appr = bind_role(&env, acc1, role_admin, None, None).await;
+    assert_eq!(no_appr.status, 422, "{}", no_appr.body);
+    assert_eq!(no_appr.body["code"], "09_020_GRANT_EXCESS");
+    let fake = bind_role(&env, acc1, role_admin, None, Some(Uuid::new_v4())).await;
+    assert_eq!(fake.status, 422, "{}", fake.body);
+    // 数据库层禁止自审：decided_by = applicant 无法写入
+    let self_review_insert = sqlx::query(
+        "INSERT INTO wf_instance (number, resource, object_id, action, applicant_id, state, decided_by) VALUES ($1, 'iam_binding', $2, 'review', $3, 'approved', $3)",
+    )
+    .bind(format!("WF-{}", key()))
+    .bind(Uuid::new_v4())
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await;
+    assert!(self_review_insert.is_err(), "数据库必须阻止自审");
+    // 未通过审批单
+    let pending = create_approval(
+        &env.pool,
+        "iam_binding",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "processing",
+    )
+    .await;
+    let r = bind_role(&env, acc1, role_admin, None, Some(pending)).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    // 提交人不是当前操作人
+    let other_applicant = create_approval(
+        &env.pool,
+        "iam_binding",
+        env.second_admin_account_id,
+        Some(env.admin_account_id),
+        "approved",
+    )
+    .await;
+    let r = bind_role(&env, acc1, role_admin, None, Some(other_applicant)).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    // 复核人无权限（普通员工账号）
+    let (emp_plain, _) = create_employee_with_assignment(&env, "PLAIN", dept).await;
+    activate_employee(&env, emp_plain).await;
+    let (plain_acc, _) = create_activated_account(
         &env,
-        &format!("C-{}", env.suffix),
-        "子部门",
-        Some(parent),
-        Some(env.entity_id),
+        emp_plain,
+        &format!("plain-{}", env.suffix),
+        "UserPass#123",
+        false,
     )
     .await;
-    // 有子部门时禁止关停
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-dept/{parent}/sm0901-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "关停父部门"})),
-        Some("dept-disable-parent"),
-        Some(1),
+    let unauth_reviewer = create_approval(
+        &env.pool,
+        "iam_binding",
+        env.admin_account_id,
+        Some(plain_acc),
+        "approved",
     )
     .await;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(body["code"], "09_038_GUARD");
-    // 子部门可关停并恢复；重复恢复被拒
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-dept/{child}/sm0901-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "关停子部门"})),
-        Some("dept-disable-child"),
-        Some(1),
+    let r = bind_role(&env, acc1, role_admin, None, Some(unauth_reviewer)).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    // 合法复核：另一名有权管理员
+    let good = create_approval(
+        &env.pool,
+        "iam_binding",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["state"], "disabled");
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-dept/{child}/sm0901-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "恢复子部门"})),
-        Some("dept-restore-child"),
-        Some(2),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["state"], "active");
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-dept/{child}/sm0901-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "重复恢复"})),
-        Some("dept-restore-child-2"),
-        Some(3),
-    )
-    .await;
-    assert_eq!(status, 422, "{body}");
+    let ok = bind_role(&env, acc1, role_admin, Some(asg1), Some(good)).await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
 
-    // 员工无主岗不能入职
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/employees",
-        Some(&env.admin_token),
-        Some(json!({
-            "staff_no": format!("NP-{}", env.suffix),
-            "name": "无岗员工",
-            "hired_on": "2026-01-01"
-        })),
-        Some("emp-no-position"),
+    // 可授范围：有限权限用户不得授予超出自身范围的角色（org_admin）
+    let binder_role = create_role(&env, &format!("binder-{}", env.suffix)).await;
+    let r = add_rule(
+        &env,
+        binder_role,
+        "iam_account",
+        "binding",
+        "allow",
+        "all_authorized",
+        json!({"entity_ids": [env.entity_id]}),
+        json!({}),
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    let emp = Uuid::parse_str(body["data"]["employee_id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{emp}/sm0905-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "入职"})),
-        Some("emp-no-position-onboard"),
-        Some(1),
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (emp_binder, _) = create_employee_with_assignment(&env, "BIND", dept).await;
+    activate_employee(&env, emp_binder).await;
+    let (binder_acc, _) = create_activated_account(
+        &env,
+        emp_binder,
+        &format!("binder-{}", env.suffix),
+        "UserPass#123",
+        false,
     )
     .await;
-    assert_eq!(status, 409, "{body}");
-    // 待入职不能直接休假
-    let (status, body, _) = call(
+    let b = bind_role(&env, binder_acc, binder_role, None, None).await;
+    assert_eq!(b.status, 200, "{}", b.body);
+    let (token_binder, status, _, _) = login_staff(
         &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/org-employee/{emp}/sm0905-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "休假"})),
-        Some("emp-pending-leave"),
-        Some(1),
+        &format!("binder-{}", env.suffix),
+        "UserPass#123",
+        None,
     )
     .await;
-    assert_eq!(status, 422, "{body}");
+    assert_eq!(status, 200);
+    let target_rv = account_rv(&env.pool, acc1).await;
+    let k = key();
+    let excess = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/accounts/{acc1}/bindings"),
+    )
+    .bearer(Some(&token_binder))
+    .body(json!({
+        "role_id": role_admin,
+        "assignment_id": null,
+        "member_id": null,
+        "starts_at": "2026-12-01T00:00:00Z",
+        "ends_at": null,
+        "approval_id": good
+    }))
+    .idem(&k)
+    .if_match(target_rv)
+    .send(&env.app)
+    .await;
+    assert_eq!(excess.status, 422, "{}", excess.body);
+    assert_eq!(excess.body["code"], "09_020_GRANT_EXCESS");
 
-    // 最后管理员不可停用（角色与账号）
-    let role_rv: i64 = sqlx::query_scalar("SELECT row_version FROM iam_role WHERE id = $1")
-        .bind(ORG_ADMIN_ROLE_ID)
+    // 规则范围越权与字段越权
+    let rule_role = create_role(&env, &format!("rulelim-{}", env.suffix)).await;
+    let r = add_rule(
+        &env,
+        rule_role,
+        "iam_rule",
+        "create",
+        "allow",
+        "all_authorized",
+        json!({}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (emp_rule, _) = create_employee_with_assignment(&env, "RULE", dept).await;
+    activate_employee(&env, emp_rule).await;
+    let (rule_acc, _) = create_activated_account(
+        &env,
+        emp_rule,
+        &format!("rulelim-{}", env.suffix),
+        "UserPass#123",
+        false,
+    )
+    .await;
+    let b = bind_role(&env, rule_acc, rule_role, None, None).await;
+    assert_eq!(b.status, 200, "{}", b.body);
+    let (token_rule, status, _, _) = login_staff(
+        &env.app,
+        &format!("rulelim-{}", env.suffix),
+        "UserPass#123",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let k = key();
+    let scope_excess = Req::new(Method::POST, "/api/v1/staff/access-rules")
+        .bearer(Some(&token_rule))
+        .body(json!({
+            "subject_kind": "role",
+            "subject_id": rule_role,
+            "resource": "org_employee",
+            "action": "read",
+            "effect": "allow",
+            "scope_kind": "all_authorized",
+            "scope_spec": {},
+            "field_modes": {"fields": [], "modes": []},
+            "starts_at": "2026-12-01T00:00:00Z",
+            "ends_at": null,
+            "approval_id": null
+        }))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(scope_excess.status, 422, "{}", scope_excess.body);
+    assert_eq!(scope_excess.body["code"], "09_021_RULE_SCOPE");
+    // 给该用户补一条 org_employee read 全量规则，再尝试放开字段明文 → 字段越权
+    let r = add_rule(
+        &env,
+        rule_role,
+        "org_employee",
+        "read",
+        "allow",
+        "all_authorized",
+        json!({}),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let k = key();
+    let field_excess = Req::new(Method::POST, "/api/v1/staff/access-rules")
+        .bearer(Some(&token_rule))
+        .body(json!({
+            "subject_kind": "role",
+            "subject_id": rule_role,
+            "resource": "org_employee",
+            "action": "read",
+            "effect": "allow",
+            "scope_kind": "all_authorized",
+            "scope_spec": {},
+            "field_modes": {"fields": ["phone"], "modes": ["full"]},
+            "starts_at": "2026-12-01T00:00:00Z",
+            "ends_at": null,
+            "approval_id": null
+        }))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(field_excess.status, 422, "{}", field_excess.body);
+    assert_eq!(field_excess.body["code"], "09_021_FIELD_EXCESS");
+
+    // 岗位默认角色：停用岗位 409、非法角色 422、敏感角色需复核
+    let k = key();
+    let pos = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/positions",
+            Some(json!({"code": format!("POS-{}", env.suffix), "name": "测试岗", "duty": "d"})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(pos.status, 200, "{}", pos.body);
+    let pos_id = Uuid::parse_str(pos.body["data"]["position_id"].as_str().unwrap()).unwrap();
+    let invalid_role = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/positions/{pos_id}/roles"),
+            Some(json!({"dept_id": dept, "role_ids": [Uuid::new_v4()], "approval_id": null})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(invalid_role.status, 422, "{}", invalid_role.body);
+    assert_eq!(invalid_role.body["code"], "09_085_ROLE_INVALID");
+    let sensitive_no_appr = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/positions/{pos_id}/roles"),
+            Some(json!({"dept_id": dept, "role_ids": [role_admin], "approval_id": null})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(sensitive_no_appr.status, 422, "{}", sensitive_no_appr.body);
+    let pos_approval = create_approval(
+        &env.pool,
+        "iam_role",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let sensitive_ok = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/positions/{pos_id}/roles"),
+            Some(json!({"dept_id": dept, "role_ids": [role_admin], "approval_id": pos_approval})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(sensitive_ok.status, 200, "{}", sensitive_ok.body);
+    let k = key();
+    let disabled_pos = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-position/{pos_id}/sm0903-1-a01"),
+            Some(json!({"reason": "停用岗位"})),
+            Some(&k),
+            Some(2),
+        )
+        .await;
+    assert_eq!(disabled_pos.status, 200, "{}", disabled_pos.body);
+    let roles_disabled = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/positions/{pos_id}/roles"),
+            Some(json!({"dept_id": dept, "role_ids": [], "approval_id": null})),
+            Some(&key()),
+            Some(3),
+        )
+        .await;
+    assert_eq!(roles_disabled.status, 409, "{}", roles_disabled.body);
+    assert_eq!(roles_disabled.body["code"], "09_085_POSITION_DISABLED");
+
+    // API-09-035 部门资料维护：空变更 422、停用后 409、正常更新版本递增
+    let empty = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/org-dept/{dept}"),
+            Some(json!({})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(empty.status, 422, "{}", empty.body);
+    assert_eq!(empty.body["code"], "09_035_EMPTY");
+    let updated = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/org-dept/{dept}"),
+            Some(json!({"name": "部门改名"})),
+            Some(&key()),
+            Some(1),
+        )
+        .await;
+    assert_eq!(updated.status, 200, "{}", updated.body);
+    assert_eq!(updated.body["data"]["row_version"], 2);
+    let dept2 = create_dept(&env, &format!("D35-{}", env.suffix), None).await;
+    let k = key();
+    let dis = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-dept/{dept2}/sm0901-1-a01"),
+            Some(json!({"reason": "停用"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(dis.status, 200, "{}", dis.body);
+    let locked = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/org-dept/{dept2}"),
+            Some(json!({"name": "不可改"})),
+            Some(&key()),
+            Some(2),
+        )
+        .await;
+    assert_eq!(locked.status, 409, "{}", locked.body);
+    assert_eq!(locked.body["code"], "09_035_LOCKED");
+
+    // 状态机幂等键包含动作编码：同键同 reason 不同动作应执行新动作
+    let dept3 = create_dept(&env, &format!("DACT-{}", env.suffix), None).await;
+    let shared_key = key();
+    let a01 = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-dept/{dept3}/sm0901-1-a01"),
+            Some(json!({"reason": "同一理由"})),
+            Some(&shared_key),
+            Some(1),
+        )
+        .await;
+    assert_eq!(a01.status, 200, "{}", a01.body);
+    assert_eq!(a01.body["data"]["state"], "disabled");
+    let a02 = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-dept/{dept3}/sm0901-1-a02"),
+            Some(json!({"reason": "同一理由"})),
+            Some(&shared_key),
+            Some(2),
+        )
+        .await;
+    assert_eq!(a02.status, 200, "{}", a02.body);
+    assert_eq!(a02.body["data"]["state"], "active");
+    // 同键同动作同内容重放返回原结果对象
+    let replay = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-dept/{dept3}/sm0901-1-a02"),
+            Some(json!({"reason": "同一理由"})),
+            Some(&shared_key),
+            Some(2),
+        )
+        .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.body["data"]["replayed"], true);
+
+    // 离职 A04：立即停权清会话并结束任职
+    let (emp_leave, _) = create_employee_with_assignment(&env, "LEAVE", dept).await;
+    activate_employee(&env, emp_leave).await;
+    let leave_login = format!("leave-{}", env.suffix);
+    let (leave_acc, _) =
+        create_activated_account(&env, emp_leave, &leave_login, "UserPass#123", false).await;
+    let (leave_token, status, _, _) =
+        login_staff(&env.app, &leave_login, "UserPass#123", None).await;
+    assert_eq!(status, 200);
+    let rv = employee_rv(&env.pool, emp_leave).await;
+    let k = key();
+    let departed = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{emp_leave}/sm0905-1-a04"),
+            Some(json!({"reason": "离职生效"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(departed.status, 200, "{}", departed.body);
+    assert_eq!(departed.body["data"]["state"], "departed");
+    let acc_state: String = sqlx::query_scalar("SELECT state FROM iam_account WHERE id = $1")
+        .bind(leave_acc)
         .fetch_one(&env.pool)
         .await
         .unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/iam-role/{ORG_ADMIN_ROLE_ID}/sm0916-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "停用管理员角色"})),
-        Some("role-disable-admin"),
-        Some(role_rv),
+    assert_eq!(acc_state, "disabled", "离职必须立即停权");
+    let open_sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_session WHERE account_id = $1 AND revoked_at IS NULL",
     )
-    .await;
-    assert_eq!(status, 409, "{body}");
-    // 临时撤销其他用例管理员的有效绑定，构造“最后一名有效管理员”场景
-    let other_bindings: Vec<Uuid> = sqlx::query_scalar(
+    .bind(leave_acc)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(open_sessions, 0, "离职必须清会话");
+    let ended_assignments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM org_assignment WHERE employee_id = $1 AND ends_at IS NOT NULL",
+    )
+    .bind(emp_leave)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(ended_assignments >= 1, "离职必须结束任职");
+    let after = Req::new(Method::GET, "/api/v1/auth/me")
+        .bearer(Some(&leave_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(after.status, 401);
+
+    // 休假→离职 A05
+    let (emp_vac, _) = create_employee_with_assignment(&env, "VAC", dept).await;
+    activate_employee(&env, emp_vac).await;
+    let k = key();
+    let handover = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/handovers",
+            Some(json!({
+                "employee_id": emp_vac,
+                "kind": "vacation",
+                "starts_at": "2026-12-24T07:00:00Z",
+                "owner_id": env.admin_employee_id,
+                "items": []
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(handover.status, 200, "{}", handover.body);
+    let handover_id =
+        Uuid::parse_str(handover.body["data"]["handover_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let processing = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-handover/{handover_id}/sm0907-1-a01"),
+            Some(json!({"reason": "开始办理"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(processing.status, 200, "{}", processing.body);
+    let rv = employee_rv(&env.pool, emp_vac).await;
+    let k = key();
+    let leave = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{emp_vac}/sm0905-1-a02"),
+            Some(json!({"reason": "休假"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(leave.status, 200, "{}", leave.body);
+    let rv = employee_rv(&env.pool, emp_vac).await;
+    let k = key();
+    let departed2 = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/org-employee/{emp_vac}/sm0905-1-a05"),
+            Some(json!({"reason": "休假后离职"})),
+            Some(&k),
+            Some(rv),
+        )
+        .await;
+    assert_eq!(departed2.status, 200, "{}", departed2.body);
+    assert_eq!(departed2.body["data"]["state"], "departed");
+
+    // A07 重开：disabled → pending，重新签发激活挑战并可完成激活
+    let (emp_re, _) = create_employee_with_assignment(&env, "REOPEN", dept).await;
+    activate_employee(&env, emp_re).await;
+    let reopen_login = format!("reopen-{}", env.suffix);
+    let (re_acc, _) =
+        create_activated_account(&env, emp_re, &reopen_login, "UserPass#123", false).await;
+    let arv = account_rv(&env.pool, re_acc).await;
+    let k = key();
+    let dis = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/accounts/{re_acc}/disable"),
+            Some(json!({"reason": "暂停账号"})),
+            Some(&k),
+            Some(arv),
+        )
+        .await;
+    assert_eq!(dis.status, 200, "{}", dis.body);
+    assert_eq!(dis.body["data"]["state"], "disabled");
+    assert_eq!(dis.body["data"]["revoked"], 0);
+    let arv2 = account_rv(&env.pool, re_acc).await;
+    let k = key();
+    let reopened = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/iam-account/{re_acc}/sm0909-1-a07"),
+            Some(json!({"reason": "恢复账号"})),
+            Some(&k),
+            Some(arv2),
+        )
+        .await;
+    assert_eq!(reopened.status, 200, "{}", reopened.body);
+    assert_eq!(reopened.body["data"]["state"], "pending");
+    assert_eq!(reopened.body["data"]["action_code"], "SM0909-1-A07");
+    let re_challenge = reopened.body["data"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let re_proof = reopened.body["data"]["proof"].as_str().unwrap().to_string();
+    let k = key();
+    let complete = Req::new(Method::POST, "/api/v1/auth/password/complete")
+        .body(json!({"challenge_id": re_challenge, "proof": re_proof, "new_password": "ReopenPass#789"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(complete.status, 200, "{}", complete.body);
+    let (_, status, _, _) = login_staff(&env.app, &reopen_login, "ReopenPass#789", None).await;
+    assert_eq!(status, 200);
+
+    // 并发最后管理员保护：先撤销用例内新增的 org_admin 绑定，仅保留两名管理员，互相停用只能成功一个
+    sqlx::query(
+        "UPDATE iam_binding SET revoked_at = $3 WHERE account_id = $1 AND role_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(acc1)
+    .bind(ORG_ADMIN_ROLE_ID)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let rv1 = account_rv(&env.pool, env.admin_account_id).await;
+    let rv2 = account_rv(&env.pool, env.second_admin_account_id).await;
+    let k1 = key();
+    let k2 = key();
+    let app1 = env.app.clone();
+    let app2 = env.app.clone();
+    let t1 = env.admin_token.clone();
+    let t2 = env.second_admin_token.clone();
+    let a1 = env.admin_account_id;
+    let a2 = env.second_admin_account_id;
+    let f1 = async move {
+        Req::new(Method::POST, format!("/api/v1/staff/accounts/{a2}/disable"))
+            .bearer(Some(&t1))
+            .body(json!({"reason": "并发停用A"}))
+            .idem(&k1)
+            .if_match(rv2)
+            .send(&app1)
+            .await
+    };
+    let f2 = async move {
+        Req::new(Method::POST, format!("/api/v1/staff/accounts/{a1}/disable"))
+            .bearer(Some(&t2))
+            .body(json!({"reason": "并发停用B"}))
+            .idem(&k2)
+            .if_match(rv1)
+            .send(&app2)
+            .await
+    };
+    let (r1, r2) = tokio::join!(f1, f2);
+    let statuses = [r1.status, r2.status];
+    assert!(
+        statuses.contains(&200) && statuses.contains(&409),
+        "并发停用最后管理员必须一成一败: {:?} / {} / {}",
+        statuses,
+        r1.body,
+        r2.body
+    );
+    let failed = if r1.status == 409 { &r1 } else { &r2 };
+    assert_eq!(failed.body["code"], "09_027_LAST_ADMIN");
+    let active_admins: i64 = sqlx::query_scalar(
         r#"
-        SELECT b.id FROM iam_binding b
-        JOIN iam_role r ON r.id = b.role_id
-        JOIN iam_account a ON a.id = b.account_id
-        WHERE r.code = 'org_admin' AND r.active AND a.state = 'active'
-          AND b.revoked_at IS NULL AND b.account_id <> $1
+        SELECT COUNT(DISTINCT b.account_id) FROM iam_binding b
+        JOIN iam_role r ON r.id = b.role_id JOIN iam_account a ON a.id = b.account_id
+        WHERE r.code = 'org_admin' AND r.active AND a.state = 'active' AND b.revoked_at IS NULL
         "#,
     )
-    .bind(env.admin_account_id)
-    .fetch_all(&env.pool)
+    .fetch_one(&env.pool)
     .await
     .unwrap();
-    for binding in &other_bindings {
-        sqlx::query("UPDATE iam_binding SET revoked_at = $2 WHERE id = $1")
-            .bind(binding)
-            .bind(env.now)
-            .execute(&env.pool)
-            .await
-            .unwrap();
-    }
-    let account_rv: i64 = sqlx::query_scalar("SELECT row_version FROM iam_account WHERE id = $1")
-        .bind(env.admin_account_id)
-        .fetch_one(&env.pool)
-        .await
-        .unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/accounts/{}/disable", env.admin_account_id),
-        Some(&env.admin_token),
-        Some(json!({"reason": "停用管理员账号"})),
-        Some("account-disable-admin"),
-        Some(account_rv),
-    )
-    .await;
-    for binding in &other_bindings {
-        sqlx::query("UPDATE iam_binding SET revoked_at = NULL WHERE id = $1")
-            .bind(binding)
-            .execute(&env.pool)
-            .await
-            .unwrap();
-    }
-    assert_eq!(status, 409, "{body}");
+    assert_eq!(active_admins, 1, "至少保留一名有效管理员");
 
-    // 默认主体不可停用：先确保初始化档案指向本用例主体
-    let profile: Option<(Uuid, i64)> = sqlx::query_as(
-        "SELECT default_entity_id, row_version FROM sys_profile ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(&env.pool)
-    .await
-    .unwrap();
-    let (expected_version, status) = match profile {
-        Some((entity_id, rv)) if entity_id == env.entity_id => (rv, 200),
-        Some((_, rv)) => (rv, 200),
-        None => (0, 200),
-    };
-    let (save_status, save_body, _) = call(
-        &env.app,
-        Method::PUT,
-        "/api/v1/staff/company-profile",
-        Some(&env.admin_token),
-        Some(json!({
-            "default_entity_id": env.entity_id,
-            "brand": "测试品牌",
-            "logo_id": null,
-            "timezone": "Asia/Shanghai",
-            "locale": "zh-CN",
-            "currency": "CNY",
-            "expected_version": expected_version
-        })),
-        Some(&format!("profile-init-{}", env.suffix)),
-        None,
-    )
-    .await;
-    assert_eq!(save_status, status, "{save_body}");
-    let entity_rv: i64 = sqlx::query_scalar("SELECT row_version FROM sys_entity WHERE id = $1")
-        .bind(env.entity_id)
-        .fetch_one(&env.pool)
-        .await
-        .unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!(
-            "/api/v1/staff/actions/sys-entity/{}/sm1501-1-a01",
-            env.entity_id
-        ),
-        Some(&env.admin_token),
-        Some(json!({"reason": "停用默认主体"})),
-        Some("entity-disable-default"),
-        Some(entity_rv),
-    )
-    .await;
-    assert_eq!(status, 409, "{body}");
+    env.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
-// IT-15-02 参数版本、字典、日历、主体与站点配置、Worker 自动生效
+// IT-15-02 参数登记/类型/预览绑定/重叠/审批绕过/Worker 切换与到期
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn it_15_02_settings_dict_calendar_site_worker() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Some(env) = setup().await else { return };
-    // 主体登记与启停
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/entities",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": format!("ENT2-{}", env.suffix),
-            "name": "第二签约主体",
-            "legal_no": "91310000TEST"
-        })),
-        Some("entity-create"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let entity2 = Uuid::parse_str(body["data"]["id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/sys-entity/{entity2}/sm1501-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "停用第二主体"})),
-        Some("entity-disable"),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["active"], false);
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/sys-entity/{entity2}/sm1501-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "恢复第二主体"})),
-        Some("entity-enable"),
-        Some(2),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["active"], true);
+async fn it_15_02_settings_preview_submit_worker() {
+    let env = TestEnv::setup().await;
+    // 未登记参数
+    let k = key();
+    let unregistered = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": format!("unknown.param.{}", env.suffix),
+                "scope_key": env.site_id.to_string(),
+                "value": {"x": 1},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(unregistered.status, 409, "{}", unregistered.body);
+    assert_eq!(unregistered.body["code"], "15_003_PARAM");
+    // 类型校验
+    let k = key();
+    let bad_type = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.node_days",
+                "scope_key": env.site_id.to_string(),
+                "value": {"days": "many"},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(bad_type.status, 422, "{}", bad_type.body);
+    // 敏感值仅允许凭据引用
+    let k = key();
+    let plaintext = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "finance.bank_account",
+                "scope_key": env.site_id.to_string(),
+                "value": {"account_no": "6222021234567890"},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(plaintext.status, 422, "{}", plaintext.body);
 
-    // 参数预览 -> 提交 -> Worker 到达生效
-    let param_key = format!("approval.node_days.{}", env.suffix);
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/ops/settings/preview",
-        Some(&env.admin_token),
-        Some(json!({
-            "param_key": param_key,
-            "scope_key": env.site_id.to_string(),
-            "value": {"days": 1},
-            "starts_at": "2026-12-24T07:00:00Z"
-        })),
-        Some("setting-preview-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let preview_id = Uuid::parse_str(body["data"]["preview_id"].as_str().unwrap()).unwrap();
-    assert_eq!(body["data"]["approval_required"], false);
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/ops/settings",
-        Some(&env.admin_token),
-        Some(json!({"preview_id": preview_id, "approval_id": null})),
-        Some("setting-submit-1"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["state"], "scheduled");
+    // 正常预览 → 提交 → Worker 到达生效
+    let k = key();
+    let p1 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.node_days",
+                "scope_key": env.site_id.to_string(),
+                "value": {"days": 1},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p1.status, 200, "{}", p1.body);
+    assert_eq!(p1.body["data"]["approval_required"], false);
+    let preview1 = Uuid::parse_str(p1.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    // 预览绑定操作者：另一管理员不可提交
+    let k = key();
+    let other_submit = Req::new(Method::POST, "/api/v1/ops/settings")
+        .bearer(Some(&env.second_admin_token))
+        .body(json!({"preview_id": preview1, "approval_id": null}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(other_submit.status, 422, "{}", other_submit.body);
+    assert_eq!(other_submit.body["code"], "15_004_PREVIEW");
+    let k = key();
+    let s1 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": preview1, "approval_id": null})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(s1.status, 200, "{}", s1.body);
+    assert_eq!(s1.body["data"]["state"], "scheduled");
+    // 同键同范围重叠提交被拒
+    let k = key();
+    let p_overlap = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.node_days",
+                "scope_key": env.site_id.to_string(),
+                "value": {"days": 2},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p_overlap.status, 200, "{}", p_overlap.body);
+    let overlap_id =
+        Uuid::parse_str(p_overlap.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let overlap_submit = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": overlap_id, "approval_id": null})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(overlap_submit.status, 409, "{}", overlap_submit.body);
+
+    // Worker 到达生效（v1 active）
     let changed =
         hope_settings::run_due_setting_transitions(&env.pool, env.now + Duration::seconds(1))
             .await
             .unwrap();
-    assert!(changed.contains(&preview_id));
+    assert!(changed.contains(&preview1));
     let state: String = sqlx::query_scalar("SELECT state FROM sys_setting WHERE id = $1")
-        .bind(preview_id)
+        .bind(preview1)
         .fetch_one(&env.pool)
         .await
         .unwrap();
     assert_eq!(state, "active");
-    let worker_audit: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sys_audit WHERE object_id = $1 AND actor_ref = 'system:worker' AND action = 'sys_setting.transition'",
+
+    // 重大参数：无审批/伪造/未通过/无权复核/自审均拒绝，合法复核通过
+    let k = key();
+    let major = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "security.mfa_required",
+                "scope_key": env.site_id.to_string(),
+                "value": {"enabled": true},
+                "starts_at": "2026-12-24T08:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(major.status, 200, "{}", major.body);
+    assert_eq!(major.body["data"]["approval_required"], true);
+    let major_id = Uuid::parse_str(major.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    for approval in [None, Some(Uuid::new_v4())] {
+        let k = key();
+        let r = env
+            .acall(
+                Method::POST,
+                "/api/v1/ops/settings",
+                Some(json!({"preview_id": major_id, "approval_id": approval})),
+                Some(&k),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert_eq!(r.body["code"], "15_004_APPROVAL");
+    }
+    let pending = create_approval(
+        &env.pool,
+        "sys_setting",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "processing",
     )
-    .bind(preview_id)
+    .await;
+    let k = key();
+    let r = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": major_id, "approval_id": pending})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let wrong_applicant = create_approval(
+        &env.pool,
+        "sys_setting",
+        env.second_admin_account_id,
+        Some(env.admin_account_id),
+        "approved",
+    )
+    .await;
+    let k = key();
+    let r = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": major_id, "approval_id": wrong_applicant})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let good = create_approval(
+        &env.pool,
+        "sys_setting",
+        env.admin_account_id,
+        Some(env.second_admin_account_id),
+        "approved",
+    )
+    .await;
+    let k = key();
+    let r = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": major_id, "approval_id": good})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["data"]["state"], "scheduled");
+
+    // API-15-046 动作提交：If-Match、reason、evidence_ids、审批
+    let k = key();
+    let p2 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.escalate_hours",
+                "scope_key": env.site_id.to_string(),
+                "value": {"hours": 4},
+                "starts_at": "2026-12-24T09:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(p2.status, 200, "{}", p2.body);
+    let p2_id = Uuid::parse_str(p2.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let no_ifmatch = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p2_id}/sm1505-1-a01"),
+            Some(json!({"reason": "提交"})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(no_ifmatch.status, 428, "{}", no_ifmatch.body);
+    let k = key();
+    let stale = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p2_id}/sm1505-1-a01"),
+            Some(json!({"reason": "提交"})),
+            Some(&k),
+            Some(99),
+        )
+        .await;
+    assert_eq!(stale.status, 412, "{}", stale.body);
+    let k = key();
+    let bad_evidence = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p2_id}/sm1505-1-a01"),
+            Some(json!({"reason": "提交", "evidence_ids": [Uuid::new_v4()]})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(bad_evidence.status, 422, "{}", bad_evidence.body);
+    assert_eq!(bad_evidence.body["code"], "15_046_EVIDENCE");
+    let file = insert_file(&env.pool, Some(env.admin_account_id), "ready").await;
+    let k = key();
+    let ok_action = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p2_id}/sm1505-1-a01"),
+            Some(json!({"reason": "提交", "evidence_ids": [file]})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(ok_action.status, 200, "{}", ok_action.body);
+    assert_eq!(ok_action.body["data"]["state"], "scheduled");
+    assert_eq!(ok_action.body["data"]["row_version"], 2);
+
+    // Worker A03：结束旧版并切换（同键同范围旧 active 变 expired）
+    // 先让 approval.node_days 新版本（08:00 开始）到达生效
+    let p3 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.node_days",
+                "scope_key": env.site_id.to_string(),
+                "value": {"days": 3},
+                "starts_at": "2026-12-24T10:00:00Z"
+            })),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(p3.status, 200, "{}", p3.body);
+    let p3_id = Uuid::parse_str(p3.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let s3 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p3_id, "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(s3.status, 200, "{}", s3.body);
+    let changed = hope_settings::run_due_setting_transitions(
+        &env.pool,
+        env.now + Duration::hours(3) + Duration::minutes(10),
+    )
+    .await
+    .unwrap();
+    assert!(changed.contains(&p3_id), "新版本应生效");
+    let old_state: String = sqlx::query_scalar("SELECT state FROM sys_setting WHERE id = $1")
+        .bind(preview1)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let new_state: String = sqlx::query_scalar("SELECT state FROM sys_setting WHERE id = $1")
+        .bind(p3_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(old_state, "expired", "旧生效版本必须结束");
+    assert_eq!(new_state, "active", "新版本必须切换生效");
+    let switch_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE object_id = $1 AND actor_ref = 'system:worker' AND reason = '结束旧版并切换'",
+    )
+    .bind(preview1)
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(worker_audit, 1);
+    assert_eq!(switch_audit, 1);
 
-    // 未来版本可提交后取消
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/ops/settings/preview",
-        Some(&env.admin_token),
-        Some(json!({
-            "param_key": format!("approval.remind_ratio.{}", env.suffix),
-            "scope_key": env.site_id.to_string(),
-            "value": {"ratio": "0.8"},
-            "starts_at": "2026-12-25T07:00:00Z"
-        })),
-        Some("setting-preview-2"),
-        None,
+    // Worker A04：scheduled 到期失效（直接写入带 ends_at 的排期记录）
+    let exp_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO sys_setting (param_key, scope_type, scope_key, revision, value_spec, starts_at, ends_at, operator_id, state)
+        VALUES ('approval.remind_ratio', 'site', $1, 99, '{"ratio":"0.5"}'::jsonb, $2, $3, $4, 'scheduled')
+        RETURNING id
+        "#,
     )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let preview2 = Uuid::parse_str(body["data"]["preview_id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/ops/settings",
-        Some(&env.admin_token),
-        Some(json!({"preview_id": preview2, "approval_id": null})),
-        Some("setting-submit-2"),
-        None,
+    .bind(env.site_id.to_string())
+    .bind(env.now + Duration::hours(2))
+    .bind(env.now + Duration::hours(3))
+    .bind(env.admin_account_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let changed = hope_settings::run_due_setting_transitions(
+        &env.pool,
+        env.now + Duration::hours(3) + Duration::minutes(30),
     )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let rv = body["data"]["row_version"].as_i64().unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/ops/actions/sys-setting/{preview2}/sm1505-1-a02"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "取消未生效版本"})),
-        Some("setting-cancel-2"),
-        Some(rv),
+    .await
+    .unwrap();
+    assert!(changed.contains(&exp_id));
+    let exp_state: String = sqlx::query_scalar("SELECT state FROM sys_setting WHERE id = $1")
+        .bind(exp_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(exp_state, "expired");
+
+    // 取消动作（API-15-047）与状态拒绝
+    let p4 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.remind_ratio",
+                "scope_key": env.site_id.to_string(),
+                "value": {"ratio": "0.8"},
+                "starts_at": "2026-12-25T07:00:00Z"
+            })),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(p4.status, 200, "{}", p4.body);
+    let p4_id = Uuid::parse_str(p4.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let s4 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p4_id, "approval_id": null})),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(s4.status, 200, "{}", s4.body);
+    let k = key();
+    let cancel = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p4_id}/sm1505-1-a02"),
+            Some(json!({"reason": "取消未生效版本"})),
+            Some(&k),
+            Some(2),
+        )
+        .await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+    assert_eq!(cancel.body["data"]["state"], "canceled");
+    let k = key();
+    let cancel_again = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/ops/actions/sys-setting/{p4_id}/sm1505-1-a02"),
+            Some(json!({"reason": "重复取消"})),
+            Some(&k),
+            Some(3),
+        )
+        .await;
+    assert_eq!(cancel_again.status, 422, "{}", cancel_again.body);
+    assert_eq!(cancel_again.body["code"], "15_047_STATE");
+
+    // 预览过期：超过 30 分钟不可提交
+    let p5 = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "approval.node_days",
+                "scope_key": env.site_id.to_string(),
+                "value": {"days": 5},
+                "starts_at": "2026-12-25T07:00:00Z"
+            })),
+            Some(&key()),
+            None,
+        )
+        .await;
+    assert_eq!(p5.status, 200, "{}", p5.body);
+    let p5_id = Uuid::parse_str(p5.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    env.clock.advance(Duration::minutes(31));
+    let k = key();
+    let expired_preview = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings",
+            Some(json!({"preview_id": p5_id, "approval_id": null})),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(expired_preview.status, 422, "{}", expired_preview.body);
+    assert_eq!(expired_preview.body["code"], "15_004_PREVIEW");
+
+    // 敏感参数预览审计不保存明文/凭据引用原值
+    env.clock.set(env.now);
+    let k = key();
+    let sensitive = env
+        .acall(
+            Method::POST,
+            "/api/v1/ops/settings/preview",
+            Some(json!({
+                "param_key": "finance.bank_account",
+                "scope_key": env.site_id.to_string(),
+                "value": {"credential_ref": "vault://bank/prod-001"},
+                "starts_at": "2026-12-24T07:00:00Z"
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(sensitive.status, 200, "{}", sensitive.body);
+    let sensitive_id =
+        Uuid::parse_str(sensitive.body["data"]["preview_id"].as_str().unwrap()).unwrap();
+    let leak: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE object_id = $1 AND changes::text LIKE '%vault://bank/prod-001%'",
     )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["state"], "canceled");
+    .bind(sensitive_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(leak, 0, "敏感参数审计必须脱敏");
 
     // 字典
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/definitions/sys-dict-item",
-        Some(&env.admin_token),
-        Some(json!({
-            "group_code": "industry",
-            "code": format!("software-{}", env.suffix),
-            "label": "软件",
-            "parent_id": null,
-            "sort": 1
-        })),
-        Some("dict-create"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let dict_id = Uuid::parse_str(body["data"]["id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::PATCH,
-        &format!("/api/v1/staff/records/sys-dict-item/{dict_id}"),
-        Some(&env.admin_token),
-        Some(json!({"label": "软件与信息服务", "sort": 2})),
-        Some("dict-update"),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/sys-dict-item/{dict_id}/sm1510-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "停用字典项"})),
-        Some("dict-disable"),
-        Some(2),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["active"], false);
+    let k = key();
+    let dict = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/definitions/sys-dict-item",
+            Some(json!({
+                "group_code": "industry",
+                "code": format!("software-{}", env.suffix),
+                "label": "软件",
+                "parent_id": null,
+                "sort": 1
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(dict.status, 200, "{}", dict.body);
+    let dict_id = Uuid::parse_str(dict.body["data"]["id"].as_str().unwrap()).unwrap();
+    let k = key();
+    let upd = env
+        .acall(
+            Method::PATCH,
+            &format!("/api/v1/staff/records/sys-dict-item/{dict_id}"),
+            Some(json!({"label": "软件与信息服务", "sort": 2})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(upd.status, 200, "{}", upd.body);
+    let k = key();
+    let dis = env
+        .acall(
+            Method::POST,
+            &format!("/api/v1/staff/actions/sys-dict-item/{dict_id}/sm1510-1-a01"),
+            Some(json!({"reason": "停用"})),
+            Some(&k),
+            Some(2),
+        )
+        .await;
+    assert_eq!(dis.status, 200, "{}", dis.body);
+    assert_eq!(dis.body["data"]["active"], false);
 
-    // 工作日历与例外日
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/calendars",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": format!("CAL-{}", env.suffix),
-            "timezone": "Asia/Shanghai",
-            "valid_from": "2026-01-01",
-            "shifts": [{"weekday": 1, "start": "09:00", "end": "18:00"}]
-        })),
-        Some("calendar-create"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let calendar_id = Uuid::parse_str(body["data"]["id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::PUT,
-        &format!("/api/v1/staff/calendars/{calendar_id}/exception"),
-        Some(&env.admin_token),
-        Some(json!({
-            "work_date": "2026-12-26",
-            "is_workday": true,
-            "shifts": [{"weekday": 6, "start": "09:00", "end": "18:00"}],
-            "reason": "调休工作日"
-        })),
-        Some("calendar-exception"),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["work_date"], "2026-12-26");
+    env.cleanup().await;
+}
 
-    // 站点档案、配置与状态机
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        "/api/v1/staff/sites",
-        Some(&env.admin_token),
-        Some(json!({
-            "code": format!("SITE-{}", env.suffix),
-            "name": "品牌官网",
-            "company": "品牌企业",
-            "contacts": {"phone": "010-12345678", "address": "北京"},
-            "branding": {"theme": "blue"},
-            "seo": {"title": "品牌", "description": "描述", "indexable": true},
-            "portal_policy": {"enabled": true, "registration": true, "review": true}
-        })),
-        Some("site-create"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let site_id = Uuid::parse_str(body["data"]["site_id"].as_str().unwrap()).unwrap();
-    let (status, body, _) = call(
-        &env.app,
-        Method::PATCH,
-        &format!("/api/v1/staff/records/cms-site/{site_id}"),
-        Some(&env.admin_token),
-        Some(json!({"name": "品牌官网新版", "company": null, "contacts": null, "seo": null})),
-        Some("site-update"),
-        Some(1),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["row_version"], 2);
-    let (status, body, _) = call(
-        &env.app,
-        Method::PATCH,
-        &format!("/api/v1/staff/sites/{site_id}/branding"),
-        Some(&env.admin_token),
-        Some(json!({
-            "branding": {"theme": "dark"},
-            "portal_policy": {"enabled": false, "registration": false, "review": true}
-        })),
-        Some("site-branding"),
-        Some(2),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["row_version"], 3);
-    let (status, body, _) = call(
-        &env.app,
-        Method::POST,
-        &format!("/api/v1/staff/actions/cms-site/{site_id}/sm0101-1-a01"),
-        Some(&env.admin_token),
-        Some(json!({"reason": "站点上线"})),
-        Some("site-enable"),
-        Some(3),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["status"], "active");
+// ---------------------------------------------------------------------------
+// IT-15-03 日历班次/锁定/复制与初始化档案
+// ---------------------------------------------------------------------------
 
-    // 企业初始化档案：首次 0 版本成功，过期版本 412
-    let (status, body, _) = call(
-        &env.app,
-        Method::PUT,
-        "/api/v1/staff/company-profile",
-        Some(&env.admin_token),
-        Some(json!({
-            "default_entity_id": env.entity_id,
-            "brand": "官网1223",
-            "logo_id": null,
-            "timezone": "Asia/Shanghai",
-            "locale": "zh-CN",
-            "currency": "CNY",
-            "expected_version": 0
-        })),
-        Some("profile-save"),
-        None,
+#[tokio::test]
+async fn it_15_03_calendar_profile() {
+    let env = TestEnv::setup().await;
+    // 非法时区
+    let k = key();
+    let bad_tz = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/calendars",
+            Some(json!({
+                "code": format!("CAL-{}", env.suffix),
+                "timezone": "Mars/Olympus",
+                "valid_from": "2026-01-01",
+                "shifts": [{"weekday": 1, "start": "09:00", "end": "18:00"}]
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(bad_tz.status, 422, "{}", bad_tz.body);
+    // 班次重叠
+    let cal_code = format!("CAL-{}", env.suffix);
+    let k = key();
+    let overlap = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/calendars",
+            Some(json!({
+                "code": cal_code,
+                "timezone": "Asia/Shanghai",
+                "valid_from": "2026-01-01",
+                "shifts": [
+                    {"weekday": 1, "start": "09:00", "end": "12:00"},
+                    {"weekday": 1, "start": "11:00", "end": "15:00"}
+                ]
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(overlap.status, 409, "{}", overlap.body);
+    assert_eq!(overlap.body["code"], "15_006_SHIFT");
+    // 正常创建版本 1
+    let k = key();
+    let created = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/calendars",
+            Some(json!({
+                "code": cal_code,
+                "timezone": "Asia/Shanghai",
+                "valid_from": "2026-01-01",
+                "shifts": [{"weekday": 1, "start": "09:00", "end": "18:00"}]
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    assert_eq!(created.body["data"]["revision"], 1);
+    let cal1 = Uuid::parse_str(created.body["data"]["id"].as_str().unwrap()).unwrap();
+    // 休息日带班次拒绝
+    let k = key();
+    let rest_with_shift = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/calendars/{cal1}/exception"),
+            Some(json!({
+                "work_date": "2026-12-26",
+                "is_workday": false,
+                "shifts": [{"weekday": 6, "start": "09:00", "end": "18:00"}],
+                "reason": "休息日"
+            })),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(rest_with_shift.status, 422, "{}", rest_with_shift.body);
+    assert_eq!(rest_with_shift.body["code"], "15_129_SHIFT_INVALID");
+    // 工作日班次重叠拒绝
+    let k = key();
+    let ex_overlap = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/calendars/{cal1}/exception"),
+            Some(json!({
+                "work_date": "2026-12-26",
+                "is_workday": true,
+                "shifts": [
+                    {"weekday": 6, "start": "09:00", "end": "12:00"},
+                    {"weekday": 6, "start": "11:30", "end": "18:00"}
+                ],
+                "reason": "调休"
+            })),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(ex_overlap.status, 422, "{}", ex_overlap.body);
+    assert_eq!(ex_overlap.body["code"], "15_129_SHIFT_INVALID");
+    // 正常例外日
+    let k = key();
+    let ex_ok = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/calendars/{cal1}/exception"),
+            Some(json!({
+                "work_date": "2026-12-26",
+                "is_workday": true,
+                "shifts": [{"weekday": 6, "start": "09:00", "end": "18:00"}],
+                "reason": "调休工作日"
+            })),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(ex_ok.status, 200, "{}", ex_ok.body);
+    let day_id = ex_ok.body["data"]["id"].as_str().unwrap().to_string();
+    // 更新例外日：审计 before 包含完整 shifts
+    let k = key();
+    let ex_rest = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/calendars/{cal1}/exception"),
+            Some(json!({
+                "work_date": "2026-12-26",
+                "is_workday": false,
+                "shifts": [],
+                "reason": "恢复休息"
+            })),
+            Some(&k),
+            Some(2),
+        )
+        .await;
+    assert_eq!(ex_rest.status, 200, "{}", ex_rest.body);
+    let audit_changes: Option<Value> = sqlx::query_scalar(
+        "SELECT changes FROM sys_audit WHERE object_id = $1::uuid AND action = 'sys_calendar.exception' ORDER BY happened_at DESC, id DESC LIMIT 1",
     )
-    .await;
-    assert!(status == 200 || status == 412, "{body}");
-    if status == 200 {
-        let (status, body, _) = call(
-            &env.app,
+    .bind(&day_id)
+    .fetch_optional(&env.pool)
+    .await
+    .unwrap();
+    let changes = audit_changes.expect("calendar audit");
+    assert_eq!(changes["before"]["is_workday"], true);
+    assert!(
+        changes["before"]["shifts"].is_array(),
+        "before 必须包含完整班次"
+    );
+    // 新版本：锁定旧版并复制既有例外日
+    let k = key();
+    let created2 = env
+        .acall(
+            Method::POST,
+            "/api/v1/staff/calendars",
+            Some(json!({
+                "code": cal_code,
+                "timezone": "Asia/Shanghai",
+                "valid_from": "2026-02-01",
+                "shifts": [{"weekday": 1, "start": "09:00", "end": "18:00"}]
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(created2.status, 200, "{}", created2.body);
+    assert_eq!(created2.body["data"]["revision"], 2);
+    let cal2 = Uuid::parse_str(created2.body["data"]["id"].as_str().unwrap()).unwrap();
+    let copied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_calendar_day WHERE calendar_id = $1 AND work_date = '2026-12-26'",
+    )
+    .bind(cal2)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(copied, 1, "新版本必须复制既有例外日");
+    let locked: bool = sqlx::query_scalar("SELECT locked FROM sys_calendar WHERE id = $1")
+        .bind(cal1)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert!(locked, "旧版本必须锁定");
+    let k = key();
+    let locked_write = env
+        .acall(
+            Method::PUT,
+            &format!("/api/v1/staff/calendars/{cal1}/exception"),
+            Some(json!({
+                "work_date": "2026-12-27",
+                "is_workday": false,
+                "shifts": null,
+                "reason": "不可写"
+            })),
+            Some(&k),
+            Some(3),
+        )
+        .await;
+    assert_eq!(locked_write.status, 409, "{}", locked_write.body);
+    assert_eq!(locked_write.body["code"], "15_129_CALENDAR_LOCKED");
+
+    // 初始化档案：时区/Logo/主体校验、ready_at 首次记录、版本冲突错误码
+    let k = key();
+    let bad_profile_tz = env
+        .acall(
             Method::PUT,
             "/api/v1/staff/company-profile",
-            Some(&env.admin_token),
+            Some(json!({
+                "default_entity_id": env.entity_id,
+                "brand": "官网1223",
+                "logo_id": null,
+                "timezone": "Invalid/Zone",
+                "locale": "zh-CN",
+                "currency": "CNY",
+                "expected_version": 0
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(bad_profile_tz.status, 422, "{}", bad_profile_tz.body);
+    let k = key();
+    let bad_logo = env
+        .acall(
+            Method::PUT,
+            "/api/v1/staff/company-profile",
+            Some(json!({
+                "default_entity_id": env.entity_id,
+                "brand": "官网1223",
+                "logo_id": Uuid::new_v4(),
+                "timezone": "Asia/Shanghai",
+                "locale": "zh-CN",
+                "currency": "CNY",
+                "expected_version": 0
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(bad_logo.status, 422, "{}", bad_logo.body);
+    let k = key();
+    let bad_entity = env
+        .acall(
+            Method::PUT,
+            "/api/v1/staff/company-profile",
+            Some(json!({
+                "default_entity_id": Uuid::new_v4(),
+                "brand": "官网1223",
+                "logo_id": null,
+                "timezone": "Asia/Shanghai",
+                "locale": "zh-CN",
+                "currency": "CNY",
+                "expected_version": 0
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(bad_entity.status, 422, "{}", bad_entity.body);
+    assert_eq!(bad_entity.body["code"], "15_128_ENTITY_INVALID");
+    let logo = insert_file(&env.pool, Some(env.admin_account_id), "ready").await;
+    let k = key();
+    let saved = env
+        .acall(
+            Method::PUT,
+            "/api/v1/staff/company-profile",
+            Some(json!({
+                "default_entity_id": env.entity_id,
+                "brand": "官网1223",
+                "logo_id": logo,
+                "timezone": "Asia/Shanghai",
+                "locale": "zh-CN",
+                "currency": "CNY",
+                "expected_version": 0
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let ready_at = saved.body["data"]["ready_at"].as_str().unwrap().to_string();
+    assert!(ready_at.ends_with("+08:00"));
+    env.clock.advance(Duration::minutes(10));
+    let k = key();
+    let saved2 = env
+        .acall(
+            Method::PUT,
+            "/api/v1/staff/company-profile",
+            Some(json!({
+                "default_entity_id": env.entity_id,
+                "brand": "官网1223-改",
+                "logo_id": logo,
+                "timezone": "Asia/Shanghai",
+                "locale": "zh-CN",
+                "currency": "CNY",
+                "expected_version": 1
+            })),
+            Some(&k),
+            None,
+        )
+        .await;
+    assert_eq!(saved2.status, 200, "{}", saved2.body);
+    assert_eq!(
+        saved2.body["data"]["ready_at"].as_str().unwrap(),
+        ready_at,
+        "ready_at 必须保留首次完成时间"
+    );
+    let k = key();
+    let stale = env
+        .acall(
+            Method::PUT,
+            "/api/v1/staff/company-profile",
             Some(json!({
                 "default_entity_id": env.entity_id,
                 "brand": "官网1223-旧版本",
@@ -1603,39 +3329,240 @@ async fn it_15_02_settings_dict_calendar_site_worker() {
                 "timezone": "Asia/Shanghai",
                 "locale": "zh-CN",
                 "currency": "CNY",
-                "expected_version": 0
+                "expected_version": 1
             })),
-            Some("profile-save-stale"),
+            Some(&k),
             None,
         )
         .await;
-        assert_eq!(status, 412, "{body}");
-    }
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(stale.body["code"], "15_128_PROFILE_CHANGED");
+
+    env.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
-// IT-15-03 迁移账号与运行账号分离
+// IT-09-04 G28 本人展示资料（客户本人、不改实名、头像校验与清除）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn it_15_03_migration_account_separation() {
-    let _guard = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        return;
-    };
-    let Ok(migrate_url) = std::env::var("MIGRATE_DATABASE_URL") else {
-        return;
-    };
-    let runtime = hope_db::connect(&database_url).await.unwrap();
-    let migrator = hope_db::connect(&migrate_url).await.unwrap();
+async fn it_09_04_me_profile_g28() {
+    let env = TestEnv::setup().await;
+    let site = create_site(&env, &format!("MP-{}", env.suffix)).await;
+    let customer = Uuid::new_v4();
+    let login = format!("mp-{}", env.suffix);
+    let (cust_acc, member) = create_customer(&env.pool, &login, customer, site).await;
+    let cust_login = login_customer(&env.app, &login, "Admin#12345").await;
+    assert_eq!(cust_login.status, 200, "{}", cust_login.body);
+    let token = cust_login.set_cookie_token();
+    let member_rv: i64 = sqlx::query_scalar("SELECT row_version FROM iam_member WHERE id = $1")
+        .bind(member)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    // 至少提交一项
+    let k = key();
+    let empty = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .bearer(Some(&token))
+        .body(json!({}))
+        .idem(&k)
+        .if_match(member_rv)
+        .send(&env.app)
+        .await;
+    assert_eq!(empty.status, 422, "{}", empty.body);
+    // 缺 If-Match
+    let k = key();
+    let no_ver = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .bearer(Some(&token))
+        .body(json!({"display_name": "昵称"}))
+        .idem(&k)
+        .send(&env.app)
+        .await;
+    assert_eq!(no_ver.status, 428, "{}", no_ver.body);
+    // 员工账号不可调用
+    let k = key();
+    let staff_call = env
+        .acall(
+            Method::PATCH,
+            "/api/v1/portal/me/profile",
+            Some(json!({"display_name": "员工"})),
+            Some(&k),
+            Some(1),
+        )
+        .await;
+    assert_eq!(staff_call.status, 403, "{}", staff_call.body);
+    // 正常修改显示名：仅改 iam_member，不改联系人实名/账号
+    let k = key();
+    let renamed = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .bearer(Some(&token))
+        .body(json!({"display_name": "  客户昵称  "}))
+        .idem(&k)
+        .if_match(member_rv)
+        .send(&env.app)
+        .await;
+    assert_eq!(renamed.status, 200, "{}", renamed.body);
+    assert_eq!(renamed.body["data"]["display_name"], "客户昵称");
+    assert_eq!(renamed.body["data"]["row_version"], member_rv + 1);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM iam_member WHERE id = $1")
+            .bind(member)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("客户昵称"));
+    // 头像：未就绪/非本人 → 422 09_088_AVATAR
+    let pending = insert_file(&env.pool, Some(cust_acc), "pending").await;
+    let others = insert_file(&env.pool, Some(env.admin_account_id), "ready").await;
+    for file in [pending, others] {
+        let k = key();
+        let r = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+            .bearer(Some(&token))
+            .body(json!({"avatar_id": file}))
+            .idem(&k)
+            .if_match(member_rv + 1)
+            .send(&env.app)
+            .await;
+        assert_eq!(r.status, 422, "{}", r.body);
+        assert_eq!(r.body["code"], "09_088_AVATAR");
+    }
+    let mine = insert_file(&env.pool, Some(cust_acc), "ready").await;
+    let k = key();
+    let with_avatar = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .bearer(Some(&token))
+        .body(json!({"avatar_id": mine}))
+        .idem(&k)
+        .if_match(member_rv + 1)
+        .send(&env.app)
+        .await;
+    assert_eq!(with_avatar.status, 200, "{}", with_avatar.body);
+    assert_eq!(with_avatar.body["data"]["avatar_id"], mine.to_string());
+    // null 清除头像
+    let k = key();
+    let cleared = Req::new(Method::PATCH, "/api/v1/portal/me/profile")
+        .bearer(Some(&token))
+        .body(json!({"avatar_id": null}))
+        .idem(&k)
+        .if_match(member_rv + 2)
+        .send(&env.app)
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert!(cleared.body["data"]["avatar_id"].is_null());
+    assert_eq!(cleared.body["data"]["row_version"], member_rv + 3);
+    // 审计记录前后摘要
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'portal.me_profile' AND result = 'allow' AND object_id = $1 AND customer_id = $2",
+    )
+    .bind(member)
+    .bind(customer)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 3);
+
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-15-04 迁移账号分离、审计只追加（含 TRUNCATE）、回退脚本演练
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_15_04_migration_separation_audit_rollback() {
+    let env = TestEnv::setup().await;
+    // 迁移账号与运行账号分离
+    let runtime = hope_db::connect(&env.runtime_url).await.unwrap();
+    let migrator = hope_db::connect(&env.migrate_url).await.unwrap();
     let runtime_user = hope_db::migrate::current_user(&runtime).await.unwrap();
     let migrator_user = hope_db::migrate::current_user(&migrator).await.unwrap();
     assert_ne!(runtime_user, migrator_user);
     assert!(!hope_db::migrate::runtime_has_ddl(&runtime).await.unwrap());
     assert!(hope_db::migrate::runtime_has_ddl(&migrator).await.unwrap());
+    let violations = hope_db::migrate::runtime_privilege_violations(&runtime)
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "运行账号权限面违规: {violations:?}");
     let ddl = sqlx::query("CREATE TABLE should_not_exist_b1 (id int)")
         .execute(&runtime)
         .await;
     assert!(ddl.is_err(), "运行账号不得具备 DDL 权限");
-    let _ = StatusCode::OK;
+    assert!(
+        !hope_db::migrate::has_table_privilege(&runtime, "sys_audit", "TRUNCATE")
+            .await
+            .unwrap()
+    );
+    // 审计只追加：运行账号 UPDATE/DELETE/TRUNCATE 均失败
+    let audit_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO sys_audit (trace_key, actor_ref, action, object_type, result, happened_at) VALUES ($1, 't', 'x.test', 'org_dept', 'allow', $2) RETURNING id",
+    )
+    .bind(key())
+    .bind(env.now)
+    .fetch_one(&runtime)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query("UPDATE sys_audit SET reason = 'x' WHERE id = $1")
+            .bind(audit_id)
+            .execute(&runtime)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM sys_audit WHERE id = $1")
+            .bind(audit_id)
+            .execute(&runtime)
+            .await
+            .is_err()
+    );
+    // TRUNCATE 由触发器阻断（迁移账号可执行，但触发器拒绝）
+    assert!(
+        sqlx::query("TRUNCATE sys_audit")
+            .execute(&migrator)
+            .await
+            .is_err()
+    );
+
+    // 回退脚本演练：迁移账号执行补偿脚本 → 新增结构移除、org_admin 规则恢复 → 重新迁移成功
+    let rollback = include_str!("../../../scripts/db/b1_remediation_rollback.sql");
+    sqlx::raw_sql(rollback)
+        .execute(&migrator)
+        .await
+        .expect("rollback script");
+    let has_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'iam_session' AND column_name = 'mfa_verified')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!has_col, "回退后 mfa_verified 列应移除");
+    let has_file: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'sys_file')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(!has_file, "回退后 sys_file 应移除");
+    let restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_rule ru JOIN iam_role r ON r.id = ru.role_id WHERE r.code = 'org_admin' AND ru.resource IN ('iam_member', 'sys_audit')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(
+        restored, 2,
+        "回退应恢复 org_admin 原规则（含 iam_member/sys_audit）"
+    );
+    hope_db::migrate::migrate_with_pool(&migrator)
+        .await
+        .expect("re-apply migration");
+    let has_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'iam_session' AND column_name = 'mfa_verified')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(has_col, "重新迁移后结构应恢复");
+
+    let _ = runtime.close().await;
+    let _ = migrator.close().await;
+    env.cleanup().await;
 }

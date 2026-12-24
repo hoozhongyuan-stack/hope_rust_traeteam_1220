@@ -4,7 +4,7 @@ use hope_core::{ApiError, TargetObject};
 use hope_iam::models::TransitionReq;
 use hope_settings::{
     CalendarException, CompanyProfile, CreateCalendar, CreateDictItem, CreateEntity,
-    SettingPreview, SettingSubmit, UpdateDictItem,
+    SettingPreview, SettingSubmit, SubmitMode, UpdateDictItem,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -15,6 +15,7 @@ use crate::handlers::{
     WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
 };
 use crate::state::AppState;
+use crate::svc_try;
 
 fn api_err(req_id: &str, e: ApiError) -> ApiErr {
     map_err(req_id, e)
@@ -74,10 +75,12 @@ pub async fn create_entity(
         resource: "sys_entity",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "sys_entity", "create").await?;
-    let mut tx = match start_write(&state, &principal, "sys_entity.create", &headers, &body)
+    let action = "sys_entity.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -86,20 +89,18 @@ pub async fn create_entity(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_settings::create_entity(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_entity",
+        None,
+        hope_settings::create_entity(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "sys_entity", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_entity.create",
-        &headers,
-        "sys_entity",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"id": id, "active": true})))
 }
 
@@ -108,13 +109,21 @@ pub async fn transition_entity(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "sys_entity", id, &act).await?;
-    let mut tx = match start_write(&state, &principal, "sys_entity.transition", &headers, &body)
+    let action = format!("sys_entity.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -123,27 +132,26 @@ pub async fn transition_entity(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, active, version, code, history_id) = hope_settings::transition_entity(
-        &mut tx,
-        &wctx,
-        id,
-        &act,
-        if_match(&headers),
-        &body.reason,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_entity.transition",
-        &headers,
+    let (id, active, version, code, history_id) = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
         "sys_entity",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        Some(id),
+        hope_settings::transition_entity(
+            &mut tx,
+            &wctx,
+            id,
+            &act,
+            if_match(&headers),
+            &body.reason
+        )
+        .await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "sys_entity", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({
@@ -199,7 +207,8 @@ pub async fn preview_setting(
         "preview",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "sys_setting.preview", &headers, &body)
+    let action = "sys_setting.preview";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -208,28 +217,27 @@ pub async fn preview_setting(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_settings::preview_setting(&mut tx, &wctx, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_setting",
+        None,
+        hope_settings::preview_setting(&mut tx, &wctx, &body).await
+    );
     let id = data
         .get("preview_id")
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| api_err(&req_id, ApiError::internal("preview id missing")))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_setting.preview",
-        &headers,
-        "sys_setting",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+    finish_write(&state, tx, &principal, action, &headers, "sys_setting", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
+/// API-15-004 提交配置版本（预览绑定校验、重叠校验、重大变更复核）。
 pub async fn submit_setting(
     State(state): State<AppState>,
     ctx: RequestCtx,
@@ -238,6 +246,7 @@ pub async fn submit_setting(
     ApiJson(body): ApiJson<SettingSubmit>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "sys_setting.submit";
     authorize_existing(
         &state,
         &req_id,
@@ -247,7 +256,7 @@ pub async fn submit_setting(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "sys_setting.submit", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -256,14 +265,30 @@ pub async fn submit_setting(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_settings::submit_setting(&mut tx, &wctx, &body)
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_setting",
+        Some(body.preview_id),
+        hope_settings::submit_setting(
+            &mut tx,
+            &wctx,
+            SubmitMode::Direct,
+            body.preview_id,
+            None,
+            "",
+            None,
+            body.approval_id
+        )
         .await
-        .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "sys_setting.submit",
+        action,
         &headers,
         "sys_setting",
         body.preview_id,
@@ -273,65 +298,84 @@ pub async fn submit_setting(
     Ok(ApiOk::new(&req_id, data))
 }
 
+/// API-15-046/047 参数版本提交/取消（If-Match + reason + evidence_ids + approval_id）。
 pub async fn transition_setting(
     State(state): State<AppState>,
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
+    if act != "sm1505-1-a01" && act != "sm1505-1-a02" {
+        return Err(api_err(
+            &req_id,
+            ApiError::state_conflict("15_000_STATE", "未定义状态动作"),
+        ));
+    }
     authorize_existing(&state, &req_id, &principal, "sys_setting", id, &act).await?;
-    let payload = json!({"id": id, "action": act, "reason": body.reason});
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "sys_setting.transition",
-        &headers,
-        &payload,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("sys_setting.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let data: Value = if act.ends_with("a01") {
-        hope_settings::submit_setting(
-            &mut tx,
-            &wctx,
-            &SettingSubmit {
-                preview_id: id,
-                approval_id: None,
-            },
-        )
-        .await
-        .map_err(|e| api_err(&req_id, e))?
-    } else if act.ends_with("a02") {
-        hope_settings::cancel_setting(&mut tx, &wctx, id, if_match(&headers), &body.reason)
+    let data: Value = if act == "sm1505-1-a01" {
+        svc_try!(
+            state,
+            req_id,
+            principal,
+            &action,
+            "sys_setting",
+            Some(id),
+            hope_settings::submit_setting(
+                &mut tx,
+                &wctx,
+                SubmitMode::Action,
+                id,
+                if_match(&headers),
+                &body.reason,
+                body.evidence_ids.as_deref(),
+                body.approval_id
+            )
             .await
-            .map_err(|e| api_err(&req_id, e))?
+        )
     } else {
-        return Err(api_err(
-            &req_id,
-            ApiError::state_conflict("15_000_STATE", "未定义状态动作"),
-        ));
+        svc_try!(
+            state,
+            req_id,
+            principal,
+            &action,
+            "sys_setting",
+            Some(id),
+            hope_settings::cancel_setting(
+                &mut tx,
+                &wctx,
+                id,
+                if_match(&headers),
+                &body.reason,
+                body.evidence_ids.as_deref(),
+                body.approval_id
+            )
+            .await
+        )
     };
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_setting.transition",
-        &headers,
-        "sys_setting",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+    finish_write(&state, tx, &principal, &action, &headers, "sys_setting", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -347,6 +391,7 @@ pub async fn create_dict_item(
         resource: "sys_dict_item",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(
@@ -358,7 +403,8 @@ pub async fn create_dict_item(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "sys_dict_item.create", &headers, &body)
+    let action = "sys_dict_item.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -367,14 +413,20 @@ pub async fn create_dict_item(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) = hope_settings::create_dict_item(&mut tx, &wctx, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_dict_item",
+        None,
+        hope_settings::create_dict_item(&mut tx, &wctx, &body).await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "sys_dict_item.create",
+        action,
         &headers,
         "sys_dict_item",
         id,
@@ -396,8 +448,9 @@ pub async fn update_dict_item(
     ApiJson(body): ApiJson<UpdateDictItem>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "sys_dict_item.update";
     authorize_existing(&state, &req_id, &principal, "sys_dict_item", id, "update").await?;
-    let mut tx = match start_write(&state, &principal, "sys_dict_item.update", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -406,15 +459,20 @@ pub async fn update_dict_item(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) =
-        hope_settings::update_dict_item(&mut tx, &wctx, id, if_match(&headers), &body)
-            .await
-            .map_err(|e| api_err(&req_id, e))?;
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_dict_item",
+        Some(id),
+        hope_settings::update_dict_item(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "sys_dict_item.update",
+        action,
         &headers,
         "sys_dict_item",
         id,
@@ -432,42 +490,51 @@ pub async fn transition_dict_item(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "sys_dict_item", id, &act).await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "sys_dict_item.transition",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("sys_dict_item.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, active, version, code, history_id) = hope_settings::transition_dict_item(
-        &mut tx,
-        &wctx,
-        id,
-        &act,
-        if_match(&headers),
-        &body.reason,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+    let (id, active, version, code, history_id) = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "sys_dict_item",
+        Some(id),
+        hope_settings::transition_dict_item(
+            &mut tx,
+            &wctx,
+            id,
+            &act,
+            if_match(&headers),
+            &body.reason
+        )
+        .await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "sys_dict_item.transition",
+        &action,
         &headers,
         "sys_dict_item",
         id,
@@ -498,6 +565,7 @@ pub async fn create_calendar(
         resource: "sys_calendar",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(
@@ -509,7 +577,8 @@ pub async fn create_calendar(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "sys_calendar.create", &headers, &body)
+    let action = "sys_calendar.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -518,20 +587,18 @@ pub async fn create_calendar(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, revision) = hope_settings::create_calendar(&mut tx, &wctx, &body)
+    let (id, revision) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_calendar",
+        None,
+        hope_settings::create_calendar(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "sys_calendar", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_calendar.create",
-        &headers,
-        "sys_calendar",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"id": id, "revision": revision})))
 }
 
@@ -544,25 +611,26 @@ pub async fn calendar_exception(
     ApiJson(body): ApiJson<CalendarException>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "sys_calendar.exception";
     authorize_existing(&state, &req_id, &principal, "sys_calendar", id, "exception").await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "sys_calendar.exception",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_settings::set_calendar_exception(&mut tx, &wctx, id, if_match(&headers), &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_calendar",
+        Some(id),
+        hope_settings::set_calendar_exception(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
     let day_id = data
         .get("id")
         .and_then(|v| v.as_str())
@@ -572,7 +640,7 @@ pub async fn calendar_exception(
         &state,
         tx,
         &principal,
-        "sys_calendar.exception",
+        action,
         &headers,
         "sys_calendar_day",
         day_id,
@@ -595,15 +663,17 @@ pub async fn company_profile(
             .fetch_optional(&state.pool)
             .await
             .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
+    // 档案为部署级单例：授权目标按当前档案/操作者主体判定，请求主体有效性由服务层校验（15_128_ENTITY_INVALID）。
     let target = TargetObject {
         resource: "sys_profile",
         id: existing_id.unwrap_or(Uuid::nil()),
-        entity_id: Some(body.default_entity_id),
+        entity_id: principal.entity_id,
         site_id: principal.site_id,
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "sys_profile", "save").await?;
-    let mut tx = match start_write(&state, &principal, "sys_profile.save", &headers, &body)
+    let action = "sys_profile.save";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -612,24 +682,22 @@ pub async fn company_profile(
     };
     let now = state.now();
     let wctx = hope_settings::service::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_settings::save_profile(&mut tx, &wctx, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "sys_profile",
+        existing_id,
+        hope_settings::save_profile(&mut tx, &wctx, &body).await
+    );
     let id = data
         .get("id")
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or_else(Uuid::nil);
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "sys_profile.save",
-        &headers,
-        "sys_profile",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+    finish_write(&state, tx, &principal, action, &headers, "sys_profile", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }

@@ -1,4 +1,4 @@
-use hope_core::{ApiError, AppResult};
+use hope_core::{ApiError, AppResult, FieldModes, apply_field_modes};
 use serde_json::{Map, Value};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -46,8 +46,10 @@ pub async fn load_replay(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::conflict("KEY_CONFLICT", "幂等结果对象不存在"))?;
     let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
+    scrub_public(&mut value);
+    // 重放默认按最保守字段策略掩码联系方式，不返回未授权明文。
+    apply_field_modes(&mut value, &FieldModes::default());
     if let Some(map) = value.as_object_mut() {
-        scrub(map);
         map.insert("replayed".into(), Value::Bool(true));
         if *alias != "id" {
             map.insert((*alias).to_string(), Value::String(object_id.to_string()));
@@ -62,7 +64,7 @@ fn scrub(map: &mut Map<String, Value>) {
     }
 }
 
-/// 公开读取视图脱敏：移除口令/令牌/挑战摘要等凭据字段。
+/// 公开读取视图脱敏：移除口令/令牌/挑战摘要等凭据字段（字段可见性由调用方按权限应用）。
 pub fn scrub_public(value: &mut Value) {
     if let Some(map) = value.as_object_mut() {
         scrub(map);

@@ -50,6 +50,8 @@ pub struct CreatePosition {
 pub struct PositionRoles {
     pub dept_id: Uuid,
     pub role_ids: Vec<Uuid>,
+    /// 敏感角色（如 org_admin）需独立复核审批单
+    pub approval_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -122,8 +124,21 @@ pub struct CreateAccount {
 #[serde(deny_unknown_fields)]
 pub struct CompletePassword {
     pub challenge_id: Uuid,
-    pub token: String,
+    pub proof: String,
     pub new_password: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyMfa {
+    pub challenge_id: Uuid,
+    pub proof: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonReq {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -192,20 +207,31 @@ pub struct AccessCheck {
 pub struct TransitionReq {
     pub reason: String,
     pub evidence_ids: Option<Vec<Uuid>>,
+    /// 批量停用/需事前批准时提供的复核单
+    pub approval_id: Option<Uuid>,
+}
+
+fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeProfile {
     pub display_name: Option<String>,
-    pub avatar_id: Option<Uuid>,
+    /// 缺省=不修改；null=清除头像；值=绑定本人已核验图片
+    #[serde(default, deserialize_with = "double_option")]
+    pub avatar_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextSwitch {
-    pub customer_id: Uuid,
-    pub site_id: Uuid,
+    pub member_id: Uuid,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -234,13 +234,6 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "交接明细·重派",
     ),
     p(
-        "API-09-050",
-        "api.09.050",
-        "iam_account",
-        "sm0909-1-a01",
-        "登录账号·激活",
-    ),
-    p(
         "API-09-051",
         "api.09.051",
         "iam_account",
@@ -317,6 +310,13 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "org_dept",
         "read",
         "组织部门详情",
+    ),
+    p(
+        "API-09-072",
+        "api.09.072",
+        "org_position",
+        "read",
+        "岗位详情",
     ),
     p(
         "API-09-074",
@@ -673,6 +673,8 @@ mod tests {
             assert!(!p.resource.is_empty() && !p.action.is_empty());
         }
         assert!(find_by_api_id("API-09-085").is_some());
+        assert!(find_by_api_id("API-09-072").is_some());
+        assert!(find_by_api_id("API-09-050").is_none());
         assert!(find_by_api_id("API-15-128").is_some());
     }
 }

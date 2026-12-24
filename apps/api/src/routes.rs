@@ -13,6 +13,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/ops/readiness", get(settings::readiness))
         // 认证
         .route("/api/v1/auth/sessions", post(auth::login))
+        .route("/api/v1/auth/sessions/verify", post(auth::verify_mfa))
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/me", get(auth::me))
         .route(
@@ -21,6 +22,14 @@ pub fn router(state: AppState) -> Router {
         )
         // 模块 09：组织、员工、角色、规则、交接、账号
         .route("/api/v1/staff/departments", post(iam::create_dept))
+        .route(
+            "/api/v1/staff/records/org-dept/{id}",
+            get(records::get_org_dept).patch(iam::update_dept),
+        )
+        .route(
+            "/api/v1/staff/records/org-position/{id}",
+            get(records::get_org_position),
+        )
         .route(
             "/api/v1/staff/departments/{id}/parent",
             patch(iam::reparent_dept),
@@ -95,6 +104,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/actions/iam-role/{id}/{action}",
             post(iam::transition_role),
+        )
+        .route(
+            "/api/v1/staff/actions/iam-account/{id}/{action}",
+            post(iam::transition_account),
         )
         // 模块 15：主体、参数、字典、日历、初始化档案
         .route("/api/v1/staff/entities", post(settings::create_entity))

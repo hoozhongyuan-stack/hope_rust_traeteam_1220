@@ -4,7 +4,8 @@ use hope_core::{ApiError, TargetObject};
 use hope_iam::models::{
     AccessCheck, AssignHead, ContextSwitch, CreateAccount, CreateAssignment, CreateBinding,
     CreateDept, CreateEmployee, CreateHandover, CreatePosition, CreateRole, CreateRule, MeProfile,
-    PositionRoles, ReassignItem, ReparentDept, TransitionReq, UpdateEmployee, UpdateRole,
+    PositionRoles, ReasonReq, ReassignItem, ReparentDept, TransitionReq, UpdateDept,
+    UpdateEmployee, UpdateRole,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use crate::handlers::{
     WriteStart, authorize_existing, authorize_target, finish_write, if_match, start_write,
 };
 use crate::state::AppState;
+use crate::svc_try;
 
 fn api_err(req_id: &str, e: ApiError) -> ApiErr {
     map_err(req_id, e)
@@ -47,7 +49,8 @@ pub async fn create_dept(
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "org_dept", "create").await?;
-    let mut tx = match start_write(&state, &principal, "org_dept.create", &headers, &body)
+    let action = "org_dept.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -56,21 +59,57 @@ pub async fn create_dept(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_dept(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_dept",
+        None,
+        hope_iam::create_dept(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_dept.create",
-        &headers,
-        "org_dept",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"dept_id": id, "id": id})))
+}
+
+pub async fn update_dept(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    ApiJson(body): ApiJson<UpdateDept>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let action = "org_dept.update";
+    authorize_existing(&state, &req_id, &principal, "org_dept", id, "update").await?;
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_dept",
+        Some(id),
+        hope_iam::update_dept(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(
+        &req_id,
+        json!({"id": id, "row_version": version}),
+    ))
 }
 
 pub async fn reparent_dept(
@@ -82,8 +121,9 @@ pub async fn reparent_dept(
     ApiJson(body): ApiJson<ReparentDept>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "org_dept.reparent";
     authorize_existing(&state, &req_id, &principal, "org_dept", id, "reparent").await?;
-    let mut tx = match start_write(&state, &principal, "org_dept.reparent", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -92,21 +132,18 @@ pub async fn reparent_dept(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) =
-        hope_iam::reparent_dept(&mut tx, &wctx, id, if_match(&headers), body.parent_id)
-            .await
-            .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_dept.reparent",
-        &headers,
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
         "org_dept",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        Some(id),
+        hope_iam::reparent_dept(&mut tx, &wctx, id, if_match(&headers), body.parent_id).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_dept", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({"id": id, "parent_id": body.parent_id, "row_version": version}),
@@ -122,8 +159,9 @@ pub async fn set_head(
     ApiJson(body): ApiJson<AssignHead>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "org_dept.head";
     authorize_existing(&state, &req_id, &principal, "org_dept", id, "head").await?;
-    let mut tx = match start_write(&state, &principal, "org_dept.head", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -132,17 +170,17 @@ pub async fn set_head(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let head_id = hope_iam::set_head(&mut tx, &wctx, id, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_dept.head",
-        &headers,
+    let head_id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
         "org_head",
-        head_id,
+        None,
+        hope_iam::set_head(&mut tx, &wctx, id, &body).await
+    );
+    finish_write(
+        &state, tx, &principal, action, &headers, "org_head", head_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
@@ -164,6 +202,7 @@ pub async fn create_position(
         resource: "org_position",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(
@@ -175,7 +214,8 @@ pub async fn create_position(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "org_position.create", &headers, &body)
+    let action = "org_position.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -184,20 +224,18 @@ pub async fn create_position(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_position(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_position",
+        None,
+        hope_iam::create_position(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_position", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_position.create",
-        &headers,
-        "org_position",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"position_id": id, "id": id})))
 }
 
@@ -210,6 +248,7 @@ pub async fn position_roles(
     ApiJson(body): ApiJson<PositionRoles>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "org_position.config_roles";
     authorize_existing(
         &state,
         &req_id,
@@ -219,50 +258,7 @@ pub async fn position_roles(
         "config_roles",
     )
     .await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_position.config_roles",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
-    {
-        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
-        WriteStart::Tx(tx) => tx,
-    };
-    let now = state.now();
-    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_iam::update_position_roles(&mut tx, &wctx, id, if_match(&headers), &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_position.config_roles",
-        &headers,
-        "org_position",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
-}
-
-pub async fn transition_dept(
-    State(state): State<AppState>,
-    ctx: RequestCtx,
-    headers: HeaderMap,
-    Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
-    ApiJson(body): ApiJson<TransitionReq>,
-) -> ApiResult {
-    let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
-    authorize_existing(&state, &req_id, &principal, "org_dept", id, &act).await?;
-    let mut tx = match start_write(&state, &principal, "org_dept.transition", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -271,20 +267,61 @@ pub async fn transition_dept(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out = hope_iam::transition_dept(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_position",
+        Some(id),
+        hope_iam::update_position_roles(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_position", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_dept.transition",
-        &headers,
+    Ok(ApiOk::new(&req_id, data))
+}
+
+pub async fn transition_dept(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<TransitionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    authorize_existing(&state, &req_id, &principal, "org_dept", id, &act).await?;
+    let action = format!("org_dept.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
         "org_dept",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        Some(id),
+        hope_iam::transition_dept(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "org_dept", id)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!(out)))
 }
 
@@ -293,36 +330,44 @@ pub async fn transition_position(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "org_position", id, &act).await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_position.transition",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("org_position.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out =
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "org_position",
+        Some(id),
         hope_iam::transition_position(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
-            .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "org_position.transition",
+        &action,
         &headers,
         "org_position",
         id,
@@ -348,6 +393,7 @@ pub async fn create_employee(
         resource: "org_employee",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(
@@ -359,7 +405,8 @@ pub async fn create_employee(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "org_employee.create", &headers, &body)
+    let action = "org_employee.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -368,20 +415,18 @@ pub async fn create_employee(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_employee(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_employee",
+        None,
+        hope_iam::create_employee(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_employee", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_employee.create",
-        &headers,
-        "org_employee",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"employee_id": id, "id": id})))
 }
 
@@ -394,8 +439,9 @@ pub async fn update_employee(
     ApiJson(body): ApiJson<UpdateEmployee>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "org_employee.update";
     authorize_existing(&state, &req_id, &principal, "org_employee", id, "update").await?;
-    let mut tx = match start_write(&state, &principal, "org_employee.update", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -404,20 +450,18 @@ pub async fn update_employee(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) = hope_iam::update_employee(&mut tx, &wctx, id, if_match(&headers), &body)
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_employee",
+        Some(id),
+        hope_iam::update_employee(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_employee", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_employee.update",
-        &headers,
-        "org_employee",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({"id": id, "row_version": version}),
@@ -433,6 +477,7 @@ pub async fn create_assignment(
     ApiJson(body): ApiJson<CreateAssignment>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "org_employee.assignment";
     authorize_existing(
         &state,
         &req_id,
@@ -442,29 +487,29 @@ pub async fn create_assignment(
         "assignment",
     )
     .await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_employee.assignment",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_assignment(&mut tx, &wctx, employee_id, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_assignment",
+        None,
+        hope_iam::create_assignment(&mut tx, &wctx, employee_id, &body).await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "org_employee.assignment",
+        action,
         &headers,
         "org_assignment",
         id,
@@ -487,6 +532,7 @@ pub async fn create_handover(
         id: Uuid::nil(),
         owner_employee_id: Some(body.employee_id),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(
@@ -498,7 +544,8 @@ pub async fn create_handover(
         "create",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "org_handover.create", &headers, &body)
+    let action = "org_handover.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -507,20 +554,18 @@ pub async fn create_handover(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_handover(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "org_handover",
+        None,
+        hope_iam::create_handover(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "org_handover", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "org_handover.create",
-        &headers,
-        "org_handover",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"handover_id": id, "id": id})))
 }
 
@@ -529,36 +574,44 @@ pub async fn transition_handover(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "org_handover", id, &act).await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_handover.transition",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("org_handover.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out =
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "org_handover",
+        Some(id),
         hope_iam::transition_handover(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
-            .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "org_handover.transition",
+        &action,
         &headers,
         "org_handover",
         id,
@@ -573,11 +626,11 @@ pub async fn transition_handover_item(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "org_handover_item", id, &act).await?;
     let (reassign, reason): (Option<ReassignItem>, String) = if act.ends_with("a03") {
         let parsed: ReassignItem = serde_json::from_value(body)
@@ -589,38 +642,45 @@ pub async fn transition_handover_item(
             .map_err(|e| api_err(&req_id, ApiError::bad_request(format!("请求体非法: {e}"))))?;
         (None, parsed.reason)
     };
-    let payload = json!({"id": id, "action": act, "reason": reason, "receiver_id": reassign.as_ref().map(|r| r.receiver_id)});
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_handover_item.transition",
-        &headers,
-        &payload,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("org_handover_item.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": reason,
+        "receiver_id": reassign.as_ref().map(|r| r.receiver_id)
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out = hope_iam::transition_handover_item(
-        &mut tx,
-        &wctx,
-        id,
-        &act,
-        if_match(&headers),
-        reassign.as_ref(),
-        &reason,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "org_handover_item",
+        Some(id),
+        hope_iam::transition_handover_item(
+            &mut tx,
+            &wctx,
+            id,
+            &act,
+            if_match(&headers),
+            reassign.as_ref(),
+            &reason,
+        )
+        .await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "org_handover_item.transition",
+        &action,
         &headers,
         "org_handover_item",
         id,
@@ -635,36 +695,44 @@ pub async fn transition_employee(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "org_employee", id, &act).await?;
-    let mut tx = match start_write(
-        &state,
-        &principal,
-        "org_employee.transition",
-        &headers,
-        &body,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?
+    let action = format!("org_employee.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out =
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "org_employee",
+        Some(id),
         hope_iam::transition_employee(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
             .await
-            .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "org_employee.transition",
+        &action,
         &headers,
         "org_employee",
         id,
@@ -687,6 +755,7 @@ pub async fn create_account(
     ApiJson(body): ApiJson<CreateAccount>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "iam_account.create";
     authorize_existing(
         &state,
         &req_id,
@@ -696,7 +765,7 @@ pub async fn create_account(
         "account",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "iam_account.create", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -705,28 +774,31 @@ pub async fn create_account(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (account_id, expires_at) = hope_iam::create_account(&mut tx, &wctx, employee_id, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_account",
+        None,
+        hope_iam::create_account(&mut tx, &wctx, employee_id, if_match(&headers), &body).await
+    );
+    let account_id = data["account_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| api_err(&req_id, ApiError::internal("account id missing")))?;
     finish_write(
         &state,
         tx,
         &principal,
-        "iam_account.create",
+        action,
         &headers,
         "iam_account",
         account_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "account_id": account_id,
-            "id": account_id,
-            "expires_at": hope_core::format_beijing(expires_at)
-        }),
-    ))
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn reset_account(
@@ -735,8 +807,10 @@ pub async fn reset_account(
     headers: HeaderMap,
     Auth(principal): Auth,
     Path(account_id): Path<Uuid>,
+    ApiJson(body): ApiJson<ReasonReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "iam_account.reset";
     authorize_existing(
         &state,
         &req_id,
@@ -746,8 +820,8 @@ pub async fn reset_account(
         "reset",
     )
     .await?;
-    let payload = json!({"account_id": account_id});
-    let mut tx = match start_write(&state, &principal, "iam_account.reset", &headers, &payload)
+    let payload = json!({"account_id": account_id, "reason": body.reason});
+    let mut tx = match start_write(&state, &principal, action, &headers, &payload)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -756,28 +830,34 @@ pub async fn reset_account(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (challenge_id, expires_at) = hope_iam::issue_reset_challenge(&mut tx, &wctx, account_id)
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_account",
+        Some(account_id),
+        hope_iam::issue_reset_challenge(
+            &mut tx,
+            &wctx,
+            account_id,
+            if_match(&headers),
+            &body.reason
+        )
         .await
-        .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "iam_account.reset",
+        action,
         &headers,
         "iam_account",
         account_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(
-        &req_id,
-        json!({
-            "account_id": account_id,
-            "challenge_id": challenge_id,
-            "expires_at": hope_core::format_beijing(expires_at)
-        }),
-    ))
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn disable_account(
@@ -789,6 +869,7 @@ pub async fn disable_account(
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "iam_account.disable";
     authorize_existing(
         &state,
         &req_id,
@@ -798,7 +879,7 @@ pub async fn disable_account(
         "disable",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "iam_account.disable", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -807,22 +888,104 @@ pub async fn disable_account(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out =
+    let (out, revoked) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_account",
+        Some(account_id),
         hope_iam::disable_account(&mut tx, &wctx, account_id, if_match(&headers), &body.reason)
             .await
-            .map_err(|e| api_err(&req_id, e))?;
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "iam_account.disable",
+        action,
         &headers,
         "iam_account",
         account_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!(out)))
+    Ok(ApiOk::new(
+        &req_id,
+        json!({
+            "id": out.id,
+            "state": out.state,
+            "row_version": out.row_version,
+            "action_code": out.action_code,
+            "history_id": out.history_id,
+            "revoked": revoked
+        }),
+    ))
+}
+
+/// API-09-051 登录账号·重开（SM0909-1-A07）：disabled → pending 并重新签发激活挑战。
+pub async fn transition_account(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((account_id, action_code)): Path<(Uuid, String)>,
+    ApiJson(body): ApiJson<TransitionReq>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let act = action_code.to_ascii_lowercase();
+    if act != "sm0909-1-a07" {
+        return Err(api_err(
+            &req_id,
+            ApiError::state_conflict("09_051_STATE", "未定义状态动作"),
+        ));
+    }
+    authorize_existing(&state, &req_id, &principal, "iam_account", account_id, &act).await?;
+    let action = format!("iam_account.transition:{act}");
+    let payload = json!({
+        "id": account_id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "iam_account",
+        Some(account_id),
+        hope_iam::reopen_account(
+            &mut tx,
+            &wctx,
+            account_id,
+            if_match(&headers),
+            &body.reason,
+            body.evidence_ids.as_deref(),
+        )
+        .await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        &action,
+        &headers,
+        "iam_account",
+        account_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn create_binding(
@@ -834,6 +997,7 @@ pub async fn create_binding(
     ApiJson(body): ApiJson<CreateBinding>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "iam_account.binding";
     authorize_existing(
         &state,
         &req_id,
@@ -843,7 +1007,7 @@ pub async fn create_binding(
         "binding",
     )
     .await?;
-    let mut tx = match start_write(&state, &principal, "iam_account.binding", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -852,15 +1016,20 @@ pub async fn create_binding(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let binding_id =
-        hope_iam::create_binding(&mut tx, &wctx, account_id, if_match(&headers), &body)
-            .await
-            .map_err(|e| api_err(&req_id, e))?;
+    let binding_id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_binding",
+        None,
+        hope_iam::create_binding(&mut tx, &wctx, account_id, if_match(&headers), &body).await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "iam_account.binding",
+        action,
         &headers,
         "iam_binding",
         binding_id,
@@ -885,10 +1054,12 @@ pub async fn create_role(
         resource: "iam_role",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "iam_role", "create").await?;
-    let mut tx = match start_write(&state, &principal, "iam_role.create", &headers, &body)
+    let action = "iam_role.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -897,20 +1068,18 @@ pub async fn create_role(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_role(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_role",
+        None,
+        hope_iam::create_role(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "iam_role", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "iam_role.create",
-        &headers,
-        "iam_role",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"role_id": id, "id": id})))
 }
 
@@ -923,8 +1092,9 @@ pub async fn update_role(
     ApiJson(body): ApiJson<UpdateRole>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let action = "iam_role.update";
     authorize_existing(&state, &req_id, &principal, "iam_role", id, "update").await?;
-    let mut tx = match start_write(&state, &principal, "iam_role.update", &headers, &body)
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -933,20 +1103,18 @@ pub async fn update_role(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let (id, version) = hope_iam::update_role(&mut tx, &wctx, id, if_match(&headers), &body)
+    let (id, version) = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_role",
+        Some(id),
+        hope_iam::update_role(&mut tx, &wctx, id, if_match(&headers), &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "iam_role", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "iam_role.update",
-        &headers,
-        "iam_role",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
         json!({"id": id, "row_version": version}),
@@ -958,13 +1126,21 @@ pub async fn transition_role(
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
-    Path((id, action)): Path<(Uuid, String)>,
+    Path((id, action_code)): Path<(Uuid, String)>,
     ApiJson(body): ApiJson<TransitionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let act = action.to_ascii_lowercase();
+    let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "iam_role", id, &act).await?;
-    let mut tx = match start_write(&state, &principal, "iam_role.transition", &headers, &body)
+    let action = format!("iam_role.transition:{act}");
+    let payload = json!({
+        "id": id,
+        "action": act,
+        "reason": body.reason,
+        "evidence_ids": body.evidence_ids,
+        "approval_id": body.approval_id
+    });
+    let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -973,20 +1149,18 @@ pub async fn transition_role(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let out = hope_iam::transition_role(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason)
+    let out = svc_try!(
+        state,
+        req_id,
+        principal,
+        &action,
+        "iam_role",
+        Some(id),
+        hope_iam::transition_role(&mut tx, &wctx, id, &act, if_match(&headers), &body.reason).await
+    );
+    finish_write(&state, tx, &principal, &action, &headers, "iam_role", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "iam_role.transition",
-        &headers,
-        "iam_role",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!(out)))
 }
 
@@ -1002,10 +1176,12 @@ pub async fn create_rule(
         resource: "iam_rule",
         id: Uuid::nil(),
         site_id: principal.site_id,
+        entity_id: principal.entity_id,
         ..Default::default()
     };
     authorize_target(&state, &req_id, &principal, &target, "iam_rule", "create").await?;
-    let mut tx = match start_write(&state, &principal, "iam_rule.create", &headers, &body)
+    let action = "iam_rule.create";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -1014,35 +1190,64 @@ pub async fn create_rule(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let id = hope_iam::create_rule(&mut tx, &wctx, &body)
+    let id = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_rule",
+        None,
+        hope_iam::create_rule(&mut tx, &wctx, &body).await
+    );
+    finish_write(&state, tx, &principal, action, &headers, "iam_rule", id)
         .await
         .map_err(|e| api_err(&req_id, e))?;
-    finish_write(
-        &state,
-        tx,
-        &principal,
-        "iam_rule.create",
-        &headers,
-        "iam_rule",
-        id,
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, json!({"rule_id": id, "id": id})))
 }
 
 pub async fn access_check(
     State(state): State<AppState>,
     ctx: RequestCtx,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Auth(principal): Auth,
     ApiJson(body): ApiJson<AccessCheck>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let now = state.now();
-    let data = hope_iam::access_check(&state.pool, &principal, &req_id, &body, now)
+    let action = "access_check.execute";
+    let tx = match start_write(&state, &principal, action, &headers, &body)
         .await
-        .map_err(|e| api_err(&req_id, e))?;
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(_) => {
+            let now = state.now();
+            let data = hope_iam::access_check(&state.pool, &principal, &req_id, &body, now)
+                .await
+                .map_err(|e| api_err(&req_id, e))?;
+            return Ok(ApiOk::new(&req_id, data));
+        }
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_account",
+        Some(body.account_id),
+        hope_iam::access_check(&state.pool, &principal, &req_id, &body, now).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "iam_account",
+        body.account_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1056,54 +1261,48 @@ pub async fn revoke_session(
     headers: HeaderMap,
     Auth(principal): Auth,
     Path(session_id): Path<Uuid>,
+    ApiJson(body): ApiJson<ReasonReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT account_id FROM iam_session WHERE id = $1")
-            .bind(session_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
-    let Some(owner) = owner else {
-        return Err(api_err(&req_id, ApiError::not_found()));
-    };
-    if owner != principal.account_id {
-        authorize_existing(&state, &req_id, &principal, "iam_account", owner, "revoke").await?;
-    }
     let now = state.now();
-    let payload = json!({"session_id": session_id});
-    let mut tx = match start_write(&state, &principal, "session.revoke", &headers, &payload)
+    let target = hope_iam::load_target(&state.pool, "session", session_id, now)
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
+    if target.owner_account_id != Some(principal.account_id) {
+        authorize_target(&state, &req_id, &principal, &target, "session", "revoke").await?;
+    }
+    let action = "session.revoke";
+    let payload = json!({"session_id": session_id, "reason": body.reason});
+    let mut tx = match start_write(&state, &principal, action, &headers, &payload)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
         WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
         WriteStart::Tx(tx) => tx,
     };
-    sqlx::query(
-        "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND revoked_at IS NULL",
-    )
-    .bind(session_id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| api_err(&req_id, ApiError::internal(e)))?;
-    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    hope_iam::write_audit(
-        &mut tx,
-        &wctx,
-        "session.revoke",
+    let revoked_at = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
         "iam_session",
         Some(session_id),
-        Some(json!({"revoked": false})),
-        Some(json!({"revoked": true, "owner_account_id": owner})),
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
+        hope_iam::revoke_session(
+            &mut tx,
+            session_id,
+            principal.account_id,
+            if_match(&headers),
+            &body.reason,
+            now,
+            &req_id
+        )
+        .await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "session.revoke",
+        action,
         &headers,
         "iam_session",
         session_id,
@@ -1112,7 +1311,10 @@ pub async fn revoke_session(
     .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(
         &req_id,
-        json!({"session_id": session_id, "revoked": true}),
+        json!({
+            "session_id": session_id,
+            "revoked_at": hope_core::format_beijing(revoked_at)
+        }),
     ))
 }
 
@@ -1125,18 +1327,23 @@ pub async fn list_sessions(
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let target_account = query.account_id.unwrap_or(principal.account_id);
+    let now = state.now();
     if target_account != principal.account_id {
-        authorize_existing(
-            &state,
+        let target = hope_iam::load_target(&state.pool, "iam_account", target_account, now)
+            .await
+            .map_err(|e| api_err(&req_id, e))?;
+        hope_iam::authorize_or_deny(
+            &state.pool,
             &req_id,
             &principal,
-            "iam_account",
-            target_account,
+            &target,
+            "session",
             "list",
+            now,
         )
-        .await?;
+        .await
+        .map_err(|e| api_err(&req_id, e))?;
     }
-    let now = state.now();
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let rows = sqlx::query_as::<
         _,
@@ -1152,7 +1359,7 @@ pub async fn list_sessions(
         SELECT s.id, s.device, s.last_seen_at, s.expires_at, s.row_version
         FROM iam_session s JOIN iam_account a ON a.id = s.account_id
         WHERE s.account_id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2
-          AND s.epoch = a.auth_epoch
+          AND s.epoch = a.auth_epoch AND s.mfa_verified
         ORDER BY s.last_seen_at DESC, s.id DESC
         LIMIT $3
         "#,
@@ -1195,15 +1402,47 @@ pub async fn contexts(
 pub async fn switch_context(
     State(state): State<AppState>,
     ctx: RequestCtx,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Auth(principal): Auth,
     ApiJson(body): ApiJson<ContextSwitch>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    let now = state.now();
-    let data = hope_iam::switch_context(&state.pool, &req_id, &principal, &body, now)
+    if principal.realm != hope_core::Realm::Customer {
+        return Err(api_err(
+            &req_id,
+            ApiError::conflict("09_018_CONTEXT_DENIED", "空间未授权"),
+        ));
+    }
+    let action = "portal.context_switch";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
-        .map_err(|e| api_err(&req_id, e))?;
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let now = state.now();
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_member",
+        Some(body.member_id),
+        hope_iam::switch_context(&mut tx, &wctx, &body).await
+    );
+    finish_write(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        "iam_member",
+        body.member_id,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
     Ok(ApiOk::new(&req_id, data))
 }
 
@@ -1215,25 +1454,17 @@ pub async fn me_profile(
     ApiJson(body): ApiJson<MeProfile>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    if principal.realm != hope_core::Realm::Staff {
+    if principal.realm != hope_core::Realm::Customer {
         return Err(api_err(
             &req_id,
-            ApiError::forbidden("客户账号暂不支持修改展示资料"),
+            ApiError::forbidden("仅当前客户本人可维护展示资料"),
         ));
     }
-    let emp_id = principal
-        .employee_id
-        .ok_or_else(|| api_err(&req_id, ApiError::not_found()))?;
-    authorize_existing(
-        &state,
-        &req_id,
-        &principal,
-        "org_employee",
-        emp_id,
-        "update",
-    )
-    .await?;
-    let mut tx = match start_write(&state, &principal, "portal.me_profile", &headers, &body)
+    let member_id = principal
+        .member_id
+        .ok_or_else(|| api_err(&req_id, ApiError::forbidden("缺少客户成员身份")))?;
+    let action = "portal.me_profile";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| api_err(&req_id, e))?
     {
@@ -1242,17 +1473,23 @@ pub async fn me_profile(
     };
     let now = state.now();
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, now, "api");
-    let data = hope_iam::update_me_profile(&mut tx, &wctx, if_match(&headers), &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?;
+    let data = svc_try!(
+        state,
+        req_id,
+        principal,
+        action,
+        "iam_member",
+        Some(member_id),
+        hope_iam::update_me_profile(&mut tx, &wctx, if_match(&headers), &body).await
+    );
     finish_write(
         &state,
         tx,
         &principal,
-        "portal.me_profile",
+        action,
         &headers,
-        "org_employee",
-        emp_id,
+        "iam_member",
+        member_id,
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;

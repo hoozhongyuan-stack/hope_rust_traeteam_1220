@@ -11,7 +11,10 @@ use crate::models::{
     CreateEmployee, CreateHandover, CreatePosition, CreateRole, CreateRule, PositionRoles,
     ReassignItem, TransitionOutcome, UpdateDept, UpdateEmployee, UpdateRole,
 };
-use crate::service::{WriteCtx, check_if_match, require_len, write_audit, write_policy_event};
+use crate::service::{
+    WriteCtx, caller_can_grant_role, caller_can_manage_dept, check_if_match, check_rule_grant,
+    require_len, validate_approval, write_audit, write_policy_event,
+};
 use crate::state::{SM0901_1, SM0903_1, SM0905_1, SM0907_1, SM0908_1, SM0909_1, SM0916_1};
 
 fn require_reason(reason: &str) -> AppResult<()> {
@@ -104,14 +107,20 @@ pub async fn update_dept(
     if_match: Option<&str>,
     input: &UpdateDept,
 ) -> AppResult<(Uuid, i64)> {
-    let row = sqlx::query_as::<_, (String, i32, Option<Uuid>, i64)>(
-        "SELECT name, sort, entity_id, row_version FROM org_dept WHERE id = $1 FOR UPDATE",
+    if input.name.is_none() && input.sort.is_none() && input.entity_id.is_none() {
+        return Err(ApiError::state_conflict("09_035_EMPTY", "无变更字段"));
+    }
+    let row = sqlx::query_as::<_, (String, i32, Option<Uuid>, i64, String)>(
+        "SELECT name, sort, entity_id, row_version, state FROM org_dept WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    if row.4 == "disabled" {
+        return Err(ApiError::guard("09_035_LOCKED", "资料已冻结"));
+    }
     check_if_match(true, if_match, row.3)?;
     let new_name = match &input.name {
         Some(name) => {
@@ -454,7 +463,7 @@ pub async fn update_position_roles(
     .ok_or_else(ApiError::not_found)?;
     check_if_match(true, if_match, pos.0)?;
     if !pos.1 {
-        return Err(ApiError::state_conflict("09_085_STATE", "岗位已停用"));
+        return Err(ApiError::guard("09_085_POSITION_DISABLED", "岗位已停用"));
     }
     let dept_state: Option<String> = sqlx::query_scalar("SELECT state FROM org_dept WHERE id = $1")
         .bind(input.dept_id)
@@ -463,6 +472,13 @@ pub async fn update_position_roles(
         .map_err(ApiError::internal)?;
     if dept_state.as_deref() != Some("active") {
         return Err(ApiError::invalid_field("dept_id", "部门不存在或未启用"));
+    }
+    // G05：限可维护部门与可分配角色，敏感角色需独立复核
+    if !caller_can_manage_dept(tx, ctx.principal, input.dept_id, ctx.now).await? {
+        return Err(ApiError::state_conflict(
+            "09_085_ROLE_INVALID",
+            "超出可维护部门范围",
+        ));
     }
     let mut sensitive_ids = Vec::new();
     for role_id in &input.role_ids {
@@ -473,14 +489,45 @@ pub async fn update_position_roles(
                 .await
                 .map_err(ApiError::internal)?;
         let Some((code, active, realm)) = role else {
-            return Err(ApiError::invalid_field("role_ids", "角色不存在"));
+            return Err(ApiError::state_conflict(
+                "09_085_ROLE_INVALID",
+                "含失效角色",
+            ));
         };
         if !active || realm != "staff" {
-            return Err(ApiError::invalid_field("role_ids", "角色不可用"));
+            return Err(ApiError::state_conflict(
+                "09_085_ROLE_INVALID",
+                "含失效角色",
+            ));
         }
-        if code == "org_admin" {
+        if !caller_can_grant_role(tx, ctx.principal, *role_id, ctx.now).await? {
+            return Err(ApiError::state_conflict(
+                "09_085_ROLE_INVALID",
+                "禁止越权赋予角色",
+            ));
+        }
+        let role_sensitive = code == "org_admin"
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM org_position_role WHERE role_id = $1 AND sensitive)",
+            )
+            .bind(role_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+        if role_sensitive {
             sensitive_ids.push(*role_id);
         }
+    }
+    if !sensitive_ids.is_empty() {
+        validate_approval(
+            tx,
+            ctx.principal,
+            input.approval_id,
+            "iam_role",
+            "09_085_ROLE_INVALID",
+            ctx.now,
+        )
+        .await?;
     }
     let prior: Vec<Uuid> = sqlx::query_scalar(
         "SELECT role_id FROM org_position_role WHERE dept_id = $1 AND position_id = $2 ORDER BY role_id",
@@ -694,8 +741,8 @@ pub async fn update_employee(
     if_match: Option<&str>,
     input: &UpdateEmployee,
 ) -> AppResult<(Uuid, i64)> {
-    let row = sqlx::query_as::<_, (String, bool, bool, i64)>(
-        "SELECT name, accepts_lead, on_duty, row_version FROM org_employee WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (String, bool, bool, i64, Option<String>, Option<String>)>(
+        "SELECT name, accepts_lead, on_duty, row_version, phone, email FROM org_employee WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -733,14 +780,37 @@ pub async fn update_employee(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let mask_opt = |v: &Option<String>, email: bool| -> Option<String> {
+        v.as_ref().map(|s| {
+            if email {
+                hope_core::redact::mask_email(s)
+            } else {
+                hope_core::redact::mask_phone(s)
+            }
+        })
+    };
+    let new_phone = input.phone.clone().or_else(|| row.4.clone());
+    let new_email = input.email.clone().or_else(|| row.5.clone());
     write_audit(
         tx,
         ctx,
         "org_employee.update",
         "org_employee",
         Some(id),
-        Some(json!({"name": row.0, "accepts_lead": row.1, "on_duty": row.2})),
-        Some(json!({"name": new_name, "accepts_lead": new_lead, "on_duty": new_duty})),
+        Some(json!({
+            "name": row.0,
+            "accepts_lead": row.1,
+            "on_duty": row.2,
+            "phone": mask_opt(&row.4, false),
+            "email": mask_opt(&row.5, true)
+        })),
+        Some(json!({
+            "name": new_name,
+            "accepts_lead": new_lead,
+            "on_duty": new_duty,
+            "phone": mask_opt(&new_phone, false),
+            "email": mask_opt(&new_email, true)
+        })),
     )
     .await?;
     Ok((id, new_version))
@@ -962,17 +1032,61 @@ pub async fn transition_employee(
             }
         }
         "SM0905-1-A04" | "SM0905-1-A05" => {
-            let account_state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM iam_account WHERE employee_id = $1 AND realm = 'staff'",
+            // 矩阵：立即停权清会话并结束任职；若为最后一名有效管理员则拒绝离职。
+            let account: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, state FROM iam_account WHERE employee_id = $1 AND realm = 'staff'",
             )
             .bind(id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
-            if let Some(state) = account_state
+            if let Some((account_id, state)) = &account
                 && state != "disabled"
             {
-                return Err(ApiError::guard("09_045_GUARD", "离职前需先停用登录账号"));
+                let is_admin: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1 FROM iam_binding b JOIN iam_role r ON r.id = b.role_id
+                        WHERE b.account_id = $1 AND r.code = 'org_admin' AND r.active
+                          AND b.revoked_at IS NULL AND b.starts_at <= $2
+                          AND (b.ends_at IS NULL OR b.ends_at > $2)
+                    )
+                    "#,
+                )
+                .bind(account_id)
+                .bind(ctx.now)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if is_admin {
+                    sqlx::query("SELECT id FROM iam_role WHERE code = 'org_admin' FOR UPDATE")
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    let others: i64 = sqlx::query_scalar(
+                        r#"
+                        SELECT COUNT(DISTINCT b.account_id)
+                        FROM iam_binding b
+                        JOIN iam_role r ON r.id = b.role_id
+                        JOIN iam_account a ON a.id = b.account_id
+                        WHERE r.code = 'org_admin' AND r.active AND a.state = 'active'
+                          AND b.revoked_at IS NULL AND b.starts_at <= $2
+                          AND (b.ends_at IS NULL OR b.ends_at > $2)
+                          AND b.account_id <> $1
+                        "#,
+                    )
+                    .bind(account_id)
+                    .bind(ctx.now)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    if others == 0 {
+                        return Err(ApiError::guard(
+                            "09_045_GUARD",
+                            "最后一名有效管理员不得离职",
+                        ));
+                    }
+                }
             }
         }
         _ => {}
@@ -995,6 +1109,81 @@ pub async fn transition_employee(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let mut side_effects = json!({});
+    if transition.to == "departed" {
+        // 1) 结束全部有效任职
+        let ended: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            UPDATE org_assignment
+            SET ends_at = GREATEST($2, starts_at + interval '1 microsecond'),
+                updated_at = $2, row_version = row_version + 1
+            WHERE employee_id = $1 AND (ends_at IS NULL OR ends_at > $2)
+            RETURNING id
+            "#,
+        )
+        .bind(id)
+        .bind(ctx.now)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        // 2) 立即停用账号并清会话
+        let account: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, state FROM iam_account WHERE employee_id = $1 AND realm = 'staff' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        let mut revoked = 0i64;
+        let mut account_id = None;
+        if let Some((acc_id, acc_state)) = account {
+            account_id = Some(acc_id);
+            if acc_state != "disabled" {
+                sqlx::query(
+                    r#"
+                    UPDATE iam_account
+                    SET state = 'disabled', disabled_at = $2, auth_epoch = auth_epoch + 1,
+                        updated_at = $2, row_version = row_version + 1
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(acc_id)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                revoked = sqlx::query(
+                    "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE account_id = $1 AND revoked_at IS NULL",
+                )
+                .bind(acc_id)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?
+                .rows_affected() as i64;
+                write_audit(
+                    tx,
+                    ctx,
+                    "iam_account.disable",
+                    "iam_account",
+                    Some(acc_id),
+                    Some(json!({"state": acc_state})),
+                    Some(json!({
+                        "state": "disabled",
+                        "action_code": transition.code,
+                        "sessions_revoked": revoked,
+                        "reason": "employee departed"
+                    })),
+                )
+                .await?;
+            }
+        }
+        side_effects = json!({
+            "ended_assignment_ids": ended,
+            "account_id": account_id,
+            "sessions_revoked": revoked
+        });
+    }
     let history_id = write_audit(
         tx,
         ctx,
@@ -1002,7 +1191,11 @@ pub async fn transition_employee(
         "org_employee",
         Some(id),
         Some(json!({"state": row.0})),
-        Some(json!({"state": transition.to, "action_code": transition.code})),
+        Some(json!({
+            "state": transition.to,
+            "action_code": transition.code,
+            "side_effects": side_effects
+        })),
     )
     .await?;
     Ok(TransitionOutcome {
@@ -1259,18 +1452,22 @@ pub async fn create_account(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     employee_id: Uuid,
+    if_match: Option<&str>,
     input: &CreateAccount,
-) -> AppResult<(Uuid, DateTime<Utc>)> {
+) -> AppResult<Value> {
     require_len("login", &input.login, 1, 150)?;
-    let emp_state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM org_employee WHERE id = $1")
-            .bind(employee_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    if emp_state.as_deref() == Some("departed") || emp_state.is_none() {
+    let emp = sqlx::query_as::<_, (String, i64)>(
+        "SELECT state, row_version FROM org_employee WHERE id = $1 FOR UPDATE",
+    )
+    .bind(employee_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::invalid_field("employee_id", "员工不存在或已离职"))?;
+    if emp.0 == "departed" {
         return Err(ApiError::invalid_field("employee_id", "员工不存在或已离职"));
     }
+    check_if_match(true, if_match, emp.1)?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM iam_account WHERE realm = 'staff' AND login = $1)",
     )
@@ -1289,7 +1486,10 @@ pub async fn create_account(
     .await
     .map_err(ApiError::internal)?;
     if has_account {
-        return Err(ApiError::conflict("09_007_ACCOUNT", "该员工已有后台账号"));
+        return Err(ApiError::conflict(
+            "09_007_ALREADY_BOUND",
+            "该员工已有有效账号",
+        ));
     }
     let account_id: Uuid = sqlx::query_scalar(
         r#"
@@ -1305,19 +1505,20 @@ pub async fn create_account(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let (_, digest) = issue_challenge_token();
+    let (proof, digest) = issue_challenge_token();
     let expires_at = ctx.now + Duration::hours(24);
-    sqlx::query(
+    let challenge_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO iam_challenge (account_id, purpose, digest, expires_at, created_at, updated_at)
         VALUES ($1, 'activate', $2, $3, $4, $4)
+        RETURNING id
         "#,
     )
     .bind(account_id)
     .bind(&digest)
     .bind(expires_at)
     .bind(ctx.now)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     write_policy_event(
@@ -1341,31 +1542,42 @@ pub async fn create_account(
             "login": input.login.trim(),
             "employee_id": employee_id,
             "state": "pending",
-            "mfa_required": input.mfa_required
+            "mfa_required": input.mfa_required,
+            "challenge_id": challenge_id
         })),
     )
     .await?;
-    Ok((account_id, expires_at))
+    Ok(json!({
+        "account_id": account_id,
+        "id": account_id,
+        "challenge_id": challenge_id,
+        "proof": proof,
+        "expires_at": hope_core::format_beijing(expires_at)
+    }))
 }
 
-/// 发起密码重置：返回挑战编号与到期时间；原始一次性凭据由受控通知通道投递，不入日志。
+/// 发起密码重置：返回挑战编号、到期时间与受控一次性凭据（不写日志、不落明文）。
 pub async fn issue_reset_challenge(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     account_id: Uuid,
-) -> AppResult<(Uuid, DateTime<Utc>)> {
-    let state: Option<String> = sqlx::query_scalar("SELECT state FROM iam_account WHERE id = $1")
-        .bind(account_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
-    let Some(state) = state else {
-        return Err(ApiError::not_found());
-    };
-    if state == "disabled" {
+    if_match: Option<&str>,
+    reason: &str,
+) -> AppResult<Value> {
+    require_len("reason", reason, 1, 300)?;
+    let row = sqlx::query_as::<_, (String, i64)>(
+        "SELECT state, row_version FROM iam_account WHERE id = $1 FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    check_if_match(true, if_match, row.1)?;
+    if row.0 == "disabled" {
         return Err(ApiError::state_conflict("09_011_STATE", "停用账号不可重置"));
     }
-    let (_, digest) = issue_challenge_token();
+    let (proof, digest) = issue_challenge_token();
     let expires_at = ctx.now + Duration::hours(1);
     let challenge_id: Uuid = sqlx::query_scalar(
         r#"
@@ -1388,10 +1600,19 @@ pub async fn issue_reset_challenge(
         "iam_account",
         Some(account_id),
         None,
-        Some(json!({"challenge_id": challenge_id, "expires_at": expires_at})),
+        Some(json!({
+            "challenge_id": challenge_id,
+            "expires_at": expires_at,
+            "reason": reason.trim()
+        })),
     )
     .await?;
-    Ok((challenge_id, expires_at))
+    Ok(json!({
+        "account_id": account_id,
+        "challenge_id": challenge_id,
+        "proof": proof,
+        "expires_at": hope_core::format_beijing(expires_at)
+    }))
 }
 
 pub async fn complete_password(
@@ -1406,14 +1627,20 @@ pub async fn complete_password(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::invalid_field("challenge_id", "验证请求不存在"))?;
-    if challenge.4.is_some() {
-        return Err(ApiError::state_conflict("09_012_STATE", "一次性凭据已使用"));
+    .ok_or_else(|| ApiError::state_conflict("09_012_RESET_INVALID", "失效或不匹配"))?;
+    if challenge.4.is_some() || challenge.3 <= ctx.now || challenge.5 >= 5 {
+        return Err(ApiError::state_conflict(
+            "09_012_RESET_INVALID",
+            "失效或不匹配",
+        ));
     }
-    if challenge.3 <= ctx.now || challenge.5 >= 5 {
-        return Err(ApiError::state_conflict("09_012_STATE", "一次性凭据已失效"));
+    if !matches!(challenge.1.as_str(), "activate" | "reset") {
+        return Err(ApiError::state_conflict(
+            "09_012_RESET_INVALID",
+            "失效或不匹配",
+        ));
     }
-    let provided = hash_token(&input.token);
+    let provided = hash_token(&input.proof);
     if !constant_time_eq(provided.as_bytes(), challenge.2.as_bytes()) {
         sqlx::query(
             "UPDATE iam_challenge SET attempts = attempts + 1, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
@@ -1423,7 +1650,10 @@ pub async fn complete_password(
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-        return Err(ApiError::invalid_field("token", "凭据不正确"));
+        return Err(ApiError::state_conflict(
+            "09_012_RESET_INVALID",
+            "失效或不匹配",
+        ));
     }
     let account = sqlx::query_as::<_, (String, i64)>(
         "SELECT state, auth_epoch FROM iam_account WHERE id = $1 FOR UPDATE",
@@ -1432,10 +1662,14 @@ pub async fn complete_password(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
-    .ok_or_else(ApiError::not_found)?;
+    .ok_or_else(|| ApiError::state_conflict("09_012_RESET_INVALID", "失效或不匹配"))?;
     if account.0 == "disabled" {
-        return Err(ApiError::state_conflict("09_012_STATE", "停用账号不可激活"));
+        return Err(ApiError::state_conflict(
+            "09_012_RESET_INVALID",
+            "停用账号不得重启",
+        ));
     }
+    crate::auth::validate_password_policy(&input.new_password)?;
     let pwd_hash = hash_password(&input.new_password)?;
     let new_state = match account.0.as_str() {
         "pending" | "locked" => "active",
@@ -1456,14 +1690,15 @@ pub async fn complete_password(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    sqlx::query(
+    let revoked = sqlx::query(
         "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE account_id = $1 AND revoked_at IS NULL",
     )
     .bind(challenge.0)
     .bind(ctx.now)
     .execute(&mut **tx)
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(ApiError::internal)?
+    .rows_affected() as i64;
     sqlx::query(
         "UPDATE iam_challenge SET used_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
     )
@@ -1478,7 +1713,7 @@ pub async fn complete_password(
         "account",
         challenge.0,
         Some(json!({"state": account.0})),
-        json!({"state": new_state, "purpose": challenge.1, "sessions_revoked": true}),
+        json!({"state": new_state, "purpose": challenge.1, "sessions_revoked": revoked}),
         "激活或重设密码",
     )
     .await?;
@@ -1489,15 +1724,19 @@ pub async fn complete_password(
         "iam_account",
         Some(challenge.0),
         Some(json!({"state": account.0, "epoch": account.1})),
-        Some(
-            json!({"state": new_state, "epoch": account.1 + 1, "challenge_id": input.challenge_id}),
-        ),
+        Some(json!({
+            "state": new_state,
+            "epoch": account.1 + 1,
+            "challenge_id": input.challenge_id,
+            "purpose": challenge.1,
+            "sessions_revoked": revoked
+        })),
     )
     .await?;
     Ok(json!({
+        "completed": true,
         "account_id": challenge.0,
-        "state": new_state,
-        "sessions_revoked": true
+        "state": new_state
     }))
 }
 
@@ -1512,14 +1751,153 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// API-09-051 / SM0909-1-A07：停用账号重开为待激活，重新签发激活挑战。
+pub async fn reopen_account(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    account_id: Uuid,
+    if_match: Option<&str>,
+    reason: &str,
+    evidence_ids: Option<&[Uuid]>,
+) -> AppResult<Value> {
+    require_len("reason", reason, 1, 500)?;
+    let row = sqlx::query_as::<_, (String, i64, Option<Uuid>)>(
+        "SELECT state, row_version, employee_id FROM iam_account WHERE id = $1 FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    check_if_match(true, if_match, row.1)?;
+    let transition = find_transition(&SM0909_1, &row.0, "SM0909-1-A07")
+        .ok_or_else(|| ApiError::state_conflict("09_051_STATE", "当前状态无适用状态转换"))?;
+    // 前置：员工身份仍有效（在职/休假），否则拒绝重开
+    if let Some(emp_id) = row.2 {
+        let emp_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM org_employee WHERE id = $1")
+                .bind(emp_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+        if !matches!(emp_state.as_deref(), Some("active") | Some("leave")) {
+            return Err(ApiError::guard("09_051_GUARD", "员工身份已失效"));
+        }
+    }
+    if let Some(ids) = evidence_ids
+        && !ids.is_empty()
+    {
+        for id in ids {
+            let ok: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sys_file WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            if !ok {
+                return Err(ApiError::state_conflict(
+                    "09_051_EVIDENCE",
+                    "凭据或复核无效",
+                ));
+            }
+        }
+    }
+    let new_version = row.1 + 1;
+    sqlx::query(
+        r#"
+        UPDATE iam_account
+        SET state = $2, disabled_at = NULL, failed = 0, locked_until = NULL,
+            auth_epoch = auth_epoch + 1, updated_at = $3, row_version = $4
+        WHERE id = $1
+        "#,
+    )
+    .bind(account_id)
+    .bind(transition.to)
+    .bind(ctx.now)
+    .bind(new_version)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    sqlx::query(
+        "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE account_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(account_id)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let (proof, digest) = issue_challenge_token();
+    let expires_at = ctx.now + Duration::hours(24);
+    let challenge_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO iam_challenge (account_id, purpose, digest, expires_at, created_at, updated_at)
+        VALUES ($1, 'activate', $2, $3, $4, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(account_id)
+    .bind(&digest)
+    .bind(expires_at)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let history_id = write_policy_event(
+        tx,
+        ctx,
+        "account",
+        account_id,
+        Some(json!({"state": row.0})),
+        json!({
+            "state": transition.to,
+            "action_code": transition.code,
+            "challenge_id": challenge_id,
+            "evidence_ids": evidence_ids
+        }),
+        reason,
+    )
+    .await?;
+    write_audit(
+        tx,
+        ctx,
+        "iam_account.reopen",
+        "iam_account",
+        Some(account_id),
+        Some(json!({"state": row.0})),
+        Some(json!({
+            "state": transition.to,
+            "action_code": transition.code,
+            "challenge_id": challenge_id,
+            "evidence_ids": evidence_ids,
+            "reason": reason
+        })),
+    )
+    .await?;
+    Ok(json!({
+        "id": account_id,
+        "state": transition.to,
+        "row_version": new_version,
+        "action_code": transition.code,
+        "history_id": history_id,
+        "challenge_id": challenge_id,
+        "proof": proof,
+        "expires_at": hope_core::format_beijing(expires_at)
+    }))
+}
+
 pub async fn disable_account(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     account_id: Uuid,
     if_match: Option<&str>,
     reason: &str,
-) -> AppResult<TransitionOutcome> {
+) -> AppResult<(TransitionOutcome, i64)> {
     require_reason(reason)?;
+    // 统一加锁顺序：先锁 org_admin 角色行，再锁目标账号，避免并发最后管理员判定与审计外键死锁。
+    sqlx::query("SELECT id FROM iam_role WHERE code = 'org_admin' FOR UPDATE")
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
     let row = sqlx::query_as::<_, (String, i64)>(
         "SELECT state, row_version FROM iam_account WHERE id = $1 FOR UPDATE",
     )
@@ -1537,7 +1915,7 @@ pub async fn disable_account(
     };
     let transition = find_transition(&SM0909_1, &row.0, action_code)
         .ok_or_else(|| ApiError::state_conflict("09_027_STATE", "当前状态无适用状态转换"))?;
-    // 禁止停用最后一名有效管理员
+    // 禁止停用最后一名有效管理员：先锁定管理员角色行，串行化并发判定
     let is_admin: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (
@@ -1554,6 +1932,10 @@ pub async fn disable_account(
     .await
     .map_err(ApiError::internal)?;
     if is_admin {
+        sqlx::query("SELECT id FROM iam_role WHERE code = 'org_admin' FOR UPDATE")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
         let others: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(DISTINCT b.account_id)
@@ -1572,10 +1954,7 @@ pub async fn disable_account(
         .await
         .map_err(ApiError::internal)?;
         if others == 0 {
-            return Err(ApiError::guard(
-                "09_027_GUARD",
-                "禁止停用最后一名有效管理员",
-            ));
+            return Err(ApiError::guard("09_027_LAST_ADMIN", "未保留有效管理员"));
         }
     }
     let new_version = row.1 + 1;
@@ -1593,21 +1972,22 @@ pub async fn disable_account(
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    sqlx::query(
+    let revoked = sqlx::query(
         "UPDATE iam_session SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE account_id = $1 AND revoked_at IS NULL",
     )
     .bind(account_id)
     .bind(ctx.now)
     .execute(&mut **tx)
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(ApiError::internal)?
+    .rows_affected() as i64;
     let history_id = write_policy_event(
         tx,
         ctx,
         "account",
         account_id,
         Some(json!({"state": row.0})),
-        json!({"state": "disabled", "action_code": transition.code, "sessions_revoked": true}),
+        json!({"state": "disabled", "action_code": transition.code, "sessions_revoked": revoked}),
         reason,
     )
     .await?;
@@ -1618,16 +1998,24 @@ pub async fn disable_account(
         "iam_account",
         Some(account_id),
         Some(json!({"state": row.0})),
-        Some(json!({"state": "disabled", "action_code": transition.code})),
+        Some(json!({
+            "state": "disabled",
+            "action_code": transition.code,
+            "sessions_revoked": revoked,
+            "reason": reason
+        })),
     )
     .await?;
-    Ok(TransitionOutcome {
-        id: account_id,
-        state: json!("disabled"),
-        row_version: new_version,
-        action_code: transition.code.to_string(),
-        history_id,
-    })
+    Ok((
+        TransitionOutcome {
+            id: account_id,
+            state: json!("disabled"),
+            row_version: new_version,
+            action_code: transition.code.to_string(),
+            history_id,
+        },
+        revoked,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1787,6 +2175,10 @@ pub async fn transition_role(
     let transition = find_transition(&SM0916_1, current, action_code)
         .ok_or_else(|| ApiError::state_conflict("09_053_STATE", "当前状态无适用状态转换"))?;
     if transition.to == "false" && row.1 == "org_admin" {
+        sqlx::query("SELECT id FROM iam_role WHERE code = 'org_admin' FOR UPDATE")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
         let other_admins: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(DISTINCT b.account_id)
@@ -1864,13 +2256,14 @@ pub async fn create_binding(
         return Err(ApiError::state_conflict("09_020_STATE", "账号已停用"));
     }
     check_if_match(true, if_match, acc.2)?;
-    let role =
-        sqlx::query_as::<_, (String, bool)>("SELECT realm, active FROM iam_role WHERE id = $1")
-            .bind(input.role_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?
-            .ok_or_else(|| ApiError::invalid_field("role_id", "角色不存在"))?;
+    let role = sqlx::query_as::<_, (String, bool, String)>(
+        "SELECT realm, active, code FROM iam_role WHERE id = $1",
+    )
+    .bind(input.role_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::invalid_field("role_id", "角色不存在"))?;
     if !role.1 || role.0 != acc.0 {
         return Err(ApiError::invalid_field(
             "role_id",
@@ -1886,16 +2279,39 @@ pub async fn create_binding(
         ));
     }
     if let Some(assignment_id) = input.assignment_id {
-        let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM org_assignment a JOIN iam_account acc ON acc.employee_id = a.employee_id WHERE a.id = $1 AND acc.id = $2)",
+        let assign = sqlx::query_as::<_, (Uuid, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT a.employee_id, a.starts_at, a.ends_at FROM org_assignment a WHERE a.id = $1",
         )
         .bind(assignment_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        let Some((emp_id, a_start, a_end)) = assign else {
+            return Err(ApiError::invalid_field("assignment_id", "任职不属于该账号"));
+        };
+        let belongs: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM iam_account WHERE id = $1 AND employee_id = $2)",
+        )
         .bind(account_id)
+        .bind(emp_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-        if !ok {
+        if !belongs {
             return Err(ApiError::invalid_field("assignment_id", "任职不属于该账号"));
+        }
+        // 绑定时间窗必须落在任职有效期内（B1-QA-03）
+        if input.starts_at < a_start
+            || match (a_end, input.ends_at) {
+                (Some(a_end), Some(b_end)) => b_end > a_end,
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        {
+            return Err(ApiError::invalid_field(
+                "starts_at",
+                "绑定时间窗超出任职有效期",
+            ));
         }
     }
     if let Some(member_id) = input.member_id {
@@ -1910,6 +2326,47 @@ pub async fn create_binding(
         if !ok {
             return Err(ApiError::invalid_field("member_id", "客户成员不属于该账号"));
         }
+    }
+    // 09_020_GRANT_EXCESS：不超出可授范围
+    if !caller_can_grant_role(tx, ctx.principal, input.role_id, ctx.now).await? {
+        return Err(ApiError::state_conflict(
+            "09_020_GRANT_EXCESS",
+            "超出可授范围",
+        ));
+    }
+    // 敏感角色（org_admin 或岗位默认角色标记敏感）须独立复核
+    let role_sensitive = role.2 == "org_admin"
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM org_position_role WHERE role_id = $1 AND sensitive)",
+        )
+        .bind(input.role_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut approval_id = input.approval_id;
+    if role_sensitive {
+        approval_id = Some(
+            validate_approval(
+                tx,
+                ctx.principal,
+                input.approval_id,
+                "iam_binding",
+                "09_020_GRANT_EXCESS",
+                ctx.now,
+            )
+            .await?,
+        );
+    } else if let Some(aid) = input.approval_id {
+        // 非敏感角色若提交审批单，也须真实有效
+        validate_approval(
+            tx,
+            ctx.principal,
+            Some(aid),
+            "iam_binding",
+            "09_020_GRANT_EXCESS",
+            ctx.now,
+        )
+        .await?;
     }
     let binding_id: Uuid = sqlx::query_scalar(
         r#"
@@ -1926,7 +2383,7 @@ pub async fn create_binding(
     .bind(input.starts_at)
     .bind(input.ends_at)
     .bind(ctx.principal.account_id)
-    .bind(input.approval_id)
+    .bind(approval_id)
     .bind(ctx.now)
     .fetch_one(&mut **tx)
     .await
@@ -1943,7 +2400,9 @@ pub async fn create_binding(
             "assignment_id": input.assignment_id,
             "member_id": input.member_id,
             "starts_at": input.starts_at,
-            "ends_at": input.ends_at
+            "ends_at": input.ends_at,
+            "approval_id": approval_id,
+            "sensitive": role_sensitive
         }),
         "授予角色",
     )
@@ -1958,8 +2417,11 @@ pub async fn create_binding(
         Some(json!({
             "account_id": account_id,
             "role_id": input.role_id,
+            "assignment_id": input.assignment_id,
             "starts_at": input.starts_at,
-            "ends_at": input.ends_at
+            "ends_at": input.ends_at,
+            "approval_id": approval_id,
+            "sensitive": role_sensitive
         })),
     )
     .await?;
@@ -1988,6 +2450,23 @@ pub async fn create_rule(
     };
     require_len("resource", &input.resource, 1, 60)?;
     require_len("action", &input.action, 1, 48)?;
+    if input.field_modes.fields.len() != input.field_modes.modes.len() {
+        return Err(ApiError::invalid_field(
+            "field_modes",
+            "fields 与 modes 必须一一对应",
+        ));
+    }
+    if input
+        .field_modes
+        .modes
+        .iter()
+        .any(|m| !matches!(m.as_str(), "full" | "masked" | "hidden"))
+    {
+        return Err(ApiError::invalid_field(
+            "field_modes",
+            "modes 仅允许 full/masked/hidden",
+        ));
+    }
     if let Some(ends) = input.ends_at
         && ends <= input.starts_at
     {
@@ -2034,6 +2513,51 @@ pub async fn create_rule(
             (None, None, Some(input.subject_id))
         }
     };
+    // 09_021_RULE_SCOPE / 09_021_FIELD_EXCESS：范围与字段不得超出调用人自身权限
+    check_rule_grant(
+        tx,
+        ctx.principal,
+        input.resource.trim(),
+        input.action.trim(),
+        &input.effect,
+        scope_kind,
+        &input.scope_spec,
+        &input.field_modes,
+        ctx.now,
+    )
+    .await?;
+    // 敏感规则（通配资源、显式禁止、放开敏感字段明文）须独立复核
+    let has_full_field = input.field_modes.modes.iter().any(|m| m == "full");
+    let sensitive = input.resource.trim() == "*" || has_full_field;
+    let mut approval_id = input.approval_id;
+    if sensitive {
+        let code = if has_full_field {
+            "09_021_FIELD_EXCESS"
+        } else {
+            "09_021_RULE_SCOPE"
+        };
+        approval_id = Some(
+            validate_approval(
+                tx,
+                ctx.principal,
+                input.approval_id,
+                "iam_rule",
+                code,
+                ctx.now,
+            )
+            .await?,
+        );
+    } else if let Some(aid) = input.approval_id {
+        validate_approval(
+            tx,
+            ctx.principal,
+            Some(aid),
+            "iam_rule",
+            "09_021_RULE_SCOPE",
+            ctx.now,
+        )
+        .await?;
+    }
     let scope_spec = serde_json::to_value(&input.scope_spec).map_err(ApiError::internal)?;
     let field_modes = serde_json::to_value(&input.field_modes).map_err(ApiError::internal)?;
     let rule_id: Uuid = sqlx::query_scalar(
@@ -2056,7 +2580,7 @@ pub async fn create_rule(
     .bind(&field_modes)
     .bind(input.starts_at)
     .bind(input.ends_at)
-    .bind(input.approval_id)
+    .bind(approval_id)
     .bind(ctx.now)
     .fetch_one(&mut **tx)
     .await
@@ -2074,7 +2598,9 @@ pub async fn create_rule(
             "action": input.action.trim(),
             "effect": input.effect,
             "scope_kind": scope_kind.as_str(),
-            "scope_spec": scope_spec
+            "scope_spec": scope_spec,
+            "field_modes": field_modes,
+            "approval_id": approval_id
         }),
         "增设授权规则",
     )
@@ -2092,13 +2618,15 @@ pub async fn create_rule(
             "resource": input.resource.trim(),
             "action": input.action.trim(),
             "effect": input.effect,
-            "scope_kind": scope_kind.as_str()
+            "scope_kind": scope_kind.as_str(),
+            "scope_spec": scope_spec,
+            "field_modes": field_modes,
+            "approval_id": approval_id
         })),
     )
     .await?;
     Ok(rule_id)
 }
-
 /// 计算有效规则（供测试与内部复用）。
 pub async fn rules_for(
     pool: &PgPool,

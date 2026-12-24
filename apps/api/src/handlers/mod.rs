@@ -6,9 +6,10 @@ pub mod sites;
 
 use axum::http::HeaderMap;
 use hope_core::{ApiError, AppResult, Principal, TargetObject};
+use hope_db::audit::{self, AuditEvent};
 use hope_db::idempotency::{self, Claim};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -86,6 +87,32 @@ pub async fn finish_write(
     Ok(())
 }
 
+/// 业务校验失败：登记幂等失败状态并提交已发生的失败副作用（如凭据尝试次数）。
+pub async fn fail_write(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    principal: &Principal,
+    action: &str,
+    headers: &HeaderMap,
+) {
+    let Some(key) = header_str(headers, "Idempotency-Key") else {
+        return;
+    };
+    let key = key.trim();
+    if idempotency::mark_failed(
+        &mut tx,
+        &principal.principal_key(),
+        action,
+        key,
+        state.now(),
+    )
+    .await
+    .is_ok()
+    {
+        let _ = tx.commit().await;
+    }
+}
+
 pub async fn authorize_target(
     state: &AppState,
     request_id: &str,
@@ -127,4 +154,68 @@ pub async fn authorize_existing(
 
 pub fn if_match(headers: &HeaderMap) -> Option<&str> {
     header_str(headers, "If-Match")
+}
+
+/// 状态机/前置条件拒绝（409/412/422/428）写入拒绝审计（独立事务，不随业务回滚）。
+pub async fn record_rejection(
+    state: &AppState,
+    request_id: &str,
+    principal: &Principal,
+    action: &str,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    err: &ApiError,
+) {
+    if !matches!(err.status, 409 | 412 | 422 | 428) || err.code == "KEY_CONFLICT" {
+        return;
+    }
+    let now = state.now();
+    audit::record_denied(
+        &state.pool,
+        AuditEvent::allow(
+            request_id,
+            principal.account_id.to_string(),
+            action,
+            object_type,
+            object_id,
+            Some(json!({
+                "allowed": false,
+                "code": err.code,
+                "status": err.status
+            })),
+            now,
+        )
+        .with_account(Some(principal.account_id))
+        .with_reason(format!("{} {}", err.code, err.message))
+        .with_origin("api")
+        .with_scope(
+            principal.site_id,
+            principal.entity_id,
+            principal.customer_id,
+        ),
+    )
+    .await;
+}
+
+/// 服务调用失败时记录拒绝审计并转换为 API 错误。
+#[macro_export]
+macro_rules! svc_try {
+    ($state:expr, $req_id:expr, $principal:expr, $action:expr, $otype:expr, $oid:expr, $expr:expr) => {{
+        match $expr {
+            Ok(v) => v,
+            Err(e) => {
+                $crate::handlers::record_rejection(
+                    &$state,
+                    &$req_id,
+                    &$principal,
+                    $action,
+                    $otype,
+                    $oid,
+                    &e,
+                )
+                .await;
+                return Err($crate::error::map_err(&$req_id, e));
+            }
+        }
+    }};
 }

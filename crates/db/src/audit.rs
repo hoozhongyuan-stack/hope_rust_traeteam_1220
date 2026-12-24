@@ -19,6 +19,10 @@ pub struct AuditEvent {
     pub reason: Option<String>,
     pub origin: Option<String>,
     pub happened_at: DateTime<Utc>,
+    /// 审计范围：用于站点/主体/客户隔离过滤（B1-QA-04）。
+    pub site_id: Option<Uuid>,
+    pub entity_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
 }
 
 impl AuditEvent {
@@ -43,6 +47,9 @@ impl AuditEvent {
             reason: None,
             origin: None,
             happened_at,
+            site_id: None,
+            entity_id: None,
+            customer_id: None,
         }
     }
 
@@ -60,6 +67,18 @@ impl AuditEvent {
         self.origin = Some(origin.into());
         self
     }
+
+    pub fn with_scope(
+        mut self,
+        site_id: Option<Uuid>,
+        entity_id: Option<Uuid>,
+        customer_id: Option<Uuid>,
+    ) -> Self {
+        self.site_id = site_id;
+        self.entity_id = entity_id;
+        self.customer_id = customer_id;
+        self
+    }
 }
 
 /// 在业务事务内写入审计事件：与业务事实同提交、同回滚。
@@ -71,8 +90,8 @@ pub async fn write_tx(
         r#"
         INSERT INTO sys_audit
             (trace_key, account_id, actor_ref, action, object_type, object_id,
-             result, changes, reason, origin, happened_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             result, changes, reason, origin, happened_at, site_id, entity_id, customer_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         RETURNING id
         "#,
     )
@@ -87,6 +106,9 @@ pub async fn write_tx(
     .bind(&event.reason)
     .bind(&event.origin)
     .bind(event.happened_at)
+    .bind(event.site_id)
+    .bind(event.entity_id)
+    .bind(event.customer_id)
     .fetch_one(&mut **tx)
     .await?;
     Ok(id)
@@ -116,6 +138,11 @@ pub struct AuditFilter {
     pub action: Option<String>,
     pub result: Option<String>,
     pub limit: i64,
+    /// 范围过滤：会话站点、员工主体、客户企业、当前账号（用于放行无范围的自有事件）。
+    pub site_id: Option<Uuid>,
+    pub entity_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
+    pub self_account_id: Option<Uuid>,
 }
 
 #[derive(Debug, FromRow)]
@@ -134,6 +161,9 @@ struct AuditRow {
     happened_at: DateTime<Utc>,
     hold: bool,
     row_version: i64,
+    site_id: Option<Uuid>,
+    entity_id: Option<Uuid>,
+    customer_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +184,9 @@ pub struct AuditView {
     pub happened_at_beijing: String,
     pub hold: bool,
     pub row_version: i64,
+    pub site_id: Option<Uuid>,
+    pub entity_id: Option<Uuid>,
+    pub customer_id: Option<Uuid>,
 }
 
 impl From<AuditRow> for AuditView {
@@ -175,9 +208,18 @@ impl From<AuditRow> for AuditView {
             happened_at_beijing: beijing,
             hold: r.hold,
             row_version: r.row_version,
+            site_id: r.site_id,
+            entity_id: r.entity_id,
+            customer_id: r.customer_id,
         }
     }
 }
+
+const SCOPE_PREDICATE: &str = r#"
+    ($6::uuid IS NULL OR site_id = $6 OR (site_id IS NULL AND account_id = $9))
+    AND ($7::uuid IS NULL OR entity_id = $7 OR entity_id IS NULL)
+    AND ($8::uuid IS NULL OR customer_id = $8 OR (customer_id IS NULL AND account_id = $9))
+"#;
 
 pub async fn list(pool: &PgPool, filter: &AuditFilter) -> AppResult<Vec<AuditView>> {
     let limit = if filter.limit <= 0 {
@@ -185,45 +227,64 @@ pub async fn list(pool: &PgPool, filter: &AuditFilter) -> AppResult<Vec<AuditVie
     } else {
         filter.limit.min(100)
     };
-    let rows = sqlx::query_as::<_, AuditRow>(
+    let sql = format!(
         r#"
         SELECT id, trace_key, account_id, actor_ref, action, object_type, object_id,
-               result, changes, reason, origin, happened_at, hold, row_version
+               result, changes, reason, origin, happened_at, hold, row_version,
+               site_id, entity_id, customer_id
         FROM sys_audit
         WHERE ($1::uuid IS NULL OR account_id = $1)
           AND ($2::text IS NULL OR object_type = $2)
           AND ($3::uuid IS NULL OR object_id = $3)
           AND ($4::text IS NULL OR action = $4)
           AND ($5::text IS NULL OR result = $5)
+          AND {SCOPE_PREDICATE}
         ORDER BY happened_at DESC, id DESC
-        LIMIT $6
-        "#,
-    )
-    .bind(filter.account_id)
-    .bind(filter.object_type.as_deref())
-    .bind(filter.object_id)
-    .bind(filter.action.as_deref())
-    .bind(filter.result.as_deref())
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::internal)?;
+        LIMIT $10
+        "#
+    );
+    let rows = sqlx::query_as::<_, AuditRow>(&sql)
+        .bind(filter.account_id)
+        .bind(filter.object_type.as_deref())
+        .bind(filter.object_id)
+        .bind(filter.action.as_deref())
+        .bind(filter.result.as_deref())
+        .bind(filter.site_id)
+        .bind(filter.entity_id)
+        .bind(filter.customer_id)
+        .bind(filter.self_account_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(rows.into_iter().map(AuditView::from).collect())
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<AuditView> {
-    let row = sqlx::query_as::<_, AuditRow>(
+pub async fn get(pool: &PgPool, id: Uuid, filter: &AuditFilter) -> AppResult<AuditView> {
+    let sql = format!(
         r#"
         SELECT id, trace_key, account_id, actor_ref, action, object_type, object_id,
-               result, changes, reason, origin, happened_at, hold, row_version
+               result, changes, reason, origin, happened_at, hold, row_version,
+               site_id, entity_id, customer_id
         FROM sys_audit
-        WHERE id = $1
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(ApiError::not_found)?;
+        WHERE id = $10
+          AND {SCOPE_PREDICATE}
+        "#
+    );
+    let row = sqlx::query_as::<_, AuditRow>(&sql)
+        .bind(filter.site_id)
+        .bind(filter.entity_id)
+        .bind(filter.customer_id)
+        .bind(filter.self_account_id)
+        .bind(filter.self_account_id)
+        .bind(filter.site_id)
+        .bind(filter.entity_id)
+        .bind(filter.customer_id)
+        .bind(filter.self_account_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)?;
     Ok(AuditView::from(row))
 }
