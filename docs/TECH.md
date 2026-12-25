@@ -684,3 +684,100 @@ python3 scripts/ci/check_docs.py
 
 - B3 S1 仅模块 03 合同管理后端与契约；项目交付（模块 04）、工单（模块 05）及 §19 端到端验收属 B3 后续 S；应收/到账/核销/开票/对账/提成/资产（模块 06/07/08）属 B4；审批中心（模块 10）属 B5；客户附件下载（API-15-010）属模块 15/B6。
 - 模板正文导出/打印/附件打包、电子签约、合同到期提醒与续费商机（`asset_renewal` 属 B4）、合同检索报表（模块 14）、`ct_member` 写接口、履约待办系统失败/未知动作 API 未在本批实现，均登记后续批次；前端（`apps/admin-web`、`apps/web`）未改动，由 04 按本契约对接。
+
+## 16 B3 批次 S2：模块 04 项目交付（后端与契约，分支 `b3/project`）
+
+> 分支：`b3/project`（从 `origin/b3/contract` 最新 `76d2d13` 新建；不合并 main、不打 tag、不部署）。
+> 依据：02 正式需求 §2、SRS §19；数据库详细设计 04.01–04.18 与 SM0401-1/SM0404-1/SM0405-1/SM0406-1/SM0407-1/SM0411-1/SM0412-1/SM0413-1/SM0415-1；API 接口详细设计模块 04（API-04-001～094）；系统页面及交互详细设计 UI-04-01～11（客户 UI-04-09/10/11）；跨模块衔接规则契约清单 CT-05/CT-06；跨模块业务一致性检查报告。
+> 口径：延续负责人批准的 A 口径与 B3 S1 约定；本文件记录 S2 实际落地的契约、迁移回退、权限与差异登记，与正式需求冲突处以正式需求为准并登记。
+
+### 16.1 工程结构
+
+- 新增 crate `crates/delivery`（`hope-delivery`）：`models.rs`（请求 DTO）、`state.rs`（SM0401-1/SM0404-1/SM0405-1/SM0406-1/SM0407-1/SM0411-1/SM0412-1/SM0413-1/SM0415-1 状态机）、`service.rs`（18 类业务操作/建档/维护/人工流转与 CT-05/CT-06 节点评估）、`query.rs`（18 类记录服务端筛选+游标分页+详情与字段策略裁剪）、`portal.rs`（客户中心 UI-04-09/10/11：项目/验收/变更门户）。
+- `apps/api/src/handlers/project.rs`：API-04-001～094 处理器（业务操作 18、建档配置 1、资料维护 2、人工流转 37、门户读写 6）；`records.rs` 将 `pm-*` 资源转交 `hope_delivery::query`（`04_0xx_FILTER/CURSOR/HIDDEN` 错误码、`page` 结构）。
+- `crates/contract/src/pm_link.rs`（合同模块归属写入）：履约待办 `ct_delivery_job` 立项领取/完成、分期触发事实 `ct_event`（`installment_trigger`/`notify`/`delivery_node`）与调整事实 `installment_adjust`、合同负责人待办；交付模块只调用合同模块业务函数写合同表，不绕过归属模块。
+- `crates/core/src/authz.rs` 将 `pm_*` 与 `crm_*`/`ct_*` 同等视为业务对象（主体硬隔离 + 规则数据范围，客户门户由门户接口复核）；`crates/iam/src/service.rs` 的 `load_target`/`table_for_resource` 增加 18 类 `pm_*` 对象范围解析（主体/客户取主合同与项目、归属项目经理/责任人、部门取主岗、协作人含合同经办/合同协作人/项目成员）；`reviewer_can_review` 对 `pm_*` 资源增加 `list/read` 范围兜底作为复核资格；`crates/core/src/permissions.rs` 登记 94 个 `API-04-xxx` 权限点。
+
+### 16.2 迁移与回退
+
+- 迁移 `migrations/20261224001200_b3_project.sql`（只追加，不改写已发布迁移）：18 张 `pm_*` 表（字段、唯一性、索引、外键与 CHECK 按 04.01–04.18）+ 170 条 `pm_*` 最小权限规则（显式动作清单，无 `*` 通配）。
+- 回退 `scripts/db/b3_project_rollback.sql`：仅删除 `resource LIKE 'pm\_%'` 规则、逆序删除 18 张 `pm_*` 表并移除 `_sqlx_migrations` 0012 记录；不触碰 B1/B2/B3 规则与表数据（B1 `cms_site` 13 条、B2 `crm_*`/`cms_*`/`desk_todo`/`pr_*`、B3 `ct_*` 176 条与 `crm_opportunity.won_amount` 保持原样）；`sys_audit` 保留。
+- 回退顺序：`b3_project_rollback.sql`（0012）→ `b3_contract_rollback.sql`（0011）→ B2（0010→…→0004）→ B1（0003/0002）。已在新增 `it_04_06_migration_rollback_preserves_b1_b2_b3` 与 B1 既有 `it_15_04_migration_separation_audit_rollback` 中演练并断言重新迁移恢复（18 表/170 规则）。
+- 未建物理外键的登记（归属表属后续批次）：`pm_requirement.ticket_id → svc_ticket`（B3 S3 工单）、`pm_deployment.env_id → asset_env` 与 `release_id → pr_release`（B3 S3/B4）、`pm_handover.asset_id → asset_instance`（B4）与 `group_id → svc_group`（B3 S3）；保留 UUID 列与索引，不建外键。其余外键按设计建立。
+
+### 16.3 94 个接口与状态机落地
+
+- 业务操作 18 项（001–011、012–014 门户、015–018）：按合同立项（锁合同、校验标的可用数量与累计分配、领取项目类履约待办、提前开工批准一次消费）、设定里程碑（权重 0–1 且合计≤1）、登记需求（验收依据必填）、拆分任务（负责人须属项目、前置依赖同项目去重防跨项目）、登记工时（任务成员、项目期间、单日≤24h）、登记风险、拟定变更（服务端冻结原基线）、登记缺陷（发现版本与交付版本比对）、申请上线窗口（检查项全通过、回退方案齐备、阻断缺陷/风险禁上线）、登记交付版本（文件就绪校验、同编码递增 revision 保留旧版）、发起验收（冻结交付清单与授权验收人、开放交付版本可见、未决轮次拒绝）、登记售后移交（材料就绪校验）、新建项目模板（结构校验、同 code 递增 revision、初态停用）、修改项目/任务资料（空变更 422、冻结阶段 409）。
+- 人工流转 37 项（022–058）：全部要求 `Idempotency-Key` 首响应快照与 `If-Match`（缺失 428 `VERSION_REQUIRED`、旧版本 412 `STALE_VERSION`）；动作编码按矩阵，允许同义边（项目终止 029 承载 A09–A13 按当前状态匹配、任务取消 044 承载 A07–A09、需求/缺陷/上线同动作用于多来源边）；响应统一 `{id, <状态字段>, row_version, action_code, history_id}`，`history_id` 取同事务审计事件 `sys_audit.id`。
+  - `pm_project.status`（SM0401-1）：draft/planned/running/review/accepted/archived/paused/ended；A01 编制计划校验范围、A02 开工校验权重合计=1 且合同生效或例外批准、A03 提验校验必交齐无阻断、A04 客户退回由 API-04-014 驱动、A05 通过需审批+整体验收核准（在线确认或线下双人复核）、A06 归档校验移交与阻断遗留、A07 暂停需审批、A08 复工、A09–A13 终止登记未履约。
+  - `pm_template.active`（SM0404-1）、`pm_milestone.result`（SM0405-1，确认凭据必填并写节点事实、撤销/取消需审批并写调整事实）、`pm_requirement.state`（SM0406-1，核准需审批并自动拆任务、转变更自动建变更草稿、拒绝记录理由）、`pm_task.state`（SM0407-1，开始校验前置依赖、阻塞须责任人/预计日期、验证人与责任人分离、取消校验运行中后续依赖）、`pm_change.status`（SM0411-1，申请无审批进入 review 挂起、驳回/请求确认/内部调整/确认/关闭按审批策略，客户门户驱动 A05/A06）、`pm_defect.status`（SM0412-1，修复须证据、复测人与责任人分离、重开）、`pm_deployment.result`（SM0413-1，部署需审批与无阻断校验、验证须证据、失败/回退与已触发上线节点调整）、`pm_acceptance.conclusion`（SM0415-1，客户在线确认/退回、撤销需审批并写应收调整事实）。
+  - 派生视图：`pm_worklog` 结算（pending/approved/billable 由 `approved_by/billable` 派生）、`pm_risk` 处理状态（由 `closed_at/due_on` 派生）、`pm_delivery` 签收（由 `delivered_at/signed_at` 派生）、`pm_handover` 接收（由 `accepted_at` 派生）、`pm_accept_item` 判断（由 `passed` 派生）。
+- 记录列表/详情 18+18 项（059–094）：服务端按接口白名单筛选（非法筛选 `422 04_0xx_FILTER`）、keyset 游标分页（`limit` 1..=100，默认 20；非法游标 `400 04_0xx_CURSOR`）、`page.has_more/next_cursor`；金额/数量/比例字段以十进制字符串输出；详情逐对象鉴权，不存在或不可见统一 `404 04_0xx_HIDDEN`。
+
+### 16.4 与合同衔接：履约待办、CT-05 与 CT-06 触发事实（A 口径）
+
+1. **合同生效/履约待办触发立项**：合同生效已按 B3 S1 为每条标的生成 `ct_delivery_job`（`project`/`license`/`service`）。API-04-001 对生效合同的每个标的校验必须存在项目类待办（`action='project'`，免立项标的 `license/service` 返回 `409 04_001_START`），立项同事务将待办 `pending → running` 并登记项目经理为负责人；同一标的分阶段实施按项目分配数量累计（不超标的数量，补充协议按主合同归属）。全部相关项目（`accepted/archived`）的累计分配量达到标的数量后，合同项目类履约待办置 `done`（`outcome` 记录交付量满足）。重复立项请求由幂等键返回首响应快照。
+2. **CT-05 首款/开工口径**：开工（SM0401-1-A02）前置条件为里程碑权重合计 = 1，且合同已生效或项目持有经审批的一次性提前开工批准（`early_approval_id` 绑定 `wf_instance.resource='ct_contract'/action='sm0302-3-a01'`，立项时经 `validate_approval` 校验复核人非申请人且具范围资格并一次性消费；`early_limit` 保存审批 `form_snapshot` 的风险/工时上限/截止日）。首款与收款条件按 A 口径**只写事实**：在 `pm_event`（`project_status_changed` 的 `facts`）记录合同效力状态/生效时间、`effective_rule` 是否要求首款、`ct_effect_basis` 已核验条件键、例外批准与工时上限、权重合计；不建 `fin_*` 应收/预收/核销、不确认商机成交与合同生效，相关金额校验归 B4。
+3. **CT-06 节点触发应收事实（不建应收）**：按合同生效版本 `ct_version.payment_terms[].trigger` 归类（`生效/签约`→B3 生效期次；`上线/部署/launch`→上线节点；`验收/初验/终验/阶段/accept`→验收节点；`质保/warranty`→仅保留待触发事实不自动触发；其他/`试运行`→里程碑关键字）。节点达成时（A）上线：上线批次验证成功（`success`）；（B）验收：客户验收意见全部通过（`passed`）；（C）里程碑：节点确认达成且里程碑标题/编号匹配触发关键字。**多项目共用节点**：要求合同生效版本下全部未终止且存在有效分配标的的项目均满足对应节点（上线=都有成功上线批次；验收=都有已通过验收轮次；里程碑=都有匹配关键字的已达成里程碑），全部满足才写入合同 `ct_event`：
+   - 触发事实：`event_key = ct_installment_trigger:{contract_id}:{version_id}:{installment}`、`kind='installment_trigger'`、`facts` 含合同/版本/期次/金额/触发条件/账期到期日/来源（`pm_deployment`/`pm_acceptance`/`pm_milestone`）/项目与节点编号；
+   - 幂等通知：`ct_notify:installment:{contract_id}:{version_id}:{installment}`（`target=finance`）与合同负责人待办 `installment:{n}`（唯一键幂等）；
+   - 通用节点事实：`ct_event.kind='delivery_node'`（`pm_node:milestone:{id}:reached`、`pm_node:acceptance:{id}:passed`、`pm_node:deployment:{id}:success`）与 `pm_event` 动态，供 B4 财务与审计追溯。
+   - 撤销/回退：验收撤销（SM0415-1-A03）、里程碑撤销（SM0405-1-A02）、上线成功回退（SM0413-1-A05）对已触发分期写入 `ct_event.kind='installment_adjust'`（键 `ct_ia:{contract}:{version}:{n}:{reason}`）与 `ct_na:...` 财务通知，**不删除原触发事实、不直接改应收**；同一期次事件键唯一确保重复确认/重试不新增。
+4. **需求/里程碑/上线与验收分离**：合同生效、收款、上线成功、里程碑达成均不自动等于项目验收通过；项目通过（A05）必须整体验收最新轮次通过且具备审批依据与结论，完成时间记 `completed_at`。
+
+### 16.5 客户在线验收与变更确认（A 口径，UI-04-09/10/11）
+
+- **门户准入与披露**：`GET /api/v1/portal/projects`、`GET /api/v1/portal/projects/{id}`、验收查看/确认、变更查看/确认统一要求客户身份域 + 企业成员启用 + 会话站点准入（`iam_member_site`）+ 当前企业在项目上的有效 `pm_member`（`member_id`，按 `starts_at/ends_at` 有效窗口）+ `pm_member.rights` 披露 scope（支持 `["progress","deliveries","acceptance","change"]`、`{"scopes":[...]}`、布尔键、`scope` 字符串，`*`/`all` 视为全部）。未披露的门户内容分别返回 `409 04_012_PROJECT_ACCESS`（列表）与 `422 04_013_PROJECT`；详情/验收/变更按契约错误码。客户只可见已发布进度（里程碑公开状态、开放验收的可见交付版本、待确认验收单），不返回内部工时、风险、成本、未发布动态。
+- **验收轮次**：发起验收（API-04-011）冻结交付版本清单（`manifest`）与授权验收人（优先与项目客户验收联系人匹配的启用成员，其次项目客户成员），将本轮交付版本置客户可见（`visible=true`），生成待判断验收明细；存在未决轮次拒绝。
+- **客户逐项确认（API-04-014）**：必须 `If-Match` + 幂等键；校验当前轮次 `round_no` 与 `pending` 状态、逐项意见覆盖全部交付版本且无缺项/重复/越界（缺项或退回无原因 `422 04_014_INCOMPLETE`；轮次失效/越权/非指定验收人/未披露 `422 04_014_ROUND`）。全部通过写 `passed` 并触发验收节点事实与 CT-06 收款节点评估；任一不通过必须填写退回原因，写 `returned`、为不通过项生成整改任务（`pm_task`，关联 `fix_task_id`），项目处于提验（`review`）时退回 `running`（SM0401-1-A04）并写对客动态；修复后重新提验另起轮次（保留原轮次结论）。**逾期不自动通过**：`due_on` 过期仍保持 `pending`，不因查询或时间推进自动置通过。
+- **线下凭据双人复核联动**：验收记录存在线下凭据（`signed_file_id`）时，客户在线确认与员工整体通过（API-04-025）均强制要求 `verified_by` 非空、`verified_by ≠ 项目经理`、凭据文件 `ready`（且 025 线下补签路径要求复核人 ≠ 当前确认人），缺失或越权一律拒绝（`422 04_014_ROUND` / `422 04_025_EVIDENCE` / `409 04_025_GUARD`）；线下补签通过由 025 同事务落 `passed` 并写双人复核事件。`reviewer_id` 为空时按 `pm_member.rights` 含 `acceptance` 复核。
+- **项目变更门户（API-04-016/018）**：仅 `customer` 状态可确认/退回；确认更新变更状态为 `running` 并更新项目基线排期（`plan_end`），写入 `contract_change_pending` 事实（金额差额仍以生效合同变更为准，不直接改合同/应收）；退回必填原因并回到 `draft`；读取仅返回已送达客户的对客范围摘要与价差，不暴露内部估算与审批意见。
+
+### 16.6 最小权限规则（170 条，显式动作清单，无 `*` 通配）
+
+| 角色 | 项目交付权限（要点） | 范围 |
+|---|---|---|
+| `org_admin` | 仅 `pm_template` create/list/read/sm0404-1-a01/a02（模板配置）；无项目业务数据权限 | all_authorized |
+| `sales` | `pm_project`/`pm_milestone`/`pm_delivery`/`pm_acceptance`/`pm_event` list/read（合同经办/协作人可查看授权项目进度）；不可写 | self_and_collab |
+| `sales_manager` | 上述 5 类只读 + `pm_requirement`/`pm_change`/`pm_deployment` list/read（团队范围项目进度与复核范围） | self_and_subordinates |
+| `project_service` | 项目全流程：`pm_project` create/list/read/update 与 10 类业务操作、A01/A02/A03/A06 管理动作；A05/A07/A08/A09 主管动作 all_authorized；`pm_milestone`/`pm_requirement`/`pm_task`（含 worklog/update）/`pm_change`/`pm_defect`/`pm_deployment` 业务与流转动作 self_and_collab；里程碑撤销/取消与验收撤销 all_authorized；18 类记录 list/read | self_and_collab / all_authorized |
+| `finance` | `pm_project`/`pm_milestone`/`pm_delivery`/`pm_acceptance`/`pm_deployment`/`pm_event` list/read（读取节点依据） | all_authorized |
+| `auditor` | 18 类 `pm_*` 记录 list/read（只读审计可见） | all_authorized |
+| `customer_member` | `pm_project` portal_list/portal_read、`pm_acceptance` portal_read/portal_decide、`pm_change` portal_read/portal_decide（服务端按身份域、成员、站点与披露 scope 复核） | all_authorized |
+| `site_operator` / `product_admin` | 无 `pm_*` 规则（默认无权限） | — |
+
+### 16.7 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增集成测试 `apps/api/tests/b3_project_integration.rs`（6 项，固定时钟 `2026-01-05T02:00:00Z`，每用例独立隔离库）：
+  - `it_04_01_contract_bridge_project_lifecycle_ct06_triggers`：真实 B3 接口起草/签署/生效 100,000 元分期合同（一生效版本、一标的 2 套）→ 履约待办待立项；按合同立项领取待办、幂等重放同形、超分 `409 04_001_SCOPE_BALANCE`；里程碑权重超限 `422 04_002_WEIGHT`、缺 `If-Match` 428/旧版 412；编制计划/开工（CT-05 事实含合同状态/权重合计）、开工后资料冻结 `409 04_020_LOCKED`；任务负责人须属项目、跨项目依赖 `409 04_004_DEPENDENCY`、工时非法小时/超期 `422 04_005_HOURS` 与详情文本数值；任务开始/阻塞/解除/提交/退回/自验拒绝/验证完成；需求缺验收依据 `422 04_003_REQUIREMENT`、核准拆任务、转变更建草稿、拒绝；风险/缺陷（阻断缺陷禁止上线、修复须证据、复测人与责任人分离、重开/再通过）；两项目各自上线成功仅全部成功触发上线款一次；里程碑确认写节点事实、撤销需审批；交付版本文件就绪校验与替换递增 revision；发起验收冻结清单、未决轮次拒绝；客户逐项确认缺项/轮次错/428/412/退回无原因拒绝、合法退回生成整改任务并回退项目 `running`、重新提验轮次 2 通过；两项目验收全部通过后验收款仅触发一次（`ct_event` 金额/来源断言），重复验收拒绝且不新增事实；项目通过需审批（缺审批 `422 04_025_EVIDENCE`）、全部项目通过后履约待办置 `done`；移交与归档、重复归档 422；验收撤销需审批并写调整事实与财务通知且保留原触发事实。
+  - `it_04_02_authz_isolation_idempotency_lists_details_field_policy`：纯 `org_admin` 无业务权限但可建/启停模板；其他项目经理 404 隐藏/列表为空/动作 403；销售/财务只读且写 403；跨主体立项 403；门户披露 scope 裁剪（未披露 deliveries/acceptance 不返回）、他企业成员空列表/422、员工 token 访问门户 403；资料修改幂等首响应快照、空字段 `04_020_EMPTY`、缺 If-Match 428/旧 412、任务补丁与单条 GET 不被静态路由遮蔽；列表筛选非法 `04_059_FILTER`、非法游标 `04_059_CURSOR`、limit 1 游标翻页；字段策略 `hidden` 移除与 `masked` 掩码。
+  - `it_04_03_state_machines_guards_and_negatives`：无权重开工 409、里程碑取消后权重不足不可开工、补足开工；里程碑关键字“试运行”确认触发第 1 期一次；任务前置未完成拒绝开始、依赖已取消仍不满足、取消重排；变更无审批挂起 review→驳回→请求确认缺内审依据 `422 04_047_EVIDENCE`→内部调整（审批）更新基线→关闭（审批）→已关闭再申请 `422 04_045_STATE`；上线验证缺证据 `409 04_055_GUARD`、失败→回退；项目终止与重复终止 `422 04_029_STATE`。
+  - `it_04_04_portal_acceptance_review_offline_dual_review_and_change`：未授权成员/同企业非项目成员/披露 scope 不足均 `422 04_017_ROUND`；无站点准入成员带站点登录 `403`；逾期仍 `pending` 不自动通过；线下凭据缺复核人/复核人为项目经理本人均 `422 04_014_ROUND`，独立复核人且证据有效可通过；变更 draft 不可见 `409 04_018_DISCLOSURE`、待客户可读对客摘要与价差、退回缺原因 422、退回→draft、再送审确认→running 并更新项目 `plan_end`、重复确认 `422 04_016_SCOPE`。
+  - `it_04_05_ct05_early_start_approval_and_facts`：未生效合同无提前开工批准不可立项 `409 04_001_START`；已批准 `ct_contract/sm0302-3-a01` 一次消费、复用拒绝；例外批准与 `early_limit` 落库；开工写 CT-05 事实（合同 `pending`、首款要求、例外批准）且不确认成交、不建 `fin_*` 表。
+  - `it_04_06_migration_rollback_preserves_b1_b2_b3`：回退演练移除 18 表/170 条 `pm_*` 规则，保留 B1/B2/B3 规则（含 `ct_*` 176 条、`cms_site` 13 条）与表，重新迁移恢复。
+- 更新 `apps/api/tests/b1_integration.rs` 的 `it_15_04_migration_separation_audit_rollback`：回退顺序增加 0012（`pm_*`）先于 0011（`ct_*`）的演练，断言 18 表与 170 条 `pm_*` 规则移除、非 `pm_*` 规则数量不变，再执行既有 B3/B2/B1 回退与重新迁移。
+- 新增单元测试：`hope-delivery` 3 项（项目号规则、阻断严重度、状态机边）、`hope-contract` 新增 `pm_link` 2 项（触发归类、账期到期日北京时间+账期）；`hope-core` 权限目录唯一性测试自动覆盖 94 个新增 `API-04-xxx`。
+- 本地门禁结果：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace -- --test-threads=4` 全绿；测试口径：Rust 单元 36（core 15 + contract 10 + crm 5 + iam 2 + settings 1 + delivery 3）+ 集成 38（b1 8 + b2 19 + b3 5 + b3_project 6）= **74 项**；迁移幂等两次与账号分离检查通过；`python3 scripts/ci/check_docs.py` 与需求归档 `sha256sum -c` 通过。CI 四任务结果见 `docs/PROGRESS.md` 与交付汇报。
+
+### 16.8 契约差异与未决口径登记（B3-D-17～B3-D-30）
+
+| 编号 | 事项 | 依据/冲突 | 保守处理 | 影响/后续 |
+|---|---|---|---|---|
+| B3-D-17 | 5 个跨批标的外键表尚未建立（`svc_ticket`/`asset_env`/`pr_release`/`asset_instance`/`svc_group`） | 数据库详细设计 04.06/04.13/04.16 要求物理外键；B3 S3/B4 才建表 | `pm_requirement.ticket_id`、`pm_deployment.env_id/release_id`、`pm_handover.asset_id/group_id` 保留 UUID 列与索引，不建外键（表已建全 18 张） | B3 S3/B4 建表后追加外键；当前接口对 `group_id` 仅校验非空 |
+| B3-D-18 | `pm_member` 无写接口 | 94 项接口未含成员维护；UI-04-01/09 需成员与客户授权 | 立项自动创建项目经理员工成员；客户成员披露 scope（`pm_member.rights`）与项目成员以数据夹具/运维写入，门户严格按有效成员与 scope 复核 | 后续批次补成员维护动作；不阻塞立项、门户验收与隔离验证 |
+| B3-D-19 | 线下验收凭据无上传/复核端点 | 02 正式需求 §2.4「项目经理上传凭证、另一名有权限人员复核」；94 项接口未列签署/复核接口 | A 口径：验收记录含 `signed_file_id` 时，客户在线确认（014）与整体通过（025）强制双人复核（`verified_by` 非空、非项目经理、文件 `ready`，025 补签另要求复核人≠当前确认人），缺复核或越权一律拒绝；线下补签由 025 落 `passed` 并留事件 | 后续补上传/复核 API 与凭证归档；当前凭证通过数据夹具/后续模块落库 |
+| B3-D-20 | 售后移交接收（SM0416-1-A01）无独立接口 | 94 项接口仅 API-04-015 登记移交 | 015 校验材料文件 `ready` 后同事务记录接收人=经办人、接收时间=当前时间（派生 receipt=accepted）；归档（026）校验移交完成且阻断缺陷关闭 | 后续如需 pending 接收流再补接收动作；当前不阻断归档 |
+| B3-D-21 | 工时确认/计费（SM0409-1）与风险解除/到期巡检（SM0410-1）无独立 API | 94 项接口未列工时审核、风险解除与到期任务 | 派生视图：工时 settlement 按 `approved_by/billable` 计算，风险 resolution 按 `closed_at/due_on` 计算；本批仅登记工时/风险，不自动确认计费、不自动解除风险 | B4 按量结算/巡检 Worker 读取派生状态并补动作；内部工时不直接形成应收 |
+| B3-D-22 | 交付签收（SM0414-1-A02）无独立接口 | 94 项接口未列客户签收 | 登记交付版本即记 `delivered_at`（SM0414-1-A01），客户可见由发起验收时开放（`visible=true`）；`signed_at` 保留待后续签收接口，验收与签收分离 | 后续补客户签收与历史证据留存；不把签收等同验收 |
+| B3-D-23 | 审批消费策略（延续 B3-D-01） | 矩阵中“校验审批依据/审批通过/按原单审批条件/发起审批”与 B3 无审批创建接口 | 需“校验审批依据/审批通过/按原单”的动作用 `validate_approval` 要求绑定 `wf_instance`（resource/object/action/当前行版本）、复核人非申请人且具范围、一次性消费；缺审批 `422 04_0xx_EVIDENCE`（项目通过/暂停、里程碑撤销/取消、需求核准、变更内部调整/确认/关闭、上线部署、验收撤销）。变更申请（045）无审批可进入 `review` 挂起待 B5；请求客户确认（047）须已有内审记录或携带绑定审批；变更驳回（046）可仅凭理由。`reviewer_can_review` 对 `pm_*` 资源增加 `list/read` 范围兜底作为复核资格 | B5 审批中心提供创建/决定接口后改为真实审批流驱动 |
+| B3-D-24 | 项目通过（025）与客户在线通过的关系 | 02 正式需求 §2.4「合同生效、收款、上线均不自动等于验收通过」「未回款余额在归档时提示」 | 客户在线全部通过只落验收轮次 `passed` 并写节点/触发事实，不自动把项目置 `accepted`；项目须再经 025（审批依据+结论+整体验收核准/线下双人复核）置 `accepted`，A06 归档须移交且无阻断缺陷遗留 | 前端/05 按“验收通过→项目通过→归档”顺序验证；逾期不自动通过 |
+| B3-D-25 | CT-06 分期触发归类与多项目共用节点 | SRS §19.1、02 正式需求 §2.5「多个项目共用同一节点默认全部满足才通知财务，每节点只更新一次」；`fin_*` 属 B4 | 按生效版本 `payment_terms.trigger` 归类（生效 B3 已处理；上线=成功上线批次；验收=已通过验收；质保=仅待触发不自动；其他/试运行=里程碑关键字）。同一合同全部未终止且有效分配标的项目均满足才写 `ct_installment_trigger:{contract}:{version}:{n}` + `ct_notify:installment:...` + 财务/负责人待办；不建应收。撤销/回退写 `ct_ia:...` 调整事实 + `ct_na:...` 通知，不删原事实 | B4 财务按事实生成应收、净核销与调整；质保到期由 B4/B6 到期事件触发；每期只触发一次由唯一事件键保证 |
+| B3-D-26 | CT-05 开工与首款口径 | 02 正式需求 §2.1「已满足启动条件才实施；未满足可准备计划，启动须例外批准并留依据」；`fin_claim` 属 B4 | 开工要求权重合计=1 且合同生效或持有经一次性消费的 `ct_contract/sm0302-3-a01` 提前开工批准（`early_limit` 存审批快照）；首款要求、`ct_effect_basis` 条件、例外批准与工时上限仅写入 `pm_event` 事实；不建应收/预收、不校验财务余额、不确认商机成交 | B4 财务核销/预收余额接入后按 A 口径补强；当前提前开工不提前确认成交 |
+| B3-D-27 | 按合同立项与履约待办联动 | 02 正式需求 §2.1「合同生效后按交付明细生成待立项事项；无需项目的标准授权/服务续费可直接办理」 | 生效合同按标的校验 `ct_delivery_job(action='project')` 存在并 `pending→running`（owner=项目经理），仅 `license/service` 待办标的拒绝 `409 04_001_START`；未生效合同凭提前批准立项不校验待办；全部相关项目 `accepted/archived` 累计分配量≥标的数量时置 `done` | 授权/服务免立项办理与免立项原因记录属 B4/B6 资产与工单；不扩本批接口 |
+| B3-D-28 | 项目变更商业条款与合同变更联动 | 02 正式需求 §2.3「改变价格、交期或合同范围先内部审批与客户确认，需要补充协议待生效后更新基准」；API-04-007 未收 `contract_change_id` | 变更基线只由服务端冻结并更新排期（`plan_end`）；`delta≠0` 确认/关闭时写 `contract_change_pending` 事实、不改合同金额；合同差额/补充协议继续走 B3 合同变更（030）执行 | 后续可在变更接口补 `contract_change_id` 绑定；B4 以合同变更生效差额为准 |
+| B3-D-29 | 字段级裁剪与门户返回 | 沿用 B3-D-16 与 B2 字段权限修复 | `pm_*` 列表/详情与门户读取统一执行 `field_modes` 顶层 full/masked/hidden 与敏感键默认掩码；金额/数量/比例文本输出；门户先按披露 scope 裁剪再叠加账号规则；门户验收/变更视图额外返回 `row_version`（用于 ETag/If-Match） | 前端按 B3 相同字段策略对接；无需新增迁移 |
+| B3-D-30 | 节点事实与未列接口能力 | 任务要求里程碑与验收节点写触发事实；94 项接口未含项目动态发布、工时审核、风险解除、交付签收、线下凭据上传等 | 里程碑/验收/上线写 `ct_event.kind='delivery_node'` + `pm_event` +（匹配时）分期触发事实；未列动作不伪造接口，登记后续批次；立项/流转/验收/门户全部同事务审计脱敏 | 后续批次按 02/数据库设计补齐动作；不在本批宣称 §19 全部通过（工单/财务/资产仍属 S3/B4） |
+
+### 16.9 已知边界与后续批次
+
+- B3 S2 仅模块 04 项目交付后端与契约（18 表/94 接口/11 页服务端能力）；模块 05 工单与 §19 端到端验收属 B3 S3；应收/到账/核销/开票/对账/提成/资产（模块 06/07/08）属 B4；审批中心（模块 10）属 B5；`pm_member` 写入口、工时审核、风险解除、交付签收、线下凭据上传复核与项目动态发布接口登记后续批次；前端（`apps/admin-web`、`apps/web`）未改动，由 04 按本契约对接。
