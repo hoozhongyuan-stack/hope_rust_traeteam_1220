@@ -33,6 +33,7 @@ import {
   availableAssignmentActions,
   autoCloseAssessment,
   targetMinutesFor,
+  isClockAccruing,
   clockViewModel,
   buildTicketConflict,
   describeTicketError,
@@ -310,6 +311,78 @@ describe('模块 05 纯逻辑：时区、凭据与表单校验', () => {
     expect(clockViewModel({ ...base, status: 'stopped' }, 'P2', now).stage).toBe('stopped')
     expect(clockViewModel(base, 'P3', now).spentMinutesText).toContain('分钟')
     expect(clockViewModel({ ...base, spent_seconds: 3660 }, 'P3', now).spentMinutesText).toContain('小时')
+  })
+
+  it('统一时间账户（B3-S3-OBS-01 / TECH §17.12）：仅 running 计时与判超时/预警，paused/verifying/stopped 停表冻结已耗与到期', () => {
+    expect(isClockAccruing('running')).toBe(true)
+    for (const s of ['paused', 'verifying', 'stopped', '']) {
+      expect(isClockAccruing(s)).toBe(false)
+    }
+
+    // verifying 等待客户已跨过冻结 due_at/warn_at 且 spent>=80%：仍不得判超时升级、不得判预警、breachText 为空、已耗与 due_at 冻结不随 nowMs 增长
+    const verifyBase = {
+      id: 'cv',
+      ticket_id: 'tv',
+      clock_type: 'resolve',
+      status: 'verifying',
+      started_at: '2026-12-25T02:00:00Z',
+      due_at: '2026-12-25T04:00:00Z',
+      warn_at: '2026-12-25T03:00:00Z',
+      spent_seconds: 25200, // P2 解决目标 8 服务小时（28800s）已耗 7 小时 = 87.5%，>=80%
+    }
+    const now1 = new Date('2026-12-25T06:00:00Z').getTime()
+    const now2 = new Date('2026-12-25T08:00:00Z').getTime() // 再过 2 小时（停表期）
+    const v1 = clockViewModel(verifyBase, 'P2', now1)
+    const v2 = clockViewModel(verifyBase, 'P2', now2)
+    expect(v1.activeTiming).toBe(false)
+    expect(v1.dueFrozen).toBe(true)
+    expect(v1.stage).toBe('verifying')
+    expect(v1.breachText).toBe('')
+    expect(v1.dueAtBeijing).toBe(formatBeijing(verifyBase.due_at))
+    expect(v2.dueAtBeijing).toBe(v1.dueAtBeijing)
+    expect(v2.spentMinutesText).toBe(v1.spentMinutesText)
+    expect(v2.spentMinutesText).toBe('7 小时 0 分')
+    expect(v2.percent).toBe(v1.percent)
+    expect(v2.percent).toBe(88)
+    expect(v1.remainingText).toBe('停表冻结：剩余 1 小时 0 分，待客户确认不计时')
+    expect(clockViewModel({ ...verifyBase, spent_seconds: 23040 }, 'P2', now1).stage).toBe('verifying') // 恰 80% 停表也不进预警摘要
+
+    // paused：跨 2 个服务小时后已耗/百分比/due_at 不变化，due_at 已过也不产生新超时文案
+    const pausedBase = { ...verifyBase, id: 'cp', status: 'paused', spent_seconds: 3600 } // 1h spent -> 剩 7h
+    const p1 = clockViewModel(pausedBase, 'P2', now1)
+    const p2 = clockViewModel(pausedBase, 'P2', now2)
+    expect(p1.activeTiming).toBe(false)
+    expect(p1.dueFrozen).toBe(true)
+    expect(p1.stage).toBe('paused')
+    expect(p1.breachText).toBe('')
+    expect(p2.spentMinutesText).toBe('1 小时 0 分')
+    expect(p2.percent).toBe(13)
+    expect(p2.dueAtBeijing).toBe(p1.dueAtBeijing)
+    expect(p1.remainingText).toBe('停表冻结：剩余 7 小时 0 分，恢复后按剩余时限顺延')
+
+    // paused / verifying 若已有历史 breach_at（停表前真实超时），如实保留超时留痕说明，但当前阶段仍为停表状态
+    const pvHist = clockViewModel({ ...pausedBase, breach_at: '2026-12-25T03:30:00Z' }, 'P2', now1)
+    expect(pvHist.stage).toBe('paused')
+    expect(pvHist.breachText).toContain('超时并升级主管')
+    expect(clockViewModel({ ...verifyBase, breach_at: '2026-12-25T03:30:00Z' }, 'P2', now1).stage).toBe('verifying')
+
+    // stopped：不再计时，已耗冻结
+    const st = clockViewModel({ ...verifyBase, status: 'stopped', spent_seconds: 0 }, 'P2', now2)
+    expect(st.stage).toBe('stopped')
+    expect(st.activeTiming).toBe(false)
+    expect(st.dueFrozen).toBe(true)
+    expect(st.breachText).toBe('')
+    expect(st.remainingText).toBe('已停止：剩余 8 小时 0 分，不再累计')
+
+    // running：仍在计时，due_at 已过即 breach；异常 spent_seconds 兜底为 0
+    const rn = clockViewModel({ ...verifyBase, status: 'running' }, 'P2', now1)
+    expect(rn.activeTiming).toBe(true)
+    expect(rn.dueFrozen).toBe(false)
+    expect(rn.stage).toBe('breach')
+    expect(rn.breachText).toContain('已超过服务时限')
+    expect(rn.remainingText).toContain('计时中')
+    expect(clockViewModel({ ...verifyBase, status: 'running', spent_seconds: 'bad' }, 'P2', now1).spentMinutesText).toBe('0 分钟')
+    expect(clockViewModel({ ...verifyBase, status: 'running', spent_seconds: -10 }, 'P2', now1).spentMinutesText).toBe('0 分钟')
   })
 
   it('412 双栏对照只比同名字段并识别掩码；错误映射覆盖全部关键错误码', () => {

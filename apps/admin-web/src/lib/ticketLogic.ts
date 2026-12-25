@@ -570,6 +570,11 @@ export function targetMinutesFor(priority: string, kind: 'reply' | 'resolve', ru
   return kind === 'reply' ? def.replyMinutes : def.resolveMinutes
 }
 
+/** 统一时间账户（与后端 sla.rs::is_accruing 一致）：仅 running 累计服务耗时，paused / verifying / stopped 一律停表。 */
+export function isClockAccruing(status: string): boolean {
+  return status === 'running'
+}
+
 export interface ClockViewModel {
   id: string
   ticketId: string
@@ -583,6 +588,9 @@ export interface ClockViewModel {
   dueAtBeijing: string
   warnAtBeijing: string
   percent: number
+  activeTiming: boolean
+  dueFrozen: boolean
+  remainingText: string
   stage: 'breach' | 'warn' | 'running' | 'paused' | 'verifying' | 'stopped'
   stageLabel: string
   breachText: string
@@ -594,11 +602,14 @@ export function clockViewModel(clock: Row, priority: string, nowMs: number, rule
   const status = String(clock.status || 'running')
   const targetMinutes = targetMinutesFor(priority, kind, rules)
   const targetSeconds = targetMinutes * 60
-  const spentSeconds = Number(clock.spent_seconds || 0)
+  // DB spent_seconds 在状态切换时结算落库；停表状态（paused/verifying/stopped）已冻结，绝不叠加墙钟差
+  const spentSeconds = Math.max(0, Number(clock.spent_seconds || 0) || 0)
   const dueMs = clock.due_at ? new Date(String(clock.due_at)).getTime() : NaN
   const warnMs = clock.warn_at ? new Date(String(clock.warn_at)).getTime() : NaN
   const breachAt = clock.breach_at ? String(clock.breach_at) : ''
-  const activeTiming = status === 'running' || status === 'verifying'
+  const activeTiming = isClockAccruing(status)
+  const dueFrozen = !activeTiming
+  // 仅 running 做实时 due_at/warn_at 倒计时与超时/预警判定；停表钟不判新超时、不误报升级（历史 breach_at 如实保留）
   const isBreach = Boolean(breachAt) || (activeTiming && Number.isFinite(dueMs) && nowMs > dueMs)
   const isWarn = !isBreach && activeTiming && ((Number.isFinite(warnMs) && nowMs >= warnMs) || (spentSeconds >= targetSeconds * SLA_DEFAULTS.warnRate))
   const percent = Math.max(0, Math.min(100, Math.round((spentSeconds / Math.max(1, targetSeconds)) * 100)))
@@ -620,8 +631,21 @@ export function clockViewModel(clock: Row, priority: string, nowMs: number, rule
     stage = 'running'
     stageLabel = '正常计时'
   }
-  const spentHours = Math.floor(Math.max(0, spentSeconds) / 3600)
-  const spentMins = Math.round((Math.max(0, spentSeconds) % 3600) / 60)
+  const fmtDuration = (sec: number): string => {
+    const s = Math.max(0, Math.round(sec))
+    const h = Math.floor(s / 3600)
+    const m = Math.round((s % 3600) / 60)
+    return h ? `${h} 小时 ${m} 分` : `${m} 分钟`
+  }
+  const remainingSeconds = Math.max(0, targetSeconds - spentSeconds)
+  const remainingText =
+    status === 'paused'
+      ? `停表冻结：剩余 ${fmtDuration(remainingSeconds)}，恢复后按剩余时限顺延`
+      : status === 'verifying'
+        ? `停表冻结：剩余 ${fmtDuration(remainingSeconds)}，待客户确认不计时`
+        : status === 'stopped'
+          ? `已停止：剩余 ${fmtDuration(remainingSeconds)}，不再累计`
+          : `计时中：按已结算已耗剩余约 ${fmtDuration(remainingSeconds)}`
   return {
     id: String(clock.id || ''),
     ticketId: String(clock.ticket_id || ''),
@@ -631,13 +655,16 @@ export function clockViewModel(clock: Row, priority: string, nowMs: number, rule
     statusLabel: status === 'paused' ? '已暂停' : status === 'running' ? '计时中' : status === 'verifying' ? '暂止待确认' : '已停止',
     priority,
     targetMinutes,
-    spentMinutesText: spentHours ? `${spentHours} 小时 ${spentMins} 分` : `${spentMins} 分钟`,
+    spentMinutesText: fmtDuration(spentSeconds),
     dueAtBeijing: formatBeijing(clock.due_at),
     warnAtBeijing: formatBeijing(clock.warn_at),
     percent,
+    activeTiming,
+    dueFrozen,
+    remainingText,
     stage,
     stageLabel,
-    breachText: breachAt ? `已于 ${formatBeijing(breachAt)} 超时并升级主管，须登记处置计划` : isBreach ? '已超过服务时限，升级主管并要求登记处置计划' : '',
+    breachText: breachAt ? `已于 ${formatBeijing(breachAt)} 超时并升级主管，须登记处置计划` : isBreach && activeTiming ? '已超过服务时限，升级主管并要求登记处置计划' : '',
     pauseRuleText: kind === 'reply' ? '首响计时不可暂停（自动回执、机器人欢迎语、内部派单与仅点接单均不计有效首响）' : '仅合同约定允许暂停的等资料区段暂停解决钟；退回与重开续计、平台受限仍计时',
   }
 }

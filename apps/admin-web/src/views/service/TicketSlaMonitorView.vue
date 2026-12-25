@@ -41,7 +41,7 @@ const stats = computed(() => ({
   total: views.value.length,
   warn: views.value.filter((v) => v.stage === 'warn').length,
   breach: views.value.filter((v) => v.stage === 'breach').length,
-  running: views.value.filter((v) => v.status === 'running').length,
+  running: views.value.filter((v) => v.activeTiming).length,
 }))
 
 async function loadRules() {
@@ -162,6 +162,7 @@ onMounted(async () => {
         默认企业工作日 <b>09:00–18:00</b>（每天 9 个服务小时），节假日与调休按日历维护；<b>合同约定服务日历与时限优先</b>。
         默认首响/解决：P1 15 分钟 / 4 服务小时，P2 30 分钟 / 8 服务小时，P3 2 服务小时 / 18 服务小时，P4 4 服务小时 / 45 服务小时（本表目标时长优先取服务端 svc_sla_rule）。
         消耗达 <b>80%</b> 提醒主办人，超时立即通知主管并要求登记处置计划；P1 提交即通知值班与主管。
+        统一时间账户：仅「计时中（running）」累计耗时；「已暂停（paused）」「暂止待确认（verifying）」停表并冻结已耗与到期（due_at 非活动倒计时，恢复/退回后按剩余服务时限顺延，停表时段单列排除且不触发超时升级）。
         提交解决方案后累计 <b>3 个工作日</b>未反馈可自动关闭（前 1 个工作日提醒）；P1、投诉、争议、未完成收费核对或合同约定
         <span class="mono">manual_confirm=true</span> 时不自动关闭。所有时间以北京时间展示。
       </div>
@@ -219,13 +220,16 @@ onMounted(async () => {
         <el-table-column label="80% 预警时刻（北京）" width="190">
           <template #default="{ row }">{{ row.warnAtBeijing }}</template>
         </el-table-column>
-        <el-table-column label="截止时刻 due_at（北京）" width="190">
-          <template #default="{ row }">{{ row.dueAtBeijing }}</template>
+        <el-table-column label="截止时刻 due_at（北京）" width="250">
+          <template #default="{ row }">
+            <div>{{ row.dueAtBeijing }}</div>
+            <div class="muted" style="font-size: 11px" :data-test="`sla-due-note-${row.id}`">{{ row.remainingText }}</div>
+          </template>
         </el-table-column>
       </el-table>
       <p v-if="!views.length && !loading" class="muted" style="text-align: center; padding: 16px" data-test="sla-empty">当前筛选条件下没有时钟记录。</p>
       <div v-if="views.some((v) => v.stage === 'breach')" class="muted" style="font-size: 12px; margin-top: 8px">
-        超时升级提示：{{ views.find((v) => v.breachText)?.breachText }}
+        超时升级提示：{{ views.find((v) => v.stage === 'breach')?.breachText }}
       </div>
     </el-card>
 
