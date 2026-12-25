@@ -133,6 +133,7 @@ async fn contract_brief(
 }
 
 /// 读取标的对应的项目类履约待办（action='project'）；返回 (job_id, state)。
+/// 按标的稳定键 `stable_key` 解析，合同变更生成新版本后仍可命中既有履约待办。
 pub async fn project_job_for_line(
     tx: &mut Transaction<'_, Postgres>,
     version_id: Uuid,
@@ -140,9 +141,14 @@ pub async fn project_job_for_line(
 ) -> AppResult<Option<(Uuid, String)>> {
     let row = sqlx::query_as::<_, (Uuid, String)>(
         r#"
-        SELECT j.id, j.state FROM ct_delivery_job j
-        JOIN ct_line l ON l.id = j.line_id
-        WHERE l.version_id = $1 AND j.line_id = $2 AND j.action = 'project'
+        SELECT j.id, j.state
+        FROM ct_delivery_job j
+        JOIN ct_line jl ON jl.id = j.line_id
+        JOIN ct_version jv ON jv.id = jl.version_id
+        JOIN ct_line cl ON cl.id = $2
+        WHERE jv.contract_id = (SELECT contract_id FROM ct_version WHERE id = $1)
+          AND jl.stable_key = cl.stable_key
+          AND j.action = 'project'
         ORDER BY j.created_at LIMIT 1
         "#,
     )
@@ -163,9 +169,13 @@ pub async fn line_has_any_job(
     let exists: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (
-            SELECT 1 FROM ct_delivery_job j
-            JOIN ct_line l ON l.id = j.line_id
-            WHERE l.version_id = $1 AND j.line_id = $2
+            SELECT 1
+            FROM ct_delivery_job j
+            JOIN ct_line jl ON jl.id = j.line_id
+            JOIN ct_version jv ON jv.id = jl.version_id
+            JOIN ct_line cl ON cl.id = $2
+            WHERE jv.contract_id = (SELECT contract_id FROM ct_version WHERE id = $1)
+              AND jl.stable_key = cl.stable_key
         )
         "#,
     )
@@ -204,6 +214,7 @@ pub async fn claim_project_job(
 }
 
 /// 项目验收通过后按标的累计交付量判断合同履约待办是否完成（全部项目交付量达到标的数量 → done）。
+/// 按 `ct_line.stable_key` 解析生效版本标的与既有项目范围，合同变更后仍可收口履约待办。
 pub async fn complete_project_job_if_done(
     tx: &mut Transaction<'_, Postgres>,
     contract_id: Uuid,
@@ -211,11 +222,20 @@ pub async fn complete_project_job_if_done(
     line_id: Uuid,
     now: DateTime<Utc>,
 ) -> AppResult<bool> {
+    let Some(stable_key) =
+        sqlx::query_scalar::<_, Uuid>("SELECT stable_key FROM ct_line WHERE id = $1")
+            .bind(line_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?
+    else {
+        return Ok(false);
+    };
     let qty: Option<BigDecimalLite> = sqlx::query_scalar::<_, BigDecimalLite>(
-        "SELECT qty FROM ct_line WHERE id = $1 AND version_id = $2",
+        "SELECT qty FROM ct_line WHERE version_id = $1 AND stable_key = $2",
     )
-    .bind(line_id)
     .bind(version_id)
+    .bind(stable_key)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
@@ -225,12 +245,16 @@ pub async fn complete_project_job_if_done(
     let done_qty: BigDecimalLite = sqlx::query_scalar(
         r#"
         SELECT COALESCE(SUM(s.quantity), 0)::numeric(20,6)
-        FROM pm_scope s JOIN pm_project p ON p.id = s.project_id
-        WHERE s.line_id = $1 AND s.released_at IS NULL
+        FROM pm_scope s
+        JOIN ct_line sl ON sl.id = s.line_id
+        JOIN ct_version sv ON sv.id = sl.version_id
+        JOIN pm_project p ON p.id = s.project_id
+        WHERE sl.stable_key = $1 AND sv.contract_id = $2
+          AND s.released_at IS NULL
           AND p.contract_id = $2 AND p.status IN ('accepted', 'archived')
         "#,
     )
-    .bind(line_id)
+    .bind(stable_key)
     .bind(contract_id)
     .fetch_one(&mut **tx)
     .await
@@ -238,18 +262,19 @@ pub async fn complete_project_job_if_done(
     if done_qty < qty {
         return Ok(false);
     }
-    let business_key = format!("{contract_id}:{version_id}");
     let updated = sqlx::query(
         r#"
-        UPDATE ct_delivery_job
+        UPDATE ct_delivery_job j
         SET state = 'done', outcome = COALESCE(outcome, '项目验收通过且交付量满足合同标的'),
-            finished_at = COALESCE(finished_at, $4), updated_at = $4, row_version = row_version + 1
-        WHERE line_id = $1 AND action = 'project' AND business_key = $3 AND state <> 'done'
+            finished_at = COALESCE(finished_at, $3), updated_at = $3, row_version = j.row_version + 1
+        FROM ct_line jl, ct_version jv
+        WHERE jl.id = j.line_id AND jv.id = jl.version_id
+          AND jl.stable_key = $1 AND jv.contract_id = $2
+          AND j.action = 'project' AND j.state <> 'done'
         "#,
     )
-    .bind(line_id)
+    .bind(stable_key)
     .bind(contract_id)
-    .bind(business_key)
     .bind(now)
     .execute(&mut **tx)
     .await

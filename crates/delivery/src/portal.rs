@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::models::{ChangeDecision, DecideAcceptance};
 use crate::service::{
-    due_or_fallback_due, load_project_plain, on_acceptance_passed, write_audit_redacted,
-    write_pm_event,
+    due_or_fallback_due, load_project_plain, on_acceptance_passed, verifier_eligible,
+    write_audit_redacted, write_pm_event,
 };
 use crate::today_beijing;
 
@@ -158,64 +158,91 @@ pub async fn portal_list(
     if !(1..=100).contains(&limit) {
         return Err(ApiError::new(422, "04_012_FILTER", "limit 需在 1..=100"));
     }
-    let mut clauses = vec![
-        "p.customer_id = $1".to_string(),
-        "pm.member_id = $2".to_string(),
-        "pm.starts_at <= $3".to_string(),
-        "(pm.ends_at IS NULL OR pm.ends_at > $3)".to_string(),
-        "p.status NOT IN ('draft', 'ended')".to_string(),
-    ];
-    let mut cur: Option<(DateTime<Utc>, Uuid)> = None;
-    let mut limit_param = 4usize;
+    // 受限账号按批次扫描，遇无 progress 披露项跳过并继续补齐，避免前 limit+1 条不可见时提前截断。
+    let batch = (limit + 1).max(50);
+    let mut scan_cursor: Option<(DateTime<Utc>, Uuid)> = None;
     if let Some(raw) = cursor.filter(|s| !s.trim().is_empty()) {
         let Some((ts, cid)) = parse_cursor(raw) else {
             return Err(ApiError::new(400, "04_012_CURSOR", "游标失效"));
         };
-        clauses.push("(p.updated_at, p.id) < ($4, $5)".to_string());
-        cur = Some((ts, cid));
-        limit_param = 6;
+        scan_cursor = Some((ts, cid));
     }
-    let sql = format!(
-        r#"
-        SELECT p.id, p.name, p.status, p.updated_at, pm.rights
-        FROM pm_project p
-        JOIN pm_member pm ON pm.project_id = p.id
-        WHERE {}
-        ORDER BY p.updated_at DESC, p.id DESC LIMIT ${limit_param}
-        "#,
-        clauses.join(" AND ")
-    );
-    let mut q = sqlx::query(&sql)
-        .bind(customer_id)
-        .bind(member_id)
-        .bind(now);
-    if let Some((ts, cid)) = cur {
-        q = q.bind(ts).bind(cid);
-    }
-    q = q.bind(limit + 1);
-    let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
-    let total_rows = rows.len() as i64;
     let mut items = Vec::new();
-    let mut last_key: Option<(DateTime<Utc>, Uuid)> = None;
-    for (idx, row) in rows.into_iter().enumerate() {
-        let id: Uuid = row.try_get("id").map_err(ApiError::internal)?;
-        let rights: Value = row.try_get("rights").map_err(ApiError::internal)?;
-        if !scope_permits(&rights, "progress") {
-            continue;
-        }
-        if items.len() as i64 >= limit {
+    let mut next_key: Option<(DateTime<Utc>, Uuid)> = None;
+    let mut has_more = false;
+    loop {
+        let rows = if let Some((ts, cid)) = scan_cursor {
+            sqlx::query(
+                r#"
+                SELECT p.id, p.name, p.status, p.updated_at, pm.rights
+                FROM pm_project p
+                JOIN pm_member pm ON pm.project_id = p.id
+                WHERE p.customer_id = $1 AND pm.member_id = $2
+                  AND pm.starts_at <= $3 AND (pm.ends_at IS NULL OR pm.ends_at > $3)
+                  AND p.status NOT IN ('draft', 'ended')
+                  AND (p.updated_at, p.id) < ($4, $5)
+                ORDER BY p.updated_at DESC, p.id DESC LIMIT $6
+                "#,
+            )
+            .bind(customer_id)
+            .bind(member_id)
+            .bind(now)
+            .bind(ts)
+            .bind(cid)
+            .bind(batch)
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::internal)?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT p.id, p.name, p.status, p.updated_at, pm.rights
+                FROM pm_project p
+                JOIN pm_member pm ON pm.project_id = p.id
+                WHERE p.customer_id = $1 AND pm.member_id = $2
+                  AND pm.starts_at <= $3 AND (pm.ends_at IS NULL OR pm.ends_at > $3)
+                  AND p.status NOT IN ('draft', 'ended')
+                ORDER BY p.updated_at DESC, p.id DESC LIMIT $4
+                "#,
+            )
+            .bind(customer_id)
+            .bind(member_id)
+            .bind(now)
+            .bind(batch)
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::internal)?
+        };
+        if rows.is_empty() {
             break;
         }
-        let name: String = row.try_get("name").map_err(ApiError::internal)?;
-        let status: String = row.try_get("status").map_err(ApiError::internal)?;
-        let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(ApiError::internal)?;
-        last_key = Some((updated_at, id));
-        items.push(json!({"id": id, "name": name, "status": status}));
-        let _ = idx;
+        let fetched = rows.len();
+        let mut last_row_key: Option<(DateTime<Utc>, Uuid)> = None;
+        for row in rows {
+            let id: Uuid = row.try_get("id").map_err(ApiError::internal)?;
+            let rights: Value = row.try_get("rights").map_err(ApiError::internal)?;
+            let updated_at: DateTime<Utc> =
+                row.try_get("updated_at").map_err(ApiError::internal)?;
+            last_row_key = Some((updated_at, id));
+            if !scope_permits(&rights, "progress") {
+                continue;
+            }
+            if items.len() as i64 >= limit {
+                has_more = true;
+                break;
+            }
+            let name: String = row.try_get("name").map_err(ApiError::internal)?;
+            let status: String = row.try_get("status").map_err(ApiError::internal)?;
+            next_key = Some((updated_at, id));
+            items.push(json!({"id": id, "name": name, "status": status}));
+        }
+        if has_more || fetched < batch as usize {
+            break;
+        }
+        scan_cursor = last_row_key;
     }
-    let has_more = total_rows > limit && last_key.is_some();
     let next_cursor = if has_more {
-        last_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
+        next_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
     } else {
         None
     };
@@ -364,11 +391,13 @@ pub async fn portal_acceptance_view(
     let Some(rights) = rights else {
         return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
     };
-    let reviewer_ok = match reviewer_id {
-        Some(r) => r == member_id,
-        None => scope_permits(&rights, "acceptance"),
-    };
-    if !reviewer_ok {
+    // 披露 scope 始终校验；reviewer_id 仅作为附加的指定验收人限制，命中不得跳过撤权/未披露。
+    if !scope_permits(&rights, "acceptance") {
+        return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
+    }
+    if let Some(r) = reviewer_id
+        && r != member_id
+    {
         return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
     }
     let items: Vec<(Uuid, String)> = sqlx::query_as(
@@ -536,11 +565,12 @@ pub async fn portal_decide(
     let Some(rights) = rights else {
         return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效"));
     };
-    let authorized = match reviewer_id {
-        Some(r) => r == member_id,
-        None => scope_permits(&rights, "acceptance"),
-    };
-    if !authorized {
+    if !scope_permits(&rights, "acceptance") {
+        return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效"));
+    }
+    if let Some(r) = reviewer_id
+        && r != member_id
+    {
         return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效"));
     }
     if conclusion != "pending" {
@@ -563,6 +593,13 @@ pub async fn portal_decide(
                 422,
                 "04_014_ROUND",
                 "线下验收复核人不得为项目经理本人",
+            ));
+        }
+        if !verifier_eligible(tx, verifier, ctx.now).await? {
+            return Err(ApiError::new(
+                422,
+                "04_014_ROUND",
+                "线下验收复核人须为在职且有项目验收权限的员工",
             ));
         }
         if !hope_contract::service::file_ready(tx, proof).await? {
