@@ -1,0 +1,17 @@
+[package]
+name = "hope-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hope-core.workspace = true
+hope-db.workspace = true
+hope-iam.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true

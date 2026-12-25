@@ -1,0 +1,33 @@
+[package]
+name = "hope-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hope-api"
+path = "src/main.rs"
+
+[dependencies]
+hope-core.workspace = true
+hope-db.workspace = true
+hope-iam.workspace = true
+hope-settings.workspace = true
+hope-crm.workspace = true
+hope-contract.workspace = true
+hope-delivery.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+http.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hex.workspace = true

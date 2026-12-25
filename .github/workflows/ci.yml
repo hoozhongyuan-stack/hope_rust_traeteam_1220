@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: 文档与基线检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 校验需求归档校验和
+        working-directory: docs/requirements
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: 校验治理文档基线
+        run: python3 scripts/ci/check_docs.py
+
+  detect:
+    name: 探测业务目录
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.dirs.outputs.rust }}
+      node: ${{ steps.dirs.outputs.node }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: dirs
+        name: 检测 Cargo / Node 工作区是否存在
+        run: |
+          if [ -f Cargo.toml ]; then rust=true; else rust=false; fi
+          if [ -f pnpm-workspace.yaml ] || [ -f package.json ]; then node=true; else node=false; fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml: $rust; Node workspace: $node"
+
+  rust:
+    name: Rust（格式、静态检查、构建、迁移校验、测试）
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hope
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hope"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      DATABASE_URL: postgres://hope_runtime:runtime_ci_pw@localhost:5432/hope
+      MIGRATE_DATABASE_URL: postgres://hope_migrator:migrator_ci_pw@localhost:5432/hope
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 创建迁移账号与运行账号（权限分离）
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d hope -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE hope_migrator LOGIN PASSWORD 'migrator_ci_pw';
+          CREATE ROLE hope_runtime LOGIN PASSWORD 'runtime_ci_pw';
+          ALTER DATABASE hope OWNER TO hope_migrator;
+          ALTER SCHEMA public OWNER TO hope_migrator;
+          GRANT CONNECT ON DATABASE hope TO hope_runtime;
+          GRANT USAGE ON SCHEMA public TO hope_runtime;
+          ALTER DEFAULT PRIVILEGES FOR ROLE hope_migrator IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO hope_runtime;
+          SQL
+
+      - name: 迁移校验（迁移账号执行，重复执行幂等）
+        run: |
+          cargo run --quiet -p hope-migrate -- migrate
+          cargo run --quiet -p hope-migrate -- migrate
+
+      - name: 迁移账号与运行账号分离校验
+        run: cargo run --quiet -p hope-migrate -- check-separation
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: 构建
+        run: cargo build --workspace --all-targets
+
+      - name: 测试（真实 PostgreSQL 18）
+        run: cargo test --workspace
+
+  node:
+    name: Node（类型检查、测试、构建）
+    needs: detect
+    if: needs.detect.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 类型检查
+        run: pnpm -r --if-present typecheck
+
+      - name: 测试
+        run: pnpm -r --if-present test
+
+      - name: 构建
+        run: pnpm -r --if-present build

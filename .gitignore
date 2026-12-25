@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+*.log
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+artifacts/
+.nuxt/
+.output/
+.nitro/
+.data/
