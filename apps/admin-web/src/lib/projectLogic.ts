@@ -14,7 +14,7 @@ export const FINANCE_FACTS_NOTE =
 export const NO_AUTO_PASS_NOTE =
   '验收逾期不会自动通过：due_on 到期后轮次仍保持待确认（pending），须客户逐项确认通过或退回，或由员工凭审批依据走整体通过；系统不会按时间自动置通过。'
 export const OFFLINE_DUAL_REVIEW_NOTE =
-  '线下验收凭据（signed_file_id）须双人复核：客户在线确认与员工整体通过均强制要求独立复核人（verified_by 非空且不是项目经理、凭据文件 ready）；缺失复核或越权一律拒绝，不伪造通过。'
+  '线下验收凭据（signed_file_id）须双人复核：客户在线确认与员工整体通过均强制要求独立复核人（verified_by 非空、不是项目经理、在职且具项目验收权限、凭据文件 ready）；025 线下补签另要求复核人非当前确认人。缺失或越权一律拒绝并展示服务端真实错误码。'
 export const LAUNCH_NOT_ACCEPT_NOTE =
   '上线批次验证成功（success）只写上线节点事实并评估收款节点，不代表项目验收通过；交付签收与验收分离，项目通过须整体验收核准与审批依据。'
 export const CT05_NOTE =
@@ -1322,49 +1322,57 @@ export function projectErrText(err: unknown): string {
 
 export function describeProjectError(err: ProjectErrorLike | null | undefined): string {
   const status = Number(err?.status || 0)
-  const code = String(err?.code || '')
-  const message = String(err?.message || '')
+  const code = String(err?.code || '').trim()
+  const message = String(err?.message || '').trim()
   if (!err) return '请求失败，请稍后重试。'
   if ((status === 0 && !code) || code === 'NETWORK_ERROR') return '网络连接异常或服务无响应；请先刷新列表核实是否已写入，再决定是否重试。'
-  if (code === 'VERSION_REQUIRED' || status === 428) return `缺少对象版本号（428 VERSION_REQUIRED）：已提示刷新重取最新版本，${message || '本次未执行'}。`
-  if (code === 'STALE_VERSION' || status === 412) return `版本已变化（412 STALE_VERSION）：请对照服务端最新值后使用新 If-Match 重新提交；${message || ''}`
-  if (code === 'KEY_CONFLICT') return '幂等键与原请求内容不一致（KEY_CONFLICT）；请勿修改同一幂等键对应参数，核对后重试。'
-  if (code === 'CSRF_FAILED' || code === 'CSRF_REQUIRED_LOCAL') return 'CSRF 防伪校验未通过，请重新口令验证后再执行写操作。'
-  if (status === 403) return `${message || '无权限执行该操作'}（服务端逐对象鉴权拒绝，未泄露越权数据）`
-  if (status === 404 || code.endsWith('_HIDDEN')) return '对象不存在或当前账号不可见（统一隐藏，不区分存在但无权）。'
-  if (code === '04_001_SCOPE_BALANCE') return `${message || '范围重复分配或超出标的可用数量'}（409 04_001_SCOPE_BALANCE）`
-  if (code === '04_001_START') return `${message || '未满足开工/立项条件'}（409 04_001_START；未生效合同须提前开工批准，项目类履约待办须存在）`
-  if (code === '04_002_WEIGHT') return `${message || '里程碑权重超出范围'}（422 04_002_WEIGHT；权重合计不得超过 100%）`
-  if (code === '04_003_REQUIREMENT') return `${message || '验收依据缺失'}（422 04_003_REQUIREMENT）`
-  if (code === '04_004_DEPENDENCY') return `${message || '前置依赖冲突'}（409 04_004_DEPENDENCY；禁用跨项目/重复/环路依赖）`
-  if (code === '04_005_HOURS') return `${message || '工时不合法'}（422 04_005_HOURS；须 >0 且单日累计 ≤24 小时并在项目计划期间内）`
-  if (code === '04_006_RISK_OWNER') return `${message || '风险责任人无效'}（422 04_006_RISK_OWNER）`
-  if (code === '04_007_BASELINE') return `${message || '缺少已核基线'}（409 04_007_BASELINE；须先完成里程碑等基线）`
-  if (code === '04_008_VERSION') return `${message || '项目版本不符'}（409 04_008_VERSION；已刷新重取）`
-  if (code === '04_009_CHECKLIST') return `${message || '上线检查清单未全部通过或存在阻断项'}（409 04_009_CHECKLIST）`
-  if (code === '04_010_ARTIFACT') return `${message || '交付文件未就绪'}（422 04_010_ARTIFACT）`
-  if (code === '04_011_ACCEPTANCE') return `${message || '存在未决验收轮次或阶段不符'}（409 04_011_ACCEPTANCE）`
-  if (code === '04_012_PROJECT_ACCESS') return `${message || '项目访问未开放'}（409 04_012_PROJECT_ACCESS；当前账号无已披露项目或站点准入未通过）`
-  if (code === '04_013_PROJECT') return `${message || '项目不可查'}（422 04_013_PROJECT；仅展示已披露公开进度）`
-  if (code === '04_014_ROUND') return `${message || '验收轮次失效或当前账号无权确认'}（422 04_014_ROUND；可能轮次已变化、非指定验收人或未披露）`
-  if (code === '04_014_INCOMPLETE') return `${message || '缺少逐项意见或退回未填写原因'}（422 04_014_INCOMPLETE）`
-  if (code === '04_015_HANDOVER') return `${message || '移交材料未就绪或阶段不符'}（422 04_015_HANDOVER）`
-  if (code === '04_016_SCOPE') return `${message || '不在确认范围'}（422 04_016_SCOPE；仅待客户确认且已披露变更可确认/退回）`
-  if (code === '04_018_DISCLOSURE') return `${message || '变更未向客户开放'}（409 04_018_DISCLOSURE）`
-  if (code === '04_019_DUPLICATE') return `${message || '模板业务键重复'}（409 04_019_DUPLICATE）`
-  if (code === '04_019_CONSTRAINT') return `${message || '模板结构不满足约束'}（422 04_019_CONSTRAINT；须含阶段、时长、任务与验收条件）`
-  if (code === '04_019_REFERENCE') return `${message || '模板引用无效'}（422 04_019_REFERENCE）`
-  if (code === '04_020_LOCKED') return '项目资料已冻结（409 04_020_LOCKED），仅立项/计划阶段可修改基础资料。'
-  if (code === '04_020_EMPTY' || code === '04_021_EMPTY') return '无变更字段（422 04_020_EMPTY / 04_021_EMPTY）：请修改后再提交。'
-  if (code === '04_021_LOCKED') return '任务或项目资料已冻结（409 04_021_LOCKED）。'
-  if (code.endsWith('_STATE')) return `${message || '当前状态无适用操作'}（422 ${code}；已刷新页面状态与可办按钮）`
-  if (code.endsWith('_GUARD')) return `${message || '前置条件不满足'}（409 ${code}；未写入数据，请核对原单）`
-  if (code.endsWith('_EVIDENCE')) return `${message || '审批凭据或处置依据不满足'}（422 ${code}；未写入数据）`
-  if (status === 429 || status === 503 || status >= 500) return `${message || '服务暂不可用'}；请按服务端间隔重试，未确认成功前不要重复新建对象。`
-  if (status === 409) return `${message || '业务冲突'}（409 ${code || 'CONFLICT'}；未写入数据）`
-  if (status === 422) return `${message || '参数校验未通过'}（422 ${code || 'INVALID'}）`
-  if (message) return `${message}${code ? `（${code}）` : status ? `（HTTP ${status}）` : ''}`
-  return `请求失败（HTTP ${status || '?'}${code ? ` ${code}` : ''}）`
+  const badge = code ? `${status > 0 ? `${status} ` : ''}${code}` : status > 0 ? `HTTP ${status}` : '网络异常'
+  const withBadge = (text: string, extra = '') => {
+    const body = message && !text.includes(message) ? `${text}：${message}` : text
+    const suffix = extra ? `${body}（${badge}；${extra}）` : `${body}（${badge}）`
+    return body.includes(badge) && (!extra || body.includes(extra)) ? body : suffix
+  }
+  if (code === 'VERSION_REQUIRED' || status === 428) return withBadge('缺少对象版本号，已提示刷新重取最新版本', '本次未执行')
+  if (code === 'STALE_VERSION' || status === 412) return withBadge('版本已变化，请对照服务端最新值后使用新 If-Match 重新提交')
+  if (code === 'KEY_CONFLICT') return withBadge('幂等键与原请求内容不一致', '请勿修改同一幂等键对应参数，核对后重试')
+  if (code === 'CSRF_FAILED' || code === 'CSRF_REQUIRED_LOCAL') return withBadge('CSRF 防伪校验未通过', '请重新口令验证后再执行写操作')
+  if (status === 403) return withBadge('无权限执行该操作', '服务端逐对象鉴权拒绝，未泄露越权数据')
+  if (status === 404 || code.endsWith('_HIDDEN')) return withBadge('对象不存在或当前账号不可见', '统一隐藏，不区分存在但无权')
+  if (code === '04_001_SCOPE_BALANCE') return withBadge('范围重复分配或超出标的可用数量')
+  if (code === '04_001_START') return withBadge('未满足开工/立项条件', '未生效合同须提前开工批准，项目类履约待办须存在')
+  if (code === '04_002_WEIGHT') return withBadge('里程碑权重超出范围', '权重合计不得超过 100%')
+  if (code === '04_003_REQUIREMENT') return withBadge('验收依据缺失')
+  if (code === '04_004_DEPENDENCY') return withBadge('前置依赖冲突', '禁用跨项目/重复/环路依赖')
+  if (code === '04_005_HOURS') return withBadge('工时不合法', '须 >0 且单日累计 ≤24 小时并在项目计划期间内')
+  if (code === '04_006_RISK_OWNER') return withBadge('风险责任人无效')
+  if (code === '04_007_BASELINE') return withBadge('缺少已核基线', '须先完成里程碑等基线')
+  if (code === '04_008_VERSION') return withBadge('项目版本不符', '已刷新重取')
+  if (code === '04_009_CHECKLIST') return withBadge('上线检查清单未全部通过或存在阻断项')
+  if (code === '04_010_ARTIFACT') return withBadge('交付文件未就绪')
+  if (code === '04_011_ACCEPTANCE') return withBadge('存在未决验收轮次或阶段不符')
+  if (code === '04_012_PROJECT_ACCESS') return withBadge('项目访问未开放', '当前账号无已披露项目或站点准入未通过')
+  if (code === '04_013_PROJECT') return withBadge('项目不可查', '仅展示已披露公开进度')
+  if (code === '04_014_ROUND') return withBadge('验收轮次失效或当前账号无权确认', '可能轮次已变化、非指定验收人、未披露或线下复核人无权限/离职')
+  if (code === '04_014_INCOMPLETE') return withBadge('缺少逐项意见或退回未填写原因')
+  if (code === '04_015_HANDOVER') return withBadge('移交材料未就绪或阶段不符')
+  if (code === '04_016_SCOPE') return withBadge('不在确认范围', '仅待客户确认且已披露变更可确认/退回')
+  if (code === '04_018_DISCLOSURE') return withBadge('变更未向客户开放')
+  if (code === '04_019_DUPLICATE') return withBadge('模板业务键重复')
+  if (code === '04_019_CONSTRAINT') return withBadge('模板结构不满足约束', '须含阶段、时长、任务与验收条件')
+  if (code === '04_019_REFERENCE') return withBadge('模板引用无效')
+  if (code === '04_020_LOCKED') return withBadge('项目资料已冻结', '仅立项/计划阶段可修改基础资料')
+  if (code === '04_020_EMPTY' || code === '04_021_EMPTY') return withBadge('无变更字段', '请修改后再提交')
+  if (code === '04_021_LOCKED') return withBadge('任务或项目资料已冻结')
+  if (code === '04_025_EVIDENCE' || (code.endsWith('_EVIDENCE') && (message.includes('复核') || message.includes('凭据')))) {
+    return withBadge('审批凭据或线下复核资格不满足', '未写入数据；线下复核人须在职、非项目经理且具项目验收权限')
+  }
+  if (code.endsWith('_STATE')) return withBadge('当前状态无适用操作', '已刷新页面状态与可办按钮')
+  if (code.endsWith('_GUARD')) return withBadge('前置条件不满足', '未写入数据，请核对原单')
+  if (code.endsWith('_EVIDENCE')) return withBadge('审批凭据或处置依据不满足', '未写入数据')
+  if (status === 429 || status === 503 || status >= 500) return withBadge('服务暂不可用', '请按服务端间隔重试，未确认成功前不要重复新建对象')
+  if (status === 409) return withBadge('业务冲突', '未写入数据')
+  if (status === 422) return withBadge('参数校验未通过')
+  return withBadge('请求未成功')
 }
 
 // ---------------------------------------------------------------------------

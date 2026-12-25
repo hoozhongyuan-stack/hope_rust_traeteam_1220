@@ -80,7 +80,7 @@ function optionLabel(p: Row): string {
         <span>主合同：<span class="mono" data-test="p4-project-contract">{{ pmText(project.contract_id) }}</span></span>
         <span>项目经理：<span class="mono">{{ pmText(project.manager_id) }}</span></span>
         <span v-if="project.early_approval_id">提前开工批准：<span class="mono" data-test="p4-project-early">{{ pmText(project.early_approval_id) }}</span></span>
-        <span v-if="!canRead">（仅列表投影，详情读取需 API-04-77）</span>
+        <span v-if="!canRead">（仅列表投影，详情读取需 API-04-077）</span>
       </div>
     </div>
     <div v-else class="muted" style="margin-top: 8px; font-size: 13px" data-test="p4-project-empty">

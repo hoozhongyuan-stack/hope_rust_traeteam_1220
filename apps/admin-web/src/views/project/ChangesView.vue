@@ -48,7 +48,7 @@ const form = reactive({ scope: '', endsOn: '', milestonesText: '', delta: '0.00'
 const actionDialog = reactive({ visible: false, option: null as ProjectActionOption | null, row: null as Row | null })
 
 const canCreate = () => ctx.canDo('pm.project.change')
-const canReadDetail = () => session.can('API-04-87')
+const canReadDetail = () => session.can('API-04-087')
 const projectStatus = computed(() => (pctx.project.value ? str(pctx.project.value, 'status') : ''))
 const baselineReady = computed(() => ['planned', 'running', 'review', 'paused'].includes(projectStatus.value))
 
@@ -87,7 +87,7 @@ async function refreshAll(): Promise<void> {
 function openDetail(id: string): void {
   detailError.value = ''
   if (!canReadDetail()) {
-    detailError.value = '当前账号缺少 API-04-87（项目变更详情读取），不发起详情请求。'
+    detailError.value = '当前账号缺少 API-04-087（项目变更详情读取），不发起详情请求。'
     detail.value = null
     return
   }

@@ -20,7 +20,7 @@ export function useP4Project() {
   const loadingProject = ref(false)
 
   const canListProjects = () => session.can('API-04-059')
-  const canReadProject = () => session.can('API-04-77')
+  const canReadProject = () => session.can('API-04-077')
 
   async function loadProjects(): Promise<void> {
     projectsError.value = null
@@ -53,7 +53,7 @@ export function useP4Project() {
         project.value = await pmApi.getProject(id)
       } else {
         project.value = projects.value.find((p) => str(p, 'id') === id) || null
-        if (!project.value) projectError.value = '当前账号缺少 API-04-77（项目详情读取），且该项目不在可见列表内。'
+        if (!project.value) projectError.value = '当前账号缺少 API-04-077（项目详情读取），且该项目不在可见列表内。'
       }
     } catch (err) {
       project.value = projects.value.find((p) => str(p, 'id') === id) || null

@@ -72,7 +72,7 @@ export const PORTAL_PROJECT_NO_ACCESS_NOTE =
 export const PORTAL_ACCEPTANCE_NO_AUTO_PASS_NOTE =
   '逾期不会自动通过：due_on 到期后本轮仍保持待确认（pending），须逐项确认通过或填写原因退回；系统不按时间自动置通过。'
 export const PORTAL_ACCEPTANCE_DUAL_NOTE =
-  '存在线下验收凭据（signed_file_id）时须有独立复核人（verified_by 非空且不是项目经理、凭据 ready）；缺失复核或越权一律拒绝，不伪造通过。'
+  '存在线下验收凭据（signed_file_id）时须有独立复核人（verified_by 非空、不是项目经理、在职且具项目验收权限、凭据 ready）；缺失复核或复核人不符合资格一律拒绝，并展示服务端真实错误码。'
 export const PORTAL_ACCEPTANCE_CONFIRM_NOTE =
   '逐项全部通过后提交，仅代表本轮验收意见：项目通过仍需服务端整体核准与审批依据，且不代表付款或合同变更。'
 export const PORTAL_CHANGE_NOTE =
@@ -224,83 +224,79 @@ export interface PortalErrorLike {
   message?: string
 }
 
+function appendRealErrorBadge(copy: PortalErrorCopy, st: number, code: string): PortalErrorCopy {
+  const badge = code ? `${st > 0 ? `${st} ` : ''}${code}` : st > 0 ? `HTTP ${st}` : '网络异常'
+  const detail = copy.detail.includes(badge) ? copy.detail : `${copy.detail}（${badge}）`
+  return { ...copy, detail }
+}
+
 export function portalProjectErrorCopy(status: number | undefined, code: string, message?: string): PortalErrorCopy {
   const st = Number(status || 0)
-  const c = String(code || '')
+  const c = String(code || '').trim()
   const msg = String(message || '').trim()
+  let copy: PortalErrorCopy
   if (c === 'PORTAL_LOGIN_REQUIRED' || st === 401) {
-    return { title: '请先登录客户账号', detail: '当前会话不是有效的客户成员会话，请到客户登录入口登录后重试。', removeContent: true }
-  }
-  if (c === '04_012_PROJECT_ACCESS' || st === 409) {
-    if (c === '04_012_PROJECT_ACCESS') {
-      return {
-        title: '项目访问未开放（无权查看）',
-        detail: msg || '当前账号没有已披露的项目进度，或企业成员/站点准入未通过（409 04_012_PROJECT_ACCESS）；如实说明无权查看，不展示任何项目内容。',
-        removeContent: true,
-      }
+    copy = { title: '请先登录客户账号', detail: msg || '当前会话不是有效的客户成员会话，请到客户登录入口登录后重试。', removeContent: true }
+  } else if (c === '04_012_PROJECT_ACCESS') {
+    copy = {
+      title: '项目访问未开放（无权查看）',
+      detail: msg || '当前账号没有已披露的项目进度，或企业成员/站点准入未通过；如实说明无权查看，不展示任何项目内容。',
+      removeContent: true,
     }
-  }
-  if (c === '04_013_PROJECT') {
-    return {
+  } else if (c === '04_013_PROJECT') {
+    copy = {
       title: '项目不可查',
-      detail: msg || '项目不存在、已终止或未向当前账号披露（422 04_013_PROJECT）；不泄露项目存在性。',
+      detail: msg || '项目不存在、已终止或未向当前账号披露；不泄露项目存在性。',
       removeContent: true,
     }
-  }
-  if (c === '04_017_ROUND' || c === '04_014_ROUND') {
-    return {
+  } else if (c === '04_017_ROUND' || c === '04_014_ROUND') {
+    copy = {
       title: '验收轮次不可见或当前账号无权确认',
-      detail: msg || '轮次已变化、非指定验收人、未披露或站点准入未通过（422 04_014_ROUND / 04_017_ROUND）。',
+      detail:
+        msg ||
+        '轮次已变化、非指定验收人、未披露验收范围、站点准入未通过或线下复核人不符合在职/项目验收权限要求。',
       removeContent: true,
     }
-  }
-  if (c === '04_014_INCOMPLETE') {
-    return {
+  } else if (c === '04_014_INCOMPLETE') {
+    copy = {
       title: '逐项意见不完整',
-      detail: msg || '请对每个交付项选择通过或退回；任一不通过须填写退回原因（422 04_014_INCOMPLETE）。',
+      detail: msg || '请对每个交付项选择通过或退回；任一不通过须填写退回原因。',
     }
-  }
-  if (c === '04_018_DISCLOSURE') {
-    return {
+  } else if (c === '04_018_DISCLOSURE') {
+    copy = {
       title: '变更未向客户开放',
-      detail: msg || '变更尚未送达客户或当前账号未获披露（409 04_018_DISCLOSURE），不展示内容。',
+      detail: msg || '变更尚未送达客户或当前账号未获披露，不展示内容。',
       removeContent: true,
     }
+  } else if (c === '04_016_SCOPE') {
+    copy = { title: '不在确认范围', detail: msg || '仅待客户确认的变更可确认或退回；退回必须填写原因。' }
+  } else if (c === 'VERSION_REQUIRED' || st === 428) {
+    copy = { title: '缺少版本号（428 VERSION_REQUIRED）', detail: msg || '未取得当前对象版本号，本次未提交；请点击「刷新重取最新版本」后再提交。' }
+  } else if (c === 'STALE_VERSION' || st === 412) {
+    copy = { title: '版本已变化（412 STALE_VERSION）', detail: msg || '对象已被更新，请对照最新版本后重新提交；系统不会自动覆盖。' }
+  } else if (c === 'CSRF_FAILED' || c === 'CSRF_REQUIRED_LOCAL') {
+    copy = { title: '防伪校验未通过', detail: msg || '页面内存防伪令牌缺失或失效，请刷新页面或重新登录后再提交。' }
+  } else if (c.endsWith('_CURSOR')) {
+    copy = {
+      title: '列表已刷新',
+      detail: '分页游标失效（切换企业/站点后旧游标不可用或游标格式错误），已重置分页条件，请重新加载。',
+    }
+  } else if (c.endsWith('_FILTER') || st === 422) {
+    copy = { title: '请求参数无效', detail: msg || '筛选或分页参数不合法（limit 1~100）。' }
+  } else if (c === 'KEY_CONFLICT') {
+    copy = { title: '幂等键冲突（KEY_CONFLICT）', detail: '同一幂等键对应了不同请求内容，请刷新页面后重新发起。' }
+  } else if (st === 403) {
+    copy = { title: '无权访问', detail: msg || '当前账号无权执行该操作（服务端逐对象鉴权拒绝，不泄露越权数据）。', removeContent: true }
+  } else if (st === 404) {
+    copy = { title: '对象不存在或无权查看', detail: msg || '未找到该对象或当前账号无权查看（不区分存在但无权）。', removeContent: true }
+  } else if (st === 503 || st >= 500) {
+    copy = { title: '服务暂不可用', detail: msg || '上游服务暂不可用，请稍后重试；失败时保留当前页面非敏感输入。' }
+  } else if (st === 429) {
+    copy = { title: '请求过于频繁', detail: msg || '请按服务端间隔重试。' }
+  } else {
+    copy = { title: '加载失败', detail: msg || '请求未成功' }
   }
-  if (c === '04_016_SCOPE') {
-    return { title: '不在确认范围', detail: msg || '仅待客户确认的变更可确认或退回；退回必须填写原因（422 04_016_SCOPE）。' }
-  }
-  if (c === 'VERSION_REQUIRED' || st === 428) {
-    return { title: '缺少版本号（428 VERSION_REQUIRED）', detail: msg || '未取得当前对象版本号，本次未提交；请点击「刷新重取最新版本」后再提交。' }
-  }
-  if (c === 'STALE_VERSION' || st === 412) {
-    return { title: '版本已变化（412 STALE_VERSION）', detail: msg || '对象已被更新，请对照最新版本后重新提交；系统不会自动覆盖。' }
-  }
-  if (c === 'CSRF_FAILED' || c === 'CSRF_REQUIRED_LOCAL') {
-    return { title: '防伪校验未通过', detail: msg || '页面内存防伪令牌缺失或失效，请刷新页面或重新登录后再提交。' }
-  }
-  if (c.endsWith('_CURSOR')) {
-    return { title: '列表已刷新', detail: '分页游标失效（切换企业/站点后旧游标不可用），已清空旧条件，请重新加载。' }
-  }
-  if (c.endsWith('_FILTER') || st === 422) {
-    return { title: '请求参数无效', detail: msg || '筛选或分页参数不合法（limit 1~100）。' }
-  }
-  if (c === 'KEY_CONFLICT') {
-    return { title: '幂等键冲突（KEY_CONFLICT）', detail: '同一幂等键对应了不同请求内容，请刷新页面后重新发起。' }
-  }
-  if (st === 403) {
-    return { title: '无权访问', detail: msg || '当前账号无权执行该操作（服务端逐对象鉴权拒绝，不泄露越权数据）。', removeContent: true }
-  }
-  if (st === 404) {
-    return { title: '对象不存在或无权查看', detail: '未找到该对象或当前账号无权查看（不区分存在但无权）。', removeContent: true }
-  }
-  if (st === 503 || st >= 500) {
-    return { title: '服务暂不可用', detail: msg || '上游服务暂不可用，请稍后重试；失败时保留当前页面非敏感输入。' }
-  }
-  if (st === 429) {
-    return { title: '请求过于频繁', detail: '请按服务端间隔重试。' }
-  }
-  return { title: '加载失败', detail: msg || `请求未成功（${st || '网络异常'}${c ? ` ${c}` : ''}）` }
+  return appendRealErrorBadge(copy, st, c)
 }
 
 export function portalProjectErrText(err: PortalErrorLike | null | undefined): string {

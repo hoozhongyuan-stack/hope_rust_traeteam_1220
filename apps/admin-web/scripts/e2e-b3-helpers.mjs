@@ -345,6 +345,12 @@ export function createReportRunner(report, outJsonPath) {
     report.summary.total = report.scenarios.length
     report.summary.passed = report.scenarios.filter((s) => s.passed).length
     report.summary.failed = report.summary.total - report.summary.passed
+    const checks = report.scenarios.flatMap((s) => s.checks || [])
+    report.summary.assertions = {
+      total: checks.length,
+      passed: checks.filter((c) => c.ok).length,
+      failed: checks.filter((c) => !c.ok).length,
+    }
     report.updatedAt = new Date().toISOString()
     writeFileSync(outJsonPath, JSON.stringify(report, null, 2))
     syncEvidenceToShared()

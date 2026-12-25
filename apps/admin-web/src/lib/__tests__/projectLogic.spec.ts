@@ -593,6 +593,22 @@ describe('projectLogic CT-06 事实与错误口径', () => {
     expect(projectErrText('raw')).toContain('请求失败')
   })
 
+  it('线下复核人、越权与状态冲突提示始终展示服务端真实状态码和错误码', () => {
+    const reviewerMsg = '线下验收复核人须为在职且有项目验收权限的员工'
+    for (const code of ['04_025_EVIDENCE', '04_014_ROUND']) {
+      const text = describeProjectError({ status: 422, code, message: reviewerMsg })
+      expect(text).toContain(`422 ${code}`)
+      expect(text).toContain(reviewerMsg)
+    }
+    const forbidden = describeProjectError({ status: 403, code: 'FORBIDDEN', message: '仅项目经理或项目实施成员可执行验收通过' })
+    expect(forbidden).toContain('403 FORBIDDEN')
+    expect(forbidden).toContain('仅项目经理或项目实施成员')
+    expect(describeProjectError({ status: 422, code: '04_009_CHECKLIST', message: '检查未过' })).toContain('422 04_009_CHECKLIST')
+    expect(describeProjectError({ status: 409, code: '04_005_HOURS', message: '工时冲突' })).toContain('409 04_005_HOURS')
+    expect(describeProjectError({ status: 418, code: 'CUSTOM_ERR', message: '自定义' })).toContain('418 CUSTOM_ERR')
+    expect(describeProjectError({ status: 422, code: '04_020_EMPTY', message: '' })).toContain('422 04_020_EMPTY')
+  })
+
   it('展示格式化按掩码/隐藏原样渲染，不伪造 0.00', () => {
     expect(pmText('正常')).toBe('正常')
     expect(pmText(undefined)).toBe('无查看权限')

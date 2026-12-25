@@ -65,7 +65,7 @@ async function loadRisks(): Promise<void> {
   const q: Record<string, string | number> = { limit: 50 }
   if (pctx.projectId.value) q.project_id = pctx.projectId.value
   const res = await pmApi.listRisks(q)
-  if (session.can('API-04-86')) {
+  if (session.can('API-04-086')) {
     risks.value = await Promise.all(res.items.map((r) => pmApi.getRisk(str(r, 'id')).catch(() => r)))
   } else {
     risks.value = res.items
@@ -81,7 +81,7 @@ async function loadDefects(): Promise<void> {
   if (pctx.projectId.value) q.project_id = pctx.projectId.value
   if (defectFilter.status) q.status = defectFilter.status
   const res = await pmApi.listDefects(q)
-  if (session.can('API-04-88')) {
+  if (session.can('API-04-088')) {
     defects.value = await Promise.all(res.items.map((d) => pmApi.getDefect(str(d, 'id')).catch(() => d)))
   } else {
     defects.value = res.items

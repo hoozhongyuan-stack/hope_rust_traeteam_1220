@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   FORBIDDEN_CLAIM_TERMS,
   PORTAL_ACCEPTANCE_CONFIRM_NOTE,
@@ -181,30 +181,106 @@ describe('UI-04-09/10/11 门户投影与只读口径', () => {
     const notFound = portalProjectErrorCopy(422, '04_013_PROJECT')
     expect(notFound.removeContent).toBe(true)
     expect(portalProjectErrorCopy(422, '04_017_ROUND').title).toContain('验收轮次不可见')
-    expect(portalProjectErrorCopy(422, '04_014_ROUND', '轮次失效')).toMatchObject({ detail: '轮次失效', removeContent: true })
+    expect(portalProjectErrorCopy(422, '04_014_ROUND', '轮次失效')).toMatchObject({ detail: '轮次失效（422 04_014_ROUND）', removeContent: true })
     expect(portalProjectErrorCopy(422, '04_014_INCOMPLETE', '').title).toContain('逐项意见不完整')
     const disclosure = portalProjectErrorCopy(409, '04_018_DISCLOSURE')
     expect(disclosure.title).toContain('未向客户开放')
     expect(disclosure.removeContent).toBe(true)
-    expect(portalProjectErrorCopy(422, '04_016_SCOPE', '不在范围').detail).toBe('不在范围')
+    expect(portalProjectErrorCopy(422, '04_016_SCOPE', '不在范围').detail).toBe('不在范围（422 04_016_SCOPE）')
     expect(portalProjectErrorCopy(428, 'VERSION_REQUIRED').title).toContain('428')
     expect(portalProjectErrorCopy(412, 'STALE_VERSION').title).toContain('412')
     expect(portalProjectErrorCopy(403, 'CSRF_FAILED').title).toContain('防伪')
     expect(portalProjectErrorCopy(403, 'CSRF_REQUIRED_LOCAL').title).toContain('防伪')
     expect(portalProjectErrorCopy(400, '04_012_CURSOR').title).toContain('列表已刷新')
     expect(portalProjectErrorCopy(422, '04_012_FILTER').title).toContain('参数无效')
-    expect(portalProjectErrorCopy(422, 'SOME_OTHER', '参数异常')).toMatchObject({ title: '请求参数无效', detail: '参数异常' })
+    expect(portalProjectErrorCopy(422, 'SOME_OTHER', '参数异常')).toMatchObject({ title: '请求参数无效', detail: '参数异常（422 SOME_OTHER）' })
     expect(portalProjectErrorCopy(409, 'KEY_CONFLICT').title).toContain('KEY_CONFLICT')
     expect(portalProjectErrorCopy(403, 'FORBIDDEN', '拒绝').removeContent).toBe(true)
     expect(portalProjectErrorCopy(404, 'NOT_FOUND').removeContent).toBe(true)
     expect(portalProjectErrorCopy(503, '').title).toContain('暂不可用')
-    expect(portalProjectErrorCopy(500, 'BOOM', '内部')).toMatchObject({ title: '服务暂不可用', detail: '内部' })
+    expect(portalProjectErrorCopy(500, 'BOOM', '内部')).toMatchObject({ title: '服务暂不可用', detail: '内部（500 BOOM）' })
     expect(portalProjectErrorCopy(429, '').title).toContain('频繁')
-    expect(portalProjectErrorCopy(418, 'TEA', '茶')).toMatchObject({ title: '加载失败', detail: '茶' })
+    expect(portalProjectErrorCopy(418, 'TEA', '茶')).toMatchObject({ title: '加载失败', detail: '茶（418 TEA）' })
     expect(portalProjectErrorCopy(418, '').detail).toContain('418')
 
     expect(portalProjectErrText(null)).toContain('请求失败')
     expect(portalProjectErrText({ status: 409, code: '04_012_PROJECT_ACCESS', message: '未披露' })).toContain('未披露')
+  })
+
+  it('受限门户分页与线下复核人拒绝按服务端真实状态码/错误码展示，不串码或丢码', () => {
+    const reviewerMsg = '线下验收复核人须为在职且有项目验收权限的员工'
+    const r14 = portalProjectErrorCopy(422, '04_014_ROUND', reviewerMsg)
+    expect(r14.detail).toContain(reviewerMsg)
+    expect(r14.detail).toContain('422 04_014_ROUND')
+    expect(r14.detail).not.toContain('04_017_ROUND')
+    expect(r14.removeContent).toBe(true)
+
+    const r17 = portalProjectErrorCopy(422, '04_017_ROUND', '轮次已变化')
+    expect(r17.detail).toContain('422 04_017_ROUND')
+    expect(r17.detail).not.toContain('04_014_ROUND')
+
+    const cursor = portalProjectErrorCopy(400, '04_012_CURSOR', '游标格式无效')
+    expect(cursor.title).toContain('列表已刷新')
+    expect(cursor.detail).toContain('400 04_012_CURSOR')
+    expect(cursor.removeContent).not.toBe(true)
+
+    const filter = portalProjectErrorCopy(422, '04_012_FILTER', 'limit 超出范围')
+    expect(filter.detail).toContain('422 04_012_FILTER')
+    expect(filter.detail).toContain('limit 超出范围')
+
+    const access = portalProjectErrorCopy(409, '04_012_PROJECT_ACCESS', '项目访问未开放')
+    expect(access.detail).toContain('409 04_012_PROJECT_ACCESS')
+    expect(access.removeContent).toBe(true)
+
+    const forbidden = portalProjectErrorCopy(403, 'FORBIDDEN', '当前角色无门户权限')
+    expect(forbidden.detail).toContain('403 FORBIDDEN')
+    expect(forbidden.detail).toContain('当前角色无门户权限')
+
+    expect(portalProjectErrText({ status: 422, code: '04_014_ROUND', message: reviewerMsg })).toContain('04_014_ROUND')
+
+    expect(portalProjectErrorCopy(0, '', '').detail).toContain('网络异常')
+    expect(portalProjectErrorCopy(422, '04_017_ROUND').detail).toContain('422 04_017_ROUND')
+    expect(portalProjectErrorCopy(409, '04_012_PROJECT_ACCESS').detail).toContain('409 04_012_PROJECT_ACCESS')
+    expect(portalProjectErrorCopy(503, 'UPSTREAM', '忙').detail).toBe('忙（503 UPSTREAM）')
+    expect(portalProjectErrorCopy(500, 'INTERNAL', '').detail).toContain('服务暂不可用')
+    expect(portalProjectErrorCopy(500, 'INTERNAL', '').detail).toContain('500 INTERNAL')
+    expect(portalProjectErrorCopy(422, '04_012_FILTER', '').detail).toContain('422 04_012_FILTER')
+    expect(portalProjectErrorCopy(422, '04_014_INCOMPLETE', '').detail).toContain('422 04_014_INCOMPLETE')
+    expect(portalProjectErrorCopy(401, 'PORTAL_LOGIN_REQUIRED', '会话失效').detail).toContain('401 PORTAL_LOGIN_REQUIRED')
+  })
+
+  it('空值与回退分支补齐（标签、游标/权限回退、决定入参、幂等键回退）', () => {
+    const uuid = '11111111-1111-4111-8111-111111111111'
+    const view = normalizePortalProjectView({
+      id: uuid,
+      milestones: [{}, { name: '节点A', due_on: null, status: '' }],
+    })
+    expect(view?.milestones[0]).toEqual({ name: '节点A', due_on: '—', status: 'pending' })
+    expect(normalizePortalChangeView({ id: uuid, delta: 123 })?.delta).toBe('—')
+    expect(normalizePortalChangeView({ id: uuid, delta: 'abc' })?.delta).toBe('abc')
+
+    expect(portalAcceptanceLabel(null)).toBe('—')
+    expect(portalAcceptanceLabel('other')).toBe('other')
+    expect(portalProjectStatusLabel(null)).toBe('—')
+    expect(portalProjectStatusLabel('weird')).toBe('weird')
+    expect(portalMilestoneLabel(null)).toBe('—')
+    expect(portalMilestoneLabel('weird')).toBe('weird')
+    expect(isAcceptanceOverdue(null, '2026-01-01')).toBe(false)
+
+    expect(portalProjectErrorCopy(0, 'NETWORK_ERR').detail).toContain('NETWORK_ERR')
+    expect(portalProjectErrorCopy(422, '04_016_SCOPE').detail).toContain('422 04_016_SCOPE')
+    expect(portalProjectErrorCopy(403, 'FORBIDDEN').detail).toContain('403 FORBIDDEN')
+    expect(portalProjectErrText({ status: 500 })).toContain('500')
+    expect(buildAcceptanceDecisionBody({ roundNo: 1, items: [{ delivery_id: '', passed: true }] }).error).toContain('交付版本无效')
+    expect(buildChangeDecisionBody({ decision: '' }).error).toContain('decision 须为')
+
+    try {
+      vi.stubGlobal('crypto', { randomUUID: undefined })
+      const fallbackKey = newPortalIdempotencyKey()
+      expect(fallbackKey.startsWith('portal-pm-')).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

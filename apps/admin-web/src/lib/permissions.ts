@@ -338,24 +338,24 @@ const RAW_CATALOG: Array<[string, string, string]> = [
   ['API-04-074', 'pm_handover', 'list'],
   ['API-04-075', 'pm_event', 'list'],
   ['API-04-076', 'pm_accept_item', 'list'],
-  ['API-04-77', 'pm_project', 'read'],
-  ['API-04-78', 'pm_scope', 'read'],
-  ['API-04-79', 'pm_member', 'read'],
-  ['API-04-80', 'pm_template', 'read'],
-  ['API-04-81', 'pm_milestone', 'read'],
-  ['API-04-82', 'pm_requirement', 'read'],
-  ['API-04-83', 'pm_task', 'read'],
-  ['API-04-84', 'pm_dependency', 'read'],
-  ['API-04-85', 'pm_worklog', 'read'],
-  ['API-04-86', 'pm_risk', 'read'],
-  ['API-04-87', 'pm_change', 'read'],
-  ['API-04-88', 'pm_defect', 'read'],
-  ['API-04-89', 'pm_deployment', 'read'],
-  ['API-04-90', 'pm_delivery', 'read'],
-  ['API-04-91', 'pm_acceptance', 'read'],
-  ['API-04-92', 'pm_handover', 'read'],
-  ['API-04-93', 'pm_event', 'read'],
-  ['API-04-94', 'pm_accept_item', 'read'],
+  ['API-04-077', 'pm_project', 'read'],
+  ['API-04-078', 'pm_scope', 'read'],
+  ['API-04-079', 'pm_member', 'read'],
+  ['API-04-080', 'pm_template', 'read'],
+  ['API-04-081', 'pm_milestone', 'read'],
+  ['API-04-082', 'pm_requirement', 'read'],
+  ['API-04-083', 'pm_task', 'read'],
+  ['API-04-084', 'pm_dependency', 'read'],
+  ['API-04-085', 'pm_worklog', 'read'],
+  ['API-04-086', 'pm_risk', 'read'],
+  ['API-04-087', 'pm_change', 'read'],
+  ['API-04-088', 'pm_defect', 'read'],
+  ['API-04-089', 'pm_deployment', 'read'],
+  ['API-04-090', 'pm_delivery', 'read'],
+  ['API-04-091', 'pm_acceptance', 'read'],
+  ['API-04-092', 'pm_handover', 'read'],
+  ['API-04-093', 'pm_event', 'read'],
+  ['API-04-094', 'pm_accept_item', 'read'],
 ]
 
 export const PERMISSION_CATALOG: ReadonlyMap<string, PermissionSpec> = new Map(
@@ -373,19 +373,38 @@ const PAIR_TO_API = new Map(
   RAW_CATALOG.map(([apiId, resource, action]) => [`${resource}:${action}`, apiId]),
 )
 
+// `/auth/me` 在过渡期除三位权限码外同时下发旧两位别名（如 API-04-59..76、API-04-77..94）；
+// 前端目录只登记三位，判定统一把两位别名归一到三位目录键（仅映射同一序号权限点，未授权 fail-closed）。
+function canonicalProjectApiId(value: string): string {
+  const upper = String(value || '').trim().toUpperCase()
+  const match = /^API-04-(\d{1,2})$/.exec(upper)
+  return match ? `API-04-${match[1].padStart(3, '0')}` : upper
+}
+
+function canonicalProjectPermissionCode(value: string): string {
+  const lower = String(value || '').trim().toLowerCase()
+  const match = /^api\.04\.(\d{1,2})$/.exec(lower)
+  return match ? `api.04.${match[1].padStart(3, '0')}` : lower
+}
+
 export function hasPermission(me: MeInfo | null, apiIdOrCode: string): boolean {
   if (!me) return false
+  const normalized = String(apiIdOrCode || '').trim()
+  if (!normalized) return false
   const perms: PermissionItem[] = me.permissions || []
-  const normalized = apiIdOrCode.trim()
-  const upper = normalized.toUpperCase()
+  const upper = canonicalProjectApiId(normalized)
   if (PERMISSION_CATALOG.has(upper)) {
-    return perms.some((p) => p.api_id === upper || p.code === upper.toLowerCase().replace(/-/g, '.'))
+    const code = canonicalProjectPermissionCode(upper.toLowerCase().replace(/-/g, '.'))
+    return perms.some(
+      (p) => canonicalProjectApiId(p.api_id || '') === upper || canonicalProjectPermissionCode(p.code || '') === code,
+    )
   }
-  if (normalized.startsWith('api.')) {
-    return perms.some((p) => p.code === normalized)
+  if (normalized.toLowerCase().startsWith('api.')) {
+    const code = canonicalProjectPermissionCode(normalized)
+    return perms.some((p) => canonicalProjectPermissionCode(p.code || '') === code)
   }
   // fail-closed：目录未登记且未在 me.permissions 中显式出现时不得默认放行。
-  return perms.some((p) => p.api_id?.toUpperCase() === upper)
+  return perms.some((p) => Boolean(p.api_id) && canonicalProjectApiId(p.api_id || '') === upper)
 }
 
 /**

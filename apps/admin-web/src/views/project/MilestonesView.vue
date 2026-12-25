@@ -54,7 +54,7 @@ const form = reactive({ code: '', title: '', ownerId: '', dueOn: '', criteriaTex
 const actionDialog = reactive({ visible: false, option: null as ProjectActionOption | null, row: null as Row | null })
 
 const canCreate = () => ctx.canDo('pm.project.milestone')
-const canReadDetail = () => session.can('API-04-81')
+const canReadDetail = () => session.can('API-04-081')
 const progress = computed(() => milestoneProgress(milestones.value))
 const contractId = computed(() => (pctx.project.value ? str(pctx.project.value, 'contract_id') : ''))
 
@@ -123,7 +123,7 @@ async function refreshAll(): Promise<void> {
 function openDetail(id: string): void {
   detailError.value = ''
   if (!canReadDetail()) {
-    detailError.value = '当前账号缺少 API-04-81（里程碑详情读取），不发起详情请求。'
+    detailError.value = '当前账号缺少 API-04-081（里程碑详情读取），不发起详情请求。'
     detail.value = null
     return
   }
@@ -294,7 +294,7 @@ onMounted(async () => {
             <div class="actions-row" style="justify-content: space-between">
               <strong>里程碑列表（API-04-063/081）</strong>
               <div class="actions-row">
-                <el-tag type="info" data-test="p4-milestone-progress">加权进度 {{ canReadDetail() ? progress.percent : '—（需 API-04-81）' }}</el-tag>
+                <el-tag type="info" data-test="p4-milestone-progress">加权进度 {{ canReadDetail() ? progress.percent : '—（需 API-04-081）' }}</el-tag>
                 <el-button type="primary" size="small" :disabled="!canCreate()" data-test="p4-open-milestone" @click="openCreate">设定里程碑（API-04-002）</el-button>
               </div>
             </div>
@@ -317,7 +317,7 @@ onMounted(async () => {
             </el-table-column>
             <el-table-column label="操作" min-width="230">
               <template #default="{ row }">
-                <el-button v-if="session.can('API-04-81')" size="small" type="primary" link :data-test="`p4-milestone-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
+                <el-button v-if="session.can('API-04-081')" size="small" type="primary" link :data-test="`p4-milestone-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
                 <template v-for="opt in milestoneActions(row)" :key="opt.act">
                   <el-button
                     size="small"

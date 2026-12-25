@@ -86,7 +86,7 @@ async function loadHandovers(): Promise<void> {
   const q: Record<string, string | number> = { limit: 50 }
   if (pctx.projectId.value) q.project_id = pctx.projectId.value
   const res = await pmApi.listHandovers(q)
-  if (session.can('API-04-92')) {
+  if (session.can('API-04-092')) {
     handovers.value = await Promise.all(res.items.map((h) => pmApi.getHandover(str(h, 'id')).catch(() => h)))
   } else {
     handovers.value = res.items
@@ -113,7 +113,7 @@ async function loadAcceptItems(acceptanceId: string): Promise<void> {
   }
   try {
     const res = await pmApi.listAcceptItems({ acceptance_id: acceptanceId, limit: 100 })
-    if (session.can('API-04-94')) {
+    if (session.can('API-04-094')) {
       items.value = await Promise.all(res.items.map((i) => pmApi.getAcceptItem(str(i, 'id')).catch(() => i)))
     } else {
       items.value = res.items
@@ -147,8 +147,8 @@ async function refreshAll(): Promise<void> {
 
 function openDetail(id: string): void {
   detailError.value = ''
-  if (!session.can('API-04-91')) {
-    detailError.value = '当前账号缺少 API-04-91（验收轮次详情读取），不发起详情请求。'
+  if (!session.can('API-04-091')) {
+    detailError.value = '当前账号缺少 API-04-091（验收轮次详情读取），不发起详情请求。'
     detail.value = null
     return
   }
@@ -387,7 +387,7 @@ onMounted(async () => {
             </el-table-column>
             <el-table-column label="操作" min-width="220">
               <template #default="{ row }">
-                <el-button v-if="session.can('API-04-91')" size="small" type="primary" link :data-test="`p4-acc-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
+                <el-button v-if="session.can('API-04-091')" size="small" type="primary" link :data-test="`p4-acc-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
                 <el-button v-if="session.can('API-04-076')" size="small" link :data-test="`p4-acc-items-${row.id}`" @click="loadAcceptItems(String(row.id))">逐项明细</el-button>
                 <template v-for="opt in acceptanceActions(row)" :key="opt.act">
                   <el-button

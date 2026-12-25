@@ -71,7 +71,7 @@ async function loadWorklogs(): Promise<void> {
   listError.value = null
   try {
     const res = await pmApi.listWorklogs(worklogQuery())
-    if (session.can('API-04-85')) {
+    if (session.can('API-04-085')) {
       const details = await Promise.all(res.items.map((w) => pmApi.getWorklog(str(w, 'id')).catch(() => w)))
       worklogs.value = details
     } else {
@@ -94,8 +94,8 @@ async function refreshAll(): Promise<void> {
 
 async function openDetail(id: string): Promise<void> {
   detailError.value = ''
-  if (!session.can('API-04-85')) {
-    detailError.value = '当前账号缺少 API-04-85（项目工时详情读取），不发起详情请求。'
+  if (!session.can('API-04-085')) {
+    detailError.value = '当前账号缺少 API-04-085（项目工时详情读取），不发起详情请求。'
     detail.value = null
     return
   }
@@ -265,7 +265,7 @@ onMounted(async () => {
             </el-table-column>
             <el-table-column label="操作" width="90">
               <template #default="{ row }">
-                <el-button v-if="session.can('API-04-85')" size="small" type="primary" link :data-test="`p4-wl-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
+                <el-button v-if="session.can('API-04-085')" size="small" type="primary" link :data-test="`p4-wl-open-${row.id}`" @click="openDetail(String(row.id))">详情</el-button>
               </template>
             </el-table-column>
           </el-table>

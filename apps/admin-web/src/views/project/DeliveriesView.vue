@@ -68,7 +68,7 @@ async function loadDeployments(): Promise<void> {
   if (pctx.projectId.value) q.project_id = pctx.projectId.value
   if (filters.result) q.result = filters.result
   const res = await pmApi.listDeployments(q)
-  if (session.can('API-04-89')) {
+  if (session.can('API-04-089')) {
     deployments.value = await Promise.all(res.items.map((d) => pmApi.getDeployment(str(d, 'id')).catch(() => d)))
   } else {
     deployments.value = res.items
@@ -83,7 +83,7 @@ async function loadDeliveries(): Promise<void> {
   const q: Record<string, string | number> = { limit: 50 }
   if (pctx.projectId.value) q.project_id = pctx.projectId.value
   const res = await pmApi.listDeliveries(q)
-  if (session.can('API-04-90')) {
+  if (session.can('API-04-090')) {
     deliveries.value = await Promise.all(res.items.map((d) => pmApi.getDelivery(str(d, 'id')).catch(() => d)))
   } else {
     deliveries.value = res.items

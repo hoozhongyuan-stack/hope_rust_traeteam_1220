@@ -938,3 +938,15 @@ python3 scripts/ci/check_docs.py
 
 - 迁移回退：`scripts/db/b3_s2_fix_rollback.sql`（仅 0013：恢复 A05/A07/A08/A09 为 `all_authorized` 并移除 0013 SQLx 记录，不删业务数据）；`scripts/db/b3_project_rollback.sql` 已纳入移除 0013 记录。`it_04_06` 回退/重迁移演练通过（18 表/170 规则）。
 - 验收状态：实现与本地测试完成（Rust 77 项全绿、迁移 14 文件两次幂等、账号分离 `violations=0`）；`docs/PROGRESS.md` 的 S2 保持「待验收」，待 05 独立复验与 CI 四任务证据确认。
+
+### 16.11 S2 前端复跑适配：三位权限目录、真实错误码与阻断断言（分支 `b3/project-frontend`）
+
+> 范围：04 前端按已批准复跑任务将 `origin/b3/project-frontend`（`5fe2b50`）合并 `origin/b3/project-fix`（`03435fb`，含 0013 迁移与 QA-01～04 修复）；不合并 main、不打 tag、不部署、不修改后端代码与迁移；S2 在 `docs/PROGRESS.md` 保持「待验收」。`docs/QUALITY.md` 归 05 维护，本项不改。
+
+| 适配项 | 代码落点 | 契约与行为 |
+|---|---|---|
+| 权限编号统一三位 | `apps/admin-web/src/lib/permissions.ts`、`projectPermissions.ts`、`composables/p4Project.ts`、`components/p4/P4ProjectBar.vue` 及各详情读权限页面 | 目录只登记 `API-04-077`～`API-04-094`（对应 `api.04.077`～`api.04.094`），不登记任何两位目录键；`hasPermission` 仅把后端 `/auth/me` 过渡兼容下发的非三位两位形式（实测含 `API-04-59`～`76` 与 `API-04-77`～`94` 等）按序号归一到三位目录键（三位主键、旧别名映射同一权限点，未授权仍 fail-closed，不做跨权限或空值放行）；菜单裁剪、路由守卫、详情读门禁与按钮提示统一引用三位编号。列表权限 `API-04-059/073` 不替代详情读权限 `077` |
+| 真实错误码界面展示 | `apps/admin-web/src/lib/projectLogic.ts`（`describeProjectError`、`OFFLINE_DUAL_REVIEW_NOTE`）；`apps/web/shared/utils/project-portal.ts`（`portalProjectErrorCopy`、`PORTAL_ACCEPTANCE_DUAL_NOTE`） | 错误详情统一拼接服务端真实 HTTP 状态与 `code`（保留后端 `message`），不再硬编码 409/422 或在 `msg` 存在时丢弃 `code`；覆盖线下复核人无权限/离职 `422 04_025_EVIDENCE`、门户确认 `422 04_014_ROUND`、轮次查看 `422 04_017_ROUND`、403 `FORBIDDEN`、游标 `400 04_012_CURSOR`、筛选 `04_012_FILTER`、站点准入 `409 04_012_PROJECT_ACCESS`；双人复核文案同步“在职且具项目验收权限，025 另要求复核人非当前确认人” |
+| S2 九场景增强与证据字段 | `apps/admin-web/scripts/e2e-b3-project.mjs`、`e2e-b3-project-helpers.mjs`、`e2e-b3-helpers.mjs`、`e2e-b3.mjs` | 场景总数保持 S2 9 / S1 13，断言在 S01（`/auth/me` 三位与页面无两位文案）、S03（仅 059 账号菜单/路由/零详情请求对照、受限成员分页补齐、游标 400 与门户权限失效 403 真实码 UI）、S07（QA-01 仅 progress 不冻结且查看/确认拒绝；QA-02 复核人无权限/离职 025 UI `04_025_EVIDENCE` 与门户 `04_014_ROUND`、025 通过四类事实各 1、防重放、撤销调整）、S09（QA-03 非成员 project_service A05/A07/A08/A09 全 403 零业务效果；QA-04 合同变更 v2 后按 `stable_key` 触发分期与收口 `ct_delivery_job`）内扩充。两个 `e2e-results.json` 均记录 `gitCommit` 与 `gitDirty` 及 `summary.assertions`；脚本仓库根由 `import.meta.url` 推导（或 `*_REPO_ROOT` 覆盖），无硬编码工作区路径；门户游标界面断言仅改写真实请求 query 中的 `cursor` 参数后交由真实 Nuxt BFF 与 `hope-api` 处理，不模拟响应 |
+
+- 回滚：本轮仅前端代码、测试、E2E 脚本与文档变更，无数据库结构或规则变更；代码回退按前端提交逆序 `git revert` 即可，数据库回退仍按 §16.10 `scripts/db/b3_s2_fix_rollback.sql` 单独审批执行。

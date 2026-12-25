@@ -25,25 +25,24 @@ function meWith(perms: Array<{ api_id?: string; code?: string; resource?: string
 }
 
 describe('B3 S2 模块 04 权限点目录与页面清单（fail-closed）', () => {
-  it('94 个 API-04 权限点全部登记（001~076 与 77~94）且资源/动作对齐后端目录', () => {
-    for (let i = 1; i <= 76; i += 1) {
+  it('94 个 API-04 权限点全部按三位 001~094 登记，两位目录键不登记', () => {
+    for (let i = 1; i <= 94; i += 1) {
       const apiId = `API-04-${String(i).padStart(3, '0')}`
       const spec = PERMISSION_CATALOG.get(apiId)
       expect(spec, apiId).toBeTruthy()
+      expect(spec?.apiId).toBe(apiId)
       expect(spec?.resource.startsWith('pm_')).toBe(true)
       expect((spec?.action || '').length).toBeGreaterThan(0)
+      expect(hasPermission(meWith([{ api_id: apiId, code: `api.04.${String(i).padStart(3, '0')}` }]), `api.04.${String(i).padStart(3, '0')}`)).toBe(true)
     }
     for (let i = 77; i <= 94; i += 1) {
-      const apiId = `API-04-${i}`
-      const spec = PERMISSION_CATALOG.get(apiId)
-      expect(spec, apiId).toBeTruthy()
-      expect(spec?.resource.startsWith('pm_')).toBe(true)
+      expect(PERMISSION_CATALOG.has(`API-04-${i}`)).toBe(false)
     }
     expect(PERMISSION_CATALOG.get('API-04-001')).toMatchObject({ resource: 'pm_project', action: 'create' })
     expect(PERMISSION_CATALOG.get('API-04-024')).toMatchObject({ resource: 'pm_project', action: 'sm0401-1-a03' })
     expect(PERMISSION_CATALOG.get('API-04-059')).toMatchObject({ resource: 'pm_project', action: 'list' })
-    expect(PERMISSION_CATALOG.get('API-04-77')).toMatchObject({ resource: 'pm_project', action: 'read' })
-    expect(PERMISSION_CATALOG.get('API-04-94')).toMatchObject({ resource: 'pm_accept_item', action: 'read' })
+    expect(PERMISSION_CATALOG.get('API-04-077')).toMatchObject({ resource: 'pm_project', action: 'read' })
+    expect(PERMISSION_CATALOG.get('API-04-094')).toMatchObject({ resource: 'pm_accept_item', action: 'read' })
   })
 
   it('未知权限点与空会话一律拒绝', () => {
@@ -84,9 +83,35 @@ describe('B3 S2 模块 04 权限点目录与页面清单（fail-closed）', () =
     expect(decideProjectAction(me, 'pm.project.sm0401-1-a02', new Set(['pm.project.sm0401-1-a02'])).reason).toContain('403')
 
     expect(canProjectApi(me, 'API-04-023')).toBe(true)
-    expect(canProjectApi(me, 'API-04-77')).toBe(false)
+    expect(canProjectApi(me, 'API-04-077')).toBe(false)
     expect(canProjectApi(null, 'API-04-023')).toBe(false)
     expect(canProjectApi(me, '')).toBe(false)
+  })
+
+  it('077~094 按三位权限点判定：不误禁三位/兼容别名，未授权（仅列表权限）不误放', () => {
+    const listOnly = meWith([
+      { api_id: 'API-04-059', code: 'api.04.059' },
+      { api_id: 'API-04-073', code: 'api.04.073' },
+    ])
+    for (let n = 77; n <= 94; n += 1) {
+      const three = `API-04-0${n}`
+      const two = `API-04-${n}`
+      const code = `api.04.0${n}`
+      expect(canProjectApi(meWith([{ api_id: three, code }]), three)).toBe(true)
+      expect(canProjectApi(meWith([{ api_id: three, code }]), code)).toBe(true)
+      expect(canProjectApi(meWith([{ api_id: three, code }]), two)).toBe(true)
+      // 仅旧两位别名仍在过渡期不缩窄权限
+      expect(canProjectApi(meWith([{ api_id: two, code: `api.04.${n}` }]), three)).toBe(true)
+      expect(canProjectApi(meWith([{ api_id: `API-04-${n - 18}` }]), `API-04-${n - 18}`)).toBe(true)
+      // 仅其他权限点不得串号放行
+      expect(canProjectApi(listOnly, three)).toBe(false)
+      expect(canProjectApi(listOnly, two)).toBe(false)
+      const other = n === 77 ? 'API-04-078' : 'API-04-077'
+      expect(canProjectApi(meWith([{ api_id: other }]), three)).toBe(false)
+    }
+    for (const bad of ['', 'API-04-7', 'API-04-0770', 'api.04.77x']) {
+      expect(hasPermission(meWith([{ api_id: 'API-04-077' }]), bad)).toBe(false)
+    }
   })
 
   it('模块 04 页面清单 8 个员工页 + 3 个客户页与路由/权限对齐', () => {

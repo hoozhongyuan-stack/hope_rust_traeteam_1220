@@ -9,7 +9,7 @@
  *  4) apps/web Nuxt server（默认 localhost:13002，NUXT_API_BASE_URL 指向 API）。
  *
  * 运行：node apps/admin-web/scripts/e2e-b3-project.mjs
- * 证据：JSON + 截图写入工作区 artifacts/b3-project-frontend 并同步 /home/trae/b3-project-frontend-evidence（B3P_EVIDENCE_DIR 可覆盖）。
+ * 证据：JSON + 截图写入仓库 artifacts/b3-project-frontend 并同步 os.homedir()/b3-project-frontend-evidence（B3P_EVIDENCE_DIR 可覆盖）。
  * 原则：SQL 夹具仅用于未提供 HTTP 写入口的数据（员工/账号/角色绑定、客户与成员、sys_file、跨主体合同、审批凭单 wf_instance、客户项目披露 pm_member、线下验收凭据 signed_file_id/verified_by）；
  *       合同签发生效、立项、里程碑/任务/工时/风险/缺陷/变更/上线/交付/验收/移交/归档、客户门户查看/验收/变更确认全部走真实后端与浏览器 UI。
  */
@@ -28,6 +28,7 @@ import {
   fillByTest,
   loadChromium,
   realmContext,
+  SHARED_EVIDENCE_DIR,
   resetSharedScreenshots,
   shot,
   sql,
@@ -42,18 +43,25 @@ process.on('exit', () => syncEvidenceToShared())
 
 const { execFileSync } = await import('node:child_process')
 let gitHead = ''
+let gitDirty = ''
+let gitBranch = ''
 try {
   gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
+  gitDirty = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
+  gitBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
 } catch {
   gitHead = ''
+  gitDirty = ''
+  gitBranch = ''
 }
 
 const FORBIDDEN_TERMS = ['已收款', '已到账', '已核销', '已开票', '已逾期', '已结清', '已付款']
 
 const report = {
   gitCommit: gitHead,
+  gitDirty: Boolean(gitDirty),
   batch: 'B3 S2 前端（PC 后台 UI-04-01～08 + 客户中心 UI-04-09/10/11）真实后端隔离库联调',
-  branch: process.env.GIT_BRANCH || 'b3/project-frontend',
+  branch: process.env.GIT_BRANCH || gitBranch || 'b3/project-frontend',
   startedAt: new Date().toISOString(),
   environment: {
     uiBase: ENV.uiBase,
@@ -66,7 +74,7 @@ const report = {
     note: '真实 hope-api + 隔离 PostgreSQL 18.7（hope_runtime 运行账号）+ admin-web Vite preview + apps/web Nuxt server + Chromium',
   },
   scenarios: [],
-  summary: { total: 0, passed: 0, failed: 0 },
+  summary: { total: 0, passed: 0, failed: 0, assertions: { total: 0, passed: 0, failed: 0 } },
   fixtures: [],
   backendDefects: [],
   deferredNotes: [],
@@ -287,6 +295,113 @@ const effect = await apiOrThrow(financeCtx, 'POST', `/api/v1/staff/actions/ct-co
 fixture(`合同 K1 生效（legal_state=${effect.legal_state}），生效即写第 1 期触发事实（50,000.00）与项目类履约待办`)
 report.deferredNotes.push('合同 K1 经真实后端完整签发（模板外直接起草→版本→送审消费审批→线下签署+双人复核→齐签→待生效→生效）')
 
+// S2 阻断复验专用独立客户/合同/项目夹具：均与 K1/K2 隔离，合同生效走真实后端 API，最小 SQL 仅用于员工/成员/凭据。
+const QA_TERMS = [
+  { installment: 1, amount: '50000.00', trigger: '生效', term_days: 0 },
+  { installment: 2, amount: '30000.00', trigger: '上线', term_days: 0 },
+  { installment: 3, amount: '15000.00', trigger: '验收', term_days: 0 },
+  { installment: 4, amount: '5000.00', trigger: '质保结束', term_days: 0 },
+]
+
+async function createActiveContractQa(title, customerId) {
+  const created = await apiOrThrow(salesCtx, 'POST', '/api/v1/staff/contracts', {
+    body: { entity_id: entityId, customer_id: customerId, title, kind: '软件销售', source: 'direct', opportunity_id: null, parent_id: null, template_id: null },
+  })
+  const contractId = created.contract_id
+  const ver = await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/contracts/${contractId}/versions`, {
+    version: rv('ct_contract', contractId),
+    body: {
+      parties: { seller: '本方签约主体', buyer: '客户签约主体', signers: ['甲方法定代表人', '乙方法定代表人'] },
+      lines: [
+        {
+          stable_key: U(),
+          quote_line_id: null,
+          title: `${title} 软件授权`,
+          pricing: '固定',
+          unit: '套',
+          qty: '2',
+          unit_price: '50000.00',
+          tax_rate: '0.06',
+          work_scope: { scope: '标准版授权', delivery: ['安装包', '操作手册'] },
+        },
+      ],
+      effective_rule: { mode: 'all', events: ['signed'], first_amount: null, effective_on: null },
+      payment_terms: QA_TERMS,
+      service_terms: { start_event: 'acceptance', months: 12, exceptions: [] },
+    },
+  })
+  const versionId = ver.version_id
+  const submitAppr = seedApproval('ct_version', versionId, 'sm0303-1-a03', rv('ct_version', versionId), sales.accountId, adminAccountId)
+  await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/actions/ct-version/${versionId}/sm0303-1-a01`, {
+    version: rv('ct_version', versionId),
+    body: actBody('版本送审并消费审批', submitAppr),
+  })
+  for (const [side, signer, evidence] of [
+    ['甲方', '甲方法定代表人', files.signSeller],
+    ['乙方', '乙方法定代表人', files.signBuyer],
+  ]) {
+    const sign = await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/contract-versions/${versionId}/signatures`, {
+      version: rv('ct_version', versionId),
+      body: { side, signer, channel: 'offline', evidence_id: evidence, signed_at: new Date().toISOString() },
+    })
+    await apiOrThrow(adminCtx, 'POST', `/api/v1/staff/signatures/${sign.signature_id}/checks`, {
+      version: rv('ct_party_sign', sign.signature_id),
+      body: { decision: 'approve', evidence_id: files.check, reason: '线下签署件复核一致' },
+    })
+  }
+  await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/actions/ct-contract/${contractId}/sm0302-1-a02`, {
+    version: rv('ct_contract', contractId),
+    body: actBody('双方签齐'),
+  })
+  const pendingAppr = seedApproval('ct_contract', contractId, 'sm0302-2-a01', rv('ct_contract', contractId), sales.accountId, adminAccountId)
+  await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/actions/ct-contract/${contractId}/sm0302-2-a01`, {
+    version: rv('ct_contract', contractId),
+    body: actBody('签齐进入待生效', pendingAppr),
+  })
+  const effect = await apiOrThrow(financeCtx, 'POST', `/api/v1/staff/actions/ct-contract/${contractId}/sm0302-2-a03`, {
+    version: rv('ct_contract', contractId),
+    body: actBody('生效核验通过'),
+  })
+  const lineId = one(`SELECT id FROM ct_line WHERE version_id='${versionId}' LIMIT 1`)
+  fixture(`S2阻断复验合同 ${title} 生效（contract=${contractId} v1=${versionId} line=${lineId} legal=${effect.legal_state}）`)
+  return { contractId, versionId, lineId }
+}
+
+async function createProjectQa({ contractId, lineId, name, qty = '2' }) {
+  const created = await apiOrThrow(pmApiCtx, 'POST', '/api/v1/staff/projects', {
+    noIfMatch: true,
+    body: {
+      contract_id: contractId,
+      name,
+      manager_id: pm.employeeId,
+      target: `${name} 交付目标`,
+      plan_start: '2026-01-05',
+      plan_end: '2026-03-31',
+      scopes: [{ line_id: lineId, quantity: qty, scope: `${name} 范围` }],
+      early_approval_id: null,
+    },
+  })
+  fixture(`按合同 API 立项 ${name}（project_id=${created.project_id}）`)
+  return created.project_id
+}
+
+async function driveProjectQa(projectId, { toReview = false } = {}) {
+  await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/projects/${projectId}/milestones`, {
+    version: rv('pm_project', projectId),
+    body: { code: 'M1', title: '整体验收节点', owner_id: pm.employeeId, due_on: '2026-02-01', criteria: ['验收标准达成'], weight: '1' },
+  })
+  await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-project/${projectId}/sm0401-1-a01`, { version: rv('pm_project', projectId), body: actBody('编制计划') })
+  await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-project/${projectId}/sm0401-1-a02`, { version: rv('pm_project', projectId), body: actBody('开工') })
+  const del = await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/projects/${projectId}/deliveries`, {
+    version: rv('pm_project', projectId),
+    body: { code: 'D1', file_id: seedFile('qa-deliver') },
+  })
+  if (toReview) {
+    await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-project/${projectId}/sm0401-1-a03`, { version: rv('pm_project', projectId), body: actBody('提交验收') })
+  }
+  return del.delivery_id
+}
+
 // K2：有效待生效合同（SQL 夹具），用于 CT-05 未生效合同提前开工审批一次性消费与首款事实
 const K2 = U()
 const K2V = U()
@@ -426,9 +541,35 @@ await runScenario('S01', '权限 fail-closed：noaccess 直访 /project/* 跳 40
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) && req.url().includes('/api/v1/staff/')) writes.push(`${req.method()} ${req.url()}`)
   })
   await goto(audPage, '/project/projects')
-  t.check('审计账号可进入项目交付列表（具备 API-04-059/77 只读权限点）', new URL(audPage.url()).pathname === '/project/projects')
+  t.check('审计账号可进入项目交付列表（具备 API-04-059/077 三位只读权限点）', new URL(audPage.url()).pathname === '/project/projects')
   t.check('审计账号「按合同立项」按钮禁用并紧邻展示原因', (await audPage.locator('[data-test="p4-open-create"]').isDisabled()) && (await audPage.locator('[data-test="p4-create-disabled-reason"]').innerText()).includes('API-04-001'))
   t.check('只读期间零写请求', writes.length === 0, writes.join('; '))
+
+  const audMe = await api(aud, 'GET', '/api/v1/auth/me')
+  const mePerms = Array.isArray(audMe.data?.permissions) ? audMe.data.permissions : []
+  const meIds = new Set(mePerms.map((p) => String(p.api_id || '')))
+  const meCodes = new Set(mePerms.map((p) => String(p.code || '')))
+  const missThreeId = []
+  const missThreeCode = []
+  const missAlias = []
+  for (let n = 77; n <= 94; n += 1) {
+    if (!meIds.has(`API-04-0${n}`)) missThreeId.push(`API-04-0${n}`)
+    if (!meCodes.has(`api.04.0${n}`)) missThreeCode.push(`api.04.0${n}`)
+    if (!meIds.has(`API-04-${n}`)) missAlias.push(`API-04-${n}`)
+  }
+  t.check('后端 /auth/me 已下发三位 API-04-077..094 与 api.04.077..094 权限码', audMe.status === 200 && missThreeId.length === 0 && missThreeCode.length === 0, `missId=${missThreeId.join(',')} missCode=${missThreeCode.join(',')}`)
+  t.check('后端过渡兼容两位别名（含 77..94）与三位编号同源下发且均配对三位主键', missAlias.length === 0 && !meIds.has('API-04-999'), `aliasMissing=${missAlias.length}`)
+  const nonThreeIds = mePerms
+    .map((p) => String(p.api_id || ''))
+    .filter((v) => v.startsWith('API-04-') && !/^API-04-\d{3}$/.test(v))
+  const unpairedOrMalformed = nonThreeIds.filter((v) => {
+    const m = /^API-04-(\d{1,2})$/.exec(v)
+    return !m || !meIds.has(`API-04-${m[1].padStart(3, '0')}`)
+  })
+  t.check('/auth/me 所有三位主键齐备，非三位项仅为已配对三位主键的过渡两位别名（无畸形/孤立编码）', unpairedOrMalformed.length === 0, `nonThree=${nonThreeIds.length} bad=${unpairedOrMalformed.join(',')}`)
+  const audHtml = await audPage.content()
+  const legacyShown = audHtml.match(/API-04-(?:7[7-9]|8\d|9[0-4])(?!\d)/g) || []
+  t.check('前端页面渲染权限提示统一三位，不残留 API-04-77..94 文案', legacyShown.length === 0, legacyShown.join(','))
   await aud.close()
 })
 
@@ -623,6 +764,132 @@ await runScenario('S03', '隔离与字段策略：范围外项目 404 不泄露�
     t.check(`${label} BFF 详情透传 422 04_013_PROJECT`, detailRes.status() === 422 && (await detailRes.text()).includes('04_013_PROJECT'), `HTTP ${detailRes.status()}`)
     await c.close()
   }
+
+  // 三位权限点目录下的菜单裁剪、路由守卫与详情读取门禁：仅列表权限（059）不得误放详情（077），有三位 077 不得误禁。
+  const listOnlyRoleId = seedRole('staff', 'b3p_list_only_s2', 'S2复验仅项目列表权限')
+  addRule(listOnlyRoleId, 'pm_project', 'list')
+  const listOnly = seedStaff('listonly_s2', 'b3p_unassigned_role')
+  sql(`INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ('${listOnly.accountId}', '${listOnlyRoleId}', now(), '${adminAccountId}')`)
+  fixture('listonly_s2 仅绑定自定义角色（仅 pm_project list 即 API-04-059），不含 API-04-077 或两位别名')
+
+  const loUi = await uiLogin(browser, { login: listOnly.login, password: ENV.adminPassword })
+  const loDetailReqs = []
+  loUi.page.on('request', (req) => {
+    if (req.method() === 'GET' && req.url().includes(`/api/v1/staff/records/pm-project/${K1_P1}`)) loDetailReqs.push(req.url())
+  })
+  await loUi.page.goto(`${ENV.uiBase}/project/projects?project_id=${K1_P1}`, { waitUntil: 'networkidle' })
+  await loUi.page.waitForSelector('[data-test="p4-project-summary"]', { timeout: 12000 })
+  await settle(loUi.page, 600)
+  const loMe = await api(loUi.context, 'GET', '/api/v1/auth/me')
+  const loIds = (loMe.data?.permissions || []).map((p) => String(p.api_id || ''))
+  t.check('仅列表权限账号 /auth/me 含三位 059 且不含 077 或两位别名 77', loIds.includes('API-04-059') && !loIds.includes('API-04-077') && !loIds.includes('API-04-77'), loIds.filter((x) => x.startsWith('API-04-0')).slice(0, 8).join(','))
+  t.check('菜单裁剪：保留 UI-04-01 入口、隐藏需 073 的 UI-04-08 入口', (await loUi.page.locator('a.menu-item[title*="UI-04-01"]').count()) === 1 && (await loUi.page.locator('a.menu-item[title*="UI-04-08"]').count()) === 0)
+  const loBarText = await loUi.page.locator('[data-test="p4-project-summary"]').innerText()
+  t.check('详情按钮/数据门禁不误禁列表：展示列表投影且明确提示需三位 API-04-077', loBarText.includes('仅列表投影，详情读取需 API-04-077') && !/API-04-(?:7[7-9]|8\d|9[0-4])(?!\d)/.test(loBarText), loBarText.slice(0, 160))
+  t.check('无 077 时零项目详情 GET 请求（不误放详情读取）', loDetailReqs.length === 0, loDetailReqs.join(','))
+  await shot(loUi.page, '90-s2-list-only-menu-projection.png')
+  await loUi.page.goto(`${ENV.uiBase}/project/acceptances`, { waitUntil: 'networkidle' })
+  await settle(loUi.page, 500)
+  t.check('路由守卫：缺三位 073 权限直访 /project/acceptances 被重定向 /403', new URL(loUi.page.url()).pathname === '/403', loUi.page.url())
+  await shot(loUi.page, '91-s2-list-only-route-403.png')
+  await loUi.context.close()
+
+  const ctrlUi = await uiLogin(browser, { login: pm.login, password: ENV.adminPassword })
+  const ctrlDetailReqs = []
+  ctrlUi.page.on('request', (req) => {
+    if (req.method() === 'GET' && req.url().includes(`/api/v1/staff/records/pm-project/${K1_P1}`)) ctrlDetailReqs.push(req.url())
+  })
+  await ctrlUi.page.goto(`${ENV.uiBase}/project/projects?project_id=${K1_P1}`, { waitUntil: 'networkidle' })
+  await ctrlUi.page.waitForSelector('[data-test="p4-project-summary"]', { timeout: 12000 })
+  await settle(ctrlUi.page, 500)
+  const ctrlBarText = await ctrlUi.page.locator('[data-test="p4-project-summary"]').innerText()
+  t.check('三位 077 权限账号菜单与详情不误禁：UI-04-08 可见、详情真实读取且不提示仅列表投影', (await ctrlUi.page.locator('a.menu-item[title*="UI-04-08"]').count()) === 1 && ctrlDetailReqs.length >= 1 && !ctrlBarText.includes('仅列表投影'), `detailReqs=${ctrlDetailReqs.length}`)
+  await ctrlUi.context.close()
+
+  // 受限客户成员门户分页：前 23 条无 progress 披露不得提前截断后续可见项；游标失效与站点准入撤销按真实错误码展示。
+  const pgCustomer1 = seedCustomer('PG1', '合成受限分页客户一有限公司')
+  const pager1 = seedMember('pgpager1', pgCustomer1)
+  const pgVisNames = ['受限分页可见甲', '受限分页可见乙']
+  const pgHidNames = []
+  for (let i = 0; i < 25; i += 1) {
+    const hidden = i < 23
+    const pid = U()
+    const pname = hidden ? `受限分页隐藏-${String(i + 1).padStart(2, '0')}` : pgVisNames[i - 23]
+    if (hidden) pgHidNames.push(pname)
+    const tsExpr = `('2026-03-01T12:00:00Z'::timestamptz - interval '${i} minutes')`
+    const scopes = hidden ? '["acceptance"]' : '["progress"]'
+    sql(`INSERT INTO pm_project (id, project_no, name, contract_id, customer_id, manager_id, target, plan_start, plan_end, status, created_at, updated_at)
+         VALUES ('${pid}','PM-PG1-${String(i + 1).padStart(3, '0')}','${pname}','${K1}','${pgCustomer1}','${pm.employeeId}','分页目标','2026-01-05','2026-03-31','running',${tsExpr},${tsExpr})`)
+    sql(`INSERT INTO pm_member (project_id, member_id, role, rights, starts_at, created_at, updated_at)
+         VALUES ('${pid}','${pager1.memberId}','client','{"scopes":${scopes}}'::jsonb,now(),now(),now())`)
+  }
+  fixture('受限分页 SQL 夹具：客户 PG1 下 23 条仅 acceptance 披露（较新）+ 2 条 progress 披露（较旧），成员仅披露 2 条')
+
+  const pg1Ctx = await realmContext(browser, { realm: 'customer', login: pager1.login })
+  const pgP1 = await api(pg1Ctx, 'GET', '/api/v1/portal/projects?limit=1')
+  const pgItems1 = Array.isArray(pgP1.data?.items) ? pgP1.data.items : []
+  t.check('受限账号 API 分页第 1 页跳过 23 条不可见项返回第 1 个可见项且 has_more=true', pgP1.status === 200 && pgItems1.length === 1 && pgItems1[0].name === pgVisNames[0] && pgP1.page?.has_more === true && Boolean(pgP1.page?.next_cursor), `HTTP ${pgP1.status} items=${pgItems1.length} ${JSON.stringify(pgP1.page || {})}`)
+  const pgCursor = encodeURIComponent(String(pgP1.page?.next_cursor || ''))
+  const pgP2 = await api(pg1Ctx, 'GET', `/api/v1/portal/projects?limit=1&cursor=${pgCursor}`)
+  const pgItems2 = Array.isArray(pgP2.data?.items) ? pgP2.data.items : []
+  t.check('受限账号 API 分页第 2 页沿真实游标返回第 2 个可见项且 has_more=false', pgP2.status === 200 && pgItems2.length === 1 && pgItems2[0].name === pgVisNames[1] && pgP2.page?.has_more === false, `HTTP ${pgP2.status} items=${pgItems2.length} ${JSON.stringify(pgP2.page || {})}`)
+
+  const pgPage1 = await pg1Ctx.newPage()
+  await pgPage1.goto(`${ENV.webBase}/portal/projects`, { waitUntil: 'networkidle' })
+  await pgPage1.locator('[data-test="portal-project-item"]').first().waitFor({ state: 'visible', timeout: 10000 })
+  await settle(pgPage1, 500)
+  const pgCardTexts = await pgPage1.locator('[data-test="portal-project-item"]').allInnerTexts()
+  const pgJoined = pgCardTexts.join('\n')
+  t.check('受限账号门户 UI 分页展示全部 2 条可见项、不含 23 条隐藏项且无需再点加载更多', pgCardTexts.length === 2 && pgVisNames.every((n) => pgJoined.includes(n)) && pgHidNames.every((n) => !pgJoined.includes(n)) && (await pgPage1.locator('[data-test="portal-project-more"]').count()) === 0 && !(await pgPage1.locator('[data-test="portal-project-error"]').isVisible().catch(() => false)), `cards=${pgCardTexts.length}`)
+  await shot(pgPage1, '92-s2-restricted-portal-pagination.png')
+  await pg1Ctx.close()
+
+  const pgCustomer2 = seedCustomer('PG2', '合成受限分页客户二有限公司')
+  const pager2 = seedMember('pgpager2', pgCustomer2)
+  for (let i = 0; i < 25; i += 1) {
+    const pid = U()
+    const tsExpr = `('2026-03-02T12:00:00Z'::timestamptz - interval '${i} minutes')`
+    sql(`INSERT INTO pm_project (id, project_no, name, contract_id, customer_id, manager_id, target, plan_start, plan_end, status, created_at, updated_at)
+         VALUES ('${pid}','PM-PG2-${String(i + 1).padStart(3, '0')}','分页游标可见-${String(i + 1).padStart(2, '0')}','${K1}','${pgCustomer2}','${pm.employeeId}','分页目标','2026-01-05','2026-03-31','running',${tsExpr},${tsExpr})`)
+    sql(`INSERT INTO pm_member (project_id, member_id, role, rights, starts_at, created_at, updated_at)
+         VALUES ('${pid}','${pager2.memberId}','client','{"scopes":["progress"]}'::jsonb,now(),now(),now())`)
+  }
+  fixture('受限游标 UI 夹具：客户 PG2 下 25 条 progress 可见项目（分页游标可见-01..25）')
+  const pg2Ctx = await realmContext(browser, { realm: 'customer', login: pager2.login })
+  const pgPage2 = await pg2Ctx.newPage()
+  await pgPage2.goto(`${ENV.webBase}/portal/projects`, { waitUntil: 'networkidle' })
+  await pgPage2.waitForFunction(() => document.querySelectorAll('[data-test="portal-project-item"]').length === 20, null, { timeout: 10000 })
+  t.check('25 条可见项目首页返回 20 条且展示「加载更多」', (await pgPage2.locator('[data-test="portal-project-item"]').count()) === 20 && (await pgPage2.locator('[data-test="portal-project-more"]').isVisible()))
+
+  // 不模拟响应：仅将「加载更多」请求的 cursor 参数替换为非法值，请求真实 Nuxt BFF 与真实 hope-api 返回 400 04_012_CURSOR。
+  let corruptCursorOnce = true
+  await pgPage2.route('**/api/portal/projects*', async (route) => {
+    const u = new URL(route.request().url())
+    if (corruptCursorOnce && u.searchParams.get('cursor')) {
+      corruptCursorOnce = false
+      u.searchParams.set('cursor', 'invalid-cursor-for-s2-code-check')
+      await route.continue({ url: u.toString() })
+      return
+    }
+    await route.continue()
+  })
+  await clickByTest(pgPage2, 'portal-project-more')
+  const pgErr = pgPage2.locator('[data-test="portal-project-error"]')
+  await pgErr.waitFor({ state: 'visible', timeout: 10000 })
+  const pgErrText = await pgErr.innerText()
+  t.check('门户「加载更多」游标失效界面展示真实 400 04_012_CURSOR（非模拟响应）', !corruptCursorOnce && pgErrText.includes('400') && pgErrText.includes('04_012_CURSOR'), pgErrText)
+  t.check('游标失效按分页追加语义保留已加载 20 条并重置游标状态（不整页清空）', (await pgPage2.locator('[data-test="portal-project-item"]').count()) === 20 && (await pgPage2.locator('[data-test="portal-project-more"]').count()) === 0)
+  await shot(pgPage2, '93-s2-portal-cursor-real-code.png')
+  await pgPage2.unroute('**/api/portal/projects*')
+
+  sql(`UPDATE iam_binding b SET starts_at = now() - interval '2 minutes', ends_at = now() - interval '1 minute' FROM iam_member m WHERE b.member_id = m.id AND b.ends_at IS NULL AND m.id = '${pager2.memberId}'`)
+  fixture('受限门户权限 SQL 夹具：将 pager2 的 customer_member 角色绑定有效期窗口整体移至过去（满足 starts_at<ends_at）以触发真实 403 FORBIDDEN')
+  await pgPage2.reload({ waitUntil: 'networkidle' })
+  await pgPage2.locator('[data-test="portal-project-error"]').first().waitFor({ state: 'visible', timeout: 10000 })
+  const pgAccessText = await pgPage2.locator('[data-test="portal-project-error"]').first().innerText()
+  t.check('门户权限绑定失效后受限账号界面展示真实 403 FORBIDDEN 且不展示项目数据', pgAccessText.includes('403') && pgAccessText.includes('FORBIDDEN') && (await pgPage2.locator('[data-test="portal-project-item"]').count()) === 0, pgAccessText)
+  await shot(pgPage2, '94-s2-portal-forbidden-real-code.png')
+  await pg2Ctx.close()
 })
 
 // ---------------------------------------------------------------------------
@@ -1282,6 +1549,144 @@ await runScenario('S07', '客户验收正负向（退回必填→整改任务；
   t.check('独立售后接收动作未挂载（禁用并注明 B3-D-20）', (await page.locator('[data-test="p4-handover-receipt-disabled"]').isDisabled()) && (await page.locator('[data-test="p4-handover-receipt-note"]').innerText()).includes('B3-D-20'))
   await scanForbidden(page, 'UI-04-08 移交后页面', t)
   await shot(page, '20-ui04-08-acceptance-handover.png')
+
+  // ==================== S2 阻断复验 QA-01 / QA-02（独立客户与合同，不影响上方 K1 事实计数） ====================
+  const qaCust = seedCustomer('QAOFF', '合成阻断复验客户（线下补签）有限公司')
+  const progOnly = seedMember('progonly_s2', qaCust)
+  const offBuyer = seedMember('offbuyer_s2', qaCust)
+  const noPermVerifier = seedStaff('noverify', 'site_operator')
+  const goneVerifier = seedStaff('goneverify', 'project_service')
+  sql(`UPDATE org_employee SET state='departed' WHERE id='${goneVerifier.employeeId}'`)
+  fixture('复核人资格 SQL 夹具：noverify 为在职 site_operator（无项目验收权限），goneverify 为已离职 departed 员工')
+
+  const kOff = await createActiveContractQa('K-OFF S2验收阻断复验合同', qaCust)
+  const pOff = await createProjectQa({ contractId: kOff.contractId, lineId: kOff.lineId, name: 'P-OFF 线下补签复验项目', qty: '2' })
+  const delOff = await driveProjectQa(pOff, { toReview: true })
+  seedPortalMember(pOff, progOnly.memberId, { scopes: ['progress'] })
+  fixture('pm_member：验收发起时项目上仅有 progOnly（仅 progress 范围）的客户成员披露记录')
+  const accOffRes = await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/projects/${pOff}/acceptances`, {
+    version: rv('pm_project', pOff),
+    body: { milestone_id: null, delivery_ids: [delOff], due_on: '2026-02-01' },
+  })
+  const accOff = accOffRes.acceptance_id
+  const freezeCounts = () => ({
+    node: Number(one(`SELECT COUNT(*) FROM ct_event WHERE event_key='pm_node:acceptance:${accOff}:passed'`)),
+    trigger: Number(one(`SELECT COUNT(*) FROM ct_event WHERE event_key='ct_installment_trigger:${kOff.contractId}:${kOff.versionId}:3'`)),
+    notify: Number(one(`SELECT COUNT(*) FROM ct_event WHERE event_key='ct_notify:installment:${kOff.contractId}:${kOff.versionId}:3'`)),
+    todo: Number(one(`SELECT COUNT(*) FROM desk_todo WHERE object_type='ct_contract' AND object_id='${kOff.contractId}' AND node_key='installment:3'`)),
+  })
+  const zeroFreeze = (c) => c.node === 0 && c.trigger === 0 && c.notify === 0 && c.todo === 0
+
+  t.check('QA-01 仅 progress 客户成员参与披露后发起验收，reviewer_id 保持 NULL（未冻结为验收人）', one(`SELECT COALESCE(reviewer_id::text,'NULL') FROM pm_acceptance WHERE id='${accOff}'`) === 'NULL' && one(`SELECT rights->>'scopes' FROM pm_member WHERE project_id='${pOff}' AND member_id='${progOnly.memberId}'`) === '["progress"]', `reviewer=${one(`SELECT COALESCE(reviewer_id::text,'NULL') FROM pm_acceptance WHERE id='${accOff}'`)}`)
+  seedPortalMember(pOff, offBuyer.memberId, { scopes: ['progress', 'deliveries', 'acceptance'] })
+  fixture('pm_member：验收发起后另配 offBuyer（progress/deliveries/acceptance）供后续门户 014 复核资格负向用例使用')
+
+  sql(`UPDATE pm_acceptance SET reviewer_id='${progOnly.memberId}' WHERE id='${accOff}'`)
+  fixture('QA-01 SQL 夹具：模拟历史脏数据把仅 progress 成员写入 reviewer_id，验证查看/确认仍被真实后端拒绝')
+  const progApi = await realmContext(browser, { realm: 'customer', login: progOnly.login })
+  const progView = await api(progApi, 'GET', `/api/v1/portal/acceptances/${accOff}`)
+  t.check('QA-01 reviewer_id 即使被错误写为该 progress 成员，详情 API 仍拒绝 422 04_017_ROUND', progView.status === 422 && progView.json?.code === '04_017_ROUND', `HTTP ${progView.status} ${progView.json?.code}`)
+  const progDecide = await api(progApi, 'POST', `/api/v1/portal/acceptances/${accOff}/decide`, {
+    version: rv('pm_acceptance', accOff),
+    body: { round_no: 1, items: [{ delivery_id: delOff, passed: true }], comment: '仅 progress 越权确认尝试' },
+  })
+  t.check('QA-01 仅 progress 成员强制确认被真实后端拒绝 422 04_014_ROUND', progDecide.status === 422 && progDecide.json?.code === '04_014_ROUND', `HTTP ${progDecide.status} ${progDecide.json?.code}`)
+  const progBff = await progApi.request.get(`${ENV.webBase}/api/portal/acceptances/${accOff}`)
+  t.check('QA-01 Nuxt BFF 透传真实 422 04_017_ROUND', progBff.status() === 422 && (await progBff.text()).includes('04_017_ROUND'), `HTTP ${progBff.status()}`)
+
+  const progPage = await progApi.newPage()
+  await progPage.goto(`${ENV.webBase}/portal/acceptances/${accOff}`, { waitUntil: 'networkidle' })
+  await progPage.locator('[data-test="portal-accept-error"]').first().waitFor({ state: 'visible', timeout: 10000 })
+  const progUiText = await progPage.locator('[data-test="portal-accept-error"]').first().innerText()
+  t.check('QA-01 门户验收界面展示真实 422 04_017_ROUND 且不渲染验收项/不泄露内容', progUiText.includes('04_017_ROUND') && progUiText.includes('422') && (await progPage.locator('[data-test="portal-accept-item"]').count()) === 0, progUiText)
+  await shot(progPage, '95-s2-prog-only-round-code.png')
+  const afterProgDeny = freezeCounts()
+  t.check('QA-01 越权查看/确认后节点、CT-06 触发、通知、待办均为 0 且轮次仍 pending', zeroFreeze(afterProgDeny) && one(`SELECT conclusion FROM pm_acceptance WHERE id='${accOff}'`) === 'pending', JSON.stringify(afterProgDeny))
+
+  sql(`UPDATE pm_acceptance SET reviewer_id=NULL, signed_file_id='${seedFile('offline-qa-025')}', verified_by='${noPermVerifier.employeeId}' WHERE id='${accOff}'`)
+  fixture('QA-02 SQL 夹具：线下补签凭据 signed_file_id 置 ready 文件，清理临时 reviewer_id，设置无验收权限复核人 noverify')
+
+  // 员工后台真实 UI 025（A05）线下复核人无权限/离职被拒提示真实错误码
+  await gotoProject(page, '/project/projects', pOff)
+  const a05Btn = page.locator('[data-test="p4-project-action-sm0401-1-a05"]')
+  await a05Btn.waitFor({ state: 'visible', timeout: 10000 })
+  t.check('项目经理（三位权限已加载）025 通过按钮可用（未因权限编号升级误禁）', !(await a05Btn.isDisabled()))
+
+  await clickByTest(page, 'p4-project-action-sm0401-1-a05')
+  const a05Appr1 = seedApproval('pm_project', pOff, 'sm0401-1-a05', rv('pm_project', pOff), pm.accountId, adminAccountId)
+  const a05Err1 = await p4Dialog(page, { reason: '线下补签整体核准（复核人无权限负向）', approval: a05Appr1, conclusion: '申请整体验收通过' }, { expectError: true })
+  t.check('UI 025 复核人无权限被拒：弹窗按真实 422 04_025_EVIDENCE 与原因提示展示', a05Err1.includes('422') && a05Err1.includes('04_025_EVIDENCE') && a05Err1.includes('在职') && a05Err1.includes('权限'), a05Err1)
+  t.check('UI 025 复核人无权限被拒后零写入：项目仍 review、验收仍 pending、四类事实均 0', one(`SELECT status FROM pm_project WHERE id='${pOff}'`) === 'review' && one(`SELECT conclusion FROM pm_acceptance WHERE id='${accOff}'`) === 'pending' && zeroFreeze(freezeCounts()))
+  await shot(page, '96-s2-offline-no-perm-reviewer-ui.png')
+  await closeDialog(page)
+
+  sql(`UPDATE pm_acceptance SET verified_by='${goneVerifier.employeeId}' WHERE id='${accOff}'`)
+  fixture('QA-02 SQL 夹具：将 025 复核人切换为离职员工 goneverify')
+  await gotoProject(page, '/project/projects', pOff)
+  await clickByTest(page, 'p4-project-action-sm0401-1-a05')
+  const a05Appr2 = seedApproval('pm_project', pOff, 'sm0401-1-a05', rv('pm_project', pOff), pm.accountId, adminAccountId)
+  const a05Err2 = await p4Dialog(page, { reason: '线下补签整体核准（离职复核人负向）', approval: a05Appr2, conclusion: '申请整体验收通过' }, { expectError: true })
+  t.check('UI 025 复核人离职被拒：弹窗按真实 422 04_025_EVIDENCE 与在职要求提示展示', a05Err2.includes('422') && a05Err2.includes('04_025_EVIDENCE') && a05Err2.includes('在职'), a05Err2)
+  t.check('UI 025 离职复核人被拒后零写入：项目仍 review、验收仍 pending、四类事实均 0', one(`SELECT status FROM pm_project WHERE id='${pOff}'`) === 'review' && one(`SELECT conclusion FROM pm_acceptance WHERE id='${accOff}'`) === 'pending' && zeroFreeze(freezeCounts()))
+  await shot(page, '97-s2-offline-departed-reviewer-ui.png')
+  await closeDialog(page)
+
+  // 门户在线确认 014 遇无权限复核人也须展示真实 04_014_ROUND（非串码 04_017_ROUND）
+  sql(`UPDATE pm_acceptance SET verified_by='${noPermVerifier.employeeId}' WHERE id='${accOff}'`)
+  fixture('QA-02 SQL 夹具：门户确认前将复核人恢复为无验收权限在职员工 noverify')
+  const offBuyerCtx = await realmContext(browser, { realm: 'customer', login: offBuyer.login })
+  const offPage = await offBuyerCtx.newPage()
+  await offPage.goto(`${ENV.webBase}/portal/acceptances/${accOff}`, { waitUntil: 'networkidle' })
+  await offPage.locator(`[data-test="portal-item-pass-${delOff}"]`).waitFor({ state: 'visible', timeout: 10000 })
+  await clickByTest(offPage, `portal-item-pass-${delOff}`)
+  await clickByTest(offPage, 'portal-accept-submit')
+  await offPage.locator('[data-test="portal-accept-error"]').first().waitFor({ state: 'visible', timeout: 10000 })
+  const offUiErr = await offPage.locator('[data-test="portal-accept-error"]').first().innerText()
+  t.check('门户在线确认遇复核人无权限：界面展示真实 422 04_014_ROUND 且不串 04_017 码', offUiErr.includes('422 04_014_ROUND') && offUiErr.includes('在职且有项目验收权限'), offUiErr)
+  t.check('门户复核人负向后零业务效果：轮次 pending、项目 review、节点/触发/通知/待办均 0', one(`SELECT conclusion FROM pm_acceptance WHERE id='${accOff}'`) === 'pending' && one(`SELECT status FROM pm_project WHERE id='${pOff}'`) === 'review' && zeroFreeze(freezeCounts()))
+  await shot(offPage, '98-s2-portal-offline-verifier-real-code.png')
+  await offBuyerCtx.close()
+  await progApi.close()
+
+  // 025 线下补签正向（复核人 admin 在职且具权限、非项目经理非确认人 pm）：走真实员工 UI
+  sql(`UPDATE pm_acceptance SET verified_by='${adminEmployeeId}' WHERE id='${accOff}'`)
+  fixture('QA-02 SQL 夹具：独立复核人置为在职且具权限的管理员（非项目经理、非本次确认人 pm）')
+  await gotoProject(page, '/project/projects', pOff)
+  await clickByTest(page, 'p4-project-action-sm0401-1-a05')
+  const a05ApprOk = seedApproval('pm_project', pOff, 'sm0401-1-a05', rv('pm_project', pOff), pm.accountId, adminAccountId)
+  await p4Dialog(page, { reason: '025 线下补签双人复核通过', approval: a05ApprOk, conclusion: '独立复核通过并整体核准' })
+  const openDlgCount = await page.locator('.el-dialog:visible').count()
+  let openDlgErr = ''
+  if (openDlgCount > 0) {
+    openDlgErr = await page.locator('.el-dialog:visible [data-test="p4-dialog-error"]').innerText().catch(() => '')
+    await closeDialog(page)
+  }
+  t.check('025 线下补签真实 UI 通过：项目 accepted 且验收轮次 passed', openDlgCount === 0 && one(`SELECT status FROM pm_project WHERE id='${pOff}'`) === 'accepted' && one(`SELECT conclusion FROM pm_acceptance WHERE id='${accOff}'`) === 'passed', openDlgErr)
+  const onceCounts = freezeCounts()
+  const trigRow = JSON.parse(one(`SELECT COALESCE(json_agg(facts)::text,'[]') FROM ct_event WHERE event_key='ct_installment_trigger:${kOff.contractId}:${kOff.versionId}:3'`))
+  t.check('025 通过后节点、CT-06 触发、通知、待办各恰好 1 次（15,000.00 / 触发=验收 / trigger_source=pm_acceptance）', onceCounts.node === 1 && onceCounts.trigger === 1 && onceCounts.notify === 1 && onceCounts.todo === 1 && trigRow.length === 1 && Number(trigRow[0].amount) === 15000 && trigRow[0].trigger === '验收' && trigRow[0].trigger_source === 'pm_acceptance', JSON.stringify({ onceCounts, trig: trigRow[0] }))
+
+  const repeatAppr = seedApproval('pm_project', pOff, 'sm0401-1-a05', rv('pm_project', pOff), pm.accountId, adminAccountId)
+  const repeatRes = await api(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-project/${pOff}/sm0401-1-a05`, {
+    version: rv('pm_project', pOff),
+    body: actBody('重复线下补签防重放校验', repeatAppr, { conclusion: '重复通过' }),
+  })
+  const afterRepeat = freezeCounts()
+  t.check('重复执行 A05 被状态守卫拒绝（非 2xx）且节点/触发/通知/待办仍各 1 次', repeatRes.status >= 400 && afterRepeat.node === 1 && afterRepeat.trigger === 1 && afterRepeat.notify === 1 && afterRepeat.todo === 1, `HTTP ${repeatRes.status} ${JSON.stringify(afterRepeat)}`)
+
+  const offRevokeAppr = seedApproval('pm_acceptance', accOff, 'sm0415-1-a03', rv('pm_acceptance', accOff), pm.accountId, adminAccountId)
+  const offRevoked = await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-acceptance/${accOff}/sm0415-1-a03`, {
+    version: rv('pm_acceptance', accOff),
+    body: actBody('复核纠正撤销验收并写调整事实', offRevokeAppr),
+  })
+  const adjOffCount = one(`SELECT COUNT(*) FROM ct_event WHERE kind='installment_adjust' AND event_key LIKE 'ct_ia:${kOff.contractId}:${kOff.versionId}:3:%'`)
+  const adjNotifyOff = one(`SELECT COUNT(*) FROM ct_event WHERE kind='notify' AND event_key LIKE 'ct_na:${kOff.contractId}:${kOff.versionId}:3:%'`)
+  t.check('025 撤销（SM0415-1-A03）写 installment_adjust=1 与调整通知 ct_na=1，原触发与节点事实保留各 1', offRevoked.conclusion === 'revoked' && adjOffCount === '1' && adjNotifyOff === '1' && freezeCounts().trigger === 1 && freezeCounts().node === 1, `adj=${adjOffCount} notify=${adjNotifyOff}`)
+
+  await gotoProject(page, '/project/milestones', pOff)
+  await clickByTest(page, 'p4-facts-reload')
+  await settle(page, 800)
+  await shot(page, '99-s2-offline-025-facts-adjust.png')
   await pmUiCtx.close()
 })
 
@@ -1433,6 +1838,113 @@ await runScenario('S09', '收口：归档、验收撤销写调整事实并保留
   const pmTables = one(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'pm\\_%'`)
   t.check('18 张 pm_* 表齐备且未建 fin_* 财务表（S2 只写事实）', pmTables === '18' && finTables === '0', `pm=${pmTables} fin=${finTables}`)
   t.check('CT-06 触发事实按节点归类：上线 30,000 / 验收 15,000 / 质保仅待触发', one(`SELECT COUNT(*) FROM ct_event WHERE kind='installment_trigger' AND event_key LIKE 'ct_installment_trigger:${K1}:%:2'`) === '1' && one(`SELECT COUNT(*) FROM ct_event WHERE kind='installment_trigger' AND event_key LIKE 'ct_installment_trigger:${K1}:%:3'`) === '1' && one(`SELECT COUNT(*) FROM ct_event WHERE kind='installment_trigger' AND event_key LIKE 'ct_installment_trigger:${K1}:%:4'`) === '0')
+
+  // ==================== S2 阻断复验 QA-03：非项目成员 project_service A05/A07/A08/A09 全 403 且零业务效果 ====================
+  const authCust = seedCustomer('QAAUTH', '合成越权阻断复验客户有限公司')
+  const kAuth = await createActiveContractQa('K-AUTH 非成员越权复验合同', authCust)
+  const pAuth = await createProjectQa({ contractId: kAuth.contractId, lineId: kAuth.lineId, name: 'P-AUTH 非成员越权复验项目', qty: '2' })
+  await driveProjectQa(pAuth, { toReview: false })
+  const outPs = seedStaff('outps_s2', 'project_service')
+  sql(`UPDATE org_assignment SET manager_id=NULL WHERE employee_id='${outPs.employeeId}'`)
+  fixture('QA-03 夹具：outps_s2 角色为 project_service，非 pAuth 经理/成员/管理链上级/部门负责人（org_assignment.manager_id 置 NULL）')
+  t.check('QA-03 前置核实 outps_s2 非项目成员且非项目经理', one(`SELECT COUNT(*) FROM pm_member WHERE project_id='${pAuth}' AND employee_id='${outPs.employeeId}'`) === '0' && one(`SELECT manager_id FROM pm_project WHERE id='${pAuth}'`) !== outPs.employeeId)
+
+  const outPsCtx = await realmContext(browser, { realm: 'staff', login: outPs.login })
+  const qa03Cases = [
+    { edge: 'sm0401-1-a09', label: 'A09 终止', fromStatus: 'running' },
+    { edge: 'sm0401-1-a07', label: 'A07 暂停', fromStatus: 'running' },
+    { edge: 'sm0401-1-a08', label: 'A08 复工', fromStatus: 'paused' },
+    { edge: 'sm0401-1-a05', label: 'A05 验收通过', fromStatus: 'review' },
+  ]
+  for (const c of qa03Cases) {
+    sql(`UPDATE pm_project SET status='${c.fromStatus}' WHERE id='${pAuth}'`)
+    const beforeRv = rv('pm_project', pAuth)
+    const beforePmEv = one(`SELECT COUNT(*) FROM pm_event WHERE project_id='${pAuth}'`)
+    const beforeCtEv = one(`SELECT COUNT(*) FROM ct_event WHERE version_id='${kAuth.versionId}'`)
+    const beforeWfConsumed = one(`SELECT COUNT(*) FROM wf_instance WHERE object_id='${pAuth}' AND consumed_by IS NOT NULL`)
+    const r = await api(outPsCtx, 'POST', `/api/v1/staff/actions/pm-project/${pAuth}/${c.edge}`, {
+      version: beforeRv,
+      body: actBody(`非成员 project_service 越权${c.label}尝试`, null, {
+        ...(c.edge === 'sm0401-1-a05' ? { conclusion: '越权验收通过' } : {}),
+        ...(c.edge === 'sm0401-1-a07' || c.edge === 'sm0401-1-a08' ? { until: '2026-04-30T00:00:00Z' } : {}),
+      }),
+    })
+    fixture(`QA-03 状态夹具：越权尝试 ${c.edge} 前以 SQL 置项目状态为 ${c.fromStatus}（确保若未拦截也处于可执行源状态）`)
+    const afterRv = rv('pm_project', pAuth)
+    const afterStatus = one(`SELECT status FROM pm_project WHERE id='${pAuth}'`)
+    const afterPmEv = one(`SELECT COUNT(*) FROM pm_event WHERE project_id='${pAuth}'`)
+    const afterCtEv = one(`SELECT COUNT(*) FROM ct_event WHERE version_id='${kAuth.versionId}'`)
+    const afterWfConsumed = one(`SELECT COUNT(*) FROM wf_instance WHERE object_id='${pAuth}' AND consumed_by IS NOT NULL`)
+    t.check(`QA-03 非成员 project_service 执行 ${c.label}（${c.edge}）返回 403`, r.status === 403, `HTTP ${r.status} ${r.json?.code || ''}`)
+    t.check(`QA-03 ${c.label} 被拒后零业务效果：row_version/status/pm_event/ct_event/审批消费全部不变`, afterRv === beforeRv && afterStatus === c.fromStatus && afterPmEv === beforePmEv && afterCtEv === beforeCtEv && afterWfConsumed === beforeWfConsumed, `rv ${beforeRv}->${afterRv} st=${afterStatus} pmEv ${beforePmEv}->${afterPmEv} ctEv ${beforeCtEv}->${afterCtEv}`)
+  }
+  t.check('QA-03 四次越权后项目无通过验收轮次、未触发验收分期、无新增分期通知', one(`SELECT COUNT(*) FROM pm_acceptance WHERE project_id='${pAuth}' AND conclusion='passed'`) === '0' && one(`SELECT COUNT(*) FROM ct_event WHERE event_key LIKE 'ct_installment_trigger:${kAuth.contractId}:%:3'`) === '0' && one(`SELECT COUNT(*) FROM ct_event WHERE event_key LIKE 'ct_notify:installment:${kAuth.contractId}:%:3'`) === '0')
+  await outPsCtx.close()
+
+  // ==================== S2 阻断复验 QA-04：合同变更 v2 后验收仍触发分期（CT-06）并收口履约待办 ====================
+  const chgCust = seedCustomer('QACHG', '合成变更后验收收口客户有限公司')
+  const kChg = await createActiveContractQa('K-CHG 合同变更稳定键复验合同', chgCust)
+  const l1 = kChg.lineId
+  const v1Chg = kChg.versionId
+  const pChg = await createProjectQa({ contractId: kChg.contractId, lineId: l1, name: 'P-CHG 变更后验收复验项目', qty: '2' })
+  const jobBefore = one(`SELECT state||'|'||line_id FROM ct_delivery_job WHERE action='project' AND business_key='${kChg.contractId}:${v1Chg}' LIMIT 1`)
+  t.check('QA-04 变更前已立项：项目类履约待办为 running 且绑定 v1 标的 UUID', jobBefore === `running|${l1}`, jobBefore)
+
+  const chgCreated = await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/contract-versions/${v1Chg}/changes`, {
+    version: rv('ct_version', v1Chg),
+    body: { kind: 'reduce', delta: '-1000.00', impact: { line_ids: [l1] }, reason: '补充协议减价 1000 元（S2变更后验收回归）' },
+  })
+  const changeId = chgCreated.change_id
+  const chgWf = seedApproval('ct_change', changeId, 'sm0308-1-a03', rv('ct_change', changeId), sales.accountId, adminAccountId)
+  const chgSubmit = await apiOrThrow(salesCtx, 'POST', `/api/v1/staff/actions/ct-change/${changeId}/sm0308-1-a01`, {
+    version: rv('ct_change', changeId),
+    body: actBody('变更送审并核准', chgWf),
+  })
+  const signEv = seedFile('change-sign-qa04')
+  const chgEffect = await apiOrThrow(financeCtx, 'POST', `/api/v1/staff/actions/ct-change/${changeId}/sm0308-1-a04`, {
+    version: rv('ct_change', changeId),
+    body: { reason: '补充协议生效', evidence_ids: [signEv], approval_id: null },
+  })
+  const v2Chg = chgEffect.new_version_id
+  const l2 = one(`SELECT id FROM ct_line WHERE version_id='${v2Chg}' LIMIT 1`)
+  const sk1 = one(`SELECT stable_key FROM ct_line WHERE id='${l1}'`)
+  const sk2 = one(`SELECT stable_key FROM ct_line WHERE id='${l2}'`)
+  const scopeLineChg = one(`SELECT line_id FROM pm_scope WHERE project_id='${pChg}' AND released_at IS NULL LIMIT 1`)
+  t.check('QA-04 合同变更真实生效生成 active v2 新标的 UUID 且 stable_key 不变，项目 pm_scope 仍持旧 v1 UUID（未经 SQL 改写/重跑迁移）', chgSubmit.status === 'signing' && chgEffect.status === 'active' && Boolean(v2Chg) && l2 !== l1 && sk2 === sk1 && scopeLineChg === l1, `v2=${v2Chg} l2=${l2} scopeLine=${scopeLineChg}`)
+  t.check('QA-04 变更生效后项目类履约待办仍为 running（未误关闭或丢失）', one(`SELECT state FROM ct_delivery_job WHERE action='project' AND business_key='${kChg.contractId}:${v1Chg}' LIMIT 1`) === 'running')
+
+  const delChg = await driveProjectQa(pChg, { toReview: true })
+  const accChgRes = await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/projects/${pChg}/acceptances`, {
+    version: rv('pm_project', pChg),
+    body: { milestone_id: null, delivery_ids: [delChg], due_on: '2026-02-01' },
+  })
+  const accChg = accChgRes.acceptance_id
+  const chgOfflineFile = seedFile('change-offline-qa04')
+  sql(`UPDATE pm_acceptance SET signed_file_id='${chgOfflineFile}', verified_by='${adminEmployeeId}' WHERE id='${accChg}'`)
+  fixture('QA-04 SQL 夹具：线下验收凭据 ready 且独立复核人为在职具权限管理员（与集成测试 it_04_08 同构）')
+  const chgA05Appr = seedApproval('pm_project', pChg, 'sm0401-1-a05', rv('pm_project', pChg), pm.accountId, adminAccountId)
+  const chgPassed = await apiOrThrow(pmApiCtx, 'POST', `/api/v1/staff/actions/pm-project/${pChg}/sm0401-1-a05`, {
+    version: rv('pm_project', pChg),
+    body: actBody('变更后整体核准通过', chgA05Appr, { conclusion: '变更后核准通过' }),
+  })
+  t.check('QA-04 变更后项目 025 验收通过成功（status=accepted、轮次 passed）', chgPassed.status === 'accepted' && one(`SELECT conclusion FROM pm_acceptance WHERE id='${accChg}'`) === 'passed')
+
+  const nodeV2 = one(`SELECT COUNT(*) FROM ct_event WHERE version_id='${v2Chg}' AND event_key='pm_node:acceptance:${accChg}:passed'`)
+  const nodeAll = one(`SELECT COUNT(*) FROM ct_event WHERE event_key='pm_node:acceptance:${accChg}:passed'`)
+  const trigV2Row = JSON.parse(one(`SELECT COALESCE(json_agg(facts)::text,'[]') FROM ct_event WHERE version_id='${v2Chg}' AND kind='installment_trigger' AND (facts->>'installment')='3'`))
+  const trigV1Count = one(`SELECT COUNT(*) FROM ct_event WHERE event_key='ct_installment_trigger:${kChg.contractId}:${v1Chg}:3'`)
+  t.check('QA-04 验收节点事实与 CT-06 验收分期触发仅落在 active v2 各一次（15,000.00，pm_acceptance），旧 v1 零新增', nodeV2 === '1' && nodeAll === '1' && trigV2Row.length === 1 && Number(trigV2Row[0].amount) === 15000 && trigV2Row[0].trigger_source === 'pm_acceptance' && trigV1Count === '0', JSON.stringify(trigV2Row[0] || {}))
+
+  const notifyV2 = one(`SELECT COUNT(*) FROM ct_event WHERE kind='notify' AND event_key='ct_notify:installment:${kChg.contractId}:${v2Chg}:3'`)
+  const todoInst3 = one(`SELECT COUNT(*) FROM desk_todo WHERE object_type='ct_contract' AND object_id='${kChg.contractId}' AND node_key='installment:3'`)
+  t.check('QA-04 v2 验收分期通知 ct_notify=1 且第 3 期待办 desk_todo 恰好 1 条', notifyV2 === '1' && todoInst3 === '1', `notify=${notifyV2} todo=${todoInst3}`)
+  const jobAfterChg = one(`SELECT state||'|'||(finished_at IS NOT NULL)||'|'||COALESCE(outcome,'') FROM ct_delivery_job WHERE action='project' AND business_key='${kChg.contractId}:${v1Chg}' LIMIT 1`)
+  t.check('QA-04 变更后项目通过仍收口合同项目类履约待办（ct_delivery_job.state=done，finished_at 落库）', jobAfterChg.startsWith('done|true|'), jobAfterChg)
+
+  await gotoProject(page, '/project/milestones', pChg)
+  await clickByTest(page, 'p4-facts-reload')
+  await settle(page, 800)
+  await shot(page, '100-s2-contract-change-v2-facts.png')
   await pmUiCtx.close()
 })
 
@@ -1444,9 +1956,15 @@ report.finishedAt = new Date().toISOString()
 report.summary.total = report.scenarios.length
 report.summary.passed = report.scenarios.filter((s) => s.passed).length
 report.summary.failed = report.summary.total - report.summary.passed
+const allChecks = report.scenarios.flatMap((s) => s.checks || [])
+report.summary.assertions = {
+  total: allChecks.length,
+  passed: allChecks.filter((c) => c.ok).length,
+  failed: allChecks.filter((c) => !c.ok).length,
+}
 fs.writeFileSync(outJson, JSON.stringify(report, null, 2))
 syncEvidenceToShared()
-console.log(`\nFINAL SUMMARY: scenarios=${report.summary.total} passed=${report.summary.passed} failed=${report.summary.failed}; backendDefects=${report.backendDefects.length}`)
+console.log(`\nFINAL SUMMARY: scenarios=${report.summary.total} passed=${report.summary.passed} failed=${report.summary.failed}; assertions=${report.summary.assertions.passed}/${report.summary.assertions.total}; backendDefects=${report.backendDefects.length}`)
 console.log(`RESULT_JSON=${outJson}`)
-console.log(`SHARED_EVIDENCE_DIR=${process.env.B3P_EVIDENCE_DIR || '/home/trae/b3-project-frontend-evidence'}`)
+console.log(`SHARED_EVIDENCE_DIR=${SHARED_EVIDENCE_DIR}`)
 if (report.summary.failed > 0) process.exitCode = 1

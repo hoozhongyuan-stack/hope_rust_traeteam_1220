@@ -127,8 +127,8 @@ async function refreshAll(): Promise<void> {
 function openRequirementDetail(id: string): void {
   detailError.value = ''
   detailKind.value = 'requirement'
-  if (!session.can('API-04-82')) {
-    detailError.value = '当前账号缺少 API-04-82（项目需求详情读取），不发起详情请求。'
+  if (!session.can('API-04-082')) {
+    detailError.value = '当前账号缺少 API-04-082（项目需求详情读取），不发起详情请求。'
     detail.value = null
     return
   }
@@ -146,8 +146,8 @@ function openRequirementDetail(id: string): void {
 function openTaskDetail(id: string): void {
   detailError.value = ''
   detailKind.value = 'task'
-  if (!session.can('API-04-83')) {
-    detailError.value = '当前账号缺少 API-04-83（项目任务详情读取），不发起详情请求。'
+  if (!session.can('API-04-083')) {
+    detailError.value = '当前账号缺少 API-04-083（项目任务详情读取），不发起详情请求。'
     detail.value = null
     return
   }
@@ -447,7 +447,7 @@ onMounted(async () => {
             </el-table-column>
             <el-table-column label="操作" min-width="220">
               <template #default="{ row }">
-                <el-button v-if="session.can('API-04-82')" size="small" type="primary" link :data-test="`p4-req-open-${row.id}`" @click="openRequirementDetail(String(row.id))">详情</el-button>
+                <el-button v-if="session.can('API-04-082')" size="small" type="primary" link :data-test="`p4-req-open-${row.id}`" @click="openRequirementDetail(String(row.id))">详情</el-button>
                 <template v-for="opt in requirementActions(row)" :key="opt.act">
                   <el-button
                     size="small"
@@ -524,7 +524,7 @@ onMounted(async () => {
             <el-table-column label="到期日" width="110"><template #default="{ row }">{{ pmText(row.due_on) }}</template></el-table-column>
             <el-table-column label="操作" min-width="260">
               <template #default="{ row }">
-                <el-button v-if="session.can('API-04-83')" size="small" type="primary" link :data-test="`p4-task-open-${row.id}`" @click="openTaskDetail(String(row.id))">详情</el-button>
+                <el-button v-if="session.can('API-04-083')" size="small" type="primary" link :data-test="`p4-task-open-${row.id}`" @click="openTaskDetail(String(row.id))">详情</el-button>
                 <el-button size="small" link :disabled="!ctx.canDo('pm.task.update')" :data-test="`p4-task-patch-open-${row.id}`" @click="openPatchTask(row)">改名</el-button>
                 <template v-for="opt in taskActions(row)" :key="opt.act">
                   <el-button

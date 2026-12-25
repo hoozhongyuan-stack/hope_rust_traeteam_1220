@@ -45,19 +45,22 @@ process.on('exit', () => syncEvidenceToShared())
 const { execFileSync } = await import('node:child_process')
 let gitHead = ''
 let gitDirty = ''
+let gitBranch = ''
 try {
   gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
   gitDirty = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
+  gitBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
 } catch {
   gitHead = ''
   gitDirty = ''
+  gitBranch = ''
 }
 
 const report = {
   gitCommit: gitHead,
   gitDirty: Boolean(gitDirty),
   batch: 'B3 S1 前端（PC 后台 UI-03-01～06 + 客户中心 UI-03-07）真实后端隔离库联调',
-  branch: process.env.GIT_BRANCH || 'b3/frontend',
+  branch: process.env.GIT_BRANCH || gitBranch || 'b3/frontend',
   startedAt: new Date().toISOString(),
   environment: {
     uiBase: ENV.uiBase,
