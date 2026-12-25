@@ -236,7 +236,7 @@ export async function registerStaffScenariosA(runScenario, F, D) {
     uiCodes: ['UI-05-04'],
     kind: '状态机/动作路由',
   }, async (ctx) => {
-    ctx.note('契约差异如实登记：文档口径写 A04–A09 直连返回 422 05_030_STATE；实测默认角色在到达处理器前先命中 IAM 规则匹配（iam_rule 种子仅有 a01/a02/a03/a10/a11），返回 403 no_matching_rule 并写 sys_audit deny；补临时账户级 allow 规则穿过 IAM 后，处理器 defs.rs 白名单真实返回 422 05_030_STATE。两层均已实测，后端零修改。')
+    ctx.note('S3-FIX-03 / D-014 双层拒绝口径：正式动作路由仅 A01/A02/A03/A10/A11。默认角色直连 A04–A09 先被 IAM 第一层 403 no_matching_rule 拒绝并记 sys_audit deny；经临时账户级 allow 规则穿过 IAM 后，处理器白名单第二层仍返回 422 05_030_STATE。两层均零业务副作用，不放宽鉴权/租户隔离。')
     const directIds = []
     const first = await makeStaffTicket(F.ctx.svc, { customerId: custA.id, contactId: custA.contactId, categoryId: catBug.id, title: `直连A04拒绝-${F.runTag}-0` })
     directIds.push(first.id)
@@ -245,22 +245,38 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       directIds.push(t.id)
     }
     const idListSql = `'${directIds.join("','")}'`
-    const trBaseline = Number(sql(`SELECT count(*) FROM svc_transition WHERE ticket_id IN (${idListSql})`))
+    const inActions = `('sm0505-1-a04','sm0505-1-a05','sm0505-1-a06','sm0505-1-a07','sm0505-1-a08','sm0505-1-a09')`
+    const svcAcc = sql(`SELECT id FROM iam_account WHERE login='svc01'`)
 
-    // 第一层：默认角色（iam_rule 未配置 a04–a09 规则）直连全部被前置 IAM 403 拒绝且状态不变
+    const baselineAllowRules = Number(sql(`SELECT count(*) FROM iam_rule WHERE effect='allow' AND action IN ${inActions}`))
+    ctx.check('D-014 保守口径：全局 iam_rule 种子未新增 A04–A09 allow 规则（测试前全库 0 条）', baselineAllowRules === 0, { baselineAllowRules })
+
+    // 零业务副作用指纹：状态/版本/时钟内容哈希/轨迹数与哈希/分派/权益/收费/留言条数
+    const snapshotBusiness = () => {
+      const perTicket = directIds.map((tid) => JSON.parse(sql(`SELECT jsonb_build_object(
+        'status', t.status, 'rv', t.row_version,
+        'clockHash', (SELECT md5(COALESCE(string_agg(to_jsonb(c.*)::text, '|' ORDER BY c.id), '')) FROM svc_clock c WHERE c.ticket_id=t.id),
+        'trHash', (SELECT md5(COALESCE(string_agg(to_jsonb(tr.*)::text, '|' ORDER BY tr.id), '')) FROM svc_transition tr WHERE tr.ticket_id=t.id),
+        'asgCnt', (SELECT count(*) FROM svc_assignment a WHERE a.ticket_id=t.id),
+        'scopeCnt', (SELECT count(*) FROM svc_scope s WHERE s.ticket_id=t.id),
+        'chargeCnt', (SELECT count(*) FROM svc_charge ch WHERE ch.ticket_id=t.id),
+        'msgCnt', (SELECT count(*) FROM svc_message m WHERE m.ticket_id=t.id)
+      ) FROM svc_ticket t WHERE t.id='${tid}'`)))
+      return JSON.stringify(perTicket)
+    }
+    const snapBeforeAll = snapshotBusiness()
+
+    // 第一层：默认角色（iam_rule 未配置 a04–a09 规则）直连全部被前置 IAM 403 no_matching_rule 拒绝
     for (let i = 0; i < 6; i++) {
       const code = `sm0505-1-a0${i + 4}`
-      const rv = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${directIds[i]}'`))
+      const rv = dbTicket(directIds[i]).row_version
       const r = await api(F.ctx.svc, 'POST', `/api/v1/staff/actions/svc-ticket/${directIds[i]}/${code}`, { body: { reason: '绕过界面直连禁止动作码' }, version: rv })
-      const db = dbTicket(directIds[i])
-      ctx.check(`默认权限直连 ${code} 被 IAM 403 拒绝（code=${r.json?.code || ''}）且状态与版本不变`, r.status === 403 && db.status === 'new' && db.row_version === rv, { status: r.status, code: r.json?.code, dbStatus: db.status })
+      const denyRows = Number(sql(`SELECT count(*) FROM sys_audit WHERE account_id='${svcAcc}' AND object_id='${directIds[i]}' AND action='authz.svc_ticket.${code}' AND result='deny' AND reason='no_matching_rule'`))
+      ctx.check(`第一层 IAM 直连 ${code} 返回 403 且 sys_audit 记录本账户本单 no_matching_rule 拒绝审计`, r.status === 403 && denyRows >= 1, { status: r.status, code: r.json?.code, denyRows })
     }
-    const denyAuditCount = Number(sql(`SELECT count(*) FROM sys_audit WHERE result='deny' AND reason='no_matching_rule' AND action IN ('authz.svc_ticket.sm0505-1-a04','authz.svc_ticket.sm0505-1-a05','authz.svc_ticket.sm0505-1-a06','authz.svc_ticket.sm0505-1-a07','authz.svc_ticket.sm0505-1-a08','authz.svc_ticket.sm0505-1-a09') AND created_at > now() - interval '5 minutes'`))
-    ctx.check('6 次默认直连拒绝均写入 sys_audit 拒绝审计（result=deny, reason=no_matching_rule）', denyAuditCount >= 6, { denyAuditCount })
+    ctx.check('第一层 IAM 403 后 6 张目标工单业务零副作用（状态/row_version/时钟/轨迹/分派/权益/收费/留言完全一致）', snapshotBusiness() === snapBeforeAll)
 
-    // 第二层：临时给 svc01 账户插入 account_id 级 allow 规则穿过 IAM，直达 defs.rs 白名单处理器验证 422 05_030_STATE
-    const svcAcc = sql(`SELECT id FROM iam_account WHERE login='svc01'`)
-    const inActions = `('sm0505-1-a04','sm0505-1-a05','sm0505-1-a06','sm0505-1-a07','sm0505-1-a08','sm0505-1-a09')`
+    // 第二层：临时给 svc01 账户插入 account_id 级 allow 规则穿过 IAM，直达处理器白名单验证 422 05_030_STATE
     ctx.fixture('仅为隔离库 svc01 账户临时插入 6 条 account_id 级 iam_rule allow 规则以验证处理器第二层白名单，测试后立即 DELETE 清理')
     try {
       for (let i = 0; i < 6; i++) {
@@ -268,20 +284,18 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       }
       for (let i = 0; i < 6; i++) {
         const code = `sm0505-1-a0${i + 4}`
-        const rv = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${directIds[i]}'`))
+        const rv = dbTicket(directIds[i]).row_version
         const r = await api(F.ctx.svc, 'POST', `/api/v1/staff/actions/svc-ticket/${directIds[i]}/${code}`, { body: { reason: '穿过IAM直连禁止动作码验证处理器422' }, version: rv })
         const db = dbTicket(directIds[i])
-        ctx.check(`穿过 IAM 后处理器拒绝直连 ${code}：HTTP 422 且 code=05_030_STATE、状态与版本不变`, r.status === 422 && r.json?.code === '05_030_STATE' && db.status === 'new' && db.row_version === rv, { status: r.status, code: r.json?.code, dbStatus: db.status })
+        ctx.check(`第二层穿过 IAM 后处理器拒绝直连 ${code}：HTTP 422 且 code=05_030_STATE`, r.status === 422 && r.json?.code === '05_030_STATE', { status: r.status, code: r.json?.code, dbStatus: db.status })
       }
+      ctx.check('第二层处理器 422 后 6 张目标工单业务零副作用（状态/row_version/时钟/轨迹/分派/权益/收费/留言完全一致）', snapshotBusiness() === snapBeforeAll)
     } finally {
       sql(`DELETE FROM iam_rule WHERE account_id='${svcAcc}' AND resource='svc_ticket' AND action IN ${inActions}`)
     }
     const leftoverRules = Number(sql(`SELECT count(*) FROM iam_rule WHERE account_id='${svcAcc}' AND resource='svc_ticket' AND action IN ${inActions}`))
     const afterClean = await api(F.ctx.svc, 'POST', `/api/v1/staff/actions/svc-ticket/${directIds[0]}/sm0505-1-a04`, { body: { reason: '验证临时规则清理后恢复IAM拒绝' }, version: dbTicket(directIds[0]).row_version })
-    ctx.check('临时账户级规则已彻底清理（0 残留）且清理后直连恢复 403 拒绝', leftoverRules === 0 && afterClean.status === 403, { leftoverRules, afterStatus: afterClean.status })
-
-    const trAfterAll = Number(sql(`SELECT count(*) FROM svc_transition WHERE ticket_id IN (${idListSql})`))
-    ctx.check('全部违禁直连（IAM 403 与处理器 422）均未产生任何状态迁移记录', trAfterAll === trBaseline, { trBaseline, trAfterAll })
+    ctx.check('临时账户级规则已彻底清理（0 残留）且清理后直连恢复 IAM 403 拒绝、业务仍零副作用', leftoverRules === 0 && afterClean.status === 403 && snapshotBusiness() === snapBeforeAll, { leftoverRules, afterStatus: afterClean.status })
 
     // A11 映射 A11..A15 五种状态实测
     const tNew = await makeStaffTicket(F.ctx.svc, { customerId: custA.id, contactId: custA.contactId, categoryId: catBug.id, title: `A11-new-${F.runTag}` })
@@ -478,6 +492,33 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       await page.locator('[data-test="scope-result"]').waitFor({ state: 'visible', timeout: 12000 })
       ctx.check('首单核权 result=covered 且可用余额 available 归零', (await page.locator('[data-test="scope-result"]').getAttribute('data-result')) === 'covered' && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', await page.locator('[data-test="scope-result-available"]').innerText())
 
+      // 1b. S3-FIX-02：同一幂等键二次核权（UI 不改表单重复点击 → keyFor 指纹相同 → 同键重放快照）返回原 scope_id/available 不重复扣次
+      const scopeIdA = sql(`SELECT id FROM svc_scope WHERE ticket_id='${tA.id}' ORDER BY revision DESC LIMIT 1`)
+      const scopeWrites1 = page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`))
+      const firstIdemKeyA = scopeWrites1[scopeWrites1.length - 1]?.headers?.idem || ''
+      const rvAAfterFirst = dbTicket(tA.id).row_version
+      const sameKeyRespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const sameKeyResp = await sameKeyRespP
+      const sameKeyJson = await sameKeyResp.json().catch(() => null)
+      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
+      const sameKeySentIdem = sameKeyResp.request().headers()['idempotency-key'] || ''
+      const scopeCntASame = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tA.id}'`))
+      ctx.check('S3-FIX-02 UI 同一幂等键二次核权：HTTP 200、返回原 scope_id 与原 available(0)、请求头确为同一 Idempotency-Key', sameKeyResp.status() === 200 && sameKeyJson?.data?.scope_id === scopeIdA && String(sameKeyJson?.data?.available) === '0' && sameKeySentIdem !== '' && sameKeySentIdem === firstIdemKeyA, { http: sameKeyResp.status(), scopeId: sameKeyJson?.data?.scope_id, scopeIdA, avail: sameKeyJson?.data?.available, sameKey: sameKeySentIdem === firstIdemKeyA })
+      ctx.check('S3-FIX-02 UI 同一幂等键二次核权零重复扣次：svc_scope 仍 1 行、工单 row_version 不变、页面余额显示 0', scopeCntASame === 1 && dbTicket(tA.id).row_version === rvAAfterFirst && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', { scopeCntASame, rvBefore: rvAAfterFirst, rvAfter: dbTicket(tA.id).row_version })
+
+      // 1c. S3-FIX-02：新幂等键在已有 covered 行上再次核权（修改核权依据使 body 指纹变化 → 新键进入 verify_scope 解码既有 revision）
+      await fillByTest(page, 'scope-reason-input', '首单使用客户单次服务权益合同进行扣次（新幂等键二次核权复核）')
+      const newKeyRespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const newKeyResp = await newKeyRespP
+      const newKeyJson = await newKeyResp.json().catch(() => null)
+      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
+      const newKeySentIdem = newKeyResp.request().headers()['idempotency-key'] || ''
+      const scopeCntANew = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tA.id}'`))
+      ctx.check('S3-FIX-02 新幂等键二次核权（revision i32 解码路径）：HTTP 200 不再 500，返回原 scope_id 与原 available(0) 且不重复扣次', newKeyResp.status() === 200 && newKeySentIdem !== firstIdemKeyA && newKeyJson?.data?.scope_id === scopeIdA && String(newKeyJson?.data?.available) === '0' && scopeCntANew === 1 && dbTicket(tA.id).row_version === rvAAfterFirst && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', { http: newKeyResp.status(), code: newKeyJson?.code, scopeId: newKeyJson?.data?.scope_id, avail: newKeyJson?.data?.available, scopeCntANew, isNewKey: newKeySentIdem !== firstIdemKeyA })
+      await shot(page, '06b-ui-05-05-recheck-idempotent-covered')
+
       // 2. 第二单余额不足 409 05_006_RIGHT_SCOPE
       await page.goto(`${ENV.uiBase}/service/eligibility?ticketId=${tB.id}`, { waitUntil: 'networkidle' })
       await page.locator('[data-test="elig-ticket-input"]').waitFor({ state: 'visible' })
@@ -558,6 +599,45 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       const chargeBtnDisabled = await page.locator('[data-test="charge-submit-btn"]').isDisabled()
       ctx.check('争议核权 disputed 不扣次（available=0）、展示争议禁收费提示且收费按钮停用', disputedBlockVisible && chargeBtnDisabled && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', { disputedBlockVisible, chargeBtnDisabled })
       await shot(page, '07-ui-05-05-disputed')
+
+      // 5. S3-FIX-02 revision=2 递增：disputed（revision=1）→ 同键重放仍 disputed 不新增 → 补齐 asset_id 后核权生成 revision=2 covered 扣次 → 再次命中最新 covered 不新增 revision=3
+      await page.locator('[data-test="elig-tabs"] .el-tabs__item').filter({ hasText: '服务权益核实与快照' }).first().click()
+      await page.locator('[data-test="scope-submit-btn"]').waitFor({ state: 'visible', timeout: 8000 })
+      const d1ScopeId = sql(`SELECT id FROM svc_scope WHERE ticket_id='${tD.id}' AND revision=1`)
+      const dDisputedWritesBefore = page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`)).length
+      const dSameKeyRespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const dSameKeyResp = await dSameKeyRespP
+      const dSameKeyJson = await dSameKeyResp.json().catch(() => null)
+      const dAfterSameKeyCnt = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tD.id}'`))
+      ctx.check('S3-FIX-02 disputed 同幂等键重放返回原 scope_id 与 available(0) 且不新增行', dSameKeyResp.status() === 200 && dSameKeyJson?.data?.scope_id === d1ScopeId && String(dSameKeyJson?.data?.available) === '0' && dAfterSameKeyCnt === 1 && page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`)).length === dDisputedWritesBefore + 1, { http: dSameKeyResp.status(), scopeId: dSameKeyJson?.data?.scope_id, dAfterSameKeyCnt })
+
+      const assetUuid = crypto.randomUUID()
+      await fillByTest(page, 'scope-asset-input', assetUuid)
+      await fillByTest(page, 'scope-reason-input', '补齐资产 UUID 后发起第二次核权，验证 revision=2 递增与扣次')
+      const d2RespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const d2Resp = await d2RespP
+      const d2Json = await d2Resp.json().catch(() => null)
+      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-test="scope-row-result-2"]').waitFor({ state: 'visible', timeout: 10000 })
+      const scopeRevsD = sql(`SELECT string_agg(revision::text, ',' ORDER BY revision) FROM svc_scope WHERE ticket_id='${tD.id}'`).split(',')
+      const scopeResultsD = sql(`SELECT string_agg(result, ',' ORDER BY revision) FROM svc_scope WHERE ticket_id='${tD.id}'`).split(',')
+      const rev2AvailDb = sql(`SELECT basis->>'available_after' FROM svc_scope WHERE ticket_id='${tD.id}' AND revision=2`)
+      const rev2IdDb = sql(`SELECT id FROM svc_scope WHERE ticket_id='${tD.id}' AND revision=2`)
+      ctx.check('S3-FIX-02 非 covered(disputed) 后二次核权生成 revision=2（revisions=[1,2]）不再 500，UI 结果卡与快照表同步刷新', d2Resp.status() === 200 && scopeRevsD.join(',') === '1,2' && scopeResultsD.join(',') === 'disputed,covered' && (await page.locator('[data-test="scope-result"]').getAttribute('data-result')) === 'covered' && (await page.locator('[data-test="scope-row-result-1"]').count()) === 1, { http: d2Resp.status(), scopeRevsD, scopeResultsD, uiResult: await page.locator('[data-test="scope-result"]').getAttribute('data-result') })
+      ctx.check('S3-FIX-02 revision=2 正确扣次：返回新 scope_id（不同于 revision=1）、available=19（quota 20 扣 1）且 DB basis.available_after 与页面一致', Boolean(d2Json?.data?.scope_id) && d2Json.data.scope_id !== d1ScopeId && d2Json.data.scope_id === rev2IdDb && String(d2Json.data.available) === '19' && rev2AvailDb === '19' && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '19', { d1ScopeId, d2ScopeId: d2Json?.data?.scope_id, rev2IdDb, apiAvail: d2Json?.data?.available, rev2AvailDb })
+
+      // 再次新键核权命中最新 revision=2 covered，返回同 scope_id 与 available=19，不新增 revision=3
+      await fillByTest(page, 'scope-reason-input', '再次复核已 covered 的 revision=2 快照，验证命中最新覆盖不新增版本')
+      const d3RespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const d3Resp = await d3RespP
+      const d3Json = await d3Resp.json().catch(() => null)
+      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
+      const scopeCntD3 = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tD.id}'`))
+      ctx.check('S3-FIX-02 命中最新 revision=2 covered 再次核权：HTTP 200 返回同一 scope_id 与 available=19，仍仅 2 行（无 revision=3）', d3Resp.status() === 200 && d3Json?.data?.scope_id === rev2IdDb && String(d3Json?.data?.available) === '19' && scopeCntD3 === 2 && (await page.locator('[data-test="scope-row-result-3"]').count()) === 0, { http: d3Resp.status(), scopeId: d3Json?.data?.scope_id, rev2IdDb, avail: d3Json?.data?.available, scopeCntD3 })
+      await shot(page, '07b-ui-05-05-revision-2-covered')
     } finally {
       await context.close()
     }

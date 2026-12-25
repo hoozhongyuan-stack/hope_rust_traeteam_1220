@@ -317,24 +317,28 @@ export async function registerPortalScenariosB(runScenario, F, D) {
       ctx.check('客户 7 日内重开成功：状态恢复 working（A09）且页面明确提示「不重复扣次」', successText.includes('不重复扣次'), successText)
       ctx.check('重开后扣次记录仍为 1 行且 available_after 仍为 4（未重复扣次）', Number(scopeAfter.cnt) === 1 && scopeAfter.avail === '4', scopeAfter)
 
-      // 重开后额度占用绝不增加：既有 covered 记录保持 1 行，重开本身与新键核权均不重复扣次
+      // 重开后额度占用绝不增加：既有 covered 记录保持 1 行，重开本身与新键核权均不重复扣次（S3-FIX-02：新键二次核权不再 500）
+      const rvBeforeRecheck = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tRe.id}'`))
       const recheck = await coverScope(F.ctx.svc, tRe.id, { contractId: F.contracts.cReopen.contractId, rightId: F.contracts.cReopen.lineId, reason: '重开后再次核权验证不重复扣次' })
       const scopeAfterRecheck = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tRe.id}' AND result='covered'`))
+      const rvAfterRecheck = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tRe.id}'`))
       const coveredTicketsNow = Number(sql(`SELECT count(DISTINCT s.ticket_id) FROM svc_scope s JOIN svc_ticket t ON t.id = s.ticket_id WHERE s.right_id='${F.contracts.cReopen.lineId}' AND s.result='covered' AND t.status <> 'cancelled'`))
-      ctx.check('重开后工单扣次不增加（本单 covered 仍 1 行、可用次数仍为 4 未被二次扣减）', scopeAfterRecheck === 1 && scopeAfter.avail === '4', { recheckStatus: recheck.status, recheckCode: recheck.json?.code, cnt: scopeAfterRecheck, avail: scopeAfter.avail, coveredTicketsNow })
-      if (recheck.status !== 200) {
-        ctx.note(`后端缺陷如实记录：对已有 svc_scope 行的工单用新 Idempotency-Key 再次调用 verify_scope 返回 HTTP ${recheck.status} ${recheck.json?.code || ''}（原因：crates/ticket/src/service.rs:1072 将 integer 列 revision 解码为 Uuid，凡存在历史 svc_scope 行的工单二次核权即触发 sqlx 类型解码失败 map_err(ApiError::internal)）。额度扣减未发生（covered 仍 1 行），前端 UI-05-05 会如实报错不伪造成功。需 03 修复 revision 解码类型为 i32。`)
-      }
+      ctx.check('S3-FIX-02：重开后用新幂等键二次核权返回 HTTP 200（revision 按 i32 解码不再 500）且 result=covered', recheck.status === 200 && recheck.data?.result === 'covered', { recheckStatus: recheck.status, recheckCode: recheck.json?.code, body: recheck.text.slice(0, 200) })
+      ctx.check('S3-FIX-02：新键二次核权命中已有 covered 返回原 scope_id 与原 available（4），本单 covered 仍 1 行且工单 row_version 不变（不重复扣次）', recheck.data?.scope_id === scopeBefore.sid && String(recheck.data?.available) === scopeAfter.avail && scopeAfterRecheck === 1 && rvAfterRecheck === rvBeforeRecheck, { recheckScopeId: recheck.data?.scope_id, origScopeId: scopeBefore.sid, avail: recheck.data?.available, scopeAfterRecheck, rvBeforeRecheck, rvAfterRecheck, coveredTicketsNow })
 
-      // 用同一 Idempotency-Key 重放首次成功核权：走真实幂等快照层返回 200 与原 scope_id，绝不新增 svc_scope 或重复扣次
+      // 用同一 Idempotency-Key 重放首次成功核权：走真实幂等快照层返回 200 与原 scope_id/available，绝不新增 svc_scope 或重复扣次
       const tIdem = await makeStaffTicket(F.ctx.svc, { customerId: F.customers.custA.id, contactId: F.customers.custA.contactId, categoryId: F.defs.catBug.id, title: `核权幂等键重放样本-${F.runTag}` })
       const fixedKey = `scope-idem-replay-${F.runTag}`
       const rvIdem = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tIdem.id}'`))
       const bodyIdem = { contract_id: F.contracts.cReopen.contractId, right_id: F.contracts.cReopen.lineId, reason: '同一幂等键重放核权请求验证不重复扣次' }
       const firstCall = await api(F.ctx.svc, 'POST', `/api/v1/staff/tickets/${tIdem.id}/scopes`, { body: bodyIdem, version: rvIdem, idemKey: fixedKey })
+      const idemRvAfterFirst = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tIdem.id}'`))
       const secondCall = await api(F.ctx.svc, 'POST', `/api/v1/staff/tickets/${tIdem.id}/scopes`, { body: bodyIdem, version: rvIdem, idemKey: fixedKey })
       const idemScopeCnt = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tIdem.id}' AND result='covered'`))
+      const idemRvAfterSecond = Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tIdem.id}'`))
+      const idemBasisAvail = sql(`SELECT basis->>'available_after' FROM svc_scope WHERE id='${firstCall.data?.scope_id}'`)
       ctx.check('同一 Idempotency-Key 重放核权请求：两次均 200 且返回相同 scope_id、svc_scope 仅 1 行（真实幂等快照层生效）', firstCall.status === 200 && secondCall.status === 200 && firstCall.json?.data?.scope_id && firstCall.json?.data?.scope_id === secondCall.json?.data?.scope_id && idemScopeCnt === 1, { s1: firstCall.status, s2: secondCall.status, id1: firstCall.json?.data?.scope_id, id2: secondCall.json?.data?.scope_id, idemScopeCnt })
+      ctx.check('同一 Idempotency-Key 重放返回原 scope_id 与相同 available（与扣次快照一致）且首响应完全一致，row_version 不推进', Boolean(firstCall.data?.available) && firstCall.data.available === secondCall.data?.available && firstCall.data.available === idemBasisAvail && JSON.stringify(firstCall.data) === JSON.stringify(secondCall.data) && idemRvAfterFirst === idemRvAfterSecond && idemScopeCnt === 1, { avail1: firstCall.data?.available, avail2: secondCall.data?.available, idemBasisAvail, idemRvAfterFirst, idemRvAfterSecond })
       await shot(pr.page, '31-portal-reopen-no-double-deduct')
     } finally {
       await pr.context.close()

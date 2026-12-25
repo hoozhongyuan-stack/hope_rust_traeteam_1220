@@ -412,7 +412,18 @@ export async function registerStaffScenariosB(runScenario, F, D) {
     const trClosedAfter = Number(sql(`SELECT count(*) FROM svc_transition WHERE ticket_id='${tAuto.id}' AND new_status='closed'`))
     ctx.check('Worker 多周期重跑自动关闭幂等（迁移记录与 row_version 不重复增加）', trClosedAfter === 1 && trClosedBefore === 1 && dbTicket(tAuto.id).row_version === rvClosed, { trClosedBefore, trClosedAfter })
 
-    // 门户 UI-05-03 核验自动关闭工单展示（状态已关闭、方案可见、重开如实提示原轮次非客户确认）
+    // 门户 UI-05-03 核验自动关闭工单展示（状态已关闭、方案可见；S3-FIX-01：重开返回 422 05_015_NEW_TICKET_REQUIRED 且零副作用、页面如实提示）
+    const snapReopenState = () => ({
+      status: sql(`SELECT status FROM svc_ticket WHERE id='${tAuto.id}'`),
+      rv: Number(sql(`SELECT row_version FROM svc_ticket WHERE id='${tAuto.id}'`)),
+      clockHash: sql(`SELECT md5(COALESCE(string_agg(to_jsonb(c.*)::text, '|' ORDER BY c.id), '')) FROM svc_clock c WHERE c.ticket_id='${tAuto.id}'`),
+      transHash: sql(`SELECT md5(COALESCE(string_agg(to_jsonb(tr.*)::text, '|' ORDER BY tr.id), '')) FROM svc_transition tr WHERE tr.ticket_id='${tAuto.id}'`),
+      msgCount: Number(sql(`SELECT count(*) FROM svc_message WHERE ticket_id='${tAuto.id}'`)),
+      solRespNull: sql(`SELECT response IS NULL FROM svc_solution WHERE id='${solAuto.id}'`),
+    })
+    const beforeReopenSnap = snapReopenState()
+    const sameReopenSnap = (s) => s.status === beforeReopenSnap.status && s.rv === beforeReopenSnap.rv && s.clockHash === beforeReopenSnap.clockHash && s.transHash === beforeReopenSnap.transHash && s.msgCount === beforeReopenSnap.msgCount && s.solRespNull === 't'
+
     const pc = await realmLogin(F.browser, { realm: 'customer', login: F.members.custadmin.login, siteId: F.sites.siteA })
     const pp = await pc.newPage()
     const webBase = ENV.webBase
@@ -421,18 +432,37 @@ export async function registerStaffScenariosB(runScenario, F, D) {
       await pp.locator('[data-test="portal-ticket-detail-page"]').waitFor({ state: 'visible', timeout: 10000 })
       const detailStatus = await pp.locator('[data-test="portal-detail-status"]').innerText()
       ctx.check('门户 UI-05-03 自动关闭工单显示已关闭状态与方案内容', /关闭/.test(detailStatus) && (await pp.locator('[data-test="portal-solution-text"]').count()) === 1, { detailStatus })
-      const trBeforeReopen = Number(sql(`SELECT count(*) FROM svc_transition WHERE ticket_id='${tAuto.id}'`))
+
+      const reopenRespPromise = pp.waitForResponse((r) => r.url().includes(`/api/portal/tickets/${tAuto.id}/reopen`) && r.request().method() === 'POST', { timeout: 15000 })
       await pp.locator('[data-test="portal-reopen-reason"]').fill('自动关闭后尝试申请原问题重开')
       await pp.locator('[data-test="portal-reopen-submit"]').click()
-      await pp.locator('[data-test="portal-action-error"]:visible').waitFor({ state: 'visible', timeout: 10000 })
-      const reopenErrText = await pp.locator('[data-test="portal-action-error"]:visible').innerText()
-      const reopenErrCode = await pp.locator('[data-test="portal-action-error"]:visible').getAttribute('data-error-code')
-      const trAutoAfterReopen = Number(sql(`SELECT count(*) FROM svc_transition WHERE ticket_id='${tAuto.id}'`))
-      ctx.check('非客户确认结案（response IS NULL）自动关闭工单重开被拒绝：UI 如实报错、不伪造成功、DB 仍为 closed 且无重开迁移', dbTicket(tAuto.id).status === 'closed' && !(await pp.locator('[data-test="portal-action-success"]:visible').isVisible().catch(() => false)) && trAutoAfterReopen === trBeforeReopen && sql(`SELECT response IS NULL FROM svc_solution WHERE id='${solAuto.id}'`) === 't', { reopenErrCode, trBeforeReopen, trAutoAfterReopen, reopenErrText: reopenErrText.slice(0, 160), status: dbTicket(tAuto.id).status })
-      const is500DecodeBug = reopenErrCode === 'INTERNAL' || reopenErrText.includes('服务内部错误')
-      ctx.check('如实记录自动关闭重开错误口径：当前后端返回 500 INTERNAL（而非契约 422 05_015，portal-new-instead 依契约仅在 05_015 展示）', is500DecodeBug, { reopenErrCode, hasNewInsteadBtn: (await pp.locator('[data-test="portal-new-instead"]').count()) >= 1 })
-      ctx.note('后端缺陷上报（后端只读未改）：crates/ticket/src/ops.rs:670 portal_reopen 查询 svc_solution 将可空列 response 解码为非空 String，自动关闭工单 response IS NULL 导致 sqlx 解码失败并 map_err(ApiError::internal)，返回 500 INTERNAL 而非契约 422 05_015_NEW_TICKET_REQUIRED（连带不触发前端 portal-new-instead 按钮）。前端已正确如实展示错误、未伪造重开成功、未泄露状态变更。需 03 修复为 Option<String> 解码后返回 05_015，04 不越权改后端。')
-      await pp.screenshot({ path: `${SHOT_DIR}/13-portal-auto-closed.png` })
+      const reopenBffResp = await reopenRespPromise
+      await pp.locator('[data-test="portal-action-error"][data-error-code="05_015_NEW_TICKET_REQUIRED"]:visible').waitFor({ state: 'visible', timeout: 10000 })
+      const reopenErrBox = pp.locator('[data-test="portal-action-error"]:visible')
+      const reopenErrText = await reopenErrBox.innerText()
+      const reopenErrDetail = await pp.locator('[data-test="portal-action-error-detail"]').innerText()
+      const reopenErrCode = await reopenErrBox.getAttribute('data-error-code')
+      const reopenErrKind = await reopenErrBox.getAttribute('data-error-kind')
+      ctx.check('S3-FIX-01：门户 BFF 重开自动关闭工单返回 HTTP 422 且业务码 05_015_NEW_TICKET_REQUIRED（不再 500 INTERNAL）', reopenBffResp.status() === 422 && reopenErrCode === '05_015_NEW_TICKET_REQUIRED' && reopenErrKind === 'state', { http: reopenBffResp.status(), reopenErrCode, reopenErrKind })
+      ctx.check('S3-FIX-01 页面如实提示：展示契约错误码与非客户确认/须新建原因，不误报「已超过 7 个自然日」标题、不显示成功横幅', reopenErrDetail.includes('与原结案轮次不符') && reopenErrDetail.includes('新建') && !reopenErrText.includes('已超过 7 个自然日重开期') && !(await pp.locator('[data-test="portal-action-success"]:visible').isVisible().catch(() => false)), { reopenErrText: reopenErrText.slice(0, 200) })
+      const newInsteadBtn = pp.locator('[data-test="portal-new-instead"]:visible')
+      const newInsteadHref = (await newInsteadBtn.getAttribute('href')) || ''
+      ctx.check('S3-FIX-01 页面提供「新建关联工单」引导入口（引用原单号并指向 /portal/tickets/new）', (await newInsteadBtn.count()) === 1 && newInsteadHref.includes('/portal/tickets/new') && (await newInsteadBtn.innerText()).includes(dbTicket(tAuto.id).ticket_no), { newInsteadHref, text: await newInsteadBtn.innerText() })
+      ctx.check('S3-FIX-01 页面重开被拒后状态、时钟、轨迹、留言与 response 零写入（DB 仍 closed、row_version 不变、时钟/轨迹哈希不变）', sameReopenSnap(snapReopenState()) && /关闭/.test(await pp.locator('[data-test="portal-detail-status"]').innerText()), { before: { rv: beforeReopenSnap.rv, status: beforeReopenSnap.status }, after: snapReopenState() })
+      await pp.screenshot({ path: `${SHOT_DIR}/13-portal-auto-closed-422.png` })
+
+      // 点击「新建关联工单」真实跳转 UI-05-02
+      await newInsteadBtn.click()
+      await pp.waitForURL((u) => u.pathname === '/portal/tickets/new', { timeout: 10000 })
+      await pp.locator('[data-test="portal-new-ticket-page"]').waitFor({ state: 'visible', timeout: 10000 })
+      ctx.check('点击「新建关联工单」跳转 UI-05-02 提交报障页且未改写原工单', new URL(pp.url()).pathname === '/portal/tickets/new' && sameReopenSnap(snapReopenState()), pp.url())
+
+      // 直接打真实后端 API-05-015 复核契约 HTTP 状态码与错误码（不经 BFF）
+      const directReopen = await api(F.ctx.custAdmin, 'POST', `/api/v1/portal/tickets/${tAuto.id}/reopen`, {
+        body: { solution_id: solAuto.id, reason: '直接调用后端 API-05-015 复核自动关闭重开契约' },
+        version: beforeReopenSnap.rv,
+      })
+      ctx.check('S3-FIX-01 直连后端 API-05-015 返回 HTTP 422 code=05_015_NEW_TICKET_REQUIRED 且状态/时钟/轨迹/版本零副作用', directReopen.status === 422 && directReopen.json?.code === '05_015_NEW_TICKET_REQUIRED' && sameReopenSnap(snapReopenState()), { http: directReopen.status, code: directReopen.json?.code, msg: directReopen.json?.message || directReopen.json?.msg })
     } finally {
       await pc.close()
     }

@@ -463,7 +463,9 @@ export function portalTicketErrorCopy(status: number, code: string, message?: st
     return { title: '本轮已评价（每轮仅一次）', detail: `${msg || '当前结案轮次已完成评价'}。感谢您反馈，重复评价不会再次提交。`, kind: 'rated', retryable: false }
   }
   if (c === '05_015_NEW_TICKET_REQUIRED') {
-    return { title: '已超过 7 个自然日重开期', detail: `${msg || '工单关闭已超过 7 个自然日，不能原单重开'}。请在下方「提交报障」另建关联工单并引用原单号。`, kind: 'state', retryable: false }
+    const detailText = msg || '当前结案轮次不可原单重开'
+    const overWindow = /七自然日|7\s*个?自然日/.test(detailText)
+    return { title: overWindow ? '已超过 7 个自然日重开期' : '当前结案轮次不可原单重开', detail: `${detailText}。请在下方「提交报障」另建关联工单并引用原单号。`, kind: 'state', retryable: false }
   }
   if (c === '05_012_CHARGE_CHANGED') {
     return { title: '报价版本或金额已变化（409）', detail: `${msg || '确认金额与报价版本不一致'}。请与客服核对最新报价单号、金额与工单最新状态后再确认。`, kind: 'state', retryable: true }
