@@ -3222,9 +3222,9 @@ B1 已预置 9 个内置角色（`migrations/20261224000100_b1_platform.sql:531-
   - 已修正：`isClockAccruing(status)` 严格等于 `status === 'running'`；`activeTiming` 仅 `running` 为真；`isBreach`/`isWarn` 实时时间判定只对 `activeTiming` 生效（`breach_at` 历史留痕保留）；摘要「计时中」统计改用 `activeTiming`；底部超时升级提示改为 `views.find(v => v.stage === 'breach')?.breachText`；新增 `dueFrozen` 与 `remainingText`（paused/verifying/stopped 展示停表冻结剩余服务时限及顺延规则，running 标注「按已结算已耗剩余约」）置于 `due_at` 下方，`sla-policy-note` 补充统一时间账户口径；`dueAtBeijing` 文本格式保持不变。
   - 设计约束与残余说明：DB `spent_seconds` 在状态切换时结算落库，停表期间精确等于冻结已耗；`running` 的实时已耗需结合 `calendar_snapshot` 计算服务秒，而 `svc-clock` 详情接口未返回 `calendar_snapshot`，故前端**不以自然墙钟差插值 `spent_seconds`**（遵守「不得用自然时间替代服务日历」硬约束），`running` 已耗展示为后端最近结算值，刷新后更新。
 - **提交与 CI**：
-  - 合并提交 `1e37e6c`；C1 `13f18902`（`isClockAccruing`/`clockViewModel` 修正、`TicketSlaMonitorView` 摘要与提示修正、`ticketLogic.spec.ts` 新增统一时间账户专项单测）；C2 `11b8c55`（E2E 补 B3-S3-OBS-01 断言），C1+C2 所在 HEAD `11b8c5537c92a19721b80efb5874ba9fffbe2749` CI run [51799763397](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51799763397) **4/4 success**。
+  - 合并提交 `1e37e6c`；C1 `13f1890d`（完整 SHA `13f1890debfe268ce1e8c166c328623f9513029a`）（`isClockAccruing`/`clockViewModel` 修正、`TicketSlaMonitorView` 摘要与提示修正、`ticketLogic.spec.ts` 新增统一时间账户专项单测）；C2 `11b8c55`（E2E 补 B3-S3-OBS-01 断言），C1+C2 所在 HEAD `11b8c5537c92a19721b80efb5874ba9fffbe2749` CI run [51799763397](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51799763397) **4/4 success**。
   - C3 `fb561cfa3dec4b957010890409a0b28e432f24f3`（仅修 E2E 测试辅助：取 `ClockSnapshot.calendar` 并按整秒 `floor` 对齐后端 `num_seconds`）：CI run [51800847444](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51800847444) **4/4 success**（文档/基线、探测、Rust fmt+clippy+build+migration+test、Node typecheck+test+build 全绿）。
-  - 本文档回填提交 `D`：提交后推送并记录 CI run 与最终干净 HEAD 全量 E2E 至证据目录（不再为回填 CI 编号无限追加提交）。
+  - 文档回填：D4 `5372a64`（其中 C1 短号末位笔误，已在本提交更正为 13f1890d）更正笔误后提交 D5；最终分支 HEAD 与最终干净 HEAD 全量 E2E `gitCommit` 一致，D4/D5 的 CI run 与最终 E2E 结果存于证据目录（不再为回填 CI 编号无限追加提交）。
 - **本地门禁与单测（实测全过）**：
   - `apps/admin-web`：`vue-tsc --noEmit` 通过；Vitest 30 文件 **243/243** 通过（较上轮 242 新增 1 个统一时间账户综合用例），覆盖率总计行 **99.55%**、分支 **92.28%**、函数 **95.56%**；`vite build` 通过。
   - `apps/web`：`nuxi typecheck` 通过；Vitest 20 文件 **188/188** 通过（行 **88.73%**、分支 **81.28%**）；`nuxi build` 通过。
