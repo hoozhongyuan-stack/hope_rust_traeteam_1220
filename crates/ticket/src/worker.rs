@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::service::{
     NotifyAccount, account_for_employee, next_seq, notify_account, stop_reply_clock_pub,
 };
-use crate::sla::{ClockSnapshot, auto_close_deadline};
+use crate::sla::{ClockSnapshot, auto_close_deadline, excluded_seconds, settled_spent_seconds};
 
 /// 自动关闭 Worker：幂等、可重入、失败可重试；置于本批 Worker 主循环。
 pub async fn run_ticket_worker(pool: &PgPool, now: DateTime<Utc>) -> AppResult<usize> {
@@ -62,23 +62,33 @@ async fn auto_close_due(pool: &PgPool, now: DateTime<Utc>) -> AppResult<usize> {
             tx.rollback().await.ok();
             continue;
         }
-        // 停止解决钟（verifying）与首响钟（若仍在计时）
-        let clocks: Vec<(Uuid, Value, DateTime<Utc>, i64)> = sqlx::query_as(
-            "SELECT id, calendar_snapshot, started_at, spent_seconds FROM svc_clock WHERE ticket_id = $1 AND status IN ('running','paused','verifying') FOR UPDATE",
+        // 停止解决钟（verifying）与首响钟（若仍在计时）；统一时间账户：停表状态不再累计
+        let clocks: Vec<(Uuid, String, Value, DateTime<Utc>, i64)> = sqlx::query_as(
+            "SELECT id, status, calendar_snapshot, started_at, spent_seconds FROM svc_clock WHERE ticket_id = $1 AND status IN ('running','paused','verifying') FOR UPDATE",
         )
         .bind(tid)
         .fetch_all(&mut *tx)
         .await
         .map_err(hope_core::ApiError::internal)?;
-        for (cid, snap_val, started_at, spent) in clocks {
+        for (cid, status, snap_val, started_at, spent) in clocks {
             let snap = ClockSnapshot::from_json(&snap_val)?;
-            let total = spent + snap.calendar.service_seconds_between(started_at, now);
+            let total = settled_spent_seconds(&snap.calendar, &status, started_at, spent, now);
+            let excluded = excluded_seconds(&snap.calendar, &status, started_at, now);
             sqlx::query(
                 "UPDATE svc_clock SET status = 'stopped', spent_seconds = $2, stopped_at = $3, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
             )
             .bind(cid)
             .bind(total)
             .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(hope_core::ApiError::internal)?;
+            sqlx::query(
+                "UPDATE svc_pause SET ends_at = $2, excluded_seconds = $3, updated_at = $2, row_version = row_version + 1 WHERE clock_id = $1 AND ends_at IS NULL",
+            )
+            .bind(cid)
+            .bind(now)
+            .bind(excluded)
             .execute(&mut *tx)
             .await
             .map_err(hope_core::ApiError::internal)?;
@@ -241,9 +251,9 @@ async fn remind_before_close(pool: &PgPool, now: DateTime<Utc>) -> AppResult<()>
 }
 
 async fn sla_alerts(pool: &PgPool, now: DateTime<Utc>) -> AppResult<()> {
-    // 首次超时：记录 breach_at 并通知值班/主管；重复运行不重复升级
+    // 首次超时：仅对计时中的 running 时钟记录 breach_at 并升级；暂停/等待客户期间不误报
     let breached: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(
-        "SELECT c.id, c.ticket_id, c.round_no, c.clock_type FROM svc_clock c WHERE c.status IN ('running','paused','verifying') AND c.stopped_at IS NULL AND c.breach_at IS NULL AND c.due_at IS NOT NULL AND c.due_at <= $1 LIMIT 100",
+        "SELECT c.id, c.ticket_id, c.round_no, c.clock_type FROM svc_clock c WHERE c.status = 'running' AND c.stopped_at IS NULL AND c.breach_at IS NULL AND c.due_at IS NOT NULL AND c.due_at <= $1 LIMIT 100",
     )
     .bind(now)
     .fetch_all(pool)

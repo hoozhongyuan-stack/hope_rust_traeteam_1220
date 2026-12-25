@@ -581,6 +581,68 @@ pub fn compute_warn_due(
     (warn_at, due_at)
 }
 
+/// 统一时间账户：仅 running 区段计时，paused / verifying / stopped 一律停表。
+pub fn is_accruing(status: &str) -> bool {
+    status == "running"
+}
+
+/// 结算截至 now 的累计已耗服务秒（仅 running 累计当前区段；停表状态冻结已耗）。
+pub fn settled_spent_seconds(
+    calendar: &CalendarSnapshot,
+    status: &str,
+    started_at: DateTime<Utc>,
+    spent_seconds: i64,
+    now: DateTime<Utc>,
+) -> i64 {
+    let base = spent_seconds.max(0);
+    if is_accruing(status) {
+        base + calendar.service_seconds_between(started_at, now)
+    } else {
+        base
+    }
+}
+
+/// 停表区段（等补充/等确认）应排除的服务秒，用于 svc_pause.excluded_seconds。
+pub fn excluded_seconds(
+    calendar: &CalendarSnapshot,
+    status: &str,
+    segment_started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> i64 {
+    if matches!(status, "paused" | "verifying") {
+        calendar.service_seconds_between(segment_started_at, now)
+    } else {
+        0
+    }
+}
+
+/// 统一重锚结果：累计已耗 + 以 now 为起点的预警/截止时刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockAccount {
+    pub spent_seconds: i64,
+    pub warn_at: Option<DateTime<Utc>>,
+    pub due_at: DateTime<Utc>,
+}
+
+/// 以 now 为新区段起点统一重算（暂停恢复、客户退回、受理重基、改优先级共用）：
+/// running 先累计本段耗时；paused / verifying 冻结已耗不吞剩余时限；再按剩余时限从 now 顺延。
+pub fn reanchor_clock(
+    snap: &ClockSnapshot,
+    clock_type: &str,
+    status: &str,
+    started_at: DateTime<Utc>,
+    spent_seconds: i64,
+    now: DateTime<Utc>,
+) -> ClockAccount {
+    let spent = settled_spent_seconds(&snap.calendar, status, started_at, spent_seconds, now);
+    let (warn_at, due_at) = compute_warn_due(snap, clock_type, now, spent);
+    ClockAccount {
+        spent_seconds: spent,
+        warn_at,
+        due_at,
+    }
+}
+
 /// 自动关闭期限（3 个工作日服务时长）与提前 1 工作日提醒时刻。
 pub fn auto_close_deadline(
     snap: &ClockSnapshot,
@@ -683,6 +745,103 @@ mod tests {
         let a = Utc.with_ymd_and_hms(2026, 12, 26, 10, 0, 0).unwrap(); // Sat 18:00 CST
         let b = Utc.with_ymd_and_hms(2026, 12, 28, 1, 0, 0).unwrap(); // Mon 09:00 CST
         assert_eq!(s.calendar.service_seconds_between(a, b), 0);
+    }
+
+    #[test]
+    fn unified_account_pauses_excludes_service_segment() {
+        let s = snap(); // P2 resolve 480 分钟
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 1, 0, 0).unwrap(); // 周一 09:00 CST
+        let pause_at = Utc.with_ymd_and_hms(2026, 1, 5, 2, 0, 0).unwrap(); // 周一 10:00 CST
+        let resume_at = Utc.with_ymd_and_hms(2026, 1, 5, 4, 0, 0).unwrap(); // 周一 12:00 CST
+        // 暂停时结算 1 个服务小时
+        let paused = reanchor_clock(&s, "resolve", "running", start, 0, pause_at);
+        assert_eq!(paused.spent_seconds, 3600);
+        // 暂停跨 2 个服务小时：spent 不变、排除秒数=2 服务小时
+        let paused_settled = settled_spent_seconds(
+            &s.calendar,
+            "paused",
+            pause_at,
+            paused.spent_seconds,
+            resume_at,
+        );
+        assert_eq!(paused_settled, 3600);
+        assert_eq!(
+            excluded_seconds(&s.calendar, "paused", pause_at, resume_at),
+            7200
+        );
+        // 恢复后按剩余 7 服务小时顺延：12:00 + 6h（至 18:00）+ 1h（周二 09-10）= 周二 10:00 CST
+        let resumed = reanchor_clock(&s, "resolve", "paused", pause_at, 3600, resume_at);
+        assert_eq!(resumed.spent_seconds, 3600);
+        assert_eq!(
+            resumed.due_at,
+            Utc.with_ymd_and_hms(2026, 1, 6, 2, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn unified_account_verifying_freezes_and_returns_remaining() {
+        let s = snap();
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 1, 0, 0).unwrap(); // 周一 09:00 CST
+        let verify_at = Utc.with_ymd_and_hms(2026, 1, 5, 2, 0, 0).unwrap(); // 周一 10:00 CST
+        let frozen = reanchor_clock(&s, "resolve", "running", start, 0, verify_at);
+        assert_eq!(frozen.spent_seconds, 3600);
+        // 等待客户 2 服务小时（10:00→12:00），verifying 不累计、到期冻结
+        let returned_at = Utc.with_ymd_and_hms(2026, 1, 5, 4, 0, 0).unwrap();
+        assert_eq!(
+            settled_spent_seconds(
+                &s.calendar,
+                "verifying",
+                verify_at,
+                frozen.spent_seconds,
+                returned_at
+            ),
+            3600
+        );
+        assert_eq!(
+            excluded_seconds(&s.calendar, "verifying", verify_at, returned_at),
+            7200
+        );
+        // 退回后剩余 7 服务小时继续：与暂停恢复同口径 → 周二 10:00 CST，不吞等待时段
+        let resumed = reanchor_clock(
+            &s,
+            "resolve",
+            "verifying",
+            verify_at,
+            frozen.spent_seconds,
+            returned_at,
+        );
+        assert_eq!(resumed.spent_seconds, 3600);
+        assert_eq!(
+            resumed.due_at,
+            Utc.with_ymd_and_hms(2026, 1, 6, 2, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn unified_account_stopped_and_zero_pause_probe() {
+        let s = snap();
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 9, 0, 0).unwrap(); // 周一 17:00 CST
+        let resume_at = Utc.with_ymd_and_hms(2026, 1, 6, 2, 0, 0).unwrap(); // 周二 10:00 CST
+        assert_eq!(
+            settled_spent_seconds(&s.calendar, "paused", start, 0, resume_at),
+            0
+        );
+        assert_eq!(
+            excluded_seconds(&s.calendar, "paused", start, resume_at),
+            7200
+        );
+        // 探针：暂停跨 2 服务小时恢复后 spent=0，due=恢复时刻+完整 8 服务小时
+        let resumed = reanchor_clock(&s, "resolve", "paused", start, 0, resume_at);
+        assert_eq!(resumed.spent_seconds, 0);
+        assert_eq!(
+            resumed.due_at,
+            s.calendar.add_service_seconds(resume_at, 480 * 60)
+        );
+        // 停止状态保持已耗不再累计
+        assert_eq!(
+            settled_spent_seconds(&s.calendar, "stopped", start, 42, resume_at),
+            42
+        );
     }
 
     #[test]

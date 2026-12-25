@@ -6,7 +6,9 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::models::*;
-use crate::sla::{self, ClockSnapshot, compute_warn_due};
+use crate::sla::{
+    self, ClockSnapshot, compute_warn_due, excluded_seconds, reanchor_clock, settled_spent_seconds,
+};
 use crate::state;
 use crate::{contains_credential, require_text, ticket_no};
 
@@ -1007,18 +1009,17 @@ async fn resume_resolve_clock(
         return Ok(());
     }
     let snap = ClockSnapshot::from_json(&snap_val)?;
-    let extra_spent = snap.calendar.service_seconds_between(started_at, now);
-    let total_spent = spent + extra_spent;
-    // 关闭暂停区段并记录排除秒数
-    let pause: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, starts_at FROM svc_pause WHERE clock_id = $1 AND ends_at IS NULL ORDER BY starts_at DESC LIMIT 1",
+    // 统一时间账户：paused 区段不计入已耗；暂停区段秒数单列到 svc_pause.excluded_seconds
+    let account = reanchor_clock(&snap, "resolve", &status, started_at, spent, now);
+    let excluded = excluded_seconds(&snap.calendar, &status, started_at, now);
+    let pause: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM svc_pause WHERE clock_id = $1 AND ends_at IS NULL ORDER BY starts_at DESC LIMIT 1",
     )
     .bind(clock_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    if let Some((pid, starts_at)) = pause {
-        let excluded = snap.calendar.service_seconds_between(starts_at, now);
+    if let Some((pid,)) = pause {
         sqlx::query(
             "UPDATE svc_pause SET ends_at = $2, excluded_seconds = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
         )
@@ -1029,15 +1030,14 @@ async fn resume_resolve_clock(
         .await
         .map_err(ApiError::internal)?;
     }
-    let (warn_at, due_at) = compute_warn_due(&snap, "resolve", now, total_spent);
     sqlx::query(
         "UPDATE svc_clock SET status = 'running', started_at = $2, spent_seconds = $3, warn_at = $4, due_at = $5, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
     )
     .bind(clock_id)
     .bind(now)
-    .bind(total_spent)
-    .bind(warn_at)
-    .bind(due_at)
+    .bind(account.spent_seconds)
+    .bind(account.warn_at)
+    .bind(account.due_at)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
@@ -1588,7 +1588,7 @@ pub(crate) async fn stop_reply_clock_pub(
         return Ok(());
     };
     let snap = ClockSnapshot::from_json(&snap_val)?;
-    let total = spent + snap.calendar.service_seconds_between(started_at, now);
+    let total = settled_spent_seconds(&snap.calendar, "running", started_at, spent, now);
     sqlx::query(
         "UPDATE svc_clock SET status = 'stopped', spent_seconds = $2, stopped_at = $3, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
     )
@@ -1618,7 +1618,7 @@ async fn stop_reply_clock(
         return Ok(());
     };
     let snap = ClockSnapshot::from_json(&snap_val)?;
-    let total = spent + snap.calendar.service_seconds_between(started_at, now);
+    let total = settled_spent_seconds(&snap.calendar, "running", started_at, spent, now);
     sqlx::query(
         "UPDATE svc_clock SET status = 'stopped', spent_seconds = $2, stopped_at = $3, reply_id = $4, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
     )
@@ -1700,8 +1700,17 @@ pub async fn change_priority(
     .flatten();
     let snap = sla::resolve_sla(tx, contract_id, &b.priority, ctx.now).await?;
     let rule_id = sla::standard_rule_id(tx, &b.priority).await?;
-    let clocks: Vec<(Uuid, String, Value, DateTime<Utc>, i64)> = sqlx::query_as(
-        "SELECT id, clock_type, calendar_snapshot, started_at, spent_seconds FROM svc_clock WHERE ticket_id = $1 AND status IN ('running','verifying') ORDER BY clock_type, round_no DESC, revision DESC",
+    type PriorityClockRow = (
+        Uuid,
+        String,
+        String,
+        Value,
+        DateTime<Utc>,
+        i64,
+        Option<DateTime<Utc>>,
+    );
+    let clocks: Vec<PriorityClockRow> = sqlx::query_as(
+        "SELECT id, clock_type, status, calendar_snapshot, started_at, spent_seconds, due_at FROM svc_clock WHERE ticket_id = $1 AND status IN ('running','paused','verifying') ORDER BY clock_type, round_no DESC, revision DESC",
     )
     .bind(ticket_id)
     .fetch_all(&mut **tx)
@@ -1709,23 +1718,43 @@ pub async fn change_priority(
     .map_err(ApiError::internal)?;
     let mut reply_due = None;
     let mut resolve_due = None;
-    for (cid, ctype, old_snap_val, started_at, spent) in clocks {
+    for (cid, ctype, status, old_snap_val, started_at, spent, old_due) in clocks {
         let old = ClockSnapshot::from_json(&old_snap_val)?;
-        let new_spent = spent + old.calendar.service_seconds_between(started_at, ctx.now);
-        let (warn_at, due_at) = compute_warn_due(&snap, &ctype, ctx.now, new_spent);
-        sqlx::query(
-            "UPDATE svc_clock SET rule_id = $2, calendar_snapshot = $3, started_at = $4, spent_seconds = $5, warn_at = $6, due_at = $7, updated_at = $4, row_version = row_version + 1 WHERE id = $1",
-        )
-        .bind(cid)
-        .bind(rule_id)
-        .bind(snap.to_json())
-        .bind(ctx.now)
-        .bind(new_spent)
-        .bind(warn_at)
-        .bind(due_at)
-        .execute(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
+        let due_at = if sla::is_accruing(&status) {
+            // 旧日历结算已耗，新规则/新日历从 now 重算剩余时限
+            let new_spent =
+                settled_spent_seconds(&old.calendar, &status, started_at, spent, ctx.now);
+            let (warn_at, due_at) = compute_warn_due(&snap, &ctype, ctx.now, new_spent);
+            sqlx::query(
+                "UPDATE svc_clock SET rule_id = $2, calendar_snapshot = $3, started_at = $4, spent_seconds = $5, warn_at = $6, due_at = $7, updated_at = $4, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(cid)
+            .bind(rule_id)
+            .bind(snap.to_json())
+            .bind(ctx.now)
+            .bind(new_spent)
+            .bind(warn_at)
+            .bind(due_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            due_at
+        } else {
+            // 停表状态冻结到期：仅换规则/日历快照与已耗，保留区段起点和原 warn/due
+            let settled = settled_spent_seconds(&old.calendar, &status, started_at, spent, ctx.now);
+            sqlx::query(
+                "UPDATE svc_clock SET rule_id = $2, calendar_snapshot = $3, spent_seconds = $4, updated_at = $5, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(cid)
+            .bind(rule_id)
+            .bind(snap.to_json())
+            .bind(settled)
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            old_due.unwrap_or(ctx.now)
+        };
         if ctype == "reply" {
             reply_due = Some(due_at);
         } else {
