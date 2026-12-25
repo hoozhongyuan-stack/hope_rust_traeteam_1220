@@ -1056,3 +1056,111 @@ $ B3_API_BASE=http://localhost:18083 B3_UI_BASE=http://localhost:15174 B3_WEB_BA
 4. 未获负责人另行批准前：不得合并 `main`、不得打 tag、不得部署/生产操作、不得压测；复验通过前 `docs/PROGRESS.md` B3 S1 保持「待验收」，不得转「已验收」。
 
 **当前状态建议**：B3 S1「待验收」保持；**不通过，不可转「已验收」**。本记录随本轮提交单独追加于 `b3/contract`、`b3/frontend`、`b3/product` 三处 `docs/QUALITY.md`（不改实现代码）。
+
+---
+
+## 16 B3 S1 模块 03 合同管理独立复验（通过：5 项阻断全部关闭，可转「已验收」）
+
+> 复验日期：2026-12-25 13:35（北京时间）
+> 复验人：助理（按负责人本轮授权独立复验；只读审查实现，仅在三分支追加本节 `QUALITY.md`）
+> 复验对象：`b3/contract`=`9a0253b`（修复 `6dc6532`，迁移 0012；含上轮 `5e7c0a6`）、`b3/frontend`=`93c5764`（实现/脚本 `a29421b`，合并 `9a0253b`；含上轮 `60ec55f`）、`b3/product`=`07d8133`（本轮追加复验记录后另提交）。CI 实测核验：`51725356567`（`6dc6532`）、`51725766484`（`9a0253b`）、`51730090932`（`a29421b`）、`51730611240`（`93c5764`）均 `completed/success`；提交血缘 `6dc6532→9a0253b→93c5764`、`a29421b→93c5764` 已核。未合并 main、无 tag、未部署、未压测。
+
+### 16.1 复验结论
+
+**通过。上轮 5 项阻断（`B3-QA-01`～`B3-QA-05`）全部关闭，上轮非阻断观察（`B3-QA-06`～`B3-QA-10`）均已修复/有证据关闭，既有通过项无回归。S1 范围内可转「已验收」。**
+
+- 依据：独立隔离 PostgreSQL 18.7 + 真实 `hope-api`（由 `9a0253b` 重建）重跑 5 个阻断探针全部符合预期；Rust 64 项（单元 31 + 集成 33，`b3_integration` 6 项含 `it_03_06`）全过；前端 typecheck/test/build 全过（admin 22 文件 186 项、web 16 文件 156 项）；全新库真实 Chromium 独立复跑 E2E **13/13、223 断言、30 截图、`gitDirty=false`**；迁移/回退演练不误删 B1/B2 规则；`ct_party_sign` 审计与响应均无签署人明文。
+- 边界：**可转已验收的是 B3 S1 合同侧范围**。B4 真实 `fin_claim` 认领链路仍跨批未验（本轮及 `it_03_06` 仅在隔离库临时建 `fin_claim` 夹具验证门槛，测试后/探针库为临时夹具，不构成 B4 验收）；`§19.1` 事件 2–8、`§19.2` 财务/工单例外、`§19.3` 财务/验收/工单/维护规则仍按 B4/S2/S3 顺延，不写成通过；客户在线确认（TBD-40）、披露收回接口（TBD-49）、电签、B5 审批中心创建/决定、B6 客户下载仍未实现/跨批，不算通过。
+- 状态建议：由 03/04 在收到本复验后按团队流程将 `docs/PROGRESS.md` B3 S1 行由「待验收」转「已验收」并回填本提交；对外发布/合并 main/打 tag 仍须负责人逐次另批。
+
+### 16.2 独立复验命令与实测
+
+环境：重建全新隔离 PG18 集群（`/tmp/b3qa-pg`，127.0.0.1:55435；`hope_migrator`/`hope_runtime` 分离）；Rust 1.100.1（`RUSTUP_TOOLCHAIN=stable`）重新编译 `hope-migrate`/`hope-api`；`b3/frontend` Node v22.23.4/pnpm 10.12.4；真实 Chromium `/opt/google/chrome/chrome` + `playwright-core`；复验产物归档 `/home/trae/b3-qa-evidence/reverify2/`（`b3qa-probe2.log`、`b3qa_probe2.py`、`b3qa-rust-gates2.log`、`b3qa-node-gates2.log`、`e2e/e2e-results.json`、30 张截图）。
+
+```text
+# 1) 分支/提交/CI（实测）
+$ git fetch origin 'refs/heads/b3/*:refs/remotes/origin/b3/*'
+$ git rev-parse --short origin/b3/contract origin/b3/frontend origin/b3/product
+9a0253b 93c5764 07d8133
+$ gh api .../actions/runs/<id> --jq '.head_branch,.head_sha[0:7],.status,.conclusion'
+51725356567 b3/contract 6dc6532 completed success
+51725766484 b3/contract 9a0253b completed success
+51730090932 b3/frontend a29421b completed success
+51730611240 b3/frontend 93c5764 completed success
+$ git diff --stat a29421b..93c5764   # 仅 docs/PROGRESS.md（2 行），前端实现/脚本与 a29421b 一致
+
+# 2) Rust 门禁（9a0253b 工作树，隔离库）
+$ cargo fmt --all -- --check                                    # rc=0
+$ cargo clippy --workspace --all-targets --all-features -- -D warnings   # rc=0
+$ cargo test --workspace --all-features -- --test-threads=4     # rc=0
+# b1_integration 8 + b2_integration 19 + b3_integration 6 = 33 集成
+# 单元 31（core 15 + contract 8 + crm 5 + iam 2 + settings 1）= 64 passed, 0 failed
+# b3_integration 6 项：it_03_01..it_03_06（含首款门槛/ B4 临时夹具正向、登记人自复核/齐签模拟篡改、变更重算、锁定编制 409）
+
+# 3) 迁移/回退复测（全新 hope_b3_qa，含 0012）
+$ hope-migrate migrate          # 连续两次：migrations applied（幂等）
+$ hope-migrate check-separation
+migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0 / account separation ok
+迁移后：ct_tables=12 rules_total=396 rules_ct=176 rules_cms_site=13 rules_b2=169
+        registered_by 列=1 ct_event.template_id 列=1
+$ psql -f scripts/db/b3_contract_rollback.sql
+回退后：ct_tables_after=0 rules_total_after=220 rules_ct_after=0 rules_cms_site_after=13
+        rules_b2_after=169 won_col_after=0 mig_0012_left=0
+$ hope-migrate migrate          # 重迁移：ct_tables_re=12 registered_by_re=1 0012_re=1
+# 结论：回退不误删 B1 cms_site(13)/B2 规则(169)及数据；0011+0012 可完整回退与重放。
+
+# 4) 前端门禁（93c5764 工作树）
+$ pnpm install --frozen-lockfile   # Done 15.1s
+$ pnpm -r typecheck                # admin vue-tsc + web nuxi typecheck rc=0
+$ pnpm -r test
+# admin-web 22 文件 186 项通过（行 99.30% / 分支 93.26%）
+# web 16 文件 156 项通过（All files 行 86.42%）
+$ pnpm -r build                    # Nuxt 4 node-server + Vite 构建成功 rc=0
+
+# 5) 真实浏览器独立复跑（全新 hope_b3_ui2 + 真实 hope-api + Vite preview + Nuxt + Chromium；93c5764 干净树）
+$ B3_API_BASE=http://localhost:18083 B3_UI_BASE=http://localhost:15174 B3_WEB_BASE=http://localhost:13001 \
+  B3_PG_HOST=127.0.0.1 B3_PG_PORT=55435 B3_PG_DB=hope_b3_ui2 B3_PG_USER=trae \
+  B3_PLAYWRIGHT_CORE=/home/trae/preview-pw/node_modules/playwright-core/index.mjs \
+  B3_CHROME_BIN=/opt/google/chrome/chrome B3_OUT_DIR=/tmp/b3qa-e2e2-out B3_EVIDENCE_DIR=/tmp/b3qa-e2e2-evidence \
+  GIT_BRANCH=b3/frontend node apps/admin-web/scripts/e2e-b3.mjs
+# FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
+# e2e-results.json：gitCommit=93c5764236d2d88ed6afb55f47389eba01716cad、gitDirty=false、
+# 13/13、223 断言、30 截图；S01..S13 全 PASS。
+
+# 6) 04 共享证据核对（未修改共享目录）
+# /home/trae/b3-frontend-evidence/e2e-results.json：
+# gitCommit=a29421b1757422d7763b58615b918bc054efd39a、gitDirty=false、13/13、223 断言、30 截图；
+# 与实现/脚本提交 a29421b 一致；本地独立复跑在 93c5764（仅 docs 差异）得到同计数 13/13/223/30。
+```
+
+### 16.3 五项阻断关闭证据（真实 `hope-api` 黑盒探针，隔离库 `hope_b3_probe2`）
+
+> 命令：`DATABASE_URL=...hope_b3_probe2 API_BIND=127.0.0.1:18085 hope-api` 启动真实服务，执行 `/home/trae/b3-qa-evidence/reverify2/b3qa_probe2.py`（日志见同目录 `b3qa-probe2.log`）。夹具：`HT-QA-A-001`（draft/locked v1/经办人 owner）、`qa_mgr`（主管、owner 上级）、`qa_mgr2`（另一主管）、`HT-QA-B-001`（pending/signed，首款 50,000）、`HT-QA-C-001`（active + pending 待办 jobC，执行人 proj1/proj2）、`HT-QA-D-001`（active 100,000，商机 O3 won/100000.00）、报价占用 `ct_quote_use=reserved`。
+
+| 编号 | 复现步骤（命令/请求） | 预期 | 实测 | 结论 |
+|---|---|---|---|---|
+| `B3-QA-01` 自复核/登记人 | ① `qa_mgr`（非经办人）`POST /contract-versions/{vA}/signatures`（登记甲方，`If-Match:1`）；② 同一 `qa_mgr` `POST /signatures/{sid}/checks` `decision=approve`；③ 查 DB；④ 将 owner 上级改 `qa_mgr2` 后 `qa_mgr2` 复核；⑤ 查 `sys_audit` 与签署详情 | ① 200 且 `registered_by=qa_mgr`；② 409 `03_011_SIGN_STATE` 且 `checked_by IS NULL`；④ 200 且 `checked_by=qa_mgr2≠registered_by`；齐签若复核人=登记人应 `03_015_GUARD`；审计 `signer=甲**`、无明文 | ① 200 `partial`、DB `registered_by=qa_mgr`；② **409 `03_011_SIGN_STATE`**，DB `status=signed, checked_by=NULL, registered_by=qa_mgr`；④ **200**，DB `checked_by=qa_mgr2`、`registered_by=qa_mgr`；⑤ 审计 `after.signer="甲**"`、`AUDIT_CONTAINS_PLAINTEXT=false`，详情 `signer="甲**"`；Rust `it_03_01` 模拟 `checked_by=registered_by` 齐签返回 `409 03_015_GUARD`；E2E S06 37 断言通过 | **关闭** |
+| `B3-QA-02` 首款门槛 | ① `qa_fin` 对 `vB` `POST /evidence` `condition_key=first_payment, receipt_id=null`；② 随机 `receipt_id`（无 `fin_claim` 表）；③ `POST /actions/ct-contract/{cB}/sm0302-2-a03`；④ 隔离库临时建 `fin_claim` 夹具表，依次提交金额不足 40,000、状态 pending、归属客户不符、归属合同不符（指向 cC）、不存在 UUID；⑤ 合法 approved/50,000/归属 cB+客户 → 再撤销认领后尝试生效 → 恢复后生效 → 重复生效 | ①②④ 均 422 `03_005_BASIS` 且不写 `ct_effect_basis`；③ 409 `03_019_GUARD`，合同 pending、商机 open/`won_amount NULL`；⑤ 合法 200 `ready=true`、依据写 `claim_id` 与 `50000.00`；撤销后生效 409 且仍 pending/open；恢复后 200 active、商机 won/100000.00；重复 `repeated=true` 不再累加 | ① **422 `03_005_BASIS`**；② **422 `03_005_BASIS`**；basis=0；③ **409 `03_019_GUARD`**，DB `cB=pending|NULL`、`opp2=open|NULL`；④ 5 个坏认领**全部 422 `03_005_BASIS`**、basis 仍 0、生效再 409；⑤ 合法认领 **200 `ready=true`**，basis=`claim_ok|50000.00`；撤销后 **409 `03_019_GUARD`**（cB pending、opp2 open）；恢复后 **200 active/1、opp2 won/100000.00**；重复 **200 `repeated=true`**、opp2 仍 `100000.00`；E2E S06 含 UI 禁用/阻断及 B4 夹具正向 | **关闭（S1 门槛）**；B4 真实 `fin_claim` 链路跨批未验，不写成通过 |
+| `B3-QA-03` 待办归属/空结论 | ① `qa_proj1` `A01` `conclusion=""`；② `A01` 带结论领取；③ `qa_proj2` `A02` 带结论+凭据；④ `qa_proj1` `A02` `conclusion=""`+凭据；⑤ 查 DB；⑥ `qa_proj1` 合法 `A02`；⑦ DB 置 `failed` 后 `qa_proj2` `A07`，再 `qa_proj1` `A07` | ① 409；② 200 running owner=proj1；③ 409 `03_033_GUARD`；④ 409 `03_033_GUARD`；任务仍 running/owner=proj1/outcome 不变；⑥ 200 done、outcome=结论；⑦ 他人 409 `03_034_GUARD`、本人 200 pending | ① **409 `03_032_GUARD`**；② **200 running**；③ **409 `03_033_GUARD`**；④ **409 `03_033_GUARD`**，DB `running|proj1|proj1领取`；⑥ **200 done**，DB `done|已上线验收`；⑦ 他人 **409 `03_034_GUARD`**、本人 **200 pending**；E2E S08 18 断言通过 | **关闭** |
+| `B3-QA-04` 变更后商机成交额 | `qa_owner` `POST /versions/{vD}/changes`（减免 `-8000.00`，impact line lD）→ `wf_instance approved` → `qa_owner` `sm0308-1-a01` 消费审批送审 → `qa_fin` `sm0308-1-a04` 生效 → 查合同/版本/变更/商机 → 新幂等键再次 `a04`（当前 `If-Match`） | 新版本 rev2 active 92,000、rev1 `replaced`、`active_revision=2`、`ct_change.new_id` 指向 rev2；`crm_opportunity.won_amount=92000.00`；重复 `repeated=true`，不再建版本/不改金额，`won_amount` 仍 92,000.00 | 合同 `2|active`；版本 `1:replaced:100000.00,2:active:92000.00`；变更 `active|new=v2|rv3`；**opp3 `won|92000.00`**；重复 **200 `repeated=true`**，版本仍 2 条、opp3 仍 **`92000.00`**；E2E S09 断言同值并通过 | **关闭** |
+| `B3-QA-05` 锁定版本编制 | `qa_owner` 对合同 A（draft，vA `locked`，含 `ct_line lA` 与 `ct_quote_use reserved`）`POST /contracts/{cA}/versions`（合法明细体，`If-Match:1`）；查 vA/版本数/占用；E2E S09 经主管审批+处置依据 `A07` 废止后再编制 | 409 `03_003_GUARD`；vA 仍 `locked`、版本数仍 1、报价占用仍 `reserved` 且 `released_at IS NULL`；废止后编制 rev2 draft 成功 | **409 `03_003_GUARD`**；DB `vA=locked|1`、`versions=1`、`quote_use=reserved|NULL`；E2E S09 验证审批废止后新版本 rev2 draft 且原版 `void` | **关闭** |
+
+### 16.4 非阻断观察关闭、回归与残余
+
+- **`B3-QA-06` 审计脱敏（关闭）**：真实探针 `sys_audit` 的 `ct_party_sign` 登记记录 `after.signer="甲**"`，全库审计检查 `changes` 不含明文“甲签署人”（`AUDIT_CONTAINS_PLAINTEXT=false`）；签署详情默认掩码 `signer="甲**"`。
+- **`B3-QA-07` 受限分页（关闭）**：Rust `it_03_05` 与 E2E S09 新断言（插入 25 条 owner 不可见合同且排序靠前，owner `limit=2` 首批仍返回 2 条可见项、`has_more=true`、无空页、游标链完整、不泄露不可见项）。
+- **`B3-QA-08` 掩码金额（关闭）**：`crates/contract/src/mask.rs` 数值类字段固定输出 `***`；单测更新；E2E S09/S12 验证 `fixed_amount/net_amount/tax` 为 `***`，不显示位数。
+- **`B3-QA-09` 模板事件（关闭）**：迁移 0012 允许 `ct_event.version_id NULL`、新增 `template_id`、维度 `template` 与主体检查；`transition_template` 写 `template_activate/template_deactivate` 并关联审计 `history_id`；Rust `it_03_05` 断言 `ct_event WHERE template_id=... AND kind='template_activate'`；E2E S01 通过；独立迁移演练确认列存在、回退随 0011/0012 移除且可重放。
+- **`B3-QA-10` 证据可复现（关闭）**：04 共享证据 `gitCommit=a29421b`、`gitDirty=false`、13/13、223 断言、30 截图，`a29421b..93c5764` 仅 `docs/PROGRESS.md`；本轮在 `93c5764` 干净树独立复跑同得 13/13、223、30、`gitDirty=false`。环境注意：本机 `playwright-core` 在 `http://127.0.0.1` 下对 `Secure` Cookie 直连 APIRequestContext 不发送，故复跑统一使用 `http://localhost` 三基址（与上轮说明一致）；不影响页面/接口结论。
+- **既有通过项回归（全过）**：
+  - 权限/隔离：纯 `org_admin` 列表 `403 FORBIDDEN`；`auditor` 列表 `200`、写动作 `403 FORBIDDEN`；E2E S02/S13 跨主体/只读/跨站通过。
+  - If-Match：`qa_mgr2` 对 active 合同 `sm0302-2-a04` 缺 `If-Match` → `428 VERSION_REQUIRED`、旧版 `999` → `412 STALE_VERSION`、当前版本 → `422 03_020_EVIDENCE`（进入业务校验，与预期一致）。
+  - 客户门户：授权 `scope=["body"]` 列表可见、详情仅 `title/revision` 无 `amount`；更新 `["body","amount","signature"]` 后详情 `amount=1000.00`；`revoked_at` 置位后详情 `403 03_009_REVOKED`、凭据 `409 03_010_DISCLOSURE`、列表空。
+  - 其余：Rust 64 项覆盖生效幂等/分签累加/B2 手工赢单拦截/审批消费与复用拒绝/变更版次差额/字段策略/门户撤权/回退；E2E S03–S13 全过（含 S07 428 刷新、S10 scope 白名单、S11 no-store/跨站/撤权、S12 显式 full/masked/hidden 与禁回填、S13 终止/换版/作废）。
+- **残余（跨批/未做，继续不判通过）**：B4 真实 `fin_claim`/应收/核销/预收/开票/对账/退款/业绩及 §19.1 事件 2–8、§19.2 财务例外、§19.3 财务/验收/工单/维护规则；S2 项目验收；S3 工单；B5 审批中心；B6 客户下载；客户在线确认 TBD-40 与披露收回接口 TBD-49 按产品口径禁用；电签未启用；压测按指令未做；未做部署/生产/备份恢复。
+
+### 16.5 复验后建议与约束
+
+1. **可转「已验收」**：建议 03/04 在 `docs/PROGRESS.md` 将 B3 S1 行由「待验收」转「已验收」，回填三处本复验记录提交哈希与本轮 CI/证据，保持 §19 顺延项明确标注未验（不得写成通过）。
+2. 本轮 QUALITY 复验记录已分别追加并单独提交于 `b3/contract`、`b3/frontend`、`b3/product` 三分支（不改实现、迁移、契约与 PROGRESS 状态；PROGRESS 状态流转由台账负责人按规范完成）。
+3. 未获负责人另行批准前：不合并 `main`、不打 tag、不部署、不压测；B4 接入真实 `fin_claim` 后须按 `PRODUCT.md` C-N05/§19.3 对首款正向链路再做独立验收，不能以本轮临时夹具替代。

@@ -1504,15 +1504,38 @@ pub async fn load_target(
             fill_ct_contract_target(pool, &mut t, cid, now).await?;
         }
         "ct_event" => {
-            let cid: Uuid = sqlx::query_scalar(
-                "SELECT v.contract_id FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE e.id = $1",
-            )
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .map_err(ApiError::internal)?
-            .ok_or_else(ApiError::not_found)?;
-            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+            // 版本维度事件归属合同；模板维度事件（B3-QA-09，version_id 为空）归属模板主体
+            let row: Option<(Option<Uuid>, Option<Uuid>)> =
+                sqlx::query_as("SELECT version_id, template_id FROM ct_event WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let Some((vid, tid)) = row else {
+                return Err(ApiError::not_found());
+            };
+            if let Some(vid) = vid {
+                let cid: Uuid =
+                    sqlx::query_scalar("SELECT contract_id FROM ct_version WHERE id = $1")
+                        .bind(vid)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .ok_or_else(ApiError::not_found)?;
+                fill_ct_contract_target(pool, &mut t, cid, now).await?;
+            } else if let Some(tid) = tid {
+                let entity: Uuid =
+                    sqlx::query_scalar("SELECT entity_id FROM ct_template WHERE id = $1")
+                        .bind(tid)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .ok_or_else(ApiError::not_found)?;
+                t.entity_id = Some(entity);
+                t.shared = true;
+            } else {
+                return Err(ApiError::not_found());
+            }
         }
         "ct_change" => {
             let cid: Uuid = sqlx::query_scalar(

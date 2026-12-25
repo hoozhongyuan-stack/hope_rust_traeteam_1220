@@ -31,6 +31,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "mobile",
         "email",
         "contact",
+        // B3-QA-06：签署人姓名属个人敏感字段，审计/日志统一掩码，禁止明文落库
+        "signer",
     ];
     SENSITIVE.iter().any(|s| k.contains(s))
 }
@@ -83,6 +85,8 @@ pub fn redact_value_for_key(key: &str, value: &Value) -> Value {
                 mask_id_card(s)
             } else if k.contains("bank_account") || k.contains("card_no") {
                 mask_bank_account(s)
+            } else if k.contains("signer") {
+                mask_keep_ends(s, 1, 0, "**")
             } else {
                 "[REDACTED]".to_string()
             };

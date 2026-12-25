@@ -16,6 +16,35 @@ fn mask_name(s: &str) -> String {
     }
 }
 
+/// 金额/数量/税额/比例等数值类字段（PRODUCT 6.8.4 C-M01：屏蔽值不显示位数，统一输出 `***`）。
+fn is_amount_key(k: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "amount", "price", "tax", "delta", "discount", "qty", "quantity", "rate", "ratio",
+        "balance", "fee", "total", "subtotal", "money", "cent",
+    ];
+    KEYS.iter().any(|x| k.contains(x))
+}
+
+fn looks_numeric(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let t = t.strip_prefix('-').unwrap_or(t);
+    let mut dot = false;
+    let mut digit = false;
+    for c in t.chars() {
+        if c.is_ascii_digit() {
+            digit = true;
+        } else if c == '.' && !dot {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    digit
+}
+
 fn mask_text(key: &str, s: &str) -> String {
     let k = key.to_ascii_lowercase();
     if k.contains("email") {
@@ -34,6 +63,10 @@ fn mask_text(key: &str, s: &str) -> String {
         || k.contains("tax_no")
     {
         return hope_core::redact::mask_id_card(s);
+    }
+    // C-M01：金额/数量/税额等数值类字段与数值串掩码为固定 `***`，不暴露位数
+    if is_amount_key(&k) || looks_numeric(s) {
+        return "***".to_string();
     }
     if k.contains("signer")
         || k.contains("name")
@@ -204,7 +237,7 @@ mod tests {
         apply_ct_field_modes(&mut v, &f);
         assert!(v.get("title").is_none());
         assert_eq!(v["signer"], "张三");
-        assert_eq!(v["fixed_amount"], "1***0");
+        assert_eq!(v["fixed_amount"], "***");
         assert!(v["parties"].get("buyer").is_none());
         assert_eq!(v["parties"]["seller"], "本方");
     }
