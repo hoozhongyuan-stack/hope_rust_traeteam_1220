@@ -54,6 +54,7 @@ export default defineConfig({
       include: [
         'shared/utils/**/*.ts',
         'server/utils/public-core.ts',
+        'server/utils/portal-contracts.ts',
         'app/components/**/*.vue',
       ],
       thresholds: {

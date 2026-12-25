@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus'
 import { ArrowDown, Expand, Fold, Switch } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
 import { MODULE1_PAGES, MODULE2_PAGES } from '@/lib/b2Catalog'
+import { MODULE3_PAGES } from '@/lib/b3Catalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -81,6 +82,16 @@ const MENU_GROUPS: MenuGroup[] = [
       perm: p.uiCode === 'UI-02-13' ? undefined : p.anyPerms?.length ? undefined : p.perm,
       anyPerms: p.uiCode === 'UI-02-13' ? ['API-02-105', 'API-02-136'] : p.anyPerms,
       staffOnly: p.uiCode !== 'UI-02-13',
+    })),
+  },
+  {
+    title: '合同管理',
+    items: MODULE3_PAGES.map((p) => ({
+      title: p.name,
+      uiCode: p.uiCode,
+      path: p.path,
+      perm: p.perm,
+      staffOnly: true,
     })),
   },
   {

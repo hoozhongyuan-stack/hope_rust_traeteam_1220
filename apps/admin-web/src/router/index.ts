@@ -2,6 +2,7 @@ import { createRouter, createWebHistory, type RouteRecordRaw, type Router } from
 import { isSafeReturnPath } from '@/lib/validators'
 import { useSessionStore } from '@/stores/session'
 import { b2ChildRoutes } from './b2Routes'
+import { b3ChildRoutes } from './b3Routes'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -111,6 +112,7 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '站点管理与品牌资料', uiCode: 'UI-01-14', permission: 'API-01-083', staffOnly: true },
       },
       ...b2ChildRoutes,
+      ...b3ChildRoutes,
       {
         path: '403',
         name: 'forbidden',
