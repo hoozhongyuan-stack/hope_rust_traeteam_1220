@@ -391,7 +391,7 @@ export async function registerStaffScenariosB(runScenario, F, D) {
     void tCal
   })
 
-  await runScenario('S-STF-AUTO-CLOSE', '真实 Worker 自动关闭与例外：3 工作日到期自动关闭不冒充确认、幂等可重入、P1 与 manual_confirm 例外拦截', {
+  await runScenario('S-STF-AUTO-CLOSE', '真实 Worker 自动关闭与例外：3 工作日到期关闭不冒充确认、幂等可重入、自动关闭重开 422 05_015 零副作用与新建引导、P1/manual_confirm 拦截', {
     uiCodes: ['UI-05-03', 'UI-05-08'],
     kind: '自动关闭/Worker',
   }, async (ctx) => {

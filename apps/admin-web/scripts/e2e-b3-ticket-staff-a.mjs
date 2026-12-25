@@ -469,7 +469,7 @@ export async function registerStaffScenariosA(runScenario, F, D) {
     }
   })
 
-  await runScenario('S-STF-UI05-ELIG', 'UI-05-05 权益与商务：扣次成功、409 05_006_RIGHT_SCOPE 余额不足不伪造成功、取消释放后重核成功、争议禁收费、商务单流转', {
+  await runScenario('S-STF-UI05-ELIG', 'UI-05-05 权益与商务：扣次成功、同键/新键二次核权幂等与 revision=2 递增、409 05_006_RIGHT_SCOPE 余额不足、取消释放、争议禁收费与商务流转', {
     uiCodes: ['UI-05-05'],
     kind: '页面主流程/扣次与商务',
   }, async (ctx) => {
@@ -492,20 +492,29 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       await page.locator('[data-test="scope-result"]').waitFor({ state: 'visible', timeout: 12000 })
       ctx.check('首单核权 result=covered 且可用余额 available 归零', (await page.locator('[data-test="scope-result"]').getAttribute('data-result')) === 'covered' && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', await page.locator('[data-test="scope-result-available"]').innerText())
 
-      // 1b. S3-FIX-02：同一幂等键二次核权（UI 不改表单重复点击 → keyFor 指纹相同 → 同键重放快照）返回原 scope_id/available 不重复扣次
+      // 1b. S3-FIX-02：同一幂等键二次核权（原样重放 UI 首次核权请求的 Idempotency-Key 与 If-Match）返回原 scope_id/available 不重复扣次
+      ctx.note('前端 http.ts 设计：写请求 2xx 成功后重置该 scope 幂等键缓存，下一次用户主动点击生成新 Idempotency-Key；同一幂等键重放发生在未收到首响应/显式原键重放时。')
       const scopeIdA = sql(`SELECT id FROM svc_scope WHERE ticket_id='${tA.id}' ORDER BY revision DESC LIMIT 1`)
       const scopeWrites1 = page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`))
-      const firstIdemKeyA = scopeWrites1[scopeWrites1.length - 1]?.headers?.idem || ''
+      const firstWriteA = scopeWrites1[scopeWrites1.length - 1]
+      const firstIdemKeyA = firstWriteA?.headers?.idem || ''
+      const firstIfMatchA = Number(String(firstWriteA?.headers?.ifMatch || '1').replace(/"/g, ''))
       const rvAAfterFirst = dbTicket(tA.id).row_version
-      const sameKeyRespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
-      await clickByTest(page, 'scope-submit-btn')
-      const sameKeyResp = await sameKeyRespP
-      const sameKeyJson = await sameKeyResp.json().catch(() => null)
-      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
-      const sameKeySentIdem = sameKeyResp.request().headers()['idempotency-key'] || ''
+      const replayA = await api(F.ctx.svc, 'POST', `/api/v1/staff/tickets/${tA.id}/scopes`, {
+        body: JSON.parse(firstWriteA.postData || '{}'),
+        version: firstIfMatchA,
+        idemKey: firstIdemKeyA,
+      })
       const scopeCntASame = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tA.id}'`))
-      ctx.check('S3-FIX-02 UI 同一幂等键二次核权：HTTP 200、返回原 scope_id 与原 available(0)、请求头确为同一 Idempotency-Key', sameKeyResp.status() === 200 && sameKeyJson?.data?.scope_id === scopeIdA && String(sameKeyJson?.data?.available) === '0' && sameKeySentIdem !== '' && sameKeySentIdem === firstIdemKeyA, { http: sameKeyResp.status(), scopeId: sameKeyJson?.data?.scope_id, scopeIdA, avail: sameKeyJson?.data?.available, sameKey: sameKeySentIdem === firstIdemKeyA })
-      ctx.check('S3-FIX-02 UI 同一幂等键二次核权零重复扣次：svc_scope 仍 1 行、工单 row_version 不变、页面余额显示 0', scopeCntASame === 1 && dbTicket(tA.id).row_version === rvAAfterFirst && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', { scopeCntASame, rvBefore: rvAAfterFirst, rvAfter: dbTicket(tA.id).row_version })
+      ctx.check('S3-FIX-02 同一幂等键二次核权（原键+原 If-Match 重放 UI 首笔请求）：HTTP 200、返回原 scope_id 与原 available(0)', replayA.status === 200 && replayA.data?.scope_id === scopeIdA && String(replayA.data?.available) === '0' && firstIdemKeyA !== '', { http: replayA.status, scopeId: replayA.data?.scope_id, scopeIdA, avail: replayA.data?.available })
+      ctx.check('S3-FIX-02 同一幂等键二次核权零重复扣次：svc_scope 仍 1 行、工单 row_version 不推进', scopeCntASame === 1 && dbTicket(tA.id).row_version === rvAAfterFirst, { scopeCntASame, rvBefore: rvAAfterFirst, rvAfter: dbTicket(tA.id).row_version })
+
+      // UI 上再次点击提交（新幂等键）验证界面重复核权展示同样幂等且不伪造扣次
+      const uiReclickP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tA.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
+      await clickByTest(page, 'scope-submit-btn')
+      const uiReclickResp = await uiReclickP
+      await page.locator('[data-test="scope-result"][data-result="covered"]').waitFor({ state: 'visible', timeout: 10000 })
+      ctx.check('S3-FIX-02 UI 重复点击核权按钮：HTTP 200 且页面仍展示原 available(0) 成功态、svc_scope 仍 1 行', uiReclickResp.status() === 200 && Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tA.id}'`)) === 1 && (await page.locator('[data-test="scope-result-available"] b').innerText()).trim() === '0', { http: uiReclickResp.status(), scopeCnt: Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tA.id}'`)) })
 
       // 1c. S3-FIX-02：新幂等键在已有 covered 行上再次核权（修改核权依据使 body 指纹变化 → 新键进入 verify_scope 解码既有 revision）
       await fillByTest(page, 'scope-reason-input', '首单使用客户单次服务权益合同进行扣次（新幂等键二次核权复核）')
@@ -604,13 +613,17 @@ export async function registerStaffScenariosA(runScenario, F, D) {
       await page.locator('[data-test="elig-tabs"] .el-tabs__item').filter({ hasText: '服务权益核实与快照' }).first().click()
       await page.locator('[data-test="scope-submit-btn"]').waitFor({ state: 'visible', timeout: 8000 })
       const d1ScopeId = sql(`SELECT id FROM svc_scope WHERE ticket_id='${tD.id}' AND revision=1`)
-      const dDisputedWritesBefore = page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`)).length
-      const dSameKeyRespP = page.waitForResponse((r) => r.url().endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`) && r.request().method() === 'POST', { timeout: 15000 })
-      await clickByTest(page, 'scope-submit-btn')
-      const dSameKeyResp = await dSameKeyRespP
-      const dSameKeyJson = await dSameKeyResp.json().catch(() => null)
+      const dWrites1 = page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`))
+      const firstWriteD = dWrites1[dWrites1.length - 1]
+      const firstIfMatchD = Number(String(firstWriteD?.headers?.ifMatch || '1').replace(/"/g, ''))
+      const rvDAfterFirst = dbTicket(tD.id).row_version
+      const dSameKeyResp = await api(F.ctx.svc, 'POST', `/api/v1/staff/tickets/${tD.id}/scopes`, {
+        body: JSON.parse(firstWriteD.postData || '{}'),
+        version: firstIfMatchD,
+        idemKey: firstWriteD.headers.idem,
+      })
       const dAfterSameKeyCnt = Number(sql(`SELECT count(*) FROM svc_scope WHERE ticket_id='${tD.id}'`))
-      ctx.check('S3-FIX-02 disputed 同幂等键重放返回原 scope_id 与 available(0) 且不新增行', dSameKeyResp.status() === 200 && dSameKeyJson?.data?.scope_id === d1ScopeId && String(dSameKeyJson?.data?.available) === '0' && dAfterSameKeyCnt === 1 && page.__reqLog.writes.filter((w) => w.url.endsWith(`/api/v1/staff/tickets/${tD.id}/scopes`)).length === dDisputedWritesBefore + 1, { http: dSameKeyResp.status(), scopeId: dSameKeyJson?.data?.scope_id, dAfterSameKeyCnt })
+      ctx.check('S3-FIX-02 disputed 同一幂等键二次核权返回原 scope_id 与 available(0) 且不新增行、不推进 row_version', dSameKeyResp.status === 200 && dSameKeyResp.data?.scope_id === d1ScopeId && String(dSameKeyResp.data?.available) === '0' && dAfterSameKeyCnt === 1 && dbTicket(tD.id).row_version === rvDAfterFirst, { http: dSameKeyResp.status, scopeId: dSameKeyResp.data?.scope_id, dAfterSameKeyCnt })
 
       const assetUuid = crypto.randomUUID()
       await fillByTest(page, 'scope-asset-input', assetUuid)
