@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory, type RouteRecordRaw, type Router } from 'vue-router'
 import { isSafeReturnPath } from '@/lib/validators'
 import { useSessionStore } from '@/stores/session'
+import { b2ChildRoutes } from './b2Routes'
+import { b3ChildRoutes } from './b3Routes'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -8,6 +10,7 @@ declare module 'vue-router' {
     title?: string
     uiCode?: string
     permission?: string
+    anyPermissions?: string[]
     staffOnly?: boolean
   }
 }
@@ -105,9 +108,11 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'settings/sites',
         name: 'settings-sites',
-        component: () => import('@/views/settings/SitesView.vue'),
-        meta: { title: '站点管理与品牌资料', uiCode: 'UI-01-14', permission: 'API-01-083' },
+        redirect: (to) => ({ path: '/cms/sites', query: to.query }),
+        meta: { title: '站点管理与品牌资料', uiCode: 'UI-01-14', permission: 'API-01-083', staffOnly: true },
       },
+      ...b2ChildRoutes,
+      ...b3ChildRoutes,
       {
         path: '403',
         name: 'forbidden',
@@ -160,6 +165,9 @@ export function createAppRouter(history = createWebHistory()): Router {
     }
 
     if (to.meta.permission && !session.can(to.meta.permission)) {
+      return { path: '/403', query: { from: to.fullPath }, replace: true }
+    }
+    if (to.meta.anyPermissions?.length && !to.meta.anyPermissions.some((p) => session.can(p))) {
       return { path: '/403', query: { from: to.fullPath }, replace: true }
     }
     if (to.meta.staffOnly && session.me?.realm !== 'staff') {

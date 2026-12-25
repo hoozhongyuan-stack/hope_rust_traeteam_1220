@@ -10,3 +10,7 @@ coverage/
 .vite/
 *.tsbuildinfo
 artifacts/
+.nuxt/
+.output/
+.nitro/
+.data/
