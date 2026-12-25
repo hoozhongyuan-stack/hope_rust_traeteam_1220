@@ -1065,7 +1065,7 @@ pub async fn verify_scope(
             .flatten();
     ensure_supervisor(tx, ctx, t.group_id.or(cat_group), "05_006_RIGHT_SCOPE").await?;
 
-    let existing: Option<(Uuid, String, Uuid, Option<Uuid>, Value)> = sqlx::query_as(
+    let existing: Option<(Uuid, String, i32, Option<Uuid>, Value)> = sqlx::query_as(
         "SELECT id, result, revision, contract_id, basis FROM svc_scope WHERE ticket_id = $1 ORDER BY revision DESC LIMIT 1",
     )
     .bind(ticket_id)

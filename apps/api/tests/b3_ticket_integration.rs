@@ -336,6 +336,7 @@ async fn login_customer(app: &Router, login: &str, password: &str) -> Resp {
 
 struct StaffFixture {
     employee_id: Uuid,
+    account_id: Uuid,
     token: String,
 }
 
@@ -387,9 +388,9 @@ async fn create_staff(env: &TestEnv, label: &str, role_code: &str) -> StaffFixtu
     let token = login_staff(&env.app, &login, "Admin#12345")
         .await
         .unwrap_or_else(|e| panic!("staff login {label}: {e:?}"));
-    let _ = acc;
     StaffFixture {
         employee_id: emp,
+        account_id: acc,
         token,
     }
 }
@@ -2367,5 +2368,741 @@ async fn it_05_06_migration_rollback_preserves_b1_b2_b3() {
             .unwrap();
     assert_eq!(svc_rules_restored, svc_rules);
     migrator.close().await;
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-05-07：A04–A09 动作入口双层拒绝（默认 IAM 403；临时 allow 后处理器 422）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_05_07_action_whitelist_iam_403_and_handler_422() {
+    let env = TestEnv::setup().await;
+    let svc = create_staff(&env, "svc", "project_service").await;
+    let worker = create_staff(&env, "worker", "project_service").await;
+    let auditor = create_staff(&env, "auditor", "auditor").await;
+    let (group_id, category_id, _) = setup_defs(&env, &svc, &worker, false).await;
+    let customer_id = Uuid::new_v4();
+    let contact_id = seed_contact(&env, customer_id).await;
+    let (ticket_id, rv0) = create_ticket_staff(
+        &env,
+        &svc,
+        customer_id,
+        contact_id,
+        category_id,
+        "动作白名单双层拒绝",
+        "普通",
+    )
+    .await;
+    let _ = group_id;
+    let trans_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM svc_transition WHERE ticket_id = $1")
+            .bind(ticket_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+
+    // 越权：只读审计角色无 svc_ticket 写动作，IAM 第一层 403 且零状态变更
+    let denied = call(
+        &env,
+        &auditor.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/sm0505-1-a01"),
+        Some(action_body("越权受理")),
+        Some(rv0),
+    )
+    .await;
+    assert_eq!(
+        denied.status, 403,
+        "只读角色越权动作应 403: {}",
+        denied.body
+    );
+
+    // 负向 428/412：合法动作缺 If-Match 或旧版时由服务端版本校验拒绝
+    let no_match = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/sm0505-1-a01"),
+        Some(action_body("缺版本")),
+        None,
+    )
+    .await;
+    assert_eq!(no_match.status, 428, "缺 If-Match: {}", no_match.body);
+    assert_eq!(no_match.body["code"], "VERSION_REQUIRED");
+    let stale = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/sm0505-1-a01"),
+        Some(action_body("旧版本")),
+        Some(rv0 + 99),
+    )
+    .await;
+    assert_eq!(stale.status, 412, "旧 If-Match: {}", stale.body);
+    assert_eq!(stale.body["code"], "STALE_VERSION");
+    assert_eq!(row_version(&env, "svc_ticket", ticket_id).await, rv0);
+
+    // 默认角色（project_service）的 IAM 规则仅种子 A01/A02/A03/A10/A11；
+    // A04–A09 非正式动作端点，保守保持 IAM 第一层 403（不放宽鉴权）
+    for act in [
+        "sm0505-1-a04",
+        "sm0505-1-a05",
+        "sm0505-1-a06",
+        "sm0505-1-a07",
+        "sm0505-1-a08",
+        "sm0505-1-a09",
+    ] {
+        let resp = call(
+            &env,
+            &svc.token,
+            Method::POST,
+            &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/{act}"),
+            Some(action_body("按钮外动作")),
+            Some(rv0),
+        )
+        .await;
+        assert_eq!(resp.status, 403, "{act} 默认应被 IAM 拒绝: {}", resp.body);
+        assert_eq!(row_version(&env, "svc_ticket", ticket_id).await, rv0);
+    }
+
+    // 模拟临时账户级 allow 规则穿过 IAM 后，处理器白名单仍统一 422 05_030_STATE（第二层防线）
+    for act in [
+        "sm0505-1-a04",
+        "sm0505-1-a05",
+        "sm0505-1-a06",
+        "sm0505-1-a07",
+        "sm0505-1-a08",
+        "sm0505-1-a09",
+    ] {
+        sqlx::query(
+            "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1, 'svc_ticket', $2, 'allow', 'all_authorized', '{}'::jsonb, '{}'::jsonb, $3)",
+        )
+        .bind(svc.account_id)
+        .bind(act)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let resp = call(
+            &env,
+            &svc.token,
+            Method::POST,
+            &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/{act}"),
+            Some(action_body("穿过 IAM 的按钮外动作")),
+            Some(rv0),
+        )
+        .await;
+        assert_eq!(
+            resp.status, 422,
+            "{act} 穿过 IAM 后处理器应 422: {}",
+            resp.body
+        );
+        assert_eq!(resp.body["code"], "05_030_STATE");
+        sqlx::query(
+            "DELETE FROM iam_rule WHERE account_id = $1 AND resource = 'svc_ticket' AND action = $2",
+        )
+        .bind(svc.account_id)
+        .bind(act)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        row_version(&env, "svc_ticket", ticket_id).await,
+        rv0,
+        "A04–A09 拒绝不得改写工单"
+    );
+    let trans_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM svc_transition WHERE ticket_id = $1")
+            .bind(ticket_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(trans_after, trans_before, "被拒动作不得产生状态轨迹");
+    let restored = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{ticket_id}/sm0505-1-a04"),
+        Some(action_body("清理后复核")),
+        Some(rv0),
+    )
+    .await;
+    assert_eq!(restored.status, 403, "清理临时规则后应恢复默认 403");
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-05-08：自动关闭工单门户重开口径、7 日边界、SLA 边界与门户 scope 负向
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_05_08_auto_close_reopen_contract_boundary_and_portal_scope() {
+    let env = TestEnv::setup().await;
+    let svc = create_staff(&env, "svc", "project_service").await;
+    let worker = create_staff(&env, "worker", "project_service").await;
+    let (group_id, category_id, _) = setup_defs(&env, &svc, &worker, false).await;
+    let customer_id = Uuid::new_v4();
+    let (_, _, cookie_sub) = create_customer_member(
+        &env,
+        &format!("buyer-{}", env.suffix),
+        customer_id,
+        &[],
+        false,
+    )
+    .await;
+    let (_, _, cookie_other) = create_customer_member(
+        &env,
+        &format!("other-{}", env.suffix),
+        customer_id,
+        &[],
+        false,
+    )
+    .await;
+    let customer_b = Uuid::new_v4();
+    let (_, _, cookie_b) = create_customer_member(
+        &env,
+        &format!("buyerb-{}", env.suffix),
+        customer_b,
+        &[],
+        false,
+    )
+    .await;
+    let (contract_id, _vid, line_id) = seed_contract(
+        &env,
+        customer_id,
+        json!({"quota": 10, "unit": "count"}),
+        json!({}),
+    )
+    .await;
+
+    // 工单 1：门户提交 + 3 工作日自动关闭（Worker 到期边界 + 幂等可重入）
+    let p1 = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        "/api/v1/portal/tickets",
+        Some(json!({"category_id": category_id, "title": "自动关闭重开口径", "details": "页面 502 无法访问", "urgency": "普通"})),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(p1.status, 200, "portal create t1: {}", p1.body);
+    let t1 = Uuid::parse_str(p1.data()["id"].as_str().unwrap()).unwrap();
+    goto_working(&env, &svc, &worker, t1, contract_id, line_id, group_id).await;
+    let rv = row_version(&env, "svc_ticket", t1).await;
+    let sol = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t1}/solutions"),
+        Some(json!({"cause": "配置错误", "solution": "修正配置", "verification": "验证通过", "proof_id": null, "release_id": null})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(sol.status, 200, "solution: {}", sol.body);
+    let sol_id = Uuid::parse_str(sol.data()["solution_id"].as_str().unwrap()).unwrap();
+    let close_due = DateTime::parse_from_rfc3339(sol.data()["close_due"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let c_before =
+        hope_ticket::worker::run_ticket_worker(&env.pool, close_due - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+    assert_eq!(c_before, 0, "到期前 1 秒不得自动关闭");
+    let c_due =
+        hope_ticket::worker::run_ticket_worker(&env.pool, close_due + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+    assert_eq!(c_due, 1, "到期边界应自动关闭");
+    let c_again =
+        hope_ticket::worker::run_ticket_worker(&env.pool, close_due + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+    assert_eq!(c_again, 0, "Worker 重复执行幂等");
+    let (status, response, close_type): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT t.status, s.response, s.close_type FROM svc_ticket t JOIN svc_solution s ON s.ticket_id = t.id WHERE t.id = $1 AND s.id = $2",
+    )
+    .bind(t1)
+    .bind(sol_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "closed");
+    assert!(response.is_none(), "自动关闭不冒充客户确认");
+    assert_eq!(close_type.as_deref(), Some("automatic"));
+
+    // 门户 scope 负向：同企业非提交人无披露 / 跨企业成员均不可见，重开同受 422 约束
+    let other_view = portal_call(
+        &env,
+        &cookie_other,
+        Method::GET,
+        &format!("/api/v1/portal/tickets/{t1}"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        other_view.status, 422,
+        "无披露同企业成员: {}",
+        other_view.body
+    );
+    assert_eq!(other_view.body["code"], "05_004_TICKET_HIDDEN");
+    let b_view = portal_call(
+        &env,
+        &cookie_b,
+        Method::GET,
+        &format!("/api/v1/portal/tickets/{t1}"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(b_view.status, 422, "跨企业成员: {}", b_view.body);
+    assert_eq!(b_view.body["code"], "05_004_TICKET_HIDDEN");
+    let rv1 = row_version(&env, "svc_ticket", t1).await;
+    let reopen_body1 = json!({"solution_id": sol_id, "reason": "同一问题复发"});
+    let other_reopen = portal_call(
+        &env,
+        &cookie_other,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/reopen"),
+        Some(reopen_body1.clone()),
+        Some(rv1),
+        None,
+    )
+    .await;
+    assert_eq!(
+        other_reopen.status, 422,
+        "未获披露成员重开: {}",
+        other_reopen.body
+    );
+    assert_eq!(other_reopen.body["code"], "05_015_NEW_TICKET_REQUIRED");
+    let b_reopen = portal_call(
+        &env,
+        &cookie_b,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/reopen"),
+        Some(reopen_body1.clone()),
+        Some(rv1),
+        None,
+    )
+    .await;
+    assert_eq!(b_reopen.status, 422, "跨企业重开: {}", b_reopen.body);
+    assert_eq!(b_reopen.body["code"], "05_015_NEW_TICKET_REQUIRED");
+    assert_eq!(row_version(&env, "svc_ticket", t1).await, rv1);
+
+    // 提交人可见已关闭；缺/旧 If-Match 返回 428/412
+    let sub_view = portal_call(
+        &env,
+        &cookie_sub,
+        Method::GET,
+        &format!("/api/v1/portal/tickets/{t1}"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sub_view.status, 200, "提交人查看: {}", sub_view.body);
+    assert_eq!(sub_view.data()["status"], "closed");
+    let no_match = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/reopen"),
+        Some(reopen_body1.clone()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(no_match.status, 428, "缺 If-Match: {}", no_match.body);
+    assert_eq!(no_match.body["code"], "VERSION_REQUIRED");
+    let stale = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/reopen"),
+        Some(reopen_body1.clone()),
+        Some(rv1 + 20),
+        None,
+    )
+    .await;
+    assert_eq!(stale.status, 412, "旧 If-Match: {}", stale.body);
+    assert_eq!(stale.body["code"], "STALE_VERSION");
+
+    // 缺陷②修复：自动关闭工单 response IS NULL，7 日内重开返回契约 422 05_015（此前 500 INTERNAL）
+    let clocks_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM svc_clock WHERE ticket_id = $1")
+            .bind(t1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let auto_reopen = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/reopen"),
+        Some(reopen_body1),
+        Some(rv1),
+        None,
+    )
+    .await;
+    assert_eq!(
+        auto_reopen.status, 422,
+        "自动关闭未经客户确认不得重开: {}",
+        auto_reopen.body
+    );
+    assert_eq!(auto_reopen.body["code"], "05_015_NEW_TICKET_REQUIRED");
+    let (status_after, rv_after): (String, i64) =
+        sqlx::query_as("SELECT status, row_version FROM svc_ticket WHERE id = $1")
+            .bind(t1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after, "closed", "失败重开不得改变状态");
+    assert_eq!(rv_after, rv1, "失败重开不得推进版本");
+    let clocks_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM svc_clock WHERE ticket_id = $1")
+            .bind(t1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(clocks_after, clocks_before, "失败重开不得新增时钟");
+
+    // 工单 2：门户提交，客户确认关闭（response='confirmed'）后的 7 自然日边界与幂等重放
+    let p2 = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        "/api/v1/portal/tickets",
+        Some(json!({"category_id": category_id, "title": "确认关闭重开边界", "details": "页面 502 无法访问", "urgency": "普通"})),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(p2.status, 200, "portal create t2: {}", p2.body);
+    let t2 = Uuid::parse_str(p2.data()["id"].as_str().unwrap()).unwrap();
+    goto_working(&env, &svc, &worker, t2, contract_id, line_id, group_id).await;
+    let rv = row_version(&env, "svc_ticket", t2).await;
+    let sol2 = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t2}/solutions"),
+        Some(json!({"cause": "网络抖动", "solution": "切换备用链路", "verification": "监控恢复", "proof_id": null, "release_id": null})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(sol2.status, 200, "solution2: {}", sol2.body);
+    let sol2_id = Uuid::parse_str(sol2.data()["solution_id"].as_str().unwrap()).unwrap();
+    let rv = row_version(&env, "svc_ticket", t2).await;
+    let fb = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t2}/feedback"),
+        Some(json!({"solution_id": sol2_id, "resolved": true, "reason": "已恢复"})),
+        Some(rv),
+        None,
+    )
+    .await;
+    assert_eq!(fb.status, 200, "feedback: {}", fb.body);
+    assert_eq!(fb.data()["status"], "closed");
+
+    // 超 7 日 1 秒 → 422 05_015
+    sqlx::query("UPDATE svc_solution SET closed_at = $2 WHERE id = $1")
+        .bind(sol2_id)
+        .bind(env.now - chrono::Duration::days(7) - chrono::Duration::seconds(1))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let rv2 = row_version(&env, "svc_ticket", t2).await;
+    let reopen_body2 = json!({"solution_id": sol2_id, "reason": "同一问题复发"});
+    let late = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t2}/reopen"),
+        Some(reopen_body2.clone()),
+        Some(rv2),
+        Some(&key()),
+    )
+    .await;
+    assert_eq!(late.status, 422, "超过 7 日: {}", late.body);
+    assert_eq!(late.body["code"], "05_015_NEW_TICKET_REQUIRED");
+
+    // 恰好 7 自然日边界 → 允许，同幂等键重放返回首响应且不重复写轨迹/时钟
+    sqlx::query("UPDATE svc_solution SET closed_at = $2 WHERE id = $1")
+        .bind(sol2_id)
+        .bind(env.now - chrono::Duration::days(7))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let rv2 = row_version(&env, "svc_ticket", t2).await;
+    let reopen_idem = key();
+    let ok_reopen = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t2}/reopen"),
+        Some(reopen_body2.clone()),
+        Some(rv2),
+        Some(&reopen_idem),
+    )
+    .await;
+    assert_eq!(
+        ok_reopen.status, 200,
+        "恰好 7 日边界应允许重开: {}",
+        ok_reopen.body
+    );
+    assert_eq!(ok_reopen.data()["status"], "working");
+    let replay = portal_call(
+        &env,
+        &cookie_sub,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t2}/reopen"),
+        Some(reopen_body2),
+        Some(rv2),
+        Some(&reopen_idem),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "重开幂等重放: {}", replay.body);
+    assert_eq!(replay.data(), ok_reopen.data());
+    let reopen_trans: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM svc_transition WHERE ticket_id = $1 AND old_status = 'closed' AND new_status = 'working'",
+    )
+    .bind(t2)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(reopen_trans, 1, "幂等重放不得重复写状态轨迹");
+    let scopes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM svc_scope WHERE ticket_id = $1")
+        .bind(t2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(scopes, 1, "重开不重复扣次");
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-05-09：工单权益二次核权 revision 解码、幂等与越权/428/412 负向
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_05_09_scope_reverify_revision_and_negative_paths() {
+    let env = TestEnv::setup().await;
+    let svc = create_staff(&env, "svc", "project_service").await;
+    let worker = create_staff(&env, "worker", "project_service").await;
+    let (_group_id, category_id, _) = setup_defs(&env, &svc, &worker, false).await;
+    let customer_id = Uuid::new_v4();
+    let contact_id = seed_contact(&env, customer_id).await;
+    let (contract_id, _vid, line_id) = seed_contract(
+        &env,
+        customer_id,
+        json!({"quota": 3, "unit": "count"}),
+        json!({}),
+    )
+    .await;
+    let (t1, _) = create_ticket_staff(
+        &env,
+        &svc,
+        customer_id,
+        contact_id,
+        category_id,
+        "重复核权幂等",
+        "普通",
+    )
+    .await;
+    let rv0 = row_version(&env, "svc_ticket", t1).await;
+    let scope_body = json!({"contract_id": contract_id, "right_id": line_id, "asset_id": null, "env_id": null, "reason": "合同内标准服务"});
+
+    // 428/412 负向
+    let no_match = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t1}/scopes"),
+        Some(scope_body.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(no_match.status, 428, "缺 If-Match: {}", no_match.body);
+    assert_eq!(no_match.body["code"], "VERSION_REQUIRED");
+    let stale = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t1}/scopes"),
+        Some(scope_body.clone()),
+        Some(rv0 + 42),
+    )
+    .await;
+    assert_eq!(stale.status, 412, "旧 If-Match: {}", stale.body);
+    assert_eq!(stale.body["code"], "STALE_VERSION");
+
+    // 越权：非组主管（project_service 普通员工）核权 → 403 且不产生扣次行
+    let unauthorized = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t1}/scopes"),
+        Some(scope_body.clone()),
+        Some(rv0),
+    )
+    .await;
+    assert_eq!(
+        unauthorized.status, 403,
+        "非主管核权应拒绝: {}",
+        unauthorized.body
+    );
+    assert_eq!(unauthorized.body["code"], "05_006_RIGHT_SCOPE");
+    let zero_scopes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM svc_scope WHERE ticket_id = $1")
+            .bind(t1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(zero_scopes, 0, "越权核权不得落库扣次");
+
+    // 首次核权成功：扣次至 available=2
+    let idem1 = key();
+    let first = Req::new(Method::POST, format!("/api/v1/staff/tickets/{t1}/scopes"))
+        .bearer(Some(&svc.token))
+        .body(scope_body.clone())
+        .idem_opt(Some(&idem1))
+        .if_match_opt(Some(rv0))
+        .send(&env.app)
+        .await;
+    assert_eq!(first.status, 200, "首次核权: {}", first.body);
+    assert_eq!(first.data()["result"], "covered");
+    assert_eq!(first.data()["available"], "2");
+    let scope_id1 = first.data()["scope_id"].clone();
+
+    // 同幂等键重放返回首响应快照
+    let replay = Req::new(Method::POST, format!("/api/v1/staff/tickets/{t1}/scopes"))
+        .bearer(Some(&svc.token))
+        .body(scope_body.clone())
+        .idem_opt(Some(&idem1))
+        .if_match_opt(Some(rv0))
+        .send(&env.app)
+        .await;
+    assert_eq!(replay.status, 200, "同键重放: {}", replay.body);
+    assert_eq!(replay.data(), first.data());
+
+    // 缺陷③修复：已有 svc_scope 行时用新幂等键再次核权（此前 500 INTERNAL）
+    let rv_after_first = row_version(&env, "svc_ticket", t1).await;
+    let second = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t1}/scopes"),
+        Some(scope_body.clone()),
+        Some(rv_after_first),
+    )
+    .await;
+    assert_eq!(
+        second.status, 200,
+        "已有 svc_scope 行二次核权不得 500: {}",
+        second.body
+    );
+    assert_eq!(second.data()["result"], "covered");
+    assert_eq!(second.data()["scope_id"], scope_id1);
+    assert_eq!(second.data()["available"], "2");
+    let scope_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM svc_scope WHERE ticket_id = $1")
+        .bind(t1)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(scope_rows, 1, "新键二次核权不新增版本、不重复扣次");
+    assert_eq!(
+        row_version(&env, "svc_ticket", t1).await,
+        rv_after_first,
+        "命中已有 covered 不改写工单版本"
+    );
+
+    // 非 covered 历史行再次核权：先 disputed（缺资产），再带资产核权生成 revision=2 并扣次
+    let customer2 = Uuid::new_v4();
+    let contact2 = seed_contact(&env, customer2).await;
+    let (contract2, _v2, line2) = seed_contract(
+        &env,
+        customer2,
+        json!({"quota": 2, "unit": "count", "asset_required": true}),
+        json!({}),
+    )
+    .await;
+    let (td, _) = create_ticket_staff(
+        &env,
+        &svc,
+        customer2,
+        contact2,
+        category_id,
+        "争议后复核",
+        "普通",
+    )
+    .await;
+    let rvd = row_version(&env, "svc_ticket", td).await;
+    let d1 = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{td}/scopes"),
+        Some(json!({"contract_id": contract2, "right_id": line2, "asset_id": null, "env_id": null, "reason": "缺少资产"})),
+        Some(rvd),
+    )
+    .await;
+    assert_eq!(d1.status, 200, "首次争议: {}", d1.body);
+    assert_eq!(d1.data()["result"], "disputed");
+    assert_eq!(d1.data()["available"], "0");
+    let rvd1 = row_version(&env, "svc_ticket", td).await;
+    let asset_id = Uuid::new_v4();
+    let d2 = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{td}/scopes"),
+        Some(json!({"contract_id": contract2, "right_id": line2, "asset_id": asset_id, "env_id": null, "reason": "补齐资产后复核"})),
+        Some(rvd1),
+    )
+    .await;
+    assert_eq!(
+        d2.status, 200,
+        "已有 disputed 行再次核权不得 500: {}",
+        d2.body
+    );
+    assert_eq!(d2.data()["result"], "covered");
+    assert_eq!(d2.data()["available"], "1");
+    assert_ne!(d2.data()["scope_id"], d1.data()["scope_id"]);
+    let revisions: Vec<i32> =
+        sqlx::query_scalar("SELECT revision FROM svc_scope WHERE ticket_id = $1 ORDER BY revision")
+            .bind(td)
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(revisions, vec![1, 2], "非 covered 二次核权应递增 revision");
+
+    // 再次新键核权命中最新 covered，返回同 scope_id 且不重复扣次
+    let rvd2 = row_version(&env, "svc_ticket", td).await;
+    let d3 = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{td}/scopes"),
+        Some(json!({"contract_id": contract2, "right_id": line2, "asset_id": asset_id, "env_id": null, "reason": "重复复核"})),
+        Some(rvd2),
+    )
+    .await;
+    assert_eq!(d3.status, 200, "第三次核权: {}", d3.body);
+    assert_eq!(d3.data()["scope_id"], d2.data()["scope_id"]);
+    assert_eq!(d3.data()["available"], "1");
+    let td_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM svc_scope WHERE ticket_id = $1")
+        .bind(td)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(td_rows, 2, "命中最新 covered 不再新增 revision");
     env.cleanup().await;
 }
