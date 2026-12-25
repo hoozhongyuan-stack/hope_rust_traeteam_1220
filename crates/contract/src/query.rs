@@ -314,7 +314,7 @@ pub async fn list_records(
         if pos as i64 >= limit {
             break;
         }
-        let value: Value = row.try_get("row").map_err(ApiError::internal)?;
+        let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
         let id = value
             .get("id")
             .and_then(Value::as_str)
@@ -334,6 +334,8 @@ pub async fn list_records(
         };
         let decision = evaluate(principal, &rules, &target, spec.resource, "list", now);
         if decision.allowed {
+            // 字段级裁剪与默认掩码（field_modes + 合同个人字段），列表响应与详情一致
+            crate::mask::apply_ct_field_modes(&mut value, &decision.fields);
             items.push(value);
         }
     }
@@ -370,7 +372,7 @@ pub async fn get_record(
     let target = hope_iam::load_target(pool, spec.resource, id, now)
         .await
         .map_err(|_| hidden())?;
-    match hope_iam::authorize_or_deny(
+    let decision = match hope_iam::authorize_or_deny(
         pool,
         trace_key,
         principal,
@@ -381,10 +383,10 @@ pub async fn get_record(
     )
     .await
     {
-        Ok(_) => {}
+        Ok(d) => d,
         Err(e) if e.status == 403 => return Err(hidden()),
         Err(e) => return Err(e),
-    }
+    };
     let sql = format!(
         "SELECT to_jsonb(x) AS row FROM (SELECT {} FROM {} t WHERE t.id = $1) x",
         spec.detail_cols, spec.table
@@ -395,6 +397,8 @@ pub async fn get_record(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(hidden)?;
-    let value: Value = row.try_get("row").map_err(ApiError::internal)?;
+    let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
+    // 字段级裁剪与默认掩码（field_modes + 合同个人字段）
+    crate::mask::apply_ct_field_modes(&mut value, &decision.fields);
     Ok(value)
 }

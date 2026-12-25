@@ -1,4 +1,4 @@
-use bigdecimal::BigDecimal;
+use bigdecimal::{BigDecimal, RoundingMode};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use hope_core::{ApiError, AppResult, TargetObject, find_transition};
 use hope_iam::{WriteCtx, check_if_match};
@@ -635,6 +635,45 @@ pub async fn create_contract(
 // ---------------------------------------------------------------------------
 // API-03-003 编制合同版本（报价占用、金额定点、节点校验、版本重审）
 // ---------------------------------------------------------------------------
+
+/// 变更生效生成新版本时的原版本快照（SM0308-1-A04 / 03.08 `new_id`）。
+#[derive(Debug, FromRow)]
+struct ChangeBaseVersion {
+    id: Uuid,
+    template_id: Option<Uuid>,
+    author_id: Uuid,
+    parties: Value,
+    valid_from: Option<NaiveDate>,
+    valid_until: Option<NaiveDate>,
+    effective_rule: Value,
+    requirements: Value,
+    payment_terms: Value,
+    service_terms: Value,
+    fixed_amount: BigDecimal,
+    signed_file_id: Option<Uuid>,
+}
+
+#[derive(Debug, FromRow)]
+struct ChangeBaseLine {
+    id: Uuid,
+    line_no: i32,
+    stable_key: Uuid,
+    quote_line_id: Option<Uuid>,
+    product_id: Option<Uuid>,
+    edition_id: Option<Uuid>,
+    title: String,
+    pricing: String,
+    unit: String,
+    qty: BigDecimal,
+    unit_price: BigDecimal,
+    max_qty: Option<BigDecimal>,
+    discount: BigDecimal,
+    tax_rate: BigDecimal,
+    amount: BigDecimal,
+    gift: bool,
+    work_scope: Value,
+    due_on: Option<NaiveDate>,
+}
 
 type QuoteLineRow = (
     Uuid,
@@ -2583,7 +2622,7 @@ pub async fn transition_contract(
                 r#"
                 SELECT COUNT(*) FROM ct_delivery_job j JOIN ct_line l ON l.id = j.line_id
                 JOIN ct_version v ON v.id = l.version_id
-                WHERE v.contract_id = $1 AND v.state = 'active' AND j.state <> 'done'
+                WHERE v.contract_id = $1 AND v.state IN ('active', 'replaced') AND j.state <> 'done'
                 "#,
             )
             .bind(id)
@@ -3438,7 +3477,42 @@ pub async fn transition_change(
             }))
         }
         "sm0308-1-a04" => {
-            // 生效：signing → active；原版未变且签署条件满足，按差额更新（不重复计整单）
+            // 生效：signing → active；同事务生成新版本（原版转 replaced）、按差额更新、差额事实与版本号一致。
+            // 幂等：已生效的变更重复确认返回原结果，不重复生成版本/事件/通知、不重复累计差额。
+            if change.3 == "active" {
+                let new_id: Option<Uuid> =
+                    sqlx::query_scalar("SELECT new_id FROM ct_change WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                let new_revision: Option<i32> = match new_id {
+                    Some(vid) => {
+                        sqlx::query_scalar("SELECT revision FROM ct_version WHERE id = $1")
+                            .bind(vid)
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?
+                    }
+                    None => None,
+                };
+                let effect_event: Option<Uuid> =
+                    sqlx::query_scalar("SELECT id FROM ct_event WHERE event_key = $1")
+                        .bind(format!("ct_change:{id}:effect"))
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                return Ok(json!({
+                    "id": id,
+                    "status": "active",
+                    "row_version": change.7,
+                    "action_code": act,
+                    "history_id": effect_event.unwrap_or(Uuid::nil()),
+                    "new_version_id": new_id,
+                    "new_revision": new_revision,
+                    "repeated": true
+                }));
+            }
             let edge = find_transition(&SM0308_1, &change.3, &act)
                 .ok_or_else(|| ApiError::state_conflict("03_030_STATE", "当前变更状态无适用边"))?;
             if old_version.2 != "active"
@@ -3452,6 +3526,22 @@ pub async fn transition_change(
             }
             if evidence_ids.is_empty() {
                 return Err(ApiError::guard("03_030_GUARD", "缺少签署条件满足依据"));
+            }
+            // 目标版本号冲突：同合同已存在下一修订号（草稿/已废止等）→ 409 需重新核对
+            let new_revision = old_version.1 + 1;
+            let revision_conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM ct_version WHERE contract_id = $1 AND revision = $2)",
+            )
+            .bind(contract.id)
+            .bind(new_revision)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            if revision_conflict {
+                return Err(ApiError::guard(
+                    "03_030_GUARD",
+                    "目标版本号已存在，需重新核对差异",
+                ));
             }
             let mut approval_id = change.6;
             if approval_id.is_none() {
@@ -3471,12 +3561,241 @@ pub async fn transition_change(
                     .await?,
                 );
             }
+            // 读取原版本与标的明细快照
+            let base = sqlx::query_as::<_, ChangeBaseVersion>(
+                r#"
+                SELECT id, template_id, author_id, parties, valid_from, valid_until,
+                       effective_rule, requirements, payment_terms, service_terms,
+                       fixed_amount, signed_file_id
+                FROM ct_version WHERE id = $1
+                "#,
+            )
+            .bind(old_version.0)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            let base_lines = sqlx::query_as::<_, ChangeBaseLine>(
+                r#"
+                SELECT id, line_no, stable_key, quote_line_id, product_id, edition_id, title, pricing, unit,
+                       qty, unit_price, max_qty, discount, tax_rate, amount, gift, work_scope, due_on
+                FROM ct_line WHERE version_id = $1 ORDER BY line_no
+                "#,
+            )
+            .bind(old_version.0)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            if base_lines.is_empty() {
+                return Err(ApiError::guard(
+                    "03_030_GUARD",
+                    "原版本缺少标的明细，无法生成新版本",
+                ));
+            }
+            let impact_line_ids: Vec<Uuid> = change
+                .5
+                .get("line_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target_idx = base_lines
+                .iter()
+                .position(|l| impact_line_ids.contains(&l.id))
+                .or_else(|| base_lines.iter().position(|l| !is_floating(&l.pricing)))
+                .or(Some(0));
+            // 计算新版本标的：差额作用于受影响行（或首行固定行），金额为负或调整赠送行 → 409
+            let mut computed_lines: Vec<(ChangeBaseLine, BigDecimal, BigDecimal, BigDecimal)> =
+                Vec::new();
+            let mut fixed = BigDecimal::from(0);
+            let mut estimated = BigDecimal::from(0);
+            let mut net_sum = BigDecimal::from(0);
+            let mut tax_sum = BigDecimal::from(0);
+            for (idx, l) in base_lines.into_iter().enumerate() {
+                let mut amount = l.amount.clone();
+                let mut unit_price = l.unit_price.clone();
+                if change.4 != 0 && Some(idx) == target_idx {
+                    amount = round2(&(amount + change.4.clone()));
+                    if amount < 0 {
+                        return Err(ApiError::guard("03_030_GUARD", "差额超出标的金额"));
+                    }
+                    if l.gift && amount != 0 {
+                        return Err(ApiError::guard("03_030_GUARD", "赠送行不可调整差额"));
+                    }
+                    unit_price =
+                        (amount.clone() / l.qty.clone()).with_scale_round(6, RoundingMode::HalfUp);
+                }
+                let denom = BigDecimal::from(1) + l.tax_rate.clone();
+                let net = round2(&(amount.clone() / denom));
+                let tax = round2(&(amount.clone() - net.clone()));
+                let floating = is_floating(&l.pricing);
+                if floating {
+                    estimated += amount.clone();
+                } else {
+                    fixed += amount.clone();
+                    net_sum += net.clone();
+                    tax_sum += tax.clone();
+                }
+                computed_lines.push((l, amount, unit_price, tax));
+            }
+            let new_fixed = round2(&fixed);
+            let new_estimated = round2(&estimated);
+            let new_net = round2(&net_sum);
+            let new_tax = round2(&tax_sum);
+            if new_fixed != new_net.clone() + new_tax.clone() {
+                return Err(ApiError::guard(
+                    "03_030_GUARD",
+                    "差额计算后金额不平，需重新编制版本",
+                ));
+            }
+            // 分期计划联动：正差额计入末期；负差额自末期起依次冲减，不足则拒绝
+            let mut terms = base.payment_terms.clone();
+            let delta_fixed = round2(&(new_fixed.clone() - base.fixed_amount.clone()));
+            if delta_fixed != 0 {
+                let Some(arr) = terms.as_array_mut() else {
+                    return Err(ApiError::guard("03_030_GUARD", "原版本分期计划无效"));
+                };
+                if arr.is_empty() {
+                    return Err(ApiError::guard("03_030_GUARD", "原版本缺少分期计划"));
+                }
+                if delta_fixed > 0 {
+                    let last = arr.last_mut().expect("non-empty");
+                    let old_amt: BigDecimal = last
+                        .get("amount")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| BigDecimal::from(0));
+                    last["amount"] = json!(money(&round2(&(old_amt + delta_fixed.clone()))));
+                } else {
+                    let mut need = -delta_fixed.clone();
+                    for t in arr.iter_mut().rev() {
+                        if need == 0 {
+                            break;
+                        }
+                        let old_amt: BigDecimal = t
+                            .get("amount")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| BigDecimal::from(0));
+                        let take = if old_amt < need {
+                            old_amt.clone()
+                        } else {
+                            need.clone()
+                        };
+                        t["amount"] = json!(money(&round2(&(old_amt - take.clone()))));
+                        need = round2(&(need - take));
+                    }
+                    if need != 0 {
+                        return Err(ApiError::guard(
+                            "03_030_GUARD",
+                            "差额超出分期总额，需重新编制版本",
+                        ));
+                    }
+                }
+            }
+            let author = ctx.principal.employee_id.unwrap_or(base.author_id);
+            let new_version_id: Uuid = sqlx::query_scalar(
+                r#"
+                INSERT INTO ct_version
+                    (contract_id, revision, prior_id, template_id, author_id, parties, valid_from, valid_until,
+                     effective_rule, requirements, payment_terms, service_terms, fixed_amount, estimated_amount,
+                     net_amount, tax, discount, approval_id, signed_file_id, state, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, $18, 'draft', $19, $19)
+                RETURNING id
+                "#,
+            )
+            .bind(contract.id)
+            .bind(new_revision)
+            .bind(base.id)
+            .bind(base.template_id)
+            .bind(author)
+            .bind(&base.parties)
+            .bind(base.valid_from)
+            .bind(base.valid_until)
+            .bind(&base.effective_rule)
+            .bind(&base.requirements)
+            .bind(&terms)
+            .bind(&base.service_terms)
+            .bind(&new_fixed)
+            .bind(&new_estimated)
+            .bind(&new_net)
+            .bind(&new_tax)
+            .bind(approval_id)
+            .bind(evidence_ids.first().copied().or(base.signed_file_id))
+            .bind(ctx.now)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            for (l, amount, unit_price, tax) in &computed_lines {
+                sqlx::query(
+                    r#"
+                    INSERT INTO ct_line
+                        (version_id, line_no, stable_key, quote_line_id, product_id, edition_id, title, pricing, unit,
+                         qty, unit_price, max_qty, discount, tax_rate, tax, amount, gift, work_scope, due_on, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
+                    "#,
+                )
+                .bind(new_version_id)
+                .bind(l.line_no)
+                .bind(l.stable_key)
+                .bind(l.quote_line_id)
+                .bind(l.product_id)
+                .bind(l.edition_id)
+                .bind(&l.title)
+                .bind(&l.pricing)
+                .bind(&l.unit)
+                .bind(&l.qty)
+                .bind(unit_price)
+                .bind(&l.max_qty)
+                .bind(&l.discount)
+                .bind(&l.tax_rate)
+                .bind(tax)
+                .bind(amount)
+                .bind(l.gift)
+                .bind(&l.work_scope)
+                .bind(l.due_on)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+            }
+            // 原版 active → replaced（SM0303-1-A05），新版本 draft → active（同合同唯一生效版本）
+            sqlx::query(
+                "UPDATE ct_version SET state = 'replaced', updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(old_version.0)
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            sqlx::query(
+                "UPDATE ct_version SET state = 'active', effective_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(new_version_id)
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            // 合同生效版次指向新版本（后续变更以新版本为基准，旧版本号冲突可检出）
+            sqlx::query(
+                "UPDATE ct_contract SET active_revision = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
+            )
+            .bind(contract.id)
+            .bind(new_revision)
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
             let rv = change.7 + 1;
             sqlx::query(
-                "UPDATE ct_change SET status = $2, approval_id = $3, effective_at = $4, updated_at = $4, row_version = $5 WHERE id = $1",
+                "UPDATE ct_change SET status = $2, new_id = $3, approval_id = $4, effective_at = $5, updated_at = $5, row_version = $6 WHERE id = $1",
             )
             .bind(id)
             .bind(edge.to)
+            .bind(new_version_id)
             .bind(approval_id)
             .bind(ctx.now)
             .bind(rv)
@@ -3492,6 +3811,12 @@ pub async fn transition_change(
                 Some(json!({"status": change.3})),
                 Some(json!({
                     "status": edge.to,
+                    "old_version_id": old_version.0,
+                    "old_revision": old_version.1,
+                    "new_version_id": new_version_id,
+                    "new_revision": new_revision,
+                    "fixed_amount_before": money(&base.fixed_amount),
+                    "fixed_amount_after": money(&new_fixed),
                     "delta": money(&change.4),
                     "impact": change.5,
                     "approval_id": approval_id,
@@ -3517,16 +3842,65 @@ pub async fn transition_change(
                     "change_no": change.1,
                     "contract_id": contract.id,
                     "old_version_id": old_version.0,
+                    "old_revision": old_version.1,
+                    "new_version_id": new_version_id,
+                    "new_revision": new_revision,
+                    "fixed_amount_before": money(&base.fixed_amount),
+                    "fixed_amount_after": money(&new_fixed),
                     "delta": money(&change.4),
                     "impact": change.5,
-                    "reason": input.reason.trim()
+                    "reason": input.reason.trim(),
+                    "approval_id": approval_id
                 }),
                 ctx.now,
                 Some(audit_id),
                 "legal",
             )
             .await?;
-            // 幂等通知：跨批应收/开票调整只写事实与待办，不建应收（B4）
+            write_event(
+                tx,
+                old_version.0,
+                &format!("ct_version:{}:replaced:{new_version_id}", old_version.0),
+                "version_replaced",
+                Some("active"),
+                "replaced",
+                Some(ctx.principal.account_id),
+                None,
+                json!({
+                    "contract_id": contract.id,
+                    "old_revision": old_version.1,
+                    "new_version_id": new_version_id,
+                    "new_revision": new_revision,
+                    "change_id": id
+                }),
+                ctx.now,
+                None,
+                "version",
+            )
+            .await?;
+            write_event(
+                tx,
+                new_version_id,
+                &format!("ct_version:{new_version_id}:change_active"),
+                "version_change_active",
+                Some("draft"),
+                "active",
+                Some(ctx.principal.account_id),
+                evidence_ids.first().copied(),
+                json!({
+                    "contract_id": contract.id,
+                    "change_id": id,
+                    "old_version_id": old_version.0,
+                    "revision": new_revision,
+                    "fixed_amount": money(&new_fixed),
+                    "delta": money(&change.4)
+                }),
+                ctx.now,
+                None,
+                "version",
+            )
+            .await?;
+            // 幂等通知：跨批应收/开票调整只写事实与待办，不建应收（B4）；事实与新旧版本号一致
             write_event(
                 tx,
                 old_version.0,
@@ -3541,6 +3915,10 @@ pub async fn transition_change(
                     "kind": "change_effect",
                     "change_id": id,
                     "contract_id": contract.id,
+                    "old_version_id": old_version.0,
+                    "old_revision": old_version.1,
+                    "new_version_id": new_version_id,
+                    "new_revision": new_revision,
                     "delta": money(&change.4),
                     "impact": change.5
                 }),
@@ -3555,9 +3933,11 @@ pub async fn transition_change(
                 &contract,
                 &format!("change:{id}"),
                 &format!(
-                    "合同 {} 变更 {} 已生效，差额 {} 元，待财务核对应收/开票调整",
+                    "合同 {} 变更 {} 已生效（版本 v{} → v{}，差额 {} 元），待财务核对应收/开票调整",
                     contract.contract_no,
                     change.1,
+                    old_version.1,
+                    new_revision,
                     money(&change.4)
                 ),
             )
@@ -3567,7 +3947,10 @@ pub async fn transition_change(
                 "status": edge.to,
                 "row_version": rv,
                 "action_code": act,
-                "history_id": audit_id
+                "history_id": audit_id,
+                "old_version_id": old_version.0,
+                "new_version_id": new_version_id,
+                "new_revision": new_revision
             }))
         }
         "sm0308-1-a05" | "sm0308-1-a06" => {

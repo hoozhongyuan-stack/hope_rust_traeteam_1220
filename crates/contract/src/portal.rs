@@ -1,10 +1,33 @@
 use chrono::{DateTime, Utc};
-use hope_core::{ApiError, AppResult, Page, Principal, Realm};
+use hope_core::{ApiError, AppResult, FieldModes, Page, Principal, Realm, TargetObject, evaluate};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::money;
+
+/// 客户门户字段策略：按当前账号/成员规则解析 `ct_contract` 的 `field_modes`（默认掩码在裁剪函数内执行）。
+async fn portal_fields(
+    pool: &PgPool,
+    principal: &Principal,
+    contract_id: Uuid,
+    action: &str,
+    now: DateTime<Utc>,
+) -> AppResult<FieldModes> {
+    let rules = hope_iam::load_rules(pool, principal.account_id, principal.member_id, now).await?;
+    let target = TargetObject {
+        resource: "ct_contract",
+        id: contract_id,
+        customer_id: principal.customer_id,
+        ..Default::default()
+    };
+    let decision = evaluate(principal, &rules, &target, "ct_contract", action, now);
+    Ok(if decision.allowed {
+        decision.fields
+    } else {
+        FieldModes::default()
+    })
+}
 
 fn require_customer(principal: &Principal, code: &str) -> AppResult<(Uuid, Uuid)> {
     if principal.realm != Realm::Customer {
@@ -146,6 +169,7 @@ pub async fn portal_list(
     q = q.bind(limit + 1);
     let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
     let has_more = rows.len() as i64 > limit;
+    let fields = portal_fields(pool, principal, Uuid::nil(), "list", now).await?;
     let mut items = Vec::new();
     let mut last_key: Option<(DateTime<Utc>, Uuid)> = None;
     for (pos, row) in rows.into_iter().enumerate() {
@@ -167,11 +191,13 @@ pub async fn portal_list(
                 last_key = Some((ts, id));
             }
         }
-        items.push(json!({
+        let mut item = json!({
             "id": v.get("id").cloned().unwrap_or(Value::Null),
             "title": v.get("title").cloned().unwrap_or(Value::Null),
             "contract_no": v.get("contract_no").cloned().unwrap_or(Value::Null)
-        }));
+        });
+        crate::mask::apply_ct_field_modes(&mut item, &fields);
+        items.push(item);
     }
     let next_cursor = if has_more {
         last_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
@@ -316,7 +342,10 @@ pub async fn portal_view(
         data.insert("amount".into(), json!(money(&d)));
     }
     let _ = info.id;
-    Ok(Value::Object(data))
+    let mut out = Value::Object(data);
+    let fields = portal_fields(pool, principal, contract_id, "read", now).await?;
+    crate::mask::apply_ct_field_modes(&mut out, &fields);
+    Ok(out)
 }
 
 /// API-03-010 查询客户签署凭据（只取已披露版本及当前企业可见附件）。
@@ -371,14 +400,17 @@ pub async fn portal_documents(
         .take(limit as usize)
         .collect();
     let has_more = offset + limit < total;
+    let fields = portal_fields(pool, principal, contract_id, "documents", now).await?;
     let items: Vec<Value> = page_files
         .into_iter()
         .map(|fid| {
-            json!({
+            let mut item = json!({
                 "file_id": fid,
                 "binding_id": info.id,
                 "revision": info.revision
-            })
+            });
+            crate::mask::apply_ct_field_modes(&mut item, &fields);
+            item
         })
         .collect();
     let next_cursor = has_more.then(|| format!("o:{}", offset + limit));

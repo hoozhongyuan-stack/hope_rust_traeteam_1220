@@ -795,6 +795,99 @@ async fn create_template_and_enable(env: &TestEnv, fx: &FlowFixture) -> Uuid {
     tid
 }
 
+/// 为账号追加字段策略/允许规则（用于验证 field_modes 裁剪与默认掩码）。
+async fn insert_account_rule(
+    env: &TestEnv,
+    account_id: Uuid,
+    resource: &str,
+    actions: &[&str],
+    field_modes: Value,
+) {
+    for action in actions {
+        sqlx::query(
+            "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1, $2, $3, 'allow', 'all_authorized', '{}'::jsonb, $4, $5)",
+        )
+        .bind(account_id)
+        .bind(resource)
+        .bind(action)
+        .bind(&field_modes)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .expect("account rule fixture");
+    }
+}
+
+async fn clear_account_rules(env: &TestEnv, account_id: Uuid) {
+    sqlx::query("DELETE FROM iam_rule WHERE account_id = $1")
+        .bind(account_id)
+        .execute(&env.pool)
+        .await
+        .expect("clear account rules");
+}
+
+/// 在指定有效版本上提交一份变更并完成送审/核准（进入 signing）。
+async fn submit_change(
+    env: &TestEnv,
+    owner: &StaffFixture,
+    version_id: Uuid,
+    line_id: Uuid,
+    delta: &str,
+) -> Uuid {
+    let ch = call(
+        env,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version_id}/changes"),
+        Some(json!({"kind": "add", "delta": delta, "impact": {"line_ids": [line_id]}, "reason": "变更差异"})),
+        Some(row_version(env, "ct_version", version_id).await),
+    )
+    .await;
+    assert_eq!(ch.status, 200, "{}", ch.body);
+    let cid = Uuid::parse_str(ch.data()["change_id"].as_str().unwrap()).unwrap();
+    let wf = insert_approval(
+        env,
+        "ct_change",
+        cid,
+        "sm0308-1-a03",
+        row_version(env, "ct_change", cid).await,
+        owner.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let sub = call(
+        env,
+        &owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-change/{cid}/sm0308-1-a01"),
+        Some(action_body("变更送审并核准", Some(wf))),
+        Some(row_version(env, "ct_change", cid).await),
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    assert_eq!(sub.data()["status"], "signing");
+    cid
+}
+
+/// 变更生效（核验人 finance，签署条件依据为 evidence）。
+async fn effect_change(
+    env: &TestEnv,
+    finance: &StaffFixture,
+    change_id: Uuid,
+    evidence: Uuid,
+) -> Resp {
+    Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-change/{change_id}/sm0308-1-a04"),
+    )
+    .bearer(Some(&finance.token))
+    .body(json!({"reason": "变更生效", "evidence_ids": [evidence], "approval_id": null}))
+    .idem(&key())
+    .if_match(row_version(env, "ct_change", change_id).await)
+    .send(&env.app)
+    .await
+}
+
 /// 驱动一份合同完成：起草→版本→送审核准→双方线下签署+双人复核→齐签→待生效→生效。
 #[allow(clippy::too_many_arguments)]
 async fn drive_to_active(
@@ -2222,8 +2315,69 @@ async fn it_03_02_change_delivery_termination_void() {
     .await;
     assert_eq!(change_effect.status, 200, "{}", change_effect.body);
     assert_eq!(change_effect.data()["status"], "active");
-    let effect_facts: (String, String) = sqlx::query_as(
-        "SELECT facts->>'delta', facts->>'change_id' FROM ct_event WHERE event_key = $1",
+    let new_version_id =
+        Uuid::parse_str(change_effect.data()["new_version_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        change_effect.data()["old_version_id"],
+        version_id.to_string()
+    );
+    assert_eq!(change_effect.data()["new_revision"], 2);
+    // 原版转 replaced；新版本 active（v2，固定额 100000-8000=92000，含税=未税+税）；合同生效版次指向 v2
+    let old_state: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+        .bind(version_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(old_state, "replaced", "原版应转 replaced");
+    let nv: (i32, String, String, String, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT revision, state, fixed_amount::text, net_amount::text, tax::text, prior_id FROM ct_version WHERE id = $1",
+    )
+    .bind(new_version_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(nv.0, 2);
+    assert_eq!(nv.1, "active");
+    assert_eq!(nv.2, "92000.00");
+    assert_eq!(nv.3, "86792.45");
+    assert_eq!(nv.4, "5207.55");
+    assert_eq!(nv.5, Some(version_id));
+    let active_rev: Option<i32> =
+        sqlx::query_scalar("SELECT active_revision FROM ct_contract WHERE id = $1")
+            .bind(contract_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(active_rev, Some(2));
+    // 新版本标的明细与分期计划按差额联动（-8000 自末期冲减：50000/30000/12000/0，合计 92000）
+    let new_line: (String, String) = sqlx::query_as(
+        "SELECT amount::text, unit_price::text FROM ct_line WHERE version_id = $1 LIMIT 1",
+    )
+    .bind(new_version_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_line.0, "92000.00");
+    assert_eq!(new_line.1, "92000.000000");
+    let terms: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT (t->>'installment')::int, t->>'amount' FROM ct_version v, jsonb_array_elements(v.payment_terms) t WHERE v.id = $1 ORDER BY 1",
+    )
+    .bind(new_version_id)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        terms,
+        vec![
+            (1, "50000.00".to_string()),
+            (2, "30000.00".to_string()),
+            (3, "12000.00".to_string()),
+            (4, "0.00".to_string())
+        ]
+    );
+    // 差额事实与版本号一致（新旧版本、修订号、差额）
+    let effect_facts: (String, String, String, String, String) = sqlx::query_as(
+        "SELECT facts->>'delta', facts->>'change_id', facts->>'old_revision', facts->>'new_revision', facts->>'new_version_id' FROM ct_event WHERE event_key = $1",
     )
     .bind(format!("ct_change:{change2_id}:effect"))
     .fetch_one(&env.pool)
@@ -2231,15 +2385,33 @@ async fn it_03_02_change_delivery_termination_void() {
     .unwrap();
     assert_eq!(effect_facts.0, "-8000.00");
     assert_eq!(effect_facts.1, change2_id.to_string());
+    assert_eq!(effect_facts.2, "1");
+    assert_eq!(effect_facts.3, "2");
+    assert_eq!(effect_facts.4, new_version_id.to_string());
+    let version_events: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM ct_event WHERE version_id = $1 AND kind IN ('version_replaced','version_change_active') ORDER BY kind",
+    )
+    .bind(version_id)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(version_events, vec!["version_replaced".to_string()]);
+    let new_events: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM ct_event WHERE version_id = $1 ORDER BY kind")
+            .bind(new_version_id)
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+    assert!(new_events.contains(&"version_change_active".to_string()));
     let notify_change: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM ct_event WHERE event_key = $1 AND kind = 'notify'",
+        "SELECT COUNT(*) FROM ct_event WHERE event_key = $1 AND kind = 'notify' AND facts->>'new_revision' = '2'",
     )
     .bind(format!("ct_notify:change:{change2_id}"))
     .fetch_one(&env.pool)
     .await
     .unwrap();
     assert_eq!(notify_change, 1);
-    // 重复生效：状态非 signing → 422
+    // 重复生效（新幂等键 + 当前版本）：返回原结果，不重复生成版本/不重复累加差额/不重复通知
     let change_repeat = call(
         &env,
         &fx.finance.token,
@@ -2249,8 +2421,90 @@ async fn it_03_02_change_delivery_termination_void() {
         Some(row_version(&env, "ct_change", change2_id).await),
     )
     .await;
-    assert_eq!(change_repeat.status, 422, "{}", change_repeat.body);
-    assert_eq!(change_repeat.body["code"], "03_030_STATE");
+    assert_eq!(change_repeat.status, 200, "{}", change_repeat.body);
+    assert_eq!(change_repeat.data()["repeated"], true);
+    assert_eq!(
+        change_repeat.data()["new_version_id"],
+        new_version_id.to_string()
+    );
+    assert_eq!(change_repeat.data()["new_revision"], 2);
+    let versions_after_repeat: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_version WHERE contract_id = $1")
+            .bind(contract_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(versions_after_repeat, 2, "重复生效不得再生成版本");
+    let fixed_after_repeat: String =
+        sqlx::query_scalar("SELECT fixed_amount::text FROM ct_version WHERE id = $1")
+            .bind(new_version_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(fixed_after_repeat, "92000.00", "重复生效不得重复累加差额");
+    let notify_after_repeat: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+            .bind(format!("ct_notify:change:{change2_id}"))
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(notify_after_repeat, 1);
+    // 旧版本号（If-Match 过期）→ 412 STALE_VERSION
+    let stale_change = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-change/{change2_id}/sm0308-1-a04"),
+    )
+    .bearer(Some(&fx.finance.token))
+    .body(action_body("旧版本号提交", None))
+    .idem(&key())
+    .if_match(row_version(&env, "ct_change", change2_id).await - 1)
+    .send(&env.app)
+    .await;
+    assert_eq!(stale_change.status, 412, "{}", stale_change.body);
+    assert_eq!(stale_change.body["code"], "STALE_VERSION");
+
+    // 旧版本冲突：两个变更同基于 v2 送审；先 c_a 生效生成 v3，再 c_b 生效（原版 v2 已 replaced / 合同版次已变）→ 409 03_030_GUARD
+    let line_v2: Uuid = sqlx::query_scalar("SELECT id FROM ct_line WHERE version_id = $1 LIMIT 1")
+        .bind(new_version_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let change_a = submit_change(&env, &fx.owner, new_version_id, line_v2, "1000.00").await;
+    let change_b = submit_change(&env, &fx.owner, new_version_id, line_v2, "2000.00").await;
+    let effect_a = effect_change(&env, &fx.finance, change_a, sign_ev).await;
+    assert_eq!(effect_a.status, 200, "{}", effect_a.body);
+    let version3_id = Uuid::parse_str(effect_a.data()["new_version_id"].as_str().unwrap()).unwrap();
+    assert_eq!(effect_a.data()["new_revision"], 3);
+    let v3_fixed: String =
+        sqlx::query_scalar("SELECT fixed_amount::text FROM ct_version WHERE id = $1")
+            .bind(version3_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(v3_fixed, "93000.00");
+    let effect_b = effect_change(&env, &fx.finance, change_b, sign_ev).await;
+    assert_eq!(effect_b.status, 409, "{}", effect_b.body);
+    assert_eq!(effect_b.body["code"], "03_030_GUARD");
+    // 目标版本号冲突：v3 生效后提交变更 c_d；同合同已存在下一修订号（v4 历史废止版本）→ 409 03_030_GUARD
+    let line_v3: Uuid = sqlx::query_scalar("SELECT id FROM ct_line WHERE version_id = $1 LIMIT 1")
+        .bind(version3_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let change_d = submit_change(&env, &fx.owner, version3_id, line_v3, "500.00").await;
+    sqlx::query(
+        "INSERT INTO ct_version (contract_id, revision, prior_id, author_id, parties, effective_rule, requirements, payment_terms, service_terms, fixed_amount, estimated_amount, net_amount, tax, discount, state, created_at, updated_at) VALUES ($1, 4, $2, $3, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '[]'::jsonb, '{}'::jsonb, 0, 0, 0, 0, 0, 'void', $4, $4)",
+    )
+    .bind(contract_id)
+    .bind(version3_id)
+    .bind(fx.owner.employee_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let effect_d_conflict = effect_change(&env, &fx.finance, change_d, sign_ev).await;
+    assert_eq!(effect_d_conflict.status, 409, "{}", effect_d_conflict.body);
+    assert_eq!(effect_d_conflict.body["code"], "03_030_GUARD");
 
     // 终止（主管动作）：缺审批 → 422；合法（申请人=主管 admin，复核人=manager2）→ terminated + ended_at + 幂等通知
     let term_by_sales = call(
@@ -2312,48 +2566,8 @@ async fn it_03_02_change_delivery_termination_void() {
     .unwrap();
     assert_eq!(term_notify, 1);
 
-    // 原版变化后变更生效须重核：终止合同后另一变更单生效 → 409 03_030_GUARD
-    let change3 = call(
-        &env,
-        &fx.owner.token,
-        Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version_id}/changes"),
-        Some(json!({"kind": "add", "delta": "1000.00", "impact": {"line_ids": [line_id]}, "reason": "追加"})),
-        Some(row_version(&env, "ct_version", version_id).await),
-    )
-    .await;
-    assert_eq!(change3.status, 200, "{}", change3.body);
-    let change3_id = Uuid::parse_str(change3.data()["change_id"].as_str().unwrap()).unwrap();
-    let wf_c3 = insert_approval(
-        &env,
-        "ct_change",
-        change3_id,
-        "sm0308-1-a03",
-        row_version(&env, "ct_change", change3_id).await,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
-    let c3_submit = call(
-        &env,
-        &fx.owner.token,
-        Method::POST,
-        &format!("/api/v1/staff/actions/ct-change/{change3_id}/sm0308-1-a01"),
-        Some(action_body("送审", Some(wf_c3))),
-        Some(row_version(&env, "ct_change", change3_id).await),
-    )
-    .await;
-    assert_eq!(c3_submit.status, 200, "{}", c3_submit.body);
-    let c3_effect = Req::new(
-        Method::POST,
-        format!("/api/v1/staff/actions/ct-change/{change3_id}/sm0308-1-a04"),
-    )
-    .bearer(Some(&fx.finance.token))
-    .body(json!({"reason": "原版已终止", "evidence_ids": [sign_ev], "approval_id": null}))
-    .idem(&key())
-    .if_match(row_version(&env, "ct_change", change3_id).await)
-    .send(&env.app)
-    .await;
+    // 原版变化后变更生效须重核：终止合同后待生效变更单生效 → 409 03_030_GUARD
+    let c3_effect = effect_change(&env, &fx.finance, change_d, sign_ev).await;
     assert_eq!(c3_effect.status, 409, "{}", c3_effect.body);
     assert_eq!(c3_effect.body["code"], "03_030_GUARD");
 
@@ -3670,5 +3884,411 @@ async fn it_03_04_migration_rollback_preserves_b1_b2() {
     assert_eq!(ct_rules_remigrated, ct_rules_before);
 
     owner_pool.close().await;
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-03-05：合同资源与客户门户字段级裁剪（field_modes + 默认掩码 + 越权）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_03_05_field_modes_contract_customer() {
+    let env = TestEnv::setup().await;
+    let fx = base_fixtures(&env, "t5").await;
+    let stage = seed_pipeline_stage(&env, "open").await;
+    let opp_id = seed_opportunity(
+        &env,
+        fx.customer_id,
+        fx.owner.employee_id,
+        stage,
+        "100000.00",
+    )
+    .await;
+    let (_q, qlines) = seed_confirmed_quote(
+        &env,
+        fx.customer_id,
+        opp_id,
+        fx.owner.employee_id,
+        &[("标准版软件授权", "1", "100000.00")],
+    )
+    .await;
+    let (contract_id, version_id, _line_id) = drive_to_active(
+        &env,
+        &fx,
+        "掩码合同",
+        opp_id,
+        qlines[0],
+        "100000.00",
+        vec!["signed"],
+    )
+    .await;
+    let sign_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM ct_party_sign WHERE version_id = $1 ORDER BY side LIMIT 1",
+    )
+    .bind(version_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    // 1) 默认掩码：签署记录 signer、版本 parties.signers、事件 facts.signer 默认掩码；
+    //    企业名称/标题/金额未配置字段保持明文（前端无需响应注入即可验证）
+    let sign_detail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-party-sign/{sign_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sign_detail.status, 200, "{}", sign_detail.body);
+    let signer = sign_detail.data()["signer"].as_str().unwrap_or("");
+    assert!(
+        signer.contains('*') && signer != "甲方法定代表人" && signer != "乙方法定代表人",
+        "signer 应默认掩码: {signer}"
+    );
+    let sign_list = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        "/api/v1/staff/records/ct-party-sign?limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sign_list.status, 200, "{}", sign_list.body);
+    // 列表按最小字段投影，不输出签署人明文（signer 不在列表字段内；掩码在详情与含该字段的列表验证）
+    for item in sign_list.data()["items"].as_array().unwrap() {
+        assert!(
+            item.get("signer").is_none(),
+            "列表不得输出 signer 明文: {item}"
+        );
+    }
+    let vdetail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-version/{version_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(vdetail.status, 200, "{}", vdetail.body);
+    assert_eq!(vdetail.data()["parties"]["seller"], "本方签约主体");
+    assert_eq!(vdetail.data()["parties"]["buyer"], "客户签约主体");
+    assert_eq!(vdetail.data()["parties"]["signers"][0], "甲**");
+    assert_eq!(vdetail.data()["parties"]["signers"][1], "乙**");
+    assert_eq!(vdetail.data()["fixed_amount"], "100000.00");
+    let sign_event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM ct_event WHERE version_id = $1 AND kind = 'sign' LIMIT 1",
+    )
+    .bind(version_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let ev_detail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-event/{sign_event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ev_detail.status, 200, "{}", ev_detail.body);
+    let ev_signer = ev_detail.data()["facts"]["signer"].as_str().unwrap_or("");
+    assert!(
+        ev_signer.contains('*'),
+        "事件详情 facts.signer 应默认掩码: {ev_signer}"
+    );
+    assert!(ev_detail.data()["facts"]["side"].is_string());
+
+    // 越权：非协作人不可见签署记录/版本详情（404 HIDDEN，不泄露存在性）
+    let outsider_sign = call(
+        &env,
+        &fx.outsider.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-party-sign/{sign_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(outsider_sign.status, 404, "{}", outsider_sign.body);
+    assert_eq!(outsider_sign.body["code"], "03_052_HIDDEN");
+    let outsider_ver = call(
+        &env,
+        &fx.outsider.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-version/{version_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(outsider_ver.status, 404, "{}", outsider_ver.body);
+    assert_eq!(outsider_ver.body["code"], "03_049_HIDDEN");
+
+    // 2) 显式 field_modes full：signer 明文（详情与列表）
+    insert_account_rule(
+        &env,
+        fx.owner.account_id,
+        "ct_party_sign",
+        &["read", "list"],
+        json!({"fields": ["signer"], "modes": ["full"]}),
+    )
+    .await;
+    let full_detail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-party-sign/{sign_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(full_detail.status, 200, "{}", full_detail.body);
+    let full_signer = full_detail.data()["signer"].as_str().unwrap_or("");
+    assert!(
+        full_signer == "甲方法定代表人" || full_signer == "乙方法定代表人",
+        "显式 full 应返回明文 signer: {full_signer}"
+    );
+    let full_list = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        "/api/v1/staff/records/ct-party-sign?limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(full_list.status, 200, "{}", full_list.body);
+    clear_account_rules(&env, fx.owner.account_id).await;
+
+    // 3) 显式 field_modes hidden：signer 字段从详情与列表移除
+    insert_account_rule(
+        &env,
+        fx.owner.account_id,
+        "ct_party_sign",
+        &["read", "list"],
+        json!({"fields": ["signer"], "modes": ["hidden"]}),
+    )
+    .await;
+    let hidden_detail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-party-sign/{sign_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(hidden_detail.status, 200, "{}", hidden_detail.body);
+    assert!(
+        hidden_detail.data().get("signer").is_none(),
+        "hidden 应移除 signer"
+    );
+    assert!(hidden_detail.data()["id"].is_string());
+    let hidden_list = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        "/api/v1/staff/records/ct-party-sign?limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(hidden_list.status, 200, "{}", hidden_list.body);
+    for item in hidden_list.data()["items"].as_array().unwrap() {
+        assert!(item.get("signer").is_none(), "列表不得输出 signer: {item}");
+    }
+    clear_account_rules(&env, fx.owner.account_id).await;
+
+    // 4) 合同主档显式裁剪：title masked + legal_state hidden（详情与列表一致）
+    insert_account_rule(
+        &env,
+        fx.owner.account_id,
+        "ct_contract",
+        &["read", "list"],
+        json!({"fields": ["title", "legal_state"], "modes": ["masked", "hidden"]}),
+    )
+    .await;
+    let c_detail = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-contract/{contract_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(c_detail.status, 200, "{}", c_detail.body);
+    assert_eq!(c_detail.data()["title"], "掩**");
+    assert!(
+        c_detail.data().get("legal_state").is_none(),
+        "hidden 应移除 legal_state"
+    );
+    assert!(c_detail.data()["contract_no"].is_string());
+    let c_list = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        "/api/v1/staff/records/ct-contract?limit=10",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(c_list.status, 200, "{}", c_list.body);
+    let c_item = c_list.data()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == contract_id.to_string())
+        .expect("合同应出现在列表");
+    assert_eq!(c_item["title"], "掩**");
+    assert!(c_item.get("legal_state").is_none());
+    clear_account_rules(&env, fx.owner.account_id).await;
+
+    // 5) 版本显式裁剪：fixed_amount masked + parties.buyer hidden + parties.signers full
+    insert_account_rule(
+        &env,
+        fx.owner.account_id,
+        "ct_version",
+        &["read"],
+        json!({
+            "fields": ["fixed_amount", "parties.buyer", "parties.signers"],
+            "modes": ["masked", "hidden", "full"]
+        }),
+    )
+    .await;
+    let v_cut = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-version/{version_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(v_cut.status, 200, "{}", v_cut.body);
+    assert_eq!(v_cut.data()["fixed_amount"], "1***0");
+    assert!(v_cut.data()["parties"].get("buyer").is_none());
+    assert_eq!(v_cut.data()["parties"]["seller"], "本方签约主体");
+    assert_eq!(v_cut.data()["parties"]["signers"][0], "甲方法定代表人");
+    clear_account_rules(&env, fx.owner.account_id).await;
+    // 清理后恢复默认：金额明文、签署人仍默认掩码
+    let v_restored = call(
+        &env,
+        &fx.owner.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-version/{version_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(v_restored.data()["fixed_amount"], "100000.00");
+    assert_eq!(v_restored.data()["parties"]["signers"][0], "甲**");
+
+    // 6) 客户门户字段策略（customer 资源）：披露 scope 允许金额/签署件，规则可进一步隐藏/掩码字段
+    let grant = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version_id}/disclosures"),
+        Some(json!({"member_id": fx.member_id, "scope": ["body", "signature", "amount"]})),
+        Some(row_version(&env, "ct_version", version_id).await),
+    )
+    .await;
+    assert_eq!(grant.status, 200, "{}", grant.body);
+    let view = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/contracts/{contract_id}"),
+    )
+    .cookie(Some(&fx.buyer_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(view.status, 200, "{}", view.body);
+    assert_eq!(view.data()["title"], "掩码合同");
+    assert_eq!(view.data()["amount"], "100000.00");
+    assert!(view.data()["file_ids"].is_array());
+    let buyer_account: Uuid = sqlx::query_scalar("SELECT account_id FROM iam_member WHERE id = $1")
+        .bind(fx.member_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    // hidden amount：即使披露 scope 含金额，字段策略仍裁剪
+    insert_account_rule(
+        &env,
+        buyer_account,
+        "ct_contract",
+        &["read"],
+        json!({"fields": ["amount"], "modes": ["hidden"]}),
+    )
+    .await;
+    let view_hidden = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/contracts/{contract_id}"),
+    )
+    .cookie(Some(&fx.buyer_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(view_hidden.status, 200, "{}", view_hidden.body);
+    assert!(
+        view_hidden.data().get("amount").is_none(),
+        "客户字段策略 hidden 应裁剪金额"
+    );
+    assert_eq!(view_hidden.data()["title"], "掩码合同");
+    clear_account_rules(&env, buyer_account).await;
+    // masked title：标题掩码，金额仍按 scope 返回
+    insert_account_rule(
+        &env,
+        buyer_account,
+        "ct_contract",
+        &["read"],
+        json!({"fields": ["title"], "modes": ["masked"]}),
+    )
+    .await;
+    let view_masked = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/contracts/{contract_id}"),
+    )
+    .cookie(Some(&fx.buyer_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(view_masked.status, 200, "{}", view_masked.body);
+    assert_eq!(view_masked.data()["title"], "掩**");
+    assert_eq!(view_masked.data()["amount"], "100000.00");
+    clear_account_rules(&env, buyer_account).await;
+    // 列表字段策略：hidden title → 列表项无 title，保留 id/contract_no
+    insert_account_rule(
+        &env,
+        buyer_account,
+        "ct_contract",
+        &["list"],
+        json!({"fields": ["title"], "modes": ["hidden"]}),
+    )
+    .await;
+    let plist = Req::new(Method::GET, "/api/v1/portal/contracts")
+        .cookie(Some(&fx.buyer_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(plist.status, 200, "{}", plist.body);
+    let items = plist.data()["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].get("title").is_none(),
+        "门户列表 hidden 应移除 title"
+    );
+    assert!(items[0]["contract_no"].is_string());
+    clear_account_rules(&env, buyer_account).await;
+    // 清理后门户恢复：标题明文、金额按 scope
+    let view_restored = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/contracts/{contract_id}"),
+    )
+    .cookie(Some(&fx.buyer_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(view_restored.data()["title"], "掩码合同");
+    assert_eq!(view_restored.data()["amount"], "100000.00");
+
     env.cleanup().await;
 }
