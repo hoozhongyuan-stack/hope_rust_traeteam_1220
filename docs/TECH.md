@@ -961,7 +961,7 @@ python3 scripts/ci/check_docs.py
 
 ### 16.13 B3 S2 最小补丁批次（分支 `b3/project-patch`，A 口径）
 
-> 范围：自 `origin/b3/project-frontend` 最新提交新建 `b3/project-patch`，落实 S2 验收与复验遗留清单的最小补丁（P0-3 A 第 1～3 组）：风险误录解除与留痕、`ended` 项目拒绝客户在线查看/确认轮次、变更 `ends_on` 回传替换旧交期、S2 缺失响应字段与受限列表分页、成员与披露 scope 维护接口。不合并 main、不打 tag、不部署；不改动 S1/S3 已通过验收结论。
+> 范围：自 `origin/b3/project-frontend` 最新提交新建 `b3/project-patch`，落实负责人批准的 S2 验收与复验遗留最小补丁（P0-3 A 范围子集：防死锁、`ended` 门禁与变更 `ends_on`、查询字段/脱敏/分页、成员与披露 scope 维护接口）：风险误录解除与留痕、`severity` 受控枚举、`ended` 项目拒绝客户在线查看/确认轮次、变更 `ends_on` 回传替换旧交期、S2 缺失响应字段与受限列表分页、成员与披露 scope 正式接口。未纳入本批的 `013` 变更可发现/展示字段、项目状态历史接口、计划修正最小接口（P0-3 A 第 ⑤ 组）与 B4 遗留按 D-016 继续排队；不合并 main、不打 tag、不部署；不改动 S1/S3 已通过验收结论。
 
 #### 16.13.1 契约与行为增量
 
