@@ -259,6 +259,44 @@ async fn write_event(
     .map_err(ApiError::internal)
 }
 
+/// 模板流转事件（B3-QA-09）：`ct_event` 以 `template_id` 为主体，`version_id` 为空，维度 `template`。
+#[allow(clippy::too_many_arguments)]
+async fn write_template_event(
+    tx: &mut Transaction<'_, Postgres>,
+    template_id: Uuid,
+    event_key: &str,
+    kind: &str,
+    from_state: Option<&str>,
+    to_state: &str,
+    actor_id: Option<Uuid>,
+    facts: Value,
+    occurred_at: DateTime<Utc>,
+    history_id: Option<Uuid>,
+) -> AppResult<Option<Uuid>> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO ct_event
+            (template_id, event_key, kind, from_state, to_state, actor_id, facts,
+             occurred_at, history_id, dimension, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'template', $8, $8)
+        ON CONFLICT (event_key) DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(template_id)
+    .bind(event_key)
+    .bind(kind)
+    .bind(from_state)
+    .bind(to_state)
+    .bind(actor_id)
+    .bind(facts)
+    .bind(occurred_at)
+    .bind(history_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn audit(
     tx: &mut Transaction<'_, Postgres>,
@@ -735,7 +773,9 @@ pub async fn create_version(
         ));
     }
 
-    // 处理既有版本：草稿/审批中自动撤回并废止；锁定版本需先换版（sign_state=unsigned）
+    // 处理既有版本：仅草稿/审批中可被新版本替代（审批中先撤回 A02 再废止 A06）；
+    // 锁定送签版本一律拒绝，必须走换版（API-03-016 主管+处置依据）或废止（API-03-028 主管+处置依据+审批），
+    // 不得由编制版本自动作废并释放报价占用（B3-QA-05）。
     let prior = sqlx::query_as::<_, (Uuid, i32, String)>(
         "SELECT id, revision, state FROM ct_version WHERE contract_id = $1 ORDER BY revision DESC LIMIT 1 FOR UPDATE",
     )
@@ -753,13 +793,10 @@ pub async fn create_version(
                 ));
             }
             "locked" => {
-                if contract.sign_state != "unsigned" {
-                    return Err(ApiError::guard(
-                        "03_003_GUARD",
-                        "锁定送签版本需先换版或废止后再编制新版本",
-                    ));
-                }
-                void_version_rows(tx, *pid, "locked", ctx.now).await?;
+                return Err(ApiError::guard(
+                    "03_003_GUARD",
+                    "锁定送签版本需先通过换版（API-03-016）或废止（API-03-028）处置后再编制新版本",
+                ));
             }
             "review" => {
                 // 审批中版本：撤回(A02)后废止(A06)
@@ -1246,6 +1283,7 @@ pub async fn register_signature(
     if_match: Option<&str>,
     input: &SignReq,
 ) -> AppResult<Value> {
+    let employee = staff_employee(ctx).await?;
     let version = load_version_for_update(tx, version_id).await?;
     check_if_match(true, if_match, version.row_version)?;
     let contract = load_contract_for_update(tx, version.contract_id).await?;
@@ -1285,8 +1323,8 @@ pub async fn register_signature(
     let sign_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO ct_party_sign
-            (version_id, side, attempt, signer, channel, evidence_id, signed_at, status, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'signed', $8, $8)
+            (version_id, side, attempt, signer, channel, evidence_id, signed_at, status, registered_by, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'signed', $8, $9, $9)
         RETURNING id
         "#,
     )
@@ -1297,6 +1335,7 @@ pub async fn register_signature(
     .bind(channel)
     .bind(input.evidence_id)
     .bind(input.signed_at)
+    .bind(employee)
     .bind(ctx.now)
     .fetch_one(&mut **tx)
     .await
@@ -1336,7 +1375,8 @@ pub async fn register_signature(
             "signer": input.signer.trim(),
             "channel": channel,
             "evidence_id": input.evidence_id,
-            "sign_state": sign_state
+            "sign_state": sign_state,
+            "registered_by": employee
         })),
         contract.entity_id,
         contract.customer_id,
@@ -1397,6 +1437,54 @@ fn effective_conditions(effective_rule: &Value) -> (bool, Vec<String>) {
     (is_any, events)
 }
 
+async fn fin_claim_table_exists(tx: &mut Transaction<'_, Postgres>) -> AppResult<bool> {
+    sqlx::query_scalar("SELECT to_regclass('public.fin_claim') IS NOT NULL")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// 首款到账门槛（B3-QA-02）：必须存在已认领预收款 `fin_claim`（B4 归属表），
+/// 状态 `approved`、归属客户/合同一致且认领额不低于约定首款；B4 未接入时一律不通过，不伪造正向。
+async fn validate_first_payment_claim(
+    tx: &mut Transaction<'_, Postgres>,
+    contract: &ContractRow,
+    claim_id: Uuid,
+    first_amount: Option<&BigDecimal>,
+) -> AppResult<BigDecimal> {
+    let err = |msg: &str| ApiError::state_conflict("03_005_BASIS", msg);
+    if !fin_claim_table_exists(tx).await? {
+        return Err(err(
+            "首款到账核验依赖 B4 预收认领（fin_claim），当前批次未接入，首款条件暂不可通过",
+        ));
+    }
+    let row: Option<(Uuid, Option<Uuid>, BigDecimal, String)> = sqlx::query_as(
+        "SELECT customer_id, contract_id, amount, status FROM fin_claim WHERE id = $1",
+    )
+    .bind(claim_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some((customer_id, contract_id, amount, status)) = row else {
+        return Err(err("预收认领记录不存在"));
+    };
+    if status != "approved" {
+        return Err(err("预收认领未核实或已撤销"));
+    }
+    if customer_id != contract.customer_id {
+        return Err(err("预收认领归属客户与合同不一致"));
+    }
+    if let Some(cid) = contract_id
+        && cid != contract.id
+    {
+        return Err(err("预收认领归属合同与当前合同不一致"));
+    }
+    if amount <= 0 || first_amount.is_some_and(|req| &amount < req) {
+        return Err(err("预收认领金额不足合同约定首款"));
+    }
+    Ok(amount)
+}
+
 pub async fn evaluate_ready(
     tx: &mut Transaction<'_, Postgres>,
     contract: &ContractRow,
@@ -1422,27 +1510,37 @@ pub async fn evaluate_ready(
             "signed" => contract.sign_state == "signed" && contract.signed_on.is_some(),
             "date" => effective_on.is_some_and(|d| d <= today),
             _ => {
-                let basis: Option<Option<BigDecimal>> = sqlx::query_scalar(
-                    "SELECT amount FROM ct_effect_basis WHERE version_id = $1 AND condition_key = $2 LIMIT 1",
-                )
-                .bind(version.id)
-                .bind(c)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
-                match basis {
-                    Some(amt) => {
-                        if is_first_payment_key(c) {
-                            match (&first_amount, &amt) {
-                                (Some(req), Some(got)) => got >= req,
-                                (Some(_), None) => false,
-                                (None, _) => true,
-                            }
-                        } else {
-                            true
-                        }
+                if is_first_payment_key(c) {
+                    // 首款到账：必须有已认领预收款凭据（claim_id），并在生效核验时复核认领仍有效、金额达标
+                    let basis: Option<(Option<Uuid>, Option<BigDecimal>)> = sqlx::query_as(
+                        "SELECT claim_id, amount FROM ct_effect_basis WHERE version_id = $1 AND condition_key = $2 LIMIT 1",
+                    )
+                    .bind(version.id)
+                    .bind(c)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    match basis {
+                        Some((Some(claim_id), Some(_))) => validate_first_payment_claim(
+                            tx,
+                            contract,
+                            claim_id,
+                            first_amount.as_ref(),
+                        )
+                        .await
+                        .is_ok(),
+                        _ => false,
                     }
-                    None => false,
+                } else {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM ct_effect_basis WHERE version_id = $1 AND condition_key = $2)",
+                    )
+                    .bind(version.id)
+                    .bind(c)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    exists
                 }
             }
         };
@@ -1484,14 +1582,24 @@ pub async fn verify_evidence(
     if !file_ready(tx, input.proof_id).await? {
         return Err(ApiError::state_conflict("03_005_BASIS", "证明材料不可用"));
     }
-    let amount: Option<BigDecimal> = if is_first_payment_key(key) {
-        version
-            .effective_rule
-            .get("first_amount")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<BigDecimal>().ok())
+    let first_amount: Option<BigDecimal> = version
+        .effective_rule
+        .get("first_amount")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<BigDecimal>().ok());
+    let (claim_id, amount): (Option<Uuid>, Option<BigDecimal>) = if is_first_payment_key(key) {
+        // B3-QA-02：首款到账必须提供已认领预收款 receipt_id（B4 fin_claim），缺失或无效一律拒绝
+        let Some(receipt_id) = input.receipt_id else {
+            return Err(ApiError::state_conflict(
+                "03_005_BASIS",
+                "首款到账须提供已认领预收款凭据 receipt_id",
+            ));
+        };
+        let claim_amount =
+            validate_first_payment_claim(tx, &contract, receipt_id, first_amount.as_ref()).await?;
+        (Some(receipt_id), Some(claim_amount))
     } else {
-        None
+        (input.receipt_id, None)
     };
     let event_key = format!("ct_basis:{}:{key}", version.id);
     let (basis_id, rv): (Uuid, i64) = sqlx::query_as(
@@ -1512,7 +1620,7 @@ pub async fn verify_evidence(
     )
     .bind(version.id)
     .bind(key)
-    .bind(input.receipt_id)
+    .bind(claim_id)
     .bind(input.proof_id)
     .bind(&amount)
     .bind(employee)
@@ -1532,7 +1640,7 @@ pub async fn verify_evidence(
             "version_id": version.id,
             "condition_key": key,
             "proof_id": input.proof_id,
-            "receipt_id": input.receipt_id,
+            "receipt_id": claim_id,
             "amount": amount.as_ref().map(money)
         })),
         contract.entity_id,
@@ -1756,8 +1864,20 @@ pub async fn check_signature(
     input: &CheckReq,
 ) -> AppResult<Value> {
     let employee = staff_employee(ctx).await?;
-    let sign = sqlx::query_as::<_, (Uuid, Uuid, String, String, Option<Uuid>, Option<Uuid>, i64)>(
-        "SELECT id, version_id, side, status, checked_by, evidence_id, row_version FROM ct_party_sign WHERE id = $1 FOR UPDATE",
+    let sign = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            String,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            i64,
+            Option<Uuid>,
+        ),
+    >(
+        "SELECT id, version_id, side, status, checked_by, evidence_id, row_version, registered_by FROM ct_party_sign WHERE id = $1 FOR UPDATE",
     )
     .bind(sign_id)
     .fetch_optional(&mut **tx)
@@ -1785,12 +1905,21 @@ pub async fn check_signature(
             ));
         }
     };
-    // 双人复核：核准/退回须由非合同经办人的员工复核（线下签署件归档双人复核记录）
-    if matches!(decision.as_str(), "approve" | "return") && employee == contract.owner_id {
-        return Err(ApiError::conflict(
-            "03_011_SIGN_STATE",
-            "复核人不得为合同经办人，须双人复核",
-        ));
+    // 双人复核（B3-QA-01）：核准/退回须由非合同经办人且非签署登记人的另一名有权限员工执行
+    if matches!(decision.as_str(), "approve" | "return") {
+        let is_registrant = sign.7 == Some(employee);
+        if employee == contract.owner_id || is_registrant {
+            return Err(ApiError::conflict(
+                "03_011_SIGN_STATE",
+                "复核人不得为合同经办人或签署登记人，须双人复核",
+            ));
+        }
+        if sign.7.is_none() {
+            return Err(ApiError::conflict(
+                "03_011_SIGN_STATE",
+                "签署记录缺少登记人，无法完成双人复核",
+            ));
+        }
     }
     if decision == "approve" && status == "signed" && sign.4 == Some(employee) {
         // 已由本人复核确认，幂等返回
@@ -1824,6 +1953,7 @@ pub async fn check_signature(
             "status": next_status,
             "decision": decision,
             "checked_by": checked_by,
+            "registered_by": sign.7,
             "evidence_id": input.evidence_id,
             "reason": input.reason.trim()
         })),
@@ -1927,8 +2057,8 @@ pub async fn transition_template(
             return Err(ApiError::state_conflict("03_013_STATE", "未知动作编码"));
         }
     };
-    let row = sqlx::query_as::<_, (Uuid, bool, i64, Value)>(
-        "SELECT entity_id, active, row_version, clauses FROM ct_template WHERE id = $1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (Uuid, bool, i64, Value, String, i32)>(
+        "SELECT entity_id, active, row_version, clauses, code, revision FROM ct_template WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -1983,6 +2113,32 @@ pub async fn transition_template(
         Some(json!({"active": next_active, "reason": input.reason.trim()})),
         row.0,
         ctx.customer_id.unwrap_or(Uuid::nil()),
+    )
+    .await?;
+    // B3-QA-09：模板启停落 ct_event（template 维度，history_id 关联同事务审计）
+    write_template_event(
+        tx,
+        id,
+        &format!("ct_template:{id}:{act}:{rv}"),
+        if next_active {
+            "template_activate"
+        } else {
+            "template_deactivate"
+        },
+        Some(current),
+        edge.to,
+        Some(ctx.principal.account_id),
+        json!({
+            "template_id": id,
+            "entity_id": row.0,
+            "code": row.4,
+            "revision": row.5,
+            "active": next_active,
+            "action_code": act,
+            "reason": input.reason.trim()
+        }),
+        ctx.now,
+        Some(audit_id),
     )
     .await?;
     Ok(json!({
@@ -2041,8 +2197,17 @@ pub async fn transition_contract(
                 .await?
                 .ok_or_else(|| guard_err("缺少锁定送签版本"))?;
             for side in ["seller", "buyer"] {
-                let sign = sqlx::query_as::<_, (String, Option<Uuid>, Option<DateTime<Utc>>, Option<Uuid>)>(
-                    "SELECT status, evidence_id, signed_at, checked_by FROM ct_party_sign WHERE version_id = $1 AND side = $2 ORDER BY attempt DESC LIMIT 1",
+                let sign = sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        Option<Uuid>,
+                        Option<DateTime<Utc>>,
+                        Option<Uuid>,
+                        Option<Uuid>,
+                    ),
+                >(
+                    "SELECT status, evidence_id, signed_at, checked_by, registered_by FROM ct_party_sign WHERE version_id = $1 AND side = $2 ORDER BY attempt DESC LIMIT 1",
                 )
                 .bind(version.id)
                 .bind(side)
@@ -2059,10 +2224,17 @@ pub async fn transition_contract(
                 if sign.2.is_none() || !file_ready(tx, evidence_id).await? {
                     return Err(guard_err("签署时间或签署件无效"));
                 }
-                match sign.3 {
-                    Some(checked) if checked != contract.owner_id => {}
+                // B3-QA-01：齐签同样要求复核人非合同经办人且非该记录登记人
+                match (sign.3, sign.4) {
+                    (Some(checked), Some(registered))
+                        if checked != contract.owner_id && checked != registered => {}
+                    (Some(_), None) => {
+                        return Err(guard_err("签署记录缺少登记人，无法确认双人复核"));
+                    }
                     _ => {
-                        return Err(guard_err("线下签署件未完成双人复核记录"));
+                        return Err(guard_err(
+                            "线下签署件未完成双人复核记录（复核人不得为经办人或登记人）",
+                        ));
                     }
                 }
             }
@@ -3789,6 +3961,29 @@ pub async fn transition_change(
             .execute(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
+            // B3-QA-04：变更生效后按商机下全部 active 版本固定额重算成交金额（净额，不新旧重复相加；幂等）
+            if let Some(opp_id) = contract.opportunity_id {
+                let total: BigDecimal = sqlx::query_scalar(
+                    r#"
+                    SELECT COALESCE(SUM(v.fixed_amount), 0)
+                    FROM ct_contract c JOIN ct_version v ON v.contract_id = c.id AND v.state = 'active'
+                    WHERE c.opportunity_id = $1
+                    "#,
+                )
+                .bind(opp_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                hope_crm::crm::mark_opportunity_won_by_contract(
+                    tx,
+                    ctx,
+                    opp_id,
+                    contract.customer_id,
+                    &total,
+                    contract.id,
+                )
+                .await?;
+            }
             let rv = change.7 + 1;
             sqlx::query(
                 "UPDATE ct_change SET status = $2, new_id = $3, approval_id = $4, effective_at = $5, updated_at = $5, row_version = $6 WHERE id = $1",
@@ -4073,14 +4268,14 @@ pub async fn transition_job(
         Some(cid) => Some(load_contract_for_update(tx, cid).await?),
         None => None,
     };
-    let employee = ctx.principal.employee_id;
+    let employee = staff_employee(ctx).await?;
     let mut new_owner = job.3;
     let mut new_evidence = job.5;
     let mut new_outcome = job.6.clone();
     let mut finished_at: Option<DateTime<Utc>> = None;
     match act.as_str() {
         "sm0311-1-a01" => {
-            if job.3.is_some() && job.3 != employee {
+            if job.3.is_some() && job.3 != Some(employee) {
                 return Err(ApiError::guard("03_032_GUARD", "任务已被他人领取"));
             }
             if conclusion.is_empty() || conclusion.chars().count() > 1000 {
@@ -4089,33 +4284,46 @@ pub async fn transition_job(
                     "办理结论与依据必填且不超过 1000 字",
                 ));
             }
-            new_owner = employee.or(job.3);
+            new_owner = Some(employee);
             new_outcome = Some(conclusion.to_string());
         }
         "sm0311-1-a02" | "sm0311-1-a03" => {
+            // B3-QA-03：确认/完成仅允许任务执行人（已领取的 owner_id）操作；conclusion 必填
+            if job.3 != Some(employee) {
+                return Err(ApiError::guard(
+                    "03_033_GUARD",
+                    "仅任务执行人可确认，任务未领取或已由他人领取",
+                ));
+            }
+            if conclusion.is_empty() || conclusion.chars().count() > 1000 {
+                return Err(ApiError::guard(
+                    "03_033_GUARD",
+                    "办理结论必填且不超过 1000 字",
+                ));
+            }
             if !evidence_ids.is_empty() {
                 if !file_ready(tx, evidence_ids[0]).await? {
                     return Err(ApiError::guard("03_033_GUARD", "成功凭据文件不可用"));
                 }
                 new_evidence = Some(evidence_ids[0]);
             }
-            let exempt_ok = job.2 == "exempt" && !conclusion.is_empty();
-            if evidence_ids.is_empty() && !exempt_ok {
+            if evidence_ids.is_empty() && job.2 != "exempt" {
                 return Err(ApiError::guard(
                     "03_033_GUARD",
-                    "须提供成功凭据或免立项理由",
+                    "须提供成功凭据（免立项任务须说明免立项理由）",
                 ));
             }
-            if conclusion.chars().count() > 1000 {
-                return Err(ApiError::guard("03_033_GUARD", "办理结论不超过 1000 字"));
-            }
-            if !conclusion.is_empty() {
-                new_outcome = Some(conclusion.to_string());
-            }
+            new_outcome = Some(conclusion.to_string());
             finished_at = Some(ctx.now);
         }
         "sm0311-1-a07" => {
-            // 重试：failed → pending，已排除重复（沿用原业务键；办理原因即排除重复说明）
+            // 重试：failed → pending，仅任务执行人可重试，已排除重复（沿用原业务键）
+            if job.3 != Some(employee) {
+                return Err(ApiError::guard(
+                    "03_034_GUARD",
+                    "仅任务执行人可重试，任务未领取或已由他人领取",
+                ));
+            }
             finished_at = None;
         }
         _ => {}
