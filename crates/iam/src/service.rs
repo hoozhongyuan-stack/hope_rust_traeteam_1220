@@ -527,6 +527,25 @@ pub async fn load_target(
         "pm_handover" => "pm_handover",
         "pm_event" => "pm_event",
         "pm_accept_item" => "pm_accept_item",
+        "svc_group" => "svc_group",
+        "svc_shift" => "svc_shift",
+        "svc_category" => "svc_category",
+        "svc_incident" => "svc_incident",
+        "svc_ticket" => "svc_ticket",
+        "svc_scope" => "svc_scope",
+        "svc_link" => "svc_link",
+        "svc_assignment" => "svc_assignment",
+        "svc_message" => "svc_message",
+        "svc_attachment" => "svc_attachment",
+        "svc_transition" => "svc_transition",
+        "svc_sla_rule" => "svc_sla_rule",
+        "svc_clock" => "svc_clock",
+        "svc_pause" => "svc_pause",
+        "svc_worklog" => "svc_worklog",
+        "svc_remote" => "svc_remote",
+        "svc_charge" => "svc_charge",
+        "svc_solution" => "svc_solution",
+        "svc_rating" => "svc_rating",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -1838,9 +1857,206 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             fill_pm_project_target(pool, &mut t, pid, now).await?;
         }
+        "svc_group" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+                "SELECT dept_id, lead_id, calendar_id FROM svc_group WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.shared = true;
+            t.dept_id = Some(row.0);
+            t.dept_ancestors = dept_ancestors(pool, row.0).await.unwrap_or_default();
+            t.owner_employee_id = Some(row.1);
+        }
+        "svc_shift" => {
+            let gid: Uuid = sqlx::query_scalar("SELECT group_id FROM svc_shift WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            let dept: Option<Uuid> =
+                sqlx::query_scalar("SELECT dept_id FROM svc_group WHERE id = $1")
+                    .bind(gid)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .flatten();
+            t.shared = true;
+            t.dept_id = dept;
+        }
+        "svc_category" => {
+            let row = sqlx::query_as::<_, (Option<Uuid>,)>(
+                "SELECT group_id FROM svc_category WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            t.shared = true;
+            if let Some(gid) = row.0 {
+                let dept: Option<Uuid> =
+                    sqlx::query_scalar("SELECT dept_id FROM svc_group WHERE id = $1")
+                        .bind(gid)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(ApiError::internal)?
+                        .flatten();
+                t.dept_id = dept;
+            }
+        }
+        "svc_incident" => {
+            let lead: Uuid = sqlx::query_scalar("SELECT lead_id FROM svc_incident WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            t.shared = true;
+            t.owner_employee_id = Some(lead);
+        }
+        "svc_sla_rule" => {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM svc_sla_rule WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+            t.shared = true;
+        }
+        "svc_ticket" => fill_svc_ticket_target(pool, &mut t, id, now).await?,
+        "svc_scope" | "svc_link" | "svc_assignment" | "svc_message" | "svc_attachment"
+        | "svc_transition" | "svc_clock" | "svc_worklog" | "svc_remote" | "svc_charge"
+        | "svc_solution" => {
+            let table = match resource {
+                "svc_scope" => "svc_scope",
+                "svc_link" => "svc_link",
+                "svc_assignment" => "svc_assignment",
+                "svc_message" => "svc_message",
+                "svc_attachment" => "svc_attachment",
+                "svc_transition" => "svc_transition",
+                "svc_clock" => "svc_clock",
+                "svc_worklog" => "svc_worklog",
+                "svc_remote" => "svc_remote",
+                "svc_charge" => "svc_charge",
+                _ => "svc_solution",
+            };
+            let sql = format!("SELECT ticket_id FROM {table} WHERE id = $1");
+            let tid: Uuid = sqlx::query_scalar(&sql)
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_svc_ticket_target(pool, &mut t, tid, now).await?;
+        }
+        "svc_pause" => {
+            let tid: Uuid = sqlx::query_scalar(
+                "SELECT c.ticket_id FROM svc_pause p JOIN svc_clock c ON c.id = p.clock_id WHERE p.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_svc_ticket_target(pool, &mut t, tid, now).await?;
+        }
+        "svc_rating" => {
+            let tid: Uuid = sqlx::query_scalar(
+                "SELECT s.ticket_id FROM svc_rating r JOIN svc_solution s ON s.id = r.solution_id WHERE r.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_svc_ticket_target(pool, &mut t, tid, now).await?;
+        }
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
+}
+
+/// B3 S3：按工单归属填充对象范围（客户/站点/主办/组/协办/主体）。
+async fn fill_svc_ticket_target(
+    pool: &PgPool,
+    t: &mut TargetObject,
+    ticket_id: Uuid,
+    _now: DateTime<Utc>,
+) -> AppResult<()> {
+    let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>, Uuid)>(
+        "SELECT customer_id, site_id, owner_id, group_id, submitter_id FROM svc_ticket WHERE id = $1",
+    )
+    .bind(ticket_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    let (customer_id, site_id, owner_id, group_id, submitter_id) = row;
+    t.customer_id = Some(customer_id);
+    t.site_id = site_id;
+    t.owner_employee_id = owner_id;
+    if let Some(owner) = owner_id
+        && !t.collaborator_employee_ids.contains(&owner)
+    {
+        t.collaborator_employee_ids.push(owner);
+    }
+    if !t.collaborator_account_ids.contains(&submitter_id) {
+        t.collaborator_account_ids.push(submitter_id);
+    }
+    if let Some(gid) = group_id
+        && let Ok((dept, lead)) = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT dept_id, lead_id FROM svc_group WHERE id = $1",
+        )
+        .bind(gid)
+        .fetch_one(pool)
+        .await
+    {
+        t.dept_id = Some(dept);
+        t.dept_ancestors = dept_ancestors(pool, dept).await.unwrap_or_default();
+        if !t.collaborator_employee_ids.contains(&lead) {
+            t.collaborator_employee_ids.push(lead);
+        }
+    }
+    let assignees: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT employee_id FROM svc_assignment WHERE ticket_id = $1 AND status IN ('pending', 'accepted')",
+    )
+    .bind(ticket_id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    for emp in assignees {
+        if !t.collaborator_employee_ids.contains(&emp) {
+            t.collaborator_employee_ids.push(emp);
+        }
+    }
+    let linked_entity: Option<Uuid> = sqlx::query_scalar(
+        "SELECT c.entity_id FROM svc_scope s JOIN ct_contract c ON c.id = s.contract_id WHERE s.ticket_id = $1 AND c.entity_id IS NOT NULL ORDER BY s.revision DESC LIMIT 1",
+    )
+    .bind(ticket_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let entity = if linked_entity.is_some() {
+        linked_entity
+    } else {
+        sqlx::query_scalar(
+            "SELECT entity_id FROM ct_contract WHERE customer_id = $1 AND entity_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(customer_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+    };
+    t.entity_id = entity;
+    Ok(())
 }
 
 /// B1-R13：按有效规则与业务协作为员工填充可访问客户清单（不在登录路径做额外查询）。
@@ -2059,6 +2275,25 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "pm_handover" => "pm_handover",
         "pm_event" => "pm_event",
         "pm_accept_item" => "pm_accept_item",
+        "svc_group" => "svc_group",
+        "svc_shift" => "svc_shift",
+        "svc_category" => "svc_category",
+        "svc_incident" => "svc_incident",
+        "svc_ticket" => "svc_ticket",
+        "svc_scope" => "svc_scope",
+        "svc_link" => "svc_link",
+        "svc_assignment" => "svc_assignment",
+        "svc_message" => "svc_message",
+        "svc_attachment" => "svc_attachment",
+        "svc_transition" => "svc_transition",
+        "svc_sla_rule" => "svc_sla_rule",
+        "svc_clock" => "svc_clock",
+        "svc_pause" => "svc_pause",
+        "svc_worklog" => "svc_worklog",
+        "svc_remote" => "svc_remote",
+        "svc_charge" => "svc_charge",
+        "svc_solution" => "svc_solution",
+        "svc_rating" => "svc_rating",
         _ => return None,
     })
 }

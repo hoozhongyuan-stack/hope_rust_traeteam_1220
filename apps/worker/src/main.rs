@@ -54,6 +54,16 @@ async fn main() {
                         tracing::error!(error = %e, "crm reclaim failed");
                     }
                 }
+                match hope_ticket::worker::run_ticket_worker(&pool, now).await {
+                    Ok(closed) => {
+                        if closed > 0 {
+                            tracing::info!(closed, "ticket auto-close applied");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "ticket worker failed");
+                    }
+                }
             }
         }
     }

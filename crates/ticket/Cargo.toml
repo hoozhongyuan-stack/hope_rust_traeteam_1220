@@ -1,0 +1,18 @@
+[package]
+name = "hope-ticket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hope-core = { workspace = true }
+hope-db = { workspace = true }
+hope-iam = { workspace = true }
+hope-contract = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+bigdecimal = { workspace = true }

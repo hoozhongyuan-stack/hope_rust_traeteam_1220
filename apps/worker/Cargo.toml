@@ -14,6 +14,7 @@ hope-core.workspace = true
 hope-db.workspace = true
 hope-settings.workspace = true
 hope-crm.workspace = true
+hope-ticket.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 tracing.workspace = true

@@ -8,6 +8,7 @@ pub mod public;
 pub mod records;
 pub mod settings;
 pub mod sites;
+pub mod ticket;
 
 use axum::http::HeaderMap;
 use hope_core::{ApiError, AppResult, Principal, TargetObject};
@@ -239,6 +240,25 @@ fn row_version_sql(table: &str) -> Option<&'static str> {
         "pm_handover" => "SELECT row_version FROM pm_handover WHERE id = $1",
         "pm_event" => "SELECT row_version FROM pm_event WHERE id = $1",
         "pm_accept_item" => "SELECT row_version FROM pm_accept_item WHERE id = $1",
+        "svc_group" => "SELECT row_version FROM svc_group WHERE id = $1",
+        "svc_shift" => "SELECT row_version FROM svc_shift WHERE id = $1",
+        "svc_category" => "SELECT row_version FROM svc_category WHERE id = $1",
+        "svc_incident" => "SELECT row_version FROM svc_incident WHERE id = $1",
+        "svc_ticket" => "SELECT row_version FROM svc_ticket WHERE id = $1",
+        "svc_scope" => "SELECT row_version FROM svc_scope WHERE id = $1",
+        "svc_link" => "SELECT row_version FROM svc_link WHERE id = $1",
+        "svc_assignment" => "SELECT row_version FROM svc_assignment WHERE id = $1",
+        "svc_message" => "SELECT row_version FROM svc_message WHERE id = $1",
+        "svc_attachment" => "SELECT row_version FROM svc_attachment WHERE id = $1",
+        "svc_transition" => "SELECT row_version FROM svc_transition WHERE id = $1",
+        "svc_sla_rule" => "SELECT row_version FROM svc_sla_rule WHERE id = $1",
+        "svc_clock" => "SELECT row_version FROM svc_clock WHERE id = $1",
+        "svc_pause" => "SELECT row_version FROM svc_pause WHERE id = $1",
+        "svc_worklog" => "SELECT row_version FROM svc_worklog WHERE id = $1",
+        "svc_remote" => "SELECT row_version FROM svc_remote WHERE id = $1",
+        "svc_charge" => "SELECT row_version FROM svc_charge WHERE id = $1",
+        "svc_solution" => "SELECT row_version FROM svc_solution WHERE id = $1",
+        "svc_rating" => "SELECT row_version FROM svc_rating WHERE id = $1",
         _ => return None,
     })
 }
