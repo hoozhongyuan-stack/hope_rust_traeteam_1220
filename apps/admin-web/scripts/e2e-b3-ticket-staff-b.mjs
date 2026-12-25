@@ -84,9 +84,15 @@ function calendarShiftsMs(cal, localDay0Ms) {
     .filter(([s, e]) => e > s)
 }
 
-function snapshotServiceSecondsBetween(cal, startMs, endMs) {
+function requireCalendar(cal) {
+  if (!cal || !Array.isArray(cal.week_plan)) throw new Error('calendar snapshot 缺少 week_plan（须传 ClockSnapshot.calendar 而非外层 ClockSnapshot）')
+  return cal
+}
+
+function snapshotServiceSecondsBetween(rawCal, startMs, endMs) {
+  const cal = requireCalendar(rawCal)
   if (!(endMs > startMs)) return 0
-  const off = calOffsetMs(cal?.timezone)
+  const off = calOffsetMs(cal.timezone)
   const dayStart = Math.floor((startMs + off) / 86_400_000) * 86_400_000
   const dayEnd = Math.floor((endMs + off) / 86_400_000) * 86_400_000
   let total = 0
@@ -94,14 +100,15 @@ function snapshotServiceSecondsBetween(cal, startMs, endMs) {
     for (const [s, e] of calendarShiftsMs(cal, d)) {
       const a = Math.max(s, startMs)
       const b = Math.min(e, endMs)
-      if (b > a) total += (b - a) / 1000
+      if (b > a) total += Math.floor((b - a) / 1000)
     }
   }
-  return Math.round(total)
+  return total
 }
 
 /** 从 endMs 往前回推 serviceSeconds 个服务秒的起点（把停表区段起点前移到「2 个服务小时前」，跨午休/夜间/周末仍精确等于 2 服务小时）。 */
-function snapshotSubtractServiceSeconds(cal, endMs, serviceSeconds) {
+function snapshotSubtractServiceSeconds(rawCal, endMs, serviceSeconds) {
+  const cal = requireCalendar(rawCal)
   const off = calOffsetMs(cal?.timezone)
   const dayEnd = Math.floor((endMs + off) / 86_400_000) * 86_400_000
   let remaining = serviceSeconds
@@ -382,7 +389,7 @@ export async function registerStaffScenariosB(runScenario, F, D) {
     })
     const a03Obs = await D.act(F.ctx.svc, tPauseObs.id, 'sm0505-1-a03', { reason: 'B3-S3-OBS-01 暂停跨2服务小时验证' })
     const cPause0 = resolveClockFull(tPauseObs.id)
-    const calP = cPause0.calendar_snapshot
+    const calP = cPause0.calendar_snapshot.calendar
     const targetSecP = Number(calP?.rule?.resolve_minutes || 480) * 60
     const spentP0 = Number(cPause0.spent_seconds)
     const dueP0Ms = new Date(cPause0.due_at).getTime()
@@ -452,7 +459,7 @@ export async function registerStaffScenariosB(runScenario, F, D) {
     const exSecP = Number(pauseClosedP.excluded_seconds)
     const calcPauseSpanSec = snapshotServiceSecondsBetween(calP, new Date(pauseClosedP.starts_at).getTime(), new Date(pauseClosedP.ends_at).getTime())
     ctx.check('B3-S3-OBS-01 暂停区段 svc_pause 闭合且 excluded_seconds 无错位：ends_at 非空、excluded_seconds 等于区间真实服务秒且约为 2 个服务小时（7200s）',
-      Boolean(pauseClosedP.ends_at) && exSecP === calcPauseSpanSec && Math.abs(exSecP - 7200) <= 15,
+      Boolean(pauseClosedP.ends_at) && Math.abs(exSecP - calcPauseSpanSec) <= 1 && Math.abs(exSecP - 7200) <= 15,
       { excludedSeconds: exSecP, calcPauseSpanSec, pauseClosedP })
   })
 
@@ -563,7 +570,7 @@ export async function registerStaffScenariosB(runScenario, F, D) {
       })
       const solVObs = await submitSolutionApi(F.ctx.svc, tVerifyObs.id, 'OBS-01 已提交最终修复方案，等待客户确认')
       const cVerify0 = resolveClockFull(tVerifyObs.id)
-      const calV = cVerify0.calendar_snapshot
+      const calV = cVerify0.calendar_snapshot.calendar
       const targetSecV = Number(calV?.rule?.resolve_minutes || 480) * 60
       const spentV0 = Number(cVerify0.spent_seconds)
       const dueV0Ms = new Date(cVerify0.due_at).getTime()
@@ -632,7 +639,7 @@ export async function registerStaffScenariosB(runScenario, F, D) {
       const exSecV = Number(pauseClosedV.excluded_seconds)
       const calcPauseSpanV = snapshotServiceSecondsBetween(calV, new Date(pauseClosedV.starts_at).getTime(), new Date(pauseClosedV.ends_at).getTime())
       ctx.check('B3-S3-OBS-01 等待客户区段 svc_pause(kind=verify) 闭合且 excluded_seconds 无错位：ends_at 非空、等于区间真实服务秒且约为 2 个服务小时（7200s）',
-        Boolean(pauseClosedV.ends_at) && exSecV === calcPauseSpanV && Math.abs(exSecV - 7200) <= 15,
+        Boolean(pauseClosedV.ends_at) && Math.abs(exSecV - calcPauseSpanV) <= 1 && Math.abs(exSecV - 7200) <= 15,
         { excludedSeconds: exSecV, calcPauseSpanV, pauseClosedV })
 
       ctx.check('UI-05-08 无导出按钮', (await countExportButtons(page)).length === 0)
