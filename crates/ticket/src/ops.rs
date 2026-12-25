@@ -666,7 +666,8 @@ pub async fn portal_reopen(
         ));
     }
     let reason = text_field("reason", &b.reason, 1, 1000)?;
-    let latest: Option<(Uuid, Option<DateTime<Utc>>, String, String)> = sqlx::query_as(
+    type SolutionRow = (Uuid, Option<DateTime<Utc>>, String, Option<String>);
+    let latest: Option<SolutionRow> = sqlx::query_as(
         "SELECT id, closed_at, COALESCE(close_type, ''), response FROM svc_solution WHERE ticket_id = $1 ORDER BY round_no DESC LIMIT 1",
     )
     .bind(ticket_id)
@@ -680,7 +681,7 @@ pub async fn portal_reopen(
             "无结案记录，须新建关联工单",
         ));
     };
-    if sid != b.solution_id || response != "confirmed" {
+    if sid != b.solution_id || response.as_deref() != Some("confirmed") {
         return Err(ApiError::new(
             422,
             "05_015_NEW_TICKET_REQUIRED",
