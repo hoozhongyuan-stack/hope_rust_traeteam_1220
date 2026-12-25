@@ -4,6 +4,7 @@ import { useSessionStore } from '@/stores/session'
 import { b2ChildRoutes } from './b2Routes'
 import { b3ChildRoutes } from './b3Routes'
 import { p4ChildRoutes } from './p4Routes'
+import { ticketChildRoutes } from './ticketRoutes'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -115,6 +116,7 @@ const routes: RouteRecordRaw[] = [
       ...b2ChildRoutes,
       ...b3ChildRoutes,
       ...p4ChildRoutes,
+      ...ticketChildRoutes,
       {
         path: '403',
         name: 'forbidden',

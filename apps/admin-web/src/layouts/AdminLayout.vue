@@ -7,6 +7,7 @@ import { useSessionStore } from '@/stores/session'
 import { MODULE1_PAGES, MODULE2_PAGES } from '@/lib/b2Catalog'
 import { MODULE3_PAGES } from '@/lib/b3Catalog'
 import { MODULE4_PAGES } from '@/lib/projectCatalog'
+import { TICKET_STAFF_PAGES } from '@/lib/ticketCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -102,6 +103,17 @@ const MENU_GROUPS: MenuGroup[] = [
       uiCode: p.uiCode,
       path: p.path,
       perm: p.perm,
+      staffOnly: true,
+    })),
+  },
+  {
+    title: '工单管理',
+    items: TICKET_STAFF_PAGES.map((p) => ({
+      title: p.title,
+      uiCode: p.uiCode,
+      path: p.path,
+      perm: p.permission,
+      anyPerms: p.anyPermissions,
       staffOnly: true,
     })),
   },

@@ -35,6 +35,8 @@ const sessionData = ((sessionRes?.data || {}) as Record<string, unknown>) || {}
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px">
           <a href="/portal/projects" class="btn btn-primary btn-sm" data-test="portal-home-projects-link">我的项目（UI-04-09）</a>
           <a href="/portal/contracts" class="btn btn-outline btn-sm" data-test="portal-home-contracts-link">我的合同（UI-03-07）</a>
+          <a href="/portal/tickets" class="btn btn-primary btn-sm" data-test="portal-home-tickets-link">我的工单（UI-05-01）</a>
+          <a href="/portal/tickets/new" class="btn btn-outline btn-sm" data-test="portal-home-ticket-new-link">提交报障（UI-05-02）</a>
         </div>
       </div>
     </main>
