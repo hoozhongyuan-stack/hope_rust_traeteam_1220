@@ -278,6 +278,37 @@ async fn employee_of_account_in(
         .map(|v| v.flatten())
 }
 
+/// B3 合同对象范围属性：主体、归属员工/部门（含祖先链）、客户与有效协作人。
+async fn fill_ct_contract_target(
+    pool: &PgPool,
+    t: &mut TargetObject,
+    contract_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid)>(
+        "SELECT entity_id, owner_id, dept_id, customer_id FROM ct_contract WHERE id = $1",
+    )
+    .bind(contract_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    t.entity_id = Some(row.0);
+    t.owner_employee_id = Some(row.1);
+    t.dept_id = Some(row.2);
+    t.dept_ancestors = dept_ancestors(pool, row.2).await?;
+    t.customer_id = Some(row.3);
+    t.collaborator_employee_ids = sqlx::query_scalar(
+        "SELECT employee_id FROM ct_member WHERE contract_id = $1 AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)",
+    )
+    .bind(contract_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(())
+}
+
 /// 按资源与对象编号构造逐对象鉴权目标；目标不存在返回 404。
 pub async fn load_target(
     pool: &PgPool,
@@ -368,6 +399,18 @@ pub async fn load_target(
         "sys_upload" => "sys_upload",
         "pr_product" => "pr_product",
         "pr_edition" => "pr_edition",
+        "ct_template" => "ct_template",
+        "ct_contract" => "ct_contract",
+        "ct_version" => "ct_version",
+        "ct_line" => "ct_line",
+        "ct_quote_use" => "ct_quote_use",
+        "ct_party_sign" => "ct_party_sign",
+        "ct_event" => "ct_event",
+        "ct_change" => "ct_change",
+        "ct_member" => "ct_member",
+        "ct_disclosure" => "ct_disclosure",
+        "ct_delivery_job" => "ct_delivery_job",
+        "ct_effect_basis" => "ct_effect_basis",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -1336,6 +1379,127 @@ pub async fn load_target(
                 return Err(ApiError::not_found());
             }
         }
+        // B3 模块 03 合同管理：逐对象鉴权范围（主体、归属员工/部门、客户、协作人）
+        "ct_template" => {
+            let entity: Uuid =
+                sqlx::query_scalar("SELECT entity_id FROM ct_template WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            t.entity_id = Some(entity);
+            t.shared = true;
+        }
+        "ct_contract" => {
+            fill_ct_contract_target(pool, &mut t, id, now).await?;
+        }
+        "ct_version" => {
+            let cid: Uuid = sqlx::query_scalar("SELECT contract_id FROM ct_version WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_line" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_line l JOIN ct_version v ON v.id = l.version_id WHERE l.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_quote_use" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_quote_use u JOIN ct_line l ON l.id = u.line_id JOIN ct_version v ON v.id = l.version_id WHERE u.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_party_sign" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_party_sign s JOIN ct_version v ON v.id = s.version_id WHERE s.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_event" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE e.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_change" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_change c JOIN ct_version v ON v.id = c.old_id WHERE c.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_member" => {
+            let cid: Uuid = sqlx::query_scalar("SELECT contract_id FROM ct_member WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_disclosure" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_disclosure d JOIN ct_version v ON v.id = d.version_id WHERE d.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_delivery_job" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_delivery_job j JOIN ct_line l ON l.id = j.line_id JOIN ct_version v ON v.id = l.version_id WHERE j.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
+        "ct_effect_basis" => {
+            let cid: Uuid = sqlx::query_scalar(
+                "SELECT v.contract_id FROM ct_effect_basis b JOIN ct_version v ON v.id = b.version_id WHERE b.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_ct_contract_target(pool, &mut t, cid, now).await?;
+        }
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
@@ -1527,6 +1691,18 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "pr_edition" => "pr_edition",
         "sys_file" => "sys_file",
         "sys_upload" => "sys_upload",
+        "ct_template" => "ct_template",
+        "ct_contract" => "ct_contract",
+        "ct_version" => "ct_version",
+        "ct_line" => "ct_line",
+        "ct_quote_use" => "ct_quote_use",
+        "ct_party_sign" => "ct_party_sign",
+        "ct_event" => "ct_event",
+        "ct_change" => "ct_change",
+        "ct_member" => "ct_member",
+        "ct_disclosure" => "ct_disclosure",
+        "ct_delivery_job" => "ct_delivery_job",
+        "ct_effect_basis" => "ct_effect_basis",
         _ => return None,
     })
 }

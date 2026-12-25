@@ -4836,6 +4836,78 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B3 S1 合同管理回退（须先于 B2/B1 回退：ct_* 引用 wf_instance/sys_file/crm_*/pr_*；
+    // 仅移除 0011 新增的表、列与 ct_* 规则，不得误删 B1/B2 规则）
+    let b3_ct_tables_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ct\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_ct_tables_before, 12, "B3 回退前应有 12 张 ct_* 表");
+    let b3_ct_rules_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'ct\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_ct_rules_before, 176, "B3 回退前应有 176 条 ct_* 规则");
+    let b1_cms_site_before_b3: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'cms_site'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    let b2_rules_before_b3: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource NOT LIKE 'ct\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    let rollback_b3 = include_str!("../../../scripts/db/b3_contract_rollback.sql");
+    sqlx::raw_sql(rollback_b3)
+        .execute(&migrator)
+        .await
+        .expect("b3 contract rollback script");
+    let b3_ct_tables_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ct\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_ct_tables_after, 0, "B3 回退后 ct_* 表应移除");
+    let b3_ct_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'ct\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_ct_rules_after, 0, "B3 回退后 ct_* 规则应移除");
+    let b1_cms_site_after_b3: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'cms_site'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        b1_cms_site_after_b3, b1_cms_site_before_b3,
+        "B3 回退不得误删 B1 cms_site 规则"
+    );
+    let b2_rules_after_b3: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource NOT LIKE 'ct\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        b2_rules_after_b3, b2_rules_before_b3,
+        "B3 回退不得误删 B1/B2 既有规则"
+    );
+    let b3_won_col_left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'crm_opportunity' AND column_name = 'won_amount')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert!(
+        !b3_won_col_left,
+        "B3 回退后 crm_opportunity.won_amount 应移除"
+    );
+
     // B2 角色最小权限收敛回退（须先于客户成员管理员回退，恢复 0004 默认角色规则并移除 require_site）
     let rollback_b2_least =
         include_str!("../../../scripts/db/b2_role_least_privilege_rollback.sql");
@@ -5083,6 +5155,13 @@ async fn it_15_04_migration_separation_audit_rollback() {
     .await
     .unwrap();
     assert!(b2_restored, "重新迁移后 B2 表应恢复");
+    let b3_restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ct\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_restored, 12, "重新迁移后 B3 合同表应恢复");
 
     let _ = runtime.close().await;
     let _ = migrator.close().await;

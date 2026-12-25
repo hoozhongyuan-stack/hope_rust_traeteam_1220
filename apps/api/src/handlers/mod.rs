@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod b2;
 pub mod b2_ops;
+pub mod b3;
 pub mod iam;
 pub mod public;
 pub mod records;
@@ -207,6 +208,18 @@ fn row_version_sql(table: &str) -> Option<&'static str> {
         "sys_entity" => "SELECT row_version FROM sys_entity WHERE id = $1",
         "sys_calendar" => "SELECT row_version FROM sys_calendar WHERE id = $1",
         "sys_setting" => "SELECT row_version FROM sys_setting WHERE id = $1",
+        "ct_template" => "SELECT row_version FROM ct_template WHERE id = $1",
+        "ct_contract" => "SELECT row_version FROM ct_contract WHERE id = $1",
+        "ct_version" => "SELECT row_version FROM ct_version WHERE id = $1",
+        "ct_line" => "SELECT row_version FROM ct_line WHERE id = $1",
+        "ct_quote_use" => "SELECT row_version FROM ct_quote_use WHERE id = $1",
+        "ct_party_sign" => "SELECT row_version FROM ct_party_sign WHERE id = $1",
+        "ct_event" => "SELECT row_version FROM ct_event WHERE id = $1",
+        "ct_change" => "SELECT row_version FROM ct_change WHERE id = $1",
+        "ct_member" => "SELECT row_version FROM ct_member WHERE id = $1",
+        "ct_disclosure" => "SELECT row_version FROM ct_disclosure WHERE id = $1",
+        "ct_delivery_job" => "SELECT row_version FROM ct_delivery_job WHERE id = $1",
+        "ct_effect_basis" => "SELECT row_version FROM ct_effect_basis WHERE id = $1",
         _ => return None,
     })
 }

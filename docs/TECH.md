@@ -587,3 +587,95 @@ python3 scripts/ci/check_docs.py
 | B2-QA-06 | `PROJECT.md` D-006 引用 cancelled CI `51632057906`；`PROGRESS.md` 时间戳未更新 | **改文档**：`PROJECT.md` D-006 更正为「原运行 `51632057906` 因并发推送取消；成功验证为含测试提交 `0c8b83d` 的 `51632597298`」；`PROGRESS.md` 文首更新时间与 B2 行更新时间更新为最终提交北京时间 `2026-12-25 03:57`，并回填提交 `328fef7` 与 CI `51657143865` 及测试口径（新增 `it_b2_qa01~qa04`） | `python3 scripts/ci/check_docs.py` 通过；`docs/QUALITY.md` 由 05 维护，本轮不改其验收结论 |
 
 > 测试口径更新：Rust 单元 23 + 集成 27（`b1_integration` 8 + `b2_integration` 19，新增 `it_b2_qa01_role_least_privilege`、`it_b2_qa02_empty_origin_referer_rejected`、`it_b2_qa03_quote_approval_binding_and_self_review`、`it_b2_qa04_transition_if_match_required_and_stale`）= **50 项**；本地 `cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features` 全绿。
+
+## 15 B3 批次 S1：模块 03 合同管理（后端与契约，分支 `b3/contract`）
+
+> 分支：`b3/contract`（从 `origin/b2/backend` 最新提交新建；不合并 main、不打 tag、不部署）。
+> 依据：02 正式需求 §1、SRS §19；数据库详细设计 03.01–03.12、SM0301-1/SM0302-1~3/SM0303-1/SM0305-1/SM0306-1/SM0308-1/SM0311-1；API 接口详细设计模块 03（API-03-001～058）；系统页面及交互详细设计 UI-03-01～07；专项操作权限与状态机矩阵；跨模块衔接规则契约清单（CT-05/CT-06/CT-07/CT-13 等）。
+> 口径：本文件记录 S1 实际落地的契约、迁移回退、权限与差异登记；与正式需求冲突处以正式需求为准并登记。
+
+### 15.1 工程结构
+
+- 新增 crate `crates/contract`（`hope-contract`）：`models.rs`（请求 DTO）、`state.rs`（SM0301-1/SM0302-1~3/SM0303-1/SM0305-1/SM0306-1/SM0308-1/SM0311-1 状态机）、`service.rs`（模板/合同/版本/签署/生效依据/变更/开放/复核/主档维护/人工流转/生效联动）、`query.rs`（12 类记录服务端筛选+游标分页+详情）、`portal.rs`（客户中心只读合同 008/009/010）。
+- `apps/api/src/handlers/b3.rs`：API-03-001～034 与门户 008～010 处理器；`records.rs` 对 `ct-*` 资源转交 `hope_contract::query`（列表 `page` 结构与 `03_0xx_FILTER/CURSOR` 错误码、详情 `03_0xx_HIDDEN`）。
+- `crates/crm/src/crm.rs` 新增 `mark_opportunity_won_by_contract`（归属模块写商机/客户，供合同生效同事务调用）；`crates/core/src/authz.rs` 将 `ct_*` 与 `crm_*` 同等视为业务对象（主体硬隔离 + 规则数据范围，客户侧由门户接口按当前企业与逐单披露复核）；`crates/iam/src/service.rs` 的 `load_target`/`table_for_resource` 增加 12 类 `ct_*` 对象范围解析（主体、归属员工/部门祖先链、客户、有效协作人）；`crates/core/src/permissions.rs` 登记 58 个 `API-03-xxx` 权限点。
+
+### 15.2 迁移与回退
+
+- 迁移 `migrations/20261224001100_b3_contract.sql`（只追加，不改写已发布迁移）：12 张 `ct_*` 表（字段、唯一性、索引、外键与 CHECK 按 03.01–03.12）；`crm_opportunity` 追加可空列 `won_amount numeric(20,2)`；新增 176 条 `ct_*` 最小权限规则（不使用 `*` 通配）。
+- 回退 `scripts/db/b3_contract_rollback.sql`：仅删除 `resource LIKE 'ct\_%'` 规则、`crm_opportunity.won_amount` 列与 12 张 `ct_*` 表，并移除 `_sqlx_migrations` 的 0011 记录；不触碰任何 B1/B2 规则与表数据（B1 `cms_site` 13 条、B2 `crm_*`/`cms_*`/`desk_todo`/`pr_*` 规则与表保持原样）。
+- 回退顺序：`b3_contract_rollback.sql`（0011）→ B2（0005→0004）→ B1（0003→0002）。已在 `it_15_04_migration_separation_audit_rollback`（B1 既有集成测试）与 `it_03_04_migration_rollback_preserves_b1_b2`（新增）中演练并断言重新迁移成功。
+- 未建物理外键的登记（因归属表属后续批次）：`ct_effect_basis.claim_id`（`fin_claim` 属 B4，保留 UUID 列与索引，不建外键）；`ct_event.history_id`（`sys_state_history` 表未建，暂存同事务审计事件 `sys_audit.id`，状态动作同事务写入审计；保留唯一约束）。其余外键按设计建立。
+
+### 15.3 58 个接口与状态机落地
+
+- 业务操作 11 项（001–011）：模板登记（变量白名单校验，同主体同模板号递增修订）、起草合同（按主体取号 `HT-<主体短码>-<北京日期>-<6 位随机>`，校验主体/客户/商机一致/续签关联原合同/模板可用）、编制版本（锁报价行校验剩余数量与金额、替代版本先释放原占用、固定/浮动分列、分期合计=含税固定额、模板必填变量核验、金额全定点 `BigDecimal` 舍入到分）、登记签署凭证（仅最新锁定版本、仅线下 `offline`）、核验生效依据（条件须属约定 `effective_rule.events`、凭据文件 `ready`、幂等 upsert）、提交补充协议（仅当前有效版本）、开放合同资料（成员须与签约客户一致且启用、scope 白名单）、客户中心列表/详情/凭据（008/009/010）、签署拒签与复核（011，双人复核）。
+- 资料维护 1 项（012）：`PATCH /staff/records/ct-contract/{id}`，仅 `title`；`active/terminated/void` 返回 `409 03_012_LOCKED`，空变更 `422 03_012_EMPTY`。
+- 人工流转 22 项（013–034）：全部要求 `Idempotency-Key` 首响应快照与 `If-Match`（缺失 428 `VERSION_REQUIRED`、旧版本 412 `STALE_VERSION`）；动作编码按矩阵，允许同义边（016 接受 a03/a04、021 接受 a05/a06、026 接受 a05/a06/a07、028 接受 a06/a07、033 接受 a02/a03）；响应统一 `{id, <状态字段>, row_version, action_code, history_id}`，`history_id` 取同事务审计事件 `sys_audit.id`。
+  - 合同三状态维度：`sign_state`（unsigned/partial/signed，SM0302-1）、`legal_state`（draft/pending/active/terminated/void，SM0302-2）、`delivery_state`（pending/running/paused/completed/ended，SM0302-3）；`ct_version.state`（draft/review/locked/active/replaced/void，SM0303-1）；`ct_change.status`（draft/review/signing/active/withdrawn，SM0308-1）；`ct_delivery_job.state`（pending/running/done/unknown/failed，SM0311-1）；`ct_quote_use.state`（reserved/active/released，SM0305-1）；`ct_party_sign.status`（pending/signed/returned/review，SM0306-1）；`ct_template.active`（SM0301-1）。
+- 记录列表 12 项（035–046）：服务端按接口白名单筛选（非法筛选 `422 03_0xx_FILTER`）、keyset 游标分页（`limit` 1..=100，默认 20；非法游标 `400 03_0xx_CURSOR`）、`page.has_more/next_cursor`；金额/数量/税率字段以十进制字符串输出；逐行逐对象鉴权后过滤。
+- 记录详情 12 项（047–058）：逐对象鉴权，不存在或不可见统一 `404 03_0xx_HIDDEN`（含越权，避免泄露存在性）；金额字段以十进制字符串输出。
+
+### 15.4 审批凭据（沿用 B2 `wf_instance` 消费侧模型）与状态推进
+
+- 统一经 `hope_iam::validate_approval`：审批单须 `state='approved'`、绑定 `resource/object_id/action/source_version`（目标行当前 `row_version`）、申请人=当前操作人、复核人 `decided_by` 非申请人且具备范围资格（`reviewer_can_review`）、一次性消费（`consumed_at/consumed_by`）；缺失/不符一律 `422 03_0xx_EVIDENCE` 且不消费。
+- 需审批动作：待生效（`ct_contract/sm0302-2-a01`）、终止（`ct_contract/sm0302-2-a04`）、未生效合同启动例外（`ct_contract/sm0302-3-a01`）、版本废止（`ct_version/sm0303-1-a06|a07`）、变更送审/通过（`ct_change/sm0308-1-a03`）、变更生效（`ct_change/sm0308-1-a04`，原单未带时消费）、变更审批中撤回（`ct_change/sm0308-1-a06`）。
+- B3 无审批创建接口且 58 个接口未列“版本通过/变更通过”独立端点（见 B3-D-01）：`API-03-027 送审` 与 `API-03-029 变更送审` 携带 `approval_id` 时，一次性消费绑定 `sm0303-1-a03` / `sm0308-1-a03` 的已通过审批单，连续完成 A01 送审 + A03 通过（版本 `draft→locked` / 变更 `draft→signing`）；未携带 `approval_id` 时仅执行 A01 进入 `review` 并登记挂起（`pending: approval_center_b5`），等待 B5 审批中心。
+
+### 15.5 关键业务口径（A 口径）
+
+1. **生效触发商机成交（幂等）**：`SM0302-2-A03` 生效时以 `ct_event.event_key = ct_contract:{id}:effect` 唯一约束保证同一合同只联动一次；`crm_opportunity.state='won'`、`won_at`、`won_amount` = 该商机下全部生效合同固定含税额之和（首份触发成交，分签仅累加差额）；客户 `lifecycle` 由 `prospect` 更新为 `won` 并写 `first_won_at/last_won_at`；商机已 `lost` 拒绝生效。B2 手工赢单 `02_016_WON` 保持不变。重复确认生效（合同已 `active`）返回原结果（`repeated=true`，不重复累加、不重复生成计划/待办/通知）。
+2. **生效联动**：生效版本 `locked→active`（同合同既有生效版 `→replaced`，`uq_ct_version_03` 保唯一）；报价占用 `reserved→active`；按标的生成 `ct_delivery_job`（固定且有产品/赠送 → `license`；按次/按人天 → `service`；其余固定 → `project`；唯一键 `(line_id, action, business_key)` 幂等，初始 `owner_id=NULL` 待领取）；写 `ct_event kind='effect'`。
+3. **§19.1 分期示例与跨批应收/开票**：`payment_terms` 合计必须等于含税固定额（`422 03_003_PLAN`）；比例分摊工具 `split_by_ratio` 支持 50/30/15/5% 与分位尾差计入末期（单测锁定 100,000→50,000/30,000/15,000/5,000）。生效时按 `trigger`（生效/上线/验收/质保结束）写入节点事实：生效触发期次写 `ct_event kind='installment_trigger'`（含金额、账期到期日），其余写 `installment_pending`，均为 `event_key` 唯一幂等；同时写幂等通知 `ct_event kind='notify'`（`target=finance`）与合同负责人 `desk_todo`（`node_key=installment:{n}`）。**不建应收/发票/预收核销**（B4 财务读取事实生成）；上线/验收/质保节点由 B3 S2 交付与 B4 资产/财务触发，本批仅提供事实模型与生效期次触发。
+4. **线下签署件归档 + 双人复核**：`API-03-004` 仅锁定版本、仅线下渠道（电子签约独立启用，未启用返回 `422 03_004_SIGNATURE`），登记签署件与签署时间；`API-03-011` 复核决定 `approve/return` 必须由非合同经办人执行（`409 03_011_SIGN_STATE`），`checked_by` 记录复核员工；`齐签`（015）要求甲/乙双方最新签署记录均为 `signed`、凭据文件 `ready`、且 `checked_by` 非空且非经办人，否则 `409 03_015_GUARD`。
+5. **客户侧只读（UI-03-07）**：客户会话 + 当前企业 + 成员启用 + 站点准入（`iam_member_site`）+ 逐单 `ct_disclosure`（未撤销、版本 `locked/active`、合同 `draft/pending/active`）同时有效；未披露 404，撤销 `403 03_009_REVOKED`，未开放凭据 `409 03_010_DISCLOSURE`，站点/成员失效列表 `409 03_008_PORTAL_CONTRACT`；按披露 `scope` 裁剪字段：`amount`/`payment_nodes` 才返回金额，`signature`/`attachments` 才返回 `file_ids` 与凭据列表（仅本企业已披露版本，不返回成本/审批意见/内部字段）。
+6. **作废/废止/终止**：作废（draft/pending→void）与版本废止（draft/locked→void）释放对应 `ct_quote_use`（`reserved→released`）并作废草稿/审批中/锁定版本；已签合同作废须双方依据（`evidence_ids`），否则 `409 03_021_GUARD`；终止（active→terminated）须审批，写 `ended_at`、`ct_event kind='terminate'`、幂等通知与负责人待办，不建调整单（B4）；履约完结（025）要求生效版本全部履约待办 `done`，否则 `409 03_025_GUARD`。
+7. **金额与字段**：全部金额/数量/税率以 `BigDecimal`/`NUMERIC` 计算，禁止浮点；接口金额/数量/税率输出十进制字符串（`to_jsonb` 数值列显式 `::text` 避免 JSON 浮点精度损失）；审计写入前经 `redact_json` 脱敏；审计与业务同事务。
+
+### 15.6 最小权限规则（176 条，显式动作清单，无 `*` 通配）
+
+| 角色 | 合同权限（要点） | 范围 |
+|---|---|---|
+| `org_admin` | 仅 `ct_template` create/list/read/sm0301-1-a01/a02（模板配置）；无合同业务数据权限 | all_authorized |
+| `sales` | `ct_template` list/read；`ct_contract` create/list/read/update/version/sm0302-1-a02/sm0302-2-a01；`ct_version` list/read/sign/evidence/change/disclose/sm0303-1-a01；`ct_change` list/read/sm0308-1-a01/a05/a06；其余 `ct_*` 只读；`ct_party_sign` check；显式拒绝主管/核验/交付动作（终止/作废/换版/复审/版本废止/生效/变更生效/履约动作） | self_and_collab |
+| `sales_manager` | `sales` 全部 + 主管动作：`ct_contract` sm0302-1-a03/a04、sm0302-2-a02/a04/a05/a06；`ct_version` sm0303-1-a06/a07/update（复核资格）；`ct_change` sm0308-1-a04/update（复核资格） | self_and_subordinates |
+| `project_service` | `ct_contract` list/read + 交付主管 sm0302-3-a01~a07；`ct_delivery_job` list/read/sm0311-1-a01/a02/a03/a07；合同/版本/标的/凭据/开放/事件只读 | all_authorized |
+| `finance` | `ct_contract` list/read/sm0302-2-a03（生效核验）；`ct_version` list/read/evidence；`ct_change` list/read/sm0308-1-a04（变更生效核验）；合同关联只读 | all_authorized |
+| `auditor` | `ct_contract`/`ct_version`/`ct_event`/`ct_party_sign`/`ct_disclosure` 只读 | all_authorized |
+| `customer_member` | `ct_contract` list/read/documents（门户只读，逐单披露与字段裁剪在服务端复核） | all_authorized |
+| `site_operator` / `product_admin` | 无 `ct_*` 规则（默认无权限） | — |
+
+### 15.7 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增集成测试 `apps/api/tests/b3_integration.rs`（4 项，固定时钟 `2026-01-05T02:00:00Z`，每用例独立隔离库）：
+  - `it_03_01_contract_lifecycle_effect_opportunity_installments`：模板登记/启停、起草合同（主体/客户/商机一致、续签校验）、版本编制（缺 428/旧 412、节点不平 422 03_003_PLAN、报价超额 409 03_003_QUOTE_BALANCE、浮动预估不计固定额、替代版本释放占用）、送审与审批凭据（动作/版本不符 422、非申请人拒绝、一次性消费、复用 422；无凭据仅进入 review）、线下签署与双人复核（电子签约拒绝、未复核齐签 409、自审 409、review/return/重签/approve）、齐签、换版（016）、待生效（缺审批 422、复审 018、重新待生效）、生效条件（未核验 409、条件/凭据负向 422、合法 ready）、生效联动（商机 `won`+`won_amount=100000.00`、客户 `won`、报价占用 `active`、2 条履约待办、§19.1 第 1 期 50,000 触发 + 3 期待触发事实 + 1 条幂等通知/待办）、重复生效不重复累加、分签累加至 `120000.00`、B2 手工赢单仍 `422 02_016_WON`、生效审计范围。
+  - `it_03_02_change_delivery_termination_void`：版本废止（处置依据/审批/释放预留）、变更单（非有效版本 409 03_006_BASE、错误行 422）、变更送审/审批中撤回（缺审批 422）/带审批进入 signing、变更生效（缺签署依据 409、差额事实 `-8000.00` 与幂等通知、重复生效 422、原版变化 409）、终止（销售越权 403、缺审批 422、合法终止 + `ended_at` + 通知）、履约（启动/暂停/恢复/完结、未完待办 409、待办失败重试/办理/确认与负向）、结束（026）、未生效开工缺审批 422、作废释放占用与版本、已签合同无依据作废 409。
+  - `it_03_03_authz_isolation_idempotency_portal_lists`：纯 `org_admin` 业务 403、幂等快照同形/同键异内容 409/缺键 400、PATCH 缺 428/旧 412/空字段 422、越权（其他销售 404 隐藏/列表为空/动作 403、财务不可维护/不可编制版本）、跨主体隔离（详情 404、建合同 403）、客户中心（未披露 404、披露 scope 越界/非本企业成员 422、列表/详情/凭据、字段裁剪、撤权 403/409、站点准入 409、其他企业不可见）、12 类列表筛选与游标分页（含 `03_036_FILTER`/`03_036_CURSOR` 负向）、12 类详情与 `03_0xx_HIDDEN`、协作人可见、拒绝审计留痕。
+  - `it_03_04_migration_rollback_preserves_b1_b2`：回退脚本演练（12 表/176 规则/`won_amount` 移除；B1/B2 规则数与 `cms_site` 规则不变；B1/B2 表完整）与重新迁移恢复。
+- 更新 `apps/api/tests/b1_integration.rs` 的 `it_15_04_migration_separation_audit_rollback`：回退演练先执行 `b3_contract_rollback.sql`（断言 12 表与 176 条 `ct_*` 规则移除、B1 `cms_site` 与 B1/B2 规则总数不变、`won_amount` 列移除），再执行既有 B2/B1 回退与重新迁移（断言 12 张 `ct_*` 表恢复）。
+- 新增单元测试：`hope-contract` 5 项（状态机边、编号、渠道/签署方、§19.1 比例分摊 50/30/15/5 与尾差）；`hope-core` 权限目录唯一性测试自动覆盖新增 58 个 `API-03-xxx`。
+- 本地门禁结果：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace -- --test-threads=4` 全绿；测试口径：Rust 单元 28（core 15 + contract 5 + crm 5 + iam 2 + settings 1）+ 集成 31（b1 8 + b2 19 + b3 4）= **59 项**；`python3 scripts/ci/check_docs.py` 与需求归档 `sha256sum -c` 通过。CI 四任务结果见 `docs/PROGRESS.md` 与交付汇报。
+
+### 15.8 契约差异与未决口径登记（B3-D-01～）
+
+| 编号 | 事项 | 依据/冲突 | 保守处理 | 影响/后续 |
+|---|---|---|---|---|
+| B3-D-01 | 58 个接口未列 `ct_version` 通过（SM0303-1-A03）与 `ct_change` 通过（SM0308-1-A03）端点，且 B3 无审批创建接口 | API 模块 03 目录仅有送审/废止/变更送审/生效/撤回；矩阵 A03 要求审批依据 | 送审携带 `approval_id` 时一次性消费绑定 `sm0303-1-a03`/`sm0308-1-a03` 的已通过审批单并连续完成 A01+A03（版本 `locked`/变更 `signing`）；未携带仅进入 `review` 挂起并登记 `pending: approval_center_b5`；审批中撤回（A06）须审批依据，草稿撤回（A05）仅需原因 | B5 审批中心提供创建/决定接口后，可改为真实审批流驱动；`review` 状态数据已按模型落库 |
+| B3-D-02 | `sys_state_history` 表未建（属后续批次），`ct_event.history_id` 外键无法落地 | 数据库设计 03.07 引用 `sys_state_history.id` | `history_id` 暂存同事务审计事件 `sys_audit.id`（保留唯一约束），不建物理外键；非状态事实（分期/通知）为 NULL | 后续建立 `sys_state_history` 后可追加映射；`ct_event` 查询与凭据语义完整 |
+| B3-D-03 | `ct_effect_basis.claim_id` 引用 `fin_claim`（B4 未建表） | 数据库设计 03.12 | 保留 `claim_id` UUID 列与索引，不建外键；`API-03-005` 接受 `receipt_id` 落 `claim_id`，不校验收款归属与余额（B4 校验） | B4 建 `fin_claim` 后追加外键与预收归属校验；SRS §19.1 首款核验以 `effective_rule.first_amount` 与依据金额比对 |
+| B3-D-04 | 跨批应收/开票/业绩只写触发事实与幂等通知，不建应收/计划/业绩 | 任务口径与 SRS §19.3「分期条件满足才生成应收」；`fin_plan/fin_trigger/fin_receivable/perf_fact` 属 B4 | 生效写 `ct_event kind='effect'`、`installment_trigger/pending`、`notify(target=finance)` 与负责人 `desk_todo`；不写 `fin_*`/`perf_*` 表 | B4 财务按 `ct_event` 事实生成应收/开票与业绩，唯一键幂等；上线/验收/质保节点由 B3 S2 与 B4 触发 |
+| B3-D-05 | 电子签约默认未启用 | SRS §19.3「首期支持线下签署件归档，第三方电子签约独立启用」 | `API-03-004` 仅接受 `offline/paper/线下`，其余 `422 03_004_SIGNATURE` | 电子签约启用需负责人另批并接入外部回执（`provider_ref` 列已预留） |
+| B3-D-06 | 客户中心可查合同范围口径 | UI-03-07「仅显示明确开放且该账号有权访问的正式版本」 | 以逐单披露为准：披露未撤销 + 版本 `locked/active` + 合同 `draft/pending/active` + 成员启用 + 站点准入；`void/terminated` 合同不可见；金额/附件按披露 `scope` 裁剪 | 04 门户前端按 008/009/010 契约实现；`API-15-010` 客户授权附件下载属模块 15/B6，不在本批 58 项内 |
+| B3-D-07 | 履约待办 `owner_id` 与领取 | 数据库设计 03.11 `owner_id` 可空；矩阵 SM0311-1-A01「任务可领」 | 生效生成待办时 `owner_id=NULL`（待领取），`API-03-032` 办理时由执行人占用（已被他人占用 `409 03_032_GUARD`）；待办 `failed/unknown` 系统动作（A04–A06）暂无 API，由后续交付/重试机制或运维写入 | B3 S2 项目交付按待办生成立项/授权；`034` 重试沿用原业务键去重 |
+| B3-D-08 | 已签合同作废/换版/结束的处置依据 | 矩阵 A03/A04/A05/A06/A07 前置条件「原签件已依法处置」「终止处置确认」 | 换版须 `evidence_ids`；已签合同作废须 `evidence_ids`；结束须合同已 `terminated/void` 或 `evidence_ids`；`API-03-012` 主档仅在 `draft/pending` 可改，`active/terminated/void` 冻结 | 证据文件为 `sys_file` 就绪文件；审计与 `ct_event.proof_id/facts` 留痕 |
+| B3-D-09 | 记录列表/详情契约对齐 | B1-FE-08 旧差异（通用记录列表无筛选/分页/`page`） | 模块 03 的 12 类列表由 `hope_contract::query` 单独实现白名单筛选、keyset 游标与 `page`；金额/数量/税率以字符串输出；详情越权与不存在统一 `404 03_0xx_HIDDEN` | 其他模块列表维持既有行为；前端按模块 03 契约对接 |
+| B3-D-10 | `ct_line.gift` 与 `max_qty` 输入 | API-03-003 明细输入未含 `gift/max_qty`；数据库设计 03.04 要求赠送金额为零 | `unit_price=0` 推导 `gift=true`（CHECK 金额=0）；`max_qty` 暂存 NULL（按次/按人天以 `pricing` 标记浮动，预估额单列不计固定签约额） | 浮动上限输入待后续接口补充；当前不阻塞 §19.1 分期示例 |
+| B3-D-11 | 合同协作人 `ct_member` 无写接口 | 58 项接口未含协作人维护；UI-03-02 仅列表/详情 | 表与鉴权范围（有效期内协作人可读合同及关联对象）已落地；写入口由后续批次/管理动作补充（本批以数据夹具验证协作可见） | 不阻塞主流程；协作不自动参与提成（B4 口径） |
+| B3-D-12 | 合同/项目/工单 §19 其余规则 | SRS §19.2 例外 5 项与 §19.3 规则涉及财务、工单、资产与项目 | §19.1 分期示例与尾差已实现并单测/集成验证；§19.2 第 4 项「上线凭据重复提交」以节点事实唯一键与幂等通知实现；其余例外（减价调应收/反核销/可退余额、多合同到账核销、新需求转变更、账单异议）由 B3 变更差额事实 + B4 财务实现/登记；§19.3 合同生效条件、线下签署、合同拆分项目、维护权益、应收开票、对账、退款调整按批次归属登记 | B3 S2/S3 与 B4 必验；不在 S1 宣称 §19 全部通过 |
+| B3-D-13 | `ct_contract.currency` 与多币种 | 正式需求 §1.1 每份合同一种币种；一期人民币结算 | 固定 `CNY`，不提供币种切换；跨版本不可更换（版本无币种列，按合同） | 多币种不在首期范围 |
+| B3-D-14 | `ct_template` 多启用修订并存 | 数据库设计 03.01「一个主体一种合同的模板修订」 | 同主体同模板号登记递增 `revision`；允许多修订并存（历史合同不改写），编制版本取该主体+类型最新启用模板并核验必填变量；停用仅禁止新引用 | 如需强制仅一版启用可追加动作，本批不扩大 |
+
+### 15.9 已知边界与后续批次
+
+- B3 S1 仅模块 03 合同管理后端与契约；项目交付（模块 04）、工单（模块 05）及 §19 端到端验收属 B3 后续 S；应收/到账/核销/开票/对账/提成/资产（模块 06/07/08）属 B4；审批中心（模块 10）属 B5；客户附件下载（API-15-010）属模块 15/B6。
+- 模板正文导出/打印/附件打包、电子签约、合同到期提醒与续费商机（`asset_renewal` 属 B4）、合同检索报表（模块 14）、`ct_member` 写接口、履约待办系统失败/未知动作 API 未在本批实现，均登记后续批次；前端（`apps/admin-web`、`apps/web`）未改动，由 04 按本契约对接。

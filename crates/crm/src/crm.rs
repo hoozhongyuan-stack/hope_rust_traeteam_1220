@@ -2057,6 +2057,67 @@ pub async fn create_opportunity(
     Ok(json!({"opportunity_id": id, "row_version": 1}))
 }
 
+/// B3：合同生效触发商机成交与成交金额累加（B2 已禁止手工赢单 `02_016_WON`）。
+/// 幂等由调用方（合同生效事件 `ct_event.event_key` 唯一约束）保证：首份正式销售合同触发
+/// 成交及赢单，同一商机多份生效合同仅按生效固定额累加差额；重复生效不重复累加。
+pub async fn mark_opportunity_won_by_contract(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    opportunity_id: Uuid,
+    customer_id: Uuid,
+    won_amount: &BigDecimal,
+    contract_id: Uuid,
+) -> AppResult<()> {
+    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i64)>(
+        "SELECT state, won_at, row_version FROM crm_opportunity WHERE id = $1 FOR UPDATE",
+    )
+    .bind(opportunity_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    if row.0 == "lost" {
+        return Err(ApiError::state_conflict(
+            "02_016_WON",
+            "商机已输单，不能由合同生效触发成交",
+        ));
+    }
+    let rv = row.2 + 1;
+    sqlx::query(
+        "UPDATE crm_opportunity SET state = 'won', won_at = COALESCE(won_at, $2), won_amount = $3, updated_at = $2, row_version = $4 WHERE id = $1",
+    )
+    .bind(opportunity_id)
+    .bind(ctx.now)
+    .bind(won_amount)
+    .bind(rv)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    sqlx::query(
+        "UPDATE crm_customer SET lifecycle = CASE WHEN lifecycle = 'prospect' THEN 'won' ELSE lifecycle END, first_won_at = COALESCE(first_won_at, $2), last_won_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(customer_id)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    hope_iam::write_audit(
+        tx,
+        ctx,
+        "crm_opportunity.contract_won",
+        "crm_opportunity",
+        Some(opportunity_id),
+        Some(json!({"state": row.0, "won_at": row.1})),
+        Some(json!({
+            "state": "won",
+            "won_amount": money(won_amount),
+            "contract_id": contract_id
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
 /// API-02-033 修改商机基础资料。
 pub async fn patch_opportunity(
     tx: &mut Transaction<'_, Postgres>,

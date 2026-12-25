@@ -1,12 +1,16 @@
-use axum::extract::{Path, State};
+use std::collections::HashMap;
+
+use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use hope_core::response::ok_page;
 use hope_core::{ApiError, TargetObject};
 use hope_db::audit::{self, AuditFilter};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::error::{ApiOk, ApiResult, map_err};
+use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiQuery, Auth, RequestCtx};
 use crate::handlers::authorize_target;
 use crate::state::AppState;
@@ -101,6 +105,19 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "desk-todo" => ("desk_todo", "list", "read"),
         "pr-product" => ("pr_product", "list", "read"),
         "pr-edition" => ("pr_edition", "list", "read"),
+        // 模块 03 合同管理（B3 S1）：列表/详情走合同专用查询（筛选、游标分页与 03_0xx 错误码）
+        "ct-template" => ("ct_template", "list", "read"),
+        "ct-contract" => ("ct_contract", "list", "read"),
+        "ct-version" => ("ct_version", "list", "read"),
+        "ct-line" => ("ct_line", "list", "read"),
+        "ct-quote-use" => ("ct_quote_use", "list", "read"),
+        "ct-party-sign" => ("ct_party_sign", "list", "read"),
+        "ct-event" => ("ct_event", "list", "read"),
+        "ct-change" => ("ct_change", "list", "read"),
+        "ct-member" => ("ct_member", "list", "read"),
+        "ct-disclosure" => ("ct_disclosure", "list", "read"),
+        "ct-delivery-job" => ("ct_delivery_job", "list", "read"),
+        "ct-effect-basis" => ("ct_effect_basis", "list", "read"),
         _ => return None,
     })
 }
@@ -146,9 +163,21 @@ pub async fn list_records(
     Auth(principal): Auth,
     Path(resource): Path<String>,
     ApiQuery(query): ApiQuery<RecordQuery>,
-) -> ApiResult {
+    RawQuery(raw_query): RawQuery,
+) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
     let now = state.now();
+    // 模块 03 合同管理：服务端筛选、游标分页与 03_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_contract::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, page) =
+            hope_contract::query::list_records(&state.pool, &principal, internal, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     if resource == "sys-audit" {
         let target = TargetObject {
             resource: "sys_audit",
@@ -170,7 +199,7 @@ pub async fn list_records(
         let items = audit::list(&state.pool, &filter)
             .await
             .map_err(|e| map_err(&req_id, e))?;
-        return Ok(ApiOk::new(&req_id, json!({"items": items})));
+        return Ok(ApiOk::new(&req_id, json!({"items": items})).into_response());
     }
     let Some((internal, list_action, _)) = map_resource(&resource) else {
         return Err(map_err(&req_id, ApiError::not_found()));
@@ -178,7 +207,7 @@ pub async fn list_records(
     let items = hope_iam::list_records(&state.pool, &principal, internal, list_action, now)
         .await
         .map_err(|e| map_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, json!({"items": items})))
+    Ok(ApiOk::new(&req_id, json!({"items": items})).into_response())
 }
 
 pub async fn get_record(
@@ -200,6 +229,13 @@ async fn get_record_impl(
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let now = state.now();
+    if let Some(internal) = hope_contract::query::internal_of(resource) {
+        let data =
+            hope_contract::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
     if resource == "sys-audit" {
         // 审计详情与列表一致：先用会话自身范围做通用读权限校验，
         // 再由 audit::get 的范围谓词过滤；越界对象返回 404，不泄露存在性（B1-QA-04）。
@@ -266,3 +302,4 @@ record_get_wrapper!(get_crm_lead, "crm-lead");
 record_get_wrapper!(get_crm_customer, "crm-customer");
 record_get_wrapper!(get_crm_opportunity, "crm-opportunity");
 record_get_wrapper!(get_crm_contact, "crm-contact");
+record_get_wrapper!(get_ct_contract, "ct-contract");

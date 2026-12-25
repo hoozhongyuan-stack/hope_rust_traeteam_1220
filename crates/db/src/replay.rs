@@ -70,6 +70,18 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("desk_todo", "desk_todo", "todo_id"),
     ("sys_file", "sys_file", "file_id"),
     ("sys_upload", "sys_upload", "upload_id"),
+    ("ct_template", "ct_template", "template_id"),
+    ("ct_contract", "ct_contract", "contract_id"),
+    ("ct_version", "ct_version", "version_id"),
+    ("ct_line", "ct_line", "line_id"),
+    ("ct_quote_use", "ct_quote_use", "quote_use_id"),
+    ("ct_party_sign", "ct_party_sign", "signature_id"),
+    ("ct_event", "ct_event", "event_id"),
+    ("ct_change", "ct_change", "change_id"),
+    ("ct_member", "ct_member", "member_id"),
+    ("ct_disclosure", "ct_disclosure", "disclosure_id"),
+    ("ct_delivery_job", "ct_delivery_job", "job_id"),
+    ("ct_effect_basis", "ct_effect_basis", "basis_id"),
 ];
 
 /// 幂等重放（BE-B2-IDEM-REPLAY-01）：优先返回首响应 data 快照，确保与首响应同形，

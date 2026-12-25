@@ -2,7 +2,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, b2, b2_ops, iam, public, records, settings, sites};
+use crate::handlers::{auth, b2, b2_ops, b3, iam, public, records, settings, sites};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -489,6 +489,66 @@ pub fn router(state: AppState) -> Router {
         // 模块 13 工作台待办（B2 CRM 子集）
         .route("/api/v1/staff/desk/todos", get(b2::list_todos))
         .route("/api/v1/staff/desk/todos/{id}/target", get(b2::todo_target))
+        // 模块 03 合同管理（B3 S1）：模板、合同、版本、签署、生效依据、变更、开放、履约待办
+        .route(
+            "/api/v1/staff/contract-templates",
+            post(b3::create_template),
+        )
+        .route("/api/v1/staff/contracts", post(b3::create_contract))
+        .route(
+            "/api/v1/staff/contracts/{id}/versions",
+            post(b3::create_version),
+        )
+        .route(
+            "/api/v1/staff/contract-versions/{id}/signatures",
+            post(b3::register_signature),
+        )
+        .route(
+            "/api/v1/staff/contract-versions/{id}/evidence",
+            post(b3::verify_evidence),
+        )
+        .route(
+            "/api/v1/staff/contract-versions/{id}/changes",
+            post(b3::create_change),
+        )
+        .route(
+            "/api/v1/staff/contract-versions/{id}/disclosures",
+            post(b3::create_disclosure),
+        )
+        .route(
+            "/api/v1/staff/signatures/{id}/checks",
+            post(b3::check_signature),
+        )
+        .route(
+            "/api/v1/staff/records/ct-contract/{id}",
+            get(records::get_ct_contract).patch(b3::patch_contract),
+        )
+        .route(
+            "/api/v1/staff/actions/ct-template/{id}/{action}",
+            post(b3::transition_template),
+        )
+        .route(
+            "/api/v1/staff/actions/ct-contract/{id}/{action}",
+            post(b3::transition_contract),
+        )
+        .route(
+            "/api/v1/staff/actions/ct-version/{id}/{action}",
+            post(b3::transition_version),
+        )
+        .route(
+            "/api/v1/staff/actions/ct-change/{id}/{action}",
+            post(b3::transition_change),
+        )
+        .route(
+            "/api/v1/staff/actions/ct-delivery-job/{id}/{action}",
+            post(b3::transition_job),
+        )
+        .route("/api/v1/portal/contracts", get(b3::portal_list))
+        .route("/api/v1/portal/contracts/{id}", get(b3::portal_view))
+        .route(
+            "/api/v1/portal/contracts/{id}/documents",
+            get(b3::portal_documents),
+        )
         // 通用记录列表与详情（逐对象鉴权）
         .route(
             "/api/v1/staff/records/{resource}",
