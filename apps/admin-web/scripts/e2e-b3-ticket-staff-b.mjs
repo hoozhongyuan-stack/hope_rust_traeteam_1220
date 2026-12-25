@@ -53,6 +53,89 @@ function fmtExpectedBeijing(isoStr) {
   return `${iso.slice(0, 10)} ${iso.slice(11, 19)}（北京）`
 }
 
+// —— B3-S3-OBS-01 跨服务小时夹具辅助：严格镜像后端 sla.rs CalendarSnapshot（支持 timezone / week_plan / exceptions）——
+function calOffsetMs(tz) {
+  const t = String(tz || '').trim().toLowerCase()
+  if (t.includes('shanghai') || t.includes('chongqing') || t.includes('beijing') || t.includes('prc') || t.includes('utc+8') || t.includes('gmt+8')) return 8 * 3600_000
+  if (t.includes('utc')) return 0
+  return 8 * 3600_000
+}
+
+function hmToMs(hm) {
+  const [h, m] = String(hm || '00:00').split(':').map(Number)
+  return ((h || 0) * 60 + (m || 0)) * 60_000
+}
+
+function calendarShiftsMs(cal, localDay0Ms) {
+  const dateKey = new Date(localDay0Ms).toISOString().slice(0, 10)
+  const jsDow = new Date(localDay0Ms).getUTCDay()
+  const isoWd = jsDow === 0 ? 7 : jsDow
+  const ex = cal?.exceptions?.[dateKey]
+  let raw
+  if (ex) {
+    if (!ex.is_workday) return []
+    raw = ex.shifts || cal.week_plan || []
+  } else {
+    raw = (cal?.week_plan || []).filter((s) => Number(s.weekday) === isoWd)
+  }
+  const off = calOffsetMs(cal?.timezone)
+  return raw
+    .map((s) => [localDay0Ms - off + hmToMs(s.start), localDay0Ms - off + hmToMs(s.end)])
+    .filter(([s, e]) => e > s)
+}
+
+function snapshotServiceSecondsBetween(cal, startMs, endMs) {
+  if (!(endMs > startMs)) return 0
+  const off = calOffsetMs(cal?.timezone)
+  const dayStart = Math.floor((startMs + off) / 86_400_000) * 86_400_000
+  const dayEnd = Math.floor((endMs + off) / 86_400_000) * 86_400_000
+  let total = 0
+  for (let d = dayStart; d <= dayEnd; d += 86_400_000) {
+    for (const [s, e] of calendarShiftsMs(cal, d)) {
+      const a = Math.max(s, startMs)
+      const b = Math.min(e, endMs)
+      if (b > a) total += (b - a) / 1000
+    }
+  }
+  return Math.round(total)
+}
+
+/** 从 endMs 往前回推 serviceSeconds 个服务秒的起点（把停表区段起点前移到「2 个服务小时前」，跨午休/夜间/周末仍精确等于 2 服务小时）。 */
+function snapshotSubtractServiceSeconds(cal, endMs, serviceSeconds) {
+  const off = calOffsetMs(cal?.timezone)
+  const dayEnd = Math.floor((endMs + off) / 86_400_000) * 86_400_000
+  let remaining = serviceSeconds
+  let cursor = endMs
+  for (let d = dayEnd; d > dayEnd - 4000 * 86_400_000; d -= 86_400_000) {
+    const shifts = calendarShiftsMs(cal, d).slice().reverse()
+    for (const [s, e] of shifts) {
+      const segEnd = Math.min(e, cursor)
+      if (segEnd <= s) continue
+      const availSec = (segEnd - s) / 1000
+      if (remaining <= availSec) return Math.round(segEnd - remaining * 1000)
+      remaining -= availSec
+      cursor = s
+    }
+  }
+  return Math.round(endMs - serviceSeconds * 1000)
+}
+
+function resolveClockFull(ticketId) {
+  return JSON.parse(sql(`SELECT jsonb_build_object(
+    'id', id, 'status', status, 'started_at', started_at, 'spent_seconds', spent_seconds,
+    'warn_at', warn_at, 'due_at', due_at, 'breach_at', breach_at, 'calendar_snapshot', calendar_snapshot
+  ) FROM svc_clock WHERE ticket_id='${escapeSql(ticketId)}' AND clock_type='resolve' ORDER BY round_no DESC, revision DESC LIMIT 1`))
+}
+
+function slaAlertTodoCount(ticketId) {
+  return Number(sql(`SELECT count(*) FROM desk_todo WHERE object_type='svc_ticket' AND object_id='${escapeSql(ticketId)}' AND node_key IN ('svc_resolve_breach','svc_resolve_warn')`))
+}
+
+async function portalRowVersion(ctx, ticketId) {
+  const d = await apiOrThrow(ctx, 'GET', `/api/v1/portal/tickets/${ticketId}`)
+  return Number(d.row_version)
+}
+
 export async function registerStaffScenariosB(runScenario, F, D) {
   const catBug = F.defs.catBug
   const custA = F.customers.custA
@@ -286,6 +369,91 @@ export async function registerStaffScenariosB(runScenario, F, D) {
       await p3.context().close().catch(() => {})
       throw e
     }
+
+    // D. B3-S3-OBS-01：暂停跨 2 个服务小时——spent_seconds 不累计、due_at 冻结，恢复后按剩余服务时限顺延；停表期 Worker 不误超时/不预警
+    const tPauseObs = await driveToWorking(F, {
+      title: `OBS01暂停跨2服务小时-${F.runTag}`,
+      categoryId: catBug.id,
+      contractId: F.contracts.cPause.contractId,
+      lineId: F.contracts.cPause.lineId,
+      ownerCtx: F.ctx.svc,
+      ownerEmpId: F.emp.svc,
+      groupId: F.defs.g1.id,
+    })
+    const a03Obs = await D.act(F.ctx.svc, tPauseObs.id, 'sm0505-1-a03', { reason: 'B3-S3-OBS-01 暂停跨2服务小时验证' })
+    const cPause0 = resolveClockFull(tPauseObs.id)
+    const calP = cPause0.calendar_snapshot
+    const targetSecP = Number(calP?.rule?.resolve_minutes || 480) * 60
+    const spentP0 = Number(cPause0.spent_seconds)
+    const dueP0Ms = new Date(cPause0.due_at).getTime()
+    const segP0Sec = snapshotServiceSecondsBetween(calP, new Date(cPause0.started_at).getTime(), dueP0Ms)
+    const openPauseP0 = Number(sql(`SELECT count(*) FROM svc_pause WHERE clock_id='${cPause0.id}' AND kind='input' AND ends_at IS NULL`))
+    ctx.check('B3-S3-OBS-01 暂停起点：A03 后解决钟 paused、spent_seconds 落库冻结、due_at 精确对应剩余服务时限（目标-已耗）且存在进行中 input 暂停区段',
+      a03Obs.status === 200 && cPause0.status === 'paused' && segP0Sec === targetSecP - spentP0 && openPauseP0 === 1,
+      { status: cPause0.status, spentP0, targetSecP, segP0Sec, openPauseP0 })
+
+    ctx.fixture('B3-S3-OBS-01 暂停跨 2 服务小时用 SQL 夹具将本段 started_at 与 svc_pause.starts_at 同步前移至按本钟日历反推的 2 服务小时前（服务秒恰为 7200s，夜间/非服务时段不混入已耗），并仅将 warn_at/due_at 推至过期验证 Worker；暂停恢复由真实门户补充接口完成')
+    const pauseStartMs = snapshotSubtractServiceSeconds(calP, Date.now(), 7200)
+    const pauseStartIso = new Date(pauseStartMs).toISOString()
+    const todosP0 = slaAlertTodoCount(tPauseObs.id)
+    sql(`UPDATE svc_clock SET started_at='${pauseStartIso}', warn_at=now() - interval '2 minutes', due_at=now() + interval '2 hours' WHERE id='${cPause0.id}';
+         UPDATE svc_pause SET starts_at='${pauseStartIso}' WHERE clock_id='${cPause0.id}' AND ends_at IS NULL;`)
+    const dueWin1Ms = new Date(sql(`SELECT due_at FROM svc_clock WHERE id='${cPause0.id}'`)).getTime()
+    await new Promise((r) => setTimeout(r, 4500)) // 真实 Worker 间隔 2s，覆盖 >=2 个周期
+    const cPauseW1 = resolveClockFull(tPauseObs.id)
+    ctx.check('B3-S3-OBS-01 暂停跨 2 服务小时且 warn_at 已过：spent_seconds 冻结不变、Worker 不写 breach_at 且不生成 svc_resolve_warn/breach 待办、不改写 due_at',
+      cPauseW1.status === 'paused' && Number(cPauseW1.spent_seconds) === spentP0 && !cPauseW1.breach_at && new Date(cPauseW1.due_at).getTime() === dueWin1Ms && slaAlertTodoCount(tPauseObs.id) === todosP0,
+      { spentBefore: spentP0, spentAfter: cPauseW1.spent_seconds, breachAt: cPauseW1.breach_at, todos: slaAlertTodoCount(tPauseObs.id), todosBefore: todosP0 })
+
+    const duePastSec = Math.floor((Date.now() - 90_000) / 1000) * 1000
+    const duePastIso = new Date(duePastSec).toISOString()
+    sql(`UPDATE svc_clock SET due_at='${duePastIso}' WHERE id='${cPause0.id}'`)
+    await new Promise((r) => setTimeout(r, 4500))
+    const cPauseW2 = resolveClockFull(tPauseObs.id)
+    ctx.check('B3-S3-OBS-01 暂停跨 2 服务小时且 due_at 已过：Worker 多周期仍不写 breach_at、不改写冻结 due_at、不生成升级待办',
+      cPauseW2.status === 'paused' && Number(cPauseW2.spent_seconds) === spentP0 && !cPauseW2.breach_at && new Date(cPauseW2.due_at).getTime() === duePastSec && slaAlertTodoCount(tPauseObs.id) === todosP0,
+      { status: cPauseW2.status, breachAt: cPauseW2.breach_at, dueAtMs: new Date(cPauseW2.due_at).getTime(), duePastSec, todos: slaAlertTodoCount(tPauseObs.id) })
+
+    const { context: cObsP, page: pObsP } = await uiLogin(F.browser, { login: 'svc01' })
+    try {
+      await pObsP.goto(`${ENV.uiBase}/service/sla`, { waitUntil: 'networkidle' })
+      await pObsP.locator('[data-test="sla-clock-table"]').waitFor({ state: 'visible' })
+      await fillAny(pObsP, 'sla-status-filter', 'paused', '已暂停')
+      await clickByTest(pObsP, 'sla-apply-filter')
+      await pObsP.waitForLoadState('networkidle').catch(() => {})
+      await pObsP.waitForTimeout(800)
+      const expDuePText = fmtExpectedBeijing(cPauseW2.due_at)
+      const rowP = pObsP.locator('[data-test="sla-clock-table"] tbody tr').filter({ hasText: expDuePText }).filter({ has: pObsP.locator('[data-test="sla-stage-paused"]') }).first()
+      const dueNoteP = await pObsP.locator(`[data-test="sla-due-note-${cPause0.id}"]`).innerText().catch(() => '')
+      const rowPText = (await rowP.count()) ? await rowP.innerText() : ''
+      const policyP = await pObsP.locator('[data-test="sla-policy-note"]').innerText()
+      ctx.check('B3-S3-OBS-01 UI-05-08 暂停行显示暂停阶段与停表冻结剩余提示，due_at 已过也不误报“已超过服务时限”，策略说明含统一时间账户口径',
+        (await rowP.count()) >= 1 && rowPText.includes('等资料暂停中') && dueNoteP.includes('停表冻结') && !rowPText.includes('已超过服务时限') && policyP.includes('统一时间账户'),
+        { rowFound: await rowP.count(), dueNoteP, rowPText: rowPText.slice(0, 200) })
+      await shot(pObsP, '11b-ui-05-08-paused-frozen-obs01')
+    } finally {
+      await cObsP.close()
+    }
+
+    const supObs = await api(F.ctx.custAdmin, 'POST', `/api/v1/portal/tickets/${tPauseObs.id}/messages`, {
+      body: { kind: 'supplement', body: 'B3-S3-OBS-01 客户补充日志材料，恢复处理' },
+      version: await portalRowVersion(F.ctx.custAdmin, tPauseObs.id),
+    })
+    const cPauseRes = resolveClockFull(tPauseObs.id)
+    const pauseClosedP = JSON.parse(sql(`SELECT jsonb_build_object('starts_at', starts_at, 'ends_at', ends_at, 'excluded_seconds', excluded_seconds) FROM svc_pause WHERE clock_id='${cPause0.id}' AND kind='input' ORDER BY starts_at DESC LIMIT 1`))
+    ctx.check('B3-S3-OBS-01 暂停跨 2 服务小时后补充恢复：接口 200、工单 working、解决钟 running 且 spent_seconds 恰等于暂停前已耗（保留前段且不累计暂停时段）',
+      supObs.status === 200 && dbTicket(tPauseObs.id).status === 'working' && cPauseRes.status === 'running' && Number(cPauseRes.spent_seconds) === spentP0,
+      { http: supObs.status, ticketStatus: dbTicket(tPauseObs.id).status, clockStatus: cPauseRes.status, spentBefore: spentP0, spentAfter: cPauseRes.spent_seconds })
+    const dueResP = new Date(cPauseRes.due_at).getTime()
+    const segResPSec = snapshotServiceSecondsBetween(calP, new Date(cPauseRes.started_at).getTime(), dueResP)
+    ctx.check('B3-S3-OBS-01 暂停恢复后 due_at 无错位：从恢复时刻按剩余服务时限顺延（剩余服务秒=目标-已耗），且不早于原冻结 due_at',
+      segResPSec === targetSecP - spentP0 && dueResP >= dueP0Ms,
+      { dueP0Ms, dueResP, targetMinusSpent: targetSecP - spentP0, segResPSec })
+    const exSecP = Number(pauseClosedP.excluded_seconds)
+    const calcPauseSpanSec = snapshotServiceSecondsBetween(calP, new Date(pauseClosedP.starts_at).getTime(), new Date(pauseClosedP.ends_at).getTime())
+    ctx.check('B3-S3-OBS-01 暂停区段 svc_pause 闭合且 excluded_seconds 无错位：ends_at 非空、excluded_seconds 等于区间真实服务秒且约为 2 个服务小时（7200s）',
+      Boolean(pauseClosedP.ends_at) && exSecP === calcPauseSpanSec && Math.abs(exSecP - 7200) <= 15,
+      { excludedSeconds: exSecP, calcPauseSpanSec, pauseClosedP })
   })
 
   await runScenario('S-STF-UI08-SLA', 'UI-05-08 服务时限监控：政策口径、优先级规则、80% 预警、Worker 超时升级幂等、暂停区段与合同日历优先精确计算', {
@@ -382,6 +550,90 @@ export async function registerStaffScenariosB(runScenario, F, D) {
       } else {
         ctx.check('暂停时钟样本在列表中可精确匹配', false, pShort)
       }
+
+      // 5. B3-S3-OBS-01：等待客户（verifying）跨 2 个服务小时——spent_seconds 与 due_at 冻结无错位，退回后按剩余时限续计
+      const tVerifyObs = await driveToWorking(F, {
+        title: `OBS01等待客户跨2服务小时-${F.runTag}`,
+        categoryId: catBug.id,
+        contractId: F.contracts.cPause.contractId,
+        lineId: F.contracts.cPause.lineId,
+        ownerCtx: F.ctx.svc,
+        ownerEmpId: F.emp.svc,
+        groupId: F.defs.g1.id,
+      })
+      const solVObs = await submitSolutionApi(F.ctx.svc, tVerifyObs.id, 'OBS-01 已提交最终修复方案，等待客户确认')
+      const cVerify0 = resolveClockFull(tVerifyObs.id)
+      const calV = cVerify0.calendar_snapshot
+      const targetSecV = Number(calV?.rule?.resolve_minutes || 480) * 60
+      const spentV0 = Number(cVerify0.spent_seconds)
+      const dueV0Ms = new Date(cVerify0.due_at).getTime()
+      const segV0Sec = snapshotServiceSecondsBetween(calV, new Date(cVerify0.started_at).getTime(), dueV0Ms)
+      const openPauseV0 = Number(sql(`SELECT count(*) FROM svc_pause WHERE clock_id='${cVerify0.id}' AND kind='verify' AND ends_at IS NULL`))
+      ctx.check('B3-S3-OBS-01 等待客户起点：提交方案后工单 verify、解决钟 verifying 且 spent_seconds 结算前段、due_at 冻结对应剩余时限并单列 verify 暂停区段',
+        Boolean(solVObs?.solution_id) && dbTicket(tVerifyObs.id).status === 'verify' && cVerify0.status === 'verifying' && segV0Sec === targetSecV - spentV0 && openPauseV0 === 1,
+        { status: cVerify0.status, spentV0, targetSecV, segV0Sec, openPauseV0 })
+
+      ctx.fixture('B3-S3-OBS-01 等待客户跨 2 服务小时用 SQL 夹具将 verifying 段 started_at 与 svc_pause(kind=verify).starts_at 同步前移至按本钟日历反推的 2 服务小时前（服务秒恰为 7200s），并分别推过期 warn_at/due_at 验证真实 Worker；退回由真实门户 feedback 接口完成')
+      const verifyStartMs = snapshotSubtractServiceSeconds(calV, Date.now(), 7200)
+      const verifyStartIso = new Date(verifyStartMs).toISOString()
+      const todosV0 = slaAlertTodoCount(tVerifyObs.id)
+      sql(`UPDATE svc_clock SET started_at='${verifyStartIso}', warn_at=now() - interval '2 minutes', due_at=now() + interval '2 hours' WHERE id='${cVerify0.id}';
+           UPDATE svc_pause SET starts_at='${verifyStartIso}' WHERE clock_id='${cVerify0.id}' AND ends_at IS NULL;`)
+      const dueVWin1Ms = new Date(sql(`SELECT due_at FROM svc_clock WHERE id='${cVerify0.id}'`)).getTime()
+      await new Promise((r) => setTimeout(r, 4500))
+      const cVerifyW1 = resolveClockFull(tVerifyObs.id)
+      ctx.check('B3-S3-OBS-01 等待客户跨 2 服务小时且 warn_at 已过：spent_seconds 冻结不变、Worker 不写 breach_at 也不生成预警/超时待办、不改写 due_at',
+        cVerifyW1.status === 'verifying' && Number(cVerifyW1.spent_seconds) === spentV0 && !cVerifyW1.breach_at && new Date(cVerifyW1.due_at).getTime() === dueVWin1Ms && slaAlertTodoCount(tVerifyObs.id) === todosV0,
+        { spentBefore: spentV0, spentAfter: cVerifyW1.spent_seconds, breachAt: cVerifyW1.breach_at, todos: slaAlertTodoCount(tVerifyObs.id), todosBefore: todosV0 })
+
+      const dueVPastSec = Math.floor((Date.now() - 90_000) / 1000) * 1000
+      const dueVPastIso = new Date(dueVPastSec).toISOString()
+      sql(`UPDATE svc_clock SET due_at='${dueVPastIso}' WHERE id='${cVerify0.id}'`)
+      await new Promise((r) => setTimeout(r, 4500))
+      const cVerifyW2 = resolveClockFull(tVerifyObs.id)
+      ctx.check('B3-S3-OBS-01 等待客户跨 2 服务小时且 due_at 已过：Worker 多周期仍不写 breach_at、不改写冻结 due_at、不生成升级待办',
+        cVerifyW2.status === 'verifying' && Number(cVerifyW2.spent_seconds) === spentV0 && !cVerifyW2.breach_at && new Date(cVerifyW2.due_at).getTime() === dueVPastSec && slaAlertTodoCount(tVerifyObs.id) === todosV0,
+        { status: cVerifyW2.status, breachAt: cVerifyW2.breach_at, dueAtMs: new Date(cVerifyW2.due_at).getTime(), dueVPastSec, todos: slaAlertTodoCount(tVerifyObs.id) })
+
+      await fillAny(page, 'sla-type-filter', 'resolve', '解决时限')
+      await fillAny(page, 'sla-status-filter', 'verifying', '暂止待确认')
+      await clickByTest(page, 'sla-apply-filter')
+      await page.waitForLoadState('networkidle').catch(() => {})
+      await page.waitForTimeout(800)
+      const cardRunning = (await page.locator('[data-test="sla-stat-running"] .stat-num').innerText()).trim()
+      const cardWarn = (await page.locator('[data-test="sla-stat-warn"] .stat-num').innerText()).trim()
+      const cardBreach = (await page.locator('[data-test="sla-stat-breach"] .stat-num').innerText()).trim()
+      const cardTotal = Number((await page.locator('[data-test="sla-stat-total"] .stat-num').innerText()).trim())
+      ctx.check('B3-S3-OBS-01 UI-05-08 verifying 筛选下摘要卡片「计时中/80% 预警/超时」均为 0（verifying 不计入计时中/预警/超时摘要）',
+        cardRunning === '0' && cardWarn === '0' && cardBreach === '0' && cardTotal >= 1,
+        { cardRunning, cardWarn, cardBreach, cardTotal })
+
+      const expDueVText = fmtExpectedBeijing(cVerifyW2.due_at)
+      const rowV = page.locator('[data-test="sla-clock-table"] tbody tr').filter({ hasText: expDueVText }).filter({ has: page.locator('[data-test="sla-stage-verifying"]') }).first()
+      const rowVCount = await rowV.count()
+      const rowVText = rowVCount ? await rowV.innerText() : ''
+      const dueNoteV = await page.locator(`[data-test="sla-due-note-${cVerify0.id}"]`).innerText().catch(() => '')
+      ctx.check('B3-S3-OBS-01 UI-05-08 verifying 行 due_at 已过仍显示「解决钟暂止（待客户确认）」与停表冻结提示，不误报「已超过服务时限」',
+        rowVCount >= 1 && rowVText.includes('解决钟暂止（待客户确认）') && dueNoteV.includes('停表冻结') && dueNoteV.includes('待客户确认不计时') && !rowVText.includes('已超过服务时限'),
+        { rowVCount, dueNoteV, rowVText: rowVText.slice(0, 220) })
+      await shot(page, '12b-ui-05-08-verifying-frozen-obs01')
+
+      const fbVObs = await portalFeedback(F.ctx.custAdmin, tVerifyObs.id, false, 'OBS-01 客户验证问题未完全解决，退回继续处理')
+      const cVerifyRet = resolveClockFull(tVerifyObs.id)
+      ctx.check('B3-S3-OBS-01 等待客户跨 2 服务小时后退回：接口 200、工单恢复 working、解决钟 running 且 spent_seconds 保留退回前已耗（不吞前段也不累计等待时段）',
+        fbVObs.status === 200 && dbTicket(tVerifyObs.id).status === 'working' && cVerifyRet.status === 'running' && Number(cVerifyRet.spent_seconds) === spentV0,
+        { http: fbVObs.status, ticketStatus: dbTicket(tVerifyObs.id).status, clockStatus: cVerifyRet.status, spentBefore: spentV0, spentAfter: cVerifyRet.spent_seconds })
+      const dueRetVMs = new Date(cVerifyRet.due_at).getTime()
+      const segRetVSec = snapshotServiceSecondsBetween(calV, new Date(cVerifyRet.started_at).getTime(), dueRetVMs)
+      ctx.check('B3-S3-OBS-01 客户退回后 due_at 无错位：从退回时刻按剩余服务时限精确顺延（剩余服务秒=目标-已耗）且不早于原冻结 due_at',
+        segRetVSec === targetSecV - spentV0 && dueRetVMs >= dueV0Ms,
+        { dueV0Ms, dueRetVMs, targetMinusSpent: targetSecV - spentV0, segRetVSec })
+      const pauseClosedV = JSON.parse(sql(`SELECT jsonb_build_object('starts_at', starts_at, 'ends_at', ends_at, 'excluded_seconds', excluded_seconds) FROM svc_pause WHERE clock_id='${cVerify0.id}' AND kind='verify' ORDER BY starts_at DESC LIMIT 1`))
+      const exSecV = Number(pauseClosedV.excluded_seconds)
+      const calcPauseSpanV = snapshotServiceSecondsBetween(calV, new Date(pauseClosedV.starts_at).getTime(), new Date(pauseClosedV.ends_at).getTime())
+      ctx.check('B3-S3-OBS-01 等待客户区段 svc_pause(kind=verify) 闭合且 excluded_seconds 无错位：ends_at 非空、等于区间真实服务秒且约为 2 个服务小时（7200s）',
+        Boolean(pauseClosedV.ends_at) && exSecV === calcPauseSpanV && Math.abs(exSecV - 7200) <= 15,
+        { excludedSeconds: exSecV, calcPauseSpanV, pauseClosedV })
 
       ctx.check('UI-05-08 无导出按钮', (await countExportButtons(page)).length === 0)
       await shot(page, '12-ui-05-08-sla-monitor')
