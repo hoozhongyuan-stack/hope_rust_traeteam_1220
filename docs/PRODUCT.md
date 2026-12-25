@@ -3199,6 +3199,20 @@ B1 已预置 9 个内置角色（`migrations/20261224000100_b1_platform.sql:531-
 - **代码提交 C1 与首轮 CI（实测通过）**：C1 提交 `5e684ec437ca382c18c7f8c39ca0932091533179` 承载全部前端代码、单测、E2E 脚本与本节内容；GitHub Actions CI run [51782421374](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51782421374) **4/4 任务 `success`**（文档与基线检查、探测业务目录、Node（类型检查、测试、构建）、Rust（格式、静态检查、构建、迁移校验、测试））。
 - **全量联调实测**：21 个 E2E 场景 **21/21 通过**，断言 **244/244 通过**，正式 12 页通过数 **12/12**（`all12PagesPassed=true`），真实 `hope-api` + 独立 `hope-worker` + 真实 Chrome，0 个伪造业务响应体；后端相对基线 `1a3322a` 零改动（后端 3 项缺陷与口径差异已如实写入断言详情、`notes` 与 §10.3-B）。干净提交（`gitDirty=false`）最终 E2E 复验结果文件 `e2e-results.json`（记录 `gitCommit`、`gitDirty`、`pageInventory` 与每场景断言）存放于 `/home/trae/b3-ticket-frontend-evidence/`，与 C1 仅差 `docs/` 台账文档；提交、CI 与复验汇总亦见 [docs/PROGRESS.md](PROGRESS.md) S3 前端行（交 05 独立验收前状态为「待验收」，本节不自标已验收）。
 
+### 10.5 后端修复合并后复跑台账（2026-12-25，04 前端复跑记录；§10.3-B 三项问题已闭环）
+
+- **合并与边界**：在 `ac7665c` 上合并 `origin/b3/ticket-fix`（`ae8784b`，含实现提交 `b20316f`），合并提交 `71a1943`（唯一冲突 `docs/PROGRESS.md` 取后端修复行并保留 S3 前端行）。后端代码与迁移严格只读：合并后相对 `1a3322a` 的后端差异文件仅为 `apps/api/tests/b3_ticket_integration.rs`、`crates/ticket/src/ops.rs`、`crates/ticket/src/service.rs`（全部来自 `b20316f`），04 未改动任何后端文件、无新迁移，未合并 main、未打 tag、未部署。
+- **本轮前端提交与 CI**：
+  - R1 `ebc0b3c40a9ce9f40b2c280a26ce8f840b5df316`（E2E 新断言 + `ticket-portal.ts` `05_015` 非超期标题如实提示 + 单测）：CI run [51788892217](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51788892217) **4/4 success**（在 R1 上曾跑出一轮 20/21 场景，仅因测试脚本误假设 UI 写成功后会复用同 `Idempotency-Key`；查 `http.ts:273` 确认客户端 2xx 成功后主动 `idempotencyKeys.reset` 换发新键属既定设计）。
+  - R2 `dbf1161bb1d74111c77aa043eea70b972cebeaf9`（同键重放改为原样携带 UI 首笔 `Idempotency-Key`/`If-Match` 请求头重放、`revision=2` 断言对齐非 `covered` 才追加版本的契约）：CI run [51789575671](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51789575671) **4/4 success**。
+  - R3 为本行台账与 `PROGRESS` 回填文档提交；其 CI run 与最终干净 HEAD 全量复跑 `e2e-results.json` 存档于 `/home/trae/b3-ticket-frontend-evidence/`。
+- **门禁复测（全过）**：admin Vitest 30 文件 242 项全过（行 99.55%/分支 92.23%）、typecheck/build 过；web Vitest 20 文件 188 项全过（行 **88.73%**/分支 **81.28%**，`ticket-portal.ts` 行 99.79%）、typecheck/build 过；`check_docs.py` 与 13 份需求 `sha256sum -c` 过。
+- **三项后端修复闭环实测（隔离 PostgreSQL 18.7，独立库 `hope_b3_ticket_r2`，真实编译 `hope-api` + 独立 `hope-worker`）**：
+  1. **§10.3-B「自动关闭重开 500」已关闭**：真实 Worker 自动关闭（`response IS NULL`）工单，门户 UI-05-03 经 BFF 与直连 API-05-015 重开均返回 **422 `05_015_NEW_TICKET_REQUIRED`**；`status='closed'`、`row_version`、时钟与轨迹内容 md5、留言数均不变；页面展示「与原结案轮次不符，须新建工单」且不显示误导性「已超过 7 个自然日」标题（非超期标题修为「当前结案轮次不可原单重开」，超 7 日标题保持原样），展示 `portal-new-instead` 并可跳转 UI-05-02 `/portal/tickets/new`。
+  2. **§10.3-B「已有 `svc_scope` 行二次核权 500」已关闭**：同一 `Idempotency-Key` 二次核权（covered 与 disputed 均测）返回原 `scope_id` 与 `available` 且不重复扣次（`svc_scope` 行数与工单 `row_version` 不变）；新幂等键命中已有 `covered` 返回原 `scope_id`/`available` 不新增行；`disputed`（revision=1）补 `asset_id` 后核权追加 **`revision=2`** `covered` 并扣次（`available` 由 0 变 `19`，因争议行未扣次）且 UI 快照表显示 `revision` 1、2 两档；再命中最新 `covered` 不追加 `revision=3`；重开后新键复核同样 200 不重复扣次。
+  3. **§10.3-B「A04–A09 直连 HTTP 码口径」已按 D-014 双层口径定版并实测**：不新增 A04–A09 `iam_rule` allow 规则（实测全库种子 0 条），默认角色直连先被 **IAM 403 `no_matching_rule`** 拦截并逐笔记 `sys_audit` `deny`；临时账户级 allow 穿过后处理器统一 **422 `05_030_STATE`**；清理规则恢复 403 且 0 残留；两层均保证业务零副作用（状态/版本/时钟/轨迹/分派/权益/收费/留言指纹不变），非安全缺陷而是既定双层防线，文档（TECH §17.3/§17.9/§17.11、D-014）与实测已一致。
+- **复跑汇总**：既有 21 个场景全部回归通过（**21/21**），断言 **259/259**（较上轮 244 净增 15 项重点断言），12/12 页通过，最终干净 HEAD `gitDirty=false`；0 伪造业务响应体（仅保留原有两处链路级注入，最终响应均由真实 BFF/后端产生）。跨批 A 口径 `B3-D-31～40`、`ct_disclosure` 维护接口缺口（TBD-49）与 `origin/b3/product` 缺 02 模块 05 评审段仍为本批遗留上报项；S3 前端在 `PROGRESS.md` 保持「待验收」，交 05 独立验收。
+
 ---
 
 > 本文档结束。第 1–8 章为 B2 产品与交互基线及 B3 S1 模块 03（1.4/1.5、3.4、4.7、5.5、6.8/6.9）、B3 S2 模块 04 项目交付（1.6、3.5、4.8、5.6、6.10）原位补充；第 9 章 `TBD-01`～`TBD-76` 与 P0／B3-P0／B3-S2-P0 决策卡为当前全部未决事项的唯一汇总入口；第 10 章为 04 对模块 05 B3 S3 前端的落地与联调台账（非 02 正式设计评审、非 05 独立验收结论）。后续负责人/助理裁决后，由 02 在 `b3/product` 或后续授权分支原位更新对应条目状态并记录裁决依据（批准人、日期、回复编号），不直接修改 `docs/requirements/` 归档原文。
