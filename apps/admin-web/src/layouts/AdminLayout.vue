@@ -6,6 +6,7 @@ import { ArrowDown, Expand, Fold, Switch } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
 import { MODULE1_PAGES, MODULE2_PAGES } from '@/lib/b2Catalog'
 import { MODULE3_PAGES } from '@/lib/b3Catalog'
+import { MODULE4_PAGES } from '@/lib/projectCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -87,6 +88,16 @@ const MENU_GROUPS: MenuGroup[] = [
   {
     title: '合同管理',
     items: MODULE3_PAGES.map((p) => ({
+      title: p.name,
+      uiCode: p.uiCode,
+      path: p.path,
+      perm: p.perm,
+      staffOnly: true,
+    })),
+  },
+  {
+    title: '项目交付',
+    items: MODULE4_PAGES.map((p) => ({
       title: p.name,
       uiCode: p.uiCode,
       path: p.path,

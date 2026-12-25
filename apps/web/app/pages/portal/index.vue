@@ -32,6 +32,10 @@ const sessionData = ((sessionRes?.data || {}) as Record<string, unknown>) || {}
           <dd style="margin: 0">Cache-Control: no-store, private</dd>
         </dl>
         <p class="req-note">正式菜单开放规则为「服务端 portal_policy 开放配置 ∩ 当前成员权限 ∩ 模块已交付」（PRODUCT.md DIFF-D-02），在后续客户中心任务中接入。</p>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px">
+          <a href="/portal/projects" class="btn btn-primary btn-sm" data-test="portal-home-projects-link">我的项目（UI-04-09）</a>
+          <a href="/portal/contracts" class="btn btn-outline btn-sm" data-test="portal-home-contracts-link">我的合同（UI-03-07）</a>
+        </div>
       </div>
     </main>
   </div>
