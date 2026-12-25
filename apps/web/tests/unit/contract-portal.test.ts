@@ -5,8 +5,10 @@ import {
   PORTAL_NO_CACHE_NOTE,
   PORTAL_TBD40_NOTE,
   buildPortalQuery,
+  displayPortalAmount,
   findForbiddenClaimTerms,
   formatPortalAmount,
+  isMaskedText,
   isUuid,
   normalizePortalDocuments,
   normalizePortalList,
@@ -63,7 +65,7 @@ describe('UI-03-07 我的合同前端纯函数（只读、scope 裁剪、no-stor
     expect(minimal).toEqual({ title: '合同二', revision: 1, file_ids: [] })
     expect(minimal?.amount).toBeUndefined()
     // 非法金额/缺失标题
-    expect(normalizePortalView({ title: '合同三', amount: '***', file_ids: 'x' })).toEqual({ title: '合同三', revision: 1, file_ids: [] })
+    expect(normalizePortalView({ title: '合同三', amount: '***', file_ids: 'x' })).toEqual({ title: '合同三', revision: 1, amount: '***', file_ids: [] })
     expect(normalizePortalView({ revision: 1 })).toBeNull()
     expect(normalizePortalView(null)).toBeNull()
     expect(normalizePortalView({ title: '合同四', revision: 0 })).toMatchObject({ revision: 1 })
@@ -92,6 +94,36 @@ describe('UI-03-07 我的合同前端纯函数（只读、scope 裁剪、no-stor
     expect(normalizePortalDocuments(null, null)).toEqual({ items: [], page: { has_more: false, next_cursor: null } })
   })
 
+  it('字段策略掩码文本按服务端策略原样投影（金额/标题/凭据），不补齐明文也不丢弃掩码凭据', () => {
+    const view = normalizePortalView({
+      title: 'K**',
+      revision: 3,
+      amount: '9***0',
+      file_ids: ['1***1'],
+    })
+    expect(view).toEqual({ title: 'K**', revision: 3, amount: '9***0', file_ids: [] })
+    expect(normalizePortalView({ title: '合同', amount: '***' })?.amount).toBe('***')
+    expect(normalizePortalView({ title: '合同', amount: '100000.00' })?.amount).toBe('100000.00')
+    expect(normalizePortalView({ title: '合同', amount: 'abc' })?.amount).toBeUndefined()
+    // 金额被 hidden 时键缺失 → 前端占位，不伪造 0.00
+    expect(normalizePortalView({ title: '合同', revision: 3 })?.amount).toBeUndefined()
+
+    const docs = normalizePortalDocuments(
+      { items: [{ file_id: '1***1', binding_id: K2, revision: 3 }, { file_id: K1, binding_id: 'b***d', revision: 2 }] },
+      { has_more: false },
+    )
+    expect(docs.items).toEqual([
+      { file_id: '1***1', binding_id: K2, revision: 3 },
+      { file_id: K1, binding_id: 'b***d', revision: 2 },
+    ])
+    expect(isMaskedText('K**')).toBe(true)
+    expect(isMaskedText('1***1')).toBe(true)
+    expect(isMaskedText(K1)).toBe(false)
+    expect(isMaskedText('')).toBe(false)
+    expect(isMaskedText('a b*')).toBe(false)
+    expect(isMaskedText(123)).toBe(false)
+  })
+
   it('金额十进制字符串格式化（千分位两位小数，不经过浮点）', () => {
     expect(formatPortalAmount('100000.00')).toBe('100,000.00')
     expect(formatPortalAmount('1234567.5')).toBe('1,234,567.50')
@@ -101,6 +133,12 @@ describe('UI-03-07 我的合同前端纯函数（只读、scope 裁剪、no-stor
     expect(formatPortalAmount('1.234')).toBeNull()
     expect(formatPortalAmount('***')).toBeNull()
     expect(formatPortalAmount(100)).toBeNull()
+    expect(displayPortalAmount('100000.00')).toBe('100,000.00')
+    expect(displayPortalAmount('9***0')).toBe('9***0')
+    expect(displayPortalAmount('***')).toBe('***')
+    expect(displayPortalAmount('')).toBeNull()
+    expect(displayPortalAmount(undefined)).toBeNull()
+    expect(displayPortalAmount('bad')).toBeNull()
   })
 
   it('错误口径覆盖未开通/撤权移除/未披露隐藏/附件未开放/游标失效/登录要求/上游不可用', () => {

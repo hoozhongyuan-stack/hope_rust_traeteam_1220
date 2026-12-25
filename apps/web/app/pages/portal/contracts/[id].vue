@@ -5,7 +5,7 @@ import {
   PORTAL_DOWNLOAD_NOTE,
   PORTAL_NO_CACHE_NOTE,
   PORTAL_TBD40_NOTE,
-  formatPortalAmount,
+  displayPortalAmount,
   normalizePortalDocuments,
   normalizePortalView,
   portalErrorCopy,
@@ -43,7 +43,7 @@ const loading = ref(false)
 const showContent = computed(() => Boolean(view.value) && !error.value?.removeContent)
 const amountText = computed(() => {
   if (!view.value || view.value.amount === undefined) return '—（未在开放范围或暂无金额）'
-  return formatPortalAmount(view.value.amount) ?? '—'
+  return displayPortalAmount(view.value.amount) ?? '—'
 })
 
 interface DetailPayload {

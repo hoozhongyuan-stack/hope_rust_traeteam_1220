@@ -49,6 +49,13 @@ export function isUuid(v: unknown): v is string {
   return typeof v === 'string' && UUID_RE.test(v)
 }
 
+/** 服务端字段策略返回的掩码文本（如 K**、9***0、1***1）：允许渲染但不可当作真实标识使用。 */
+export function isMaskedText(v: unknown): v is string {
+  if (typeof v !== 'string') return false
+  const t = v.trim()
+  return t.length > 0 && t.length <= 128 && /\s/.test(t) === false && (t.includes('*') || t.includes('•'))
+}
+
 function asObject(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
 }
@@ -84,8 +91,10 @@ export function normalizePortalView(payload: unknown): PortalContractView | null
   const revisionNum = typeof data.revision === 'number' ? data.revision : Number(data.revision)
   const revision = Number.isInteger(revisionNum) && revisionNum > 0 ? revisionNum : 1
   const out: PortalContractView = { title, revision, file_ids: [] }
-  if (typeof data.amount === 'string' && /^\d+(\.\d{1,2})?$/.test(data.amount.trim())) {
-    out.amount = data.amount.trim()
+  if (typeof data.amount === 'string') {
+    const amt = data.amount.trim()
+    // scope 允许金额时，仍可能被账号规则 field_modes 掩码（如 9***0 / ***）；按服务端策略原样渲染，不补齐明文
+    if (/^\d+(\.\d{1,2})?$/.test(amt) || isMaskedText(amt)) out.amount = amt
   }
   if (Array.isArray(data.file_ids)) {
     out.file_ids = Array.from(new Set(data.file_ids.filter((f): f is string => isUuid(f))))
@@ -103,13 +112,23 @@ export function normalizePortalDocuments(payload: unknown, page?: unknown): { it
     if (!r) continue
     const fileId = r.file_id
     const bindingId = r.binding_id
-    if (!isUuid(fileId) || !isUuid(bindingId)) continue
+    // 字段策略可能把 file_id/binding_id 掩码（如 1***1）；掩码项仍展示但不提供可用下载/跳转能力
+    if (!(isUuid(fileId) || isMaskedText(fileId)) || !(isUuid(bindingId) || isMaskedText(bindingId))) continue
     const revNum = typeof r.revision === 'number' ? r.revision : Number(r.revision)
     items.push({ file_id: fileId, binding_id: bindingId, revision: Number.isInteger(revNum) && revNum > 0 ? revNum : 1 })
   }
   const p = asObject(page) || asObject(data?.page) || {}
   const next = typeof p.next_cursor === 'string' && p.next_cursor.trim() ? p.next_cursor.trim() : null
   return { items, page: { has_more: p.has_more === true && Boolean(next), next_cursor: next } }
+}
+
+/** 门户金额展示：正常十进制按千分位两位小数；被字段策略掩码时原样展示掩码文本（不伪造 0.00）。 */
+export function displayPortalAmount(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const v = raw.trim()
+  if (!v) return null
+  if (isMaskedText(v)) return v
+  return formatPortalAmount(v)
 }
 
 /** 十进制字符串金额格式化（千分位两位小数，不使用浮点运算）。 */
