@@ -99,7 +99,7 @@ pub const CT_RESOURCES: &[CtResourceSpec] = &[
         list_no: "041",
         detail_no: "053",
         list_cols: "t.id, t.kind, t.version_id, t.actor_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.version_id, t.event_key, t.kind, t.from_state, t.to_state, t.actor_id, t.proof_id, t.facts, t.occurred_at, t.history_id, t.dimension, t.created_at, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.version_id, t.template_id, t.event_key, t.kind, t.from_state, t.to_state, t.actor_id, t.proof_id, t.facts, t.occurred_at, t.history_id, t.dimension, t.created_at, t.updated_at, t.row_version",
         filters: &[("version_id", "uuid"), ("actor_id", "uuid")],
     },
     CtResourceSpec {
@@ -264,8 +264,7 @@ pub async fn list_records(
         bind_values.push(validated);
         idx += 1;
     }
-    let mut cursor_ts: Option<DateTime<Utc>> = None;
-    let mut cursor_id: Option<Uuid> = None;
+    let mut scan: Option<(DateTime<Utc>, Uuid)> = None;
     if let Some(raw) = query.get("cursor").filter(|s| !s.trim().is_empty()) {
         let cursor_err = || ApiError::new(400, format!("03_{}_CURSOR", spec.list_no), "游标失效");
         let parts: Vec<&str> = raw.trim().split(':').collect();
@@ -275,72 +274,95 @@ pub async fn list_records(
         let micros: i64 = parts[1].parse().map_err(|_| cursor_err())?;
         let ts = DateTime::from_timestamp_micros(micros).ok_or_else(cursor_err)?;
         let id = Uuid::parse_str(parts[2]).map_err(|_| cursor_err())?;
-        cursor_ts = Some(ts);
-        cursor_id = Some(id);
+        scan = Some((ts, id));
     }
-    if let (Some(ts), Some(cid)) = (cursor_ts, cursor_id) {
-        clauses.push(format!("(t.updated_at, t.id) < (${idx}, ${})", idx + 1));
-        bind_values.push(ts.to_rfc3339());
-        bind_values.push(cid.to_string());
-        idx += 2;
-    }
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT to_jsonb(x) AS row FROM (SELECT {} FROM {} t {} ORDER BY t.updated_at DESC, t.id DESC LIMIT ${} OFFSET 0) x ORDER BY x.updated_at DESC, x.id DESC",
-        spec.list_cols, spec.table, where_sql, idx
-    );
-    let mut q = sqlx::query(&sql);
-    for v in &bind_values {
-        if let Ok(ts) = DateTime::parse_from_rfc3339(v) {
-            q = q.bind(ts.with_timezone(&Utc));
-        } else if let Ok(id) = Uuid::parse_str(v) {
-            q = q.bind(id);
-        } else if v == "true" || v == "false" {
-            q = q.bind(v == "true");
-        } else {
-            q = q.bind(v.clone());
+    // B3-QA-07：受限账号可见行少于原始行时，逐批向后扫描补齐可见项，避免先取 limit+1 再滤权造成空页/不足页；
+    // has_more 仅在确认后续仍存在“可见”记录时为 true，游标取最后一条已返回记录。
+    let base_clauses = clauses;
+    let base_binds = bind_values;
+    let mut items: Vec<Value> = Vec::new();
+    let mut last_allowed: Option<(DateTime<Utc>, Uuid)> = None;
+    let mut has_more = false;
+    loop {
+        let mut loop_clauses = base_clauses.clone();
+        let mut loop_binds = base_binds.clone();
+        let mut idx = loop_binds.len() + 1;
+        if let Some((ts, cid)) = scan {
+            loop_clauses.push(format!("(t.updated_at, t.id) < (${idx}, ${})", idx + 1));
+            loop_binds.push(ts.to_rfc3339());
+            loop_binds.push(cid.to_string());
+            idx += 2;
         }
-    }
-    q = q.bind(limit + 1);
-    let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
-    let has_more = rows.len() as i64 > limit;
-    let mut items = Vec::new();
-    let mut last_key: Option<(DateTime<Utc>, Uuid)> = None;
-    for (pos, row) in rows.into_iter().enumerate() {
-        if pos as i64 >= limit {
+        let where_sql = if loop_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", loop_clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT to_jsonb(x) AS row FROM (SELECT {} FROM {} t {} ORDER BY t.updated_at DESC, t.id DESC LIMIT ${} OFFSET 0) x ORDER BY x.updated_at DESC, x.id DESC",
+            spec.list_cols, spec.table, where_sql, idx
+        );
+        let mut q = sqlx::query(&sql);
+        for v in &loop_binds {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(v) {
+                q = q.bind(ts.with_timezone(&Utc));
+            } else if let Ok(id) = Uuid::parse_str(v) {
+                q = q.bind(id);
+            } else if v == "true" || v == "false" {
+                q = q.bind(v == "true");
+            } else {
+                q = q.bind(v.clone());
+            }
+        }
+        q = q.bind(limit + 1);
+        let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
+        let raw_len = rows.len();
+        if raw_len == 0 {
             break;
         }
-        let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
-        let id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| ApiError::internal("row id missing"))?;
-        let updated_at = value
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc));
-        if let Some(ts) = updated_at {
-            last_key = Some((ts, id));
+        for row in rows {
+            let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
+            let id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::internal("row id missing"))?;
+            let updated_at = value
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            if let Some(ts) = updated_at {
+                scan = Some((ts, id));
+            }
+            let target = match hope_iam::load_target(pool, spec.resource, id, now).await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let decision = evaluate(principal, &rules, &target, spec.resource, "list", now);
+            if decision.allowed {
+                if items.len() as i64 >= limit {
+                    // 已返回满页，仍发现后续可见记录 → 存在下一页
+                    has_more = true;
+                    break;
+                }
+                // 字段级裁剪与默认掩码（field_modes + 合同个人字段），列表响应与详情一致
+                crate::mask::apply_ct_field_modes(&mut value, &decision.fields);
+                items.push(value);
+                if let Some(ts) = updated_at {
+                    last_allowed = Some((ts, id));
+                }
+            }
         }
-        let target = match hope_iam::load_target(pool, spec.resource, id, now).await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let decision = evaluate(principal, &rules, &target, spec.resource, "list", now);
-        if decision.allowed {
-            // 字段级裁剪与默认掩码（field_modes + 合同个人字段），列表响应与详情一致
-            crate::mask::apply_ct_field_modes(&mut value, &decision.fields);
-            items.push(value);
+        if has_more {
+            break;
+        }
+        if (raw_len as i64) < limit + 1 {
+            break;
         }
     }
     let next_cursor = if has_more {
-        last_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
+        last_allowed.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
     } else {
         None
     };

@@ -1094,6 +1094,44 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     .await;
     assert_eq!(enable.status, 200, "{}", enable.body);
     assert_eq!(enable.data()["active"], true);
+    // B3-QA-09：模板启停落 ct_event（template 维度，version_id 为空，history_id 关联审计）
+    let tpl_events: Vec<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, version_id, template_id FROM ct_event WHERE template_id = $1 ORDER BY created_at, kind",
+    )
+    .bind(template_id)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tpl_events.len(),
+        3,
+        "模板启用/停用/再启用应有 3 条事件: {tpl_events:?}"
+    );
+    assert!(
+        tpl_events
+            .iter()
+            .all(|e| e.1.is_none() && e.2 == Some(template_id))
+    );
+    let tpl_event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM ct_event WHERE template_id = $1 AND kind = 'template_activate' LIMIT 1",
+    )
+    .bind(template_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let tpl_ev_detail = call(
+        &env,
+        &env.admin_token,
+        Method::GET,
+        &format!("/api/v1/staff/records/ct-event/{tpl_event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(tpl_ev_detail.status, 200, "{}", tpl_ev_detail.body);
+    assert_eq!(tpl_ev_detail.data()["dimension"], "template");
+    assert!(tpl_ev_detail.data()["version_id"].is_null());
+    assert_eq!(tpl_ev_detail.data()["template_id"], template_id.to_string());
 
     // 起草合同：商机与客户不一致 → 409 03_002_PARTY
     let bad_party = call(
@@ -1139,13 +1177,7 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     assert_eq!(created.data()["row_version"], 1);
 
     // 编制版本：缺 If-Match 428 / 旧版本 412
-    let body = standard_version_body(
-        Some(qlines[0]),
-        "100000.00",
-        vec!["signed", "first_payment"],
-        Some("50000.00"),
-        true,
-    );
+    let body = standard_version_body(Some(qlines[0]), "100000.00", vec!["signed"], None, true);
     let no_if_match = Req::new(
         Method::POST,
         format!("/api/v1/staff/contracts/{contract_id}/versions"),
@@ -1413,52 +1445,53 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
             .await
             .unwrap();
     assert!(consumed.is_some(), "审批单应一次性消费");
-    // 审批单复用：同一审批单用于另一版本必须拒绝
-    let ver3 = call(
+    // 审批单复用：同一审批单用于另一合同的版本必须拒绝（原合同锁定版本不得由编制版本自动作废，B3-QA-05）
+    let reuse_contract = call(
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/contracts/{contract_id}/versions"),
-        Some(body.clone()),
-        Some(row_version(&env, "ct_contract", contract_id).await),
+        "/api/v1/staff/contracts",
+        Some(json!({
+            "entity_id": env.entity_id,
+            "customer_id": fx.customer_id,
+            "title": "复用审批夹具合同",
+            "kind": "软件销售",
+            "source": "direct"
+        })),
+        None,
     )
     .await;
-    assert_eq!(ver3.status, 200, "{}", ver3.body);
-    let version3_id = Uuid::parse_str(ver3.data()["version_id"].as_str().unwrap()).unwrap();
+    assert_eq!(reuse_contract.status, 200, "{}", reuse_contract.body);
+    let reuse_cid =
+        Uuid::parse_str(reuse_contract.data()["contract_id"].as_str().unwrap()).unwrap();
+    let reuse_ver = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contracts/{reuse_cid}/versions"),
+        Some(standard_version_body(
+            None,
+            "1000.00",
+            vec!["signed"],
+            None,
+            false,
+        )),
+        Some(1),
+    )
+    .await;
+    assert_eq!(reuse_ver.status, 200, "{}", reuse_ver.body);
+    let reuse_vid = Uuid::parse_str(reuse_ver.data()["version_id"].as_str().unwrap()).unwrap();
     let reuse = call(
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/actions/ct-version/{version3_id}/sm0303-1-a01"),
+        &format!("/api/v1/staff/actions/ct-version/{reuse_vid}/sm0303-1-a01"),
         Some(action_body("复用审批单", Some(wf_valid))),
         Some(1),
     )
     .await;
     assert_eq!(reuse.status, 422, "{}", reuse.body);
     assert_eq!(reuse.body["code"], "03_027_EVIDENCE");
-
-    // 当前锁定版本为 version3（ver3 创建时 version2 已自动废止）；重新核准 version3
-    let wf_v3 = insert_approval(
-        &env,
-        "ct_version",
-        version3_id,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
-    let sub3 = call(
-        &env,
-        &fx.owner.token,
-        Method::POST,
-        &format!("/api/v1/staff/actions/ct-version/{version3_id}/sm0303-1-a01"),
-        Some(action_body("送审并核准", Some(wf_v3))),
-        Some(1),
-    )
-    .await;
-    assert_eq!(sub3.status, 200, "{}", sub3.body);
-    assert_eq!(sub3.data()["state"], "locked");
 
     // 登记签署凭证：电子签约未启用 → 422；非锁定版本 → 422
     let e_seller = seed_file(&env, "sign-seller").await;
@@ -1468,9 +1501,9 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version3_id}/signatures"),
+        &format!("/api/v1/staff/contract-versions/{version2_id}/signatures"),
         Some(json!({"side": "甲方", "signer": "甲代", "channel": "electronic", "evidence_id": e_seller, "signed_at": env.now})),
-        Some(row_version(&env, "ct_version", version3_id).await),
+        Some(row_version(&env, "ct_version", version2_id).await),
     )
     .await;
     assert_eq!(electronic.status, 422, "{}", electronic.body);
@@ -1492,9 +1525,9 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version3_id}/signatures"),
+        &format!("/api/v1/staff/contract-versions/{version2_id}/signatures"),
         Some(json!({"side": "甲方", "signer": "甲方法定代表人", "channel": "offline", "evidence_id": e_seller, "signed_at": env.now})),
-        Some(row_version(&env, "ct_version", version3_id).await),
+        Some(row_version(&env, "ct_version", version2_id).await),
     )
     .await;
     assert_eq!(s1.status, 200, "{}", s1.body);
@@ -1504,9 +1537,9 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version3_id}/signatures"),
+        &format!("/api/v1/staff/contract-versions/{version2_id}/signatures"),
         Some(json!({"side": "乙方", "signer": "乙方法定代表人", "channel": "offline", "evidence_id": e_buyer, "signed_at": env.now})),
-        Some(row_version(&env, "ct_version", version3_id).await),
+        Some(row_version(&env, "ct_version", version2_id).await),
     )
     .await;
     assert_eq!(s2.status, 200, "{}", s2.body);
@@ -1579,9 +1612,9 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
         &env,
         &fx.owner.token,
         Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version3_id}/signatures"),
+        &format!("/api/v1/staff/contract-versions/{version2_id}/signatures"),
         Some(json!({"side": "乙方", "signer": "乙方法定代表人", "channel": "offline", "evidence_id": e_buyer2, "signed_at": env.now})),
-        Some(row_version(&env, "ct_version", version3_id).await),
+        Some(row_version(&env, "ct_version", version2_id).await),
     )
     .await;
     assert_eq!(s2b.status, 200, "{}", s2b.body);
@@ -1645,7 +1678,69 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     assert_eq!(resign.status, 200, "{}", resign.body);
     assert_eq!(resign.data()["sign_state"], "unsigned");
 
-    // 换版后新版本替代原锁定版本；再次送审+签署+复核+齐签
+    // B3-QA-05：锁定版本不得由编制新版本自动作废；须走换版（016）+ 废止（028 主管/处置依据/审批）
+    let blocked_ver = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contracts/{contract_id}/versions"),
+        Some(body.clone()),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(blocked_ver.status, 409, "{}", blocked_ver.body);
+    assert_eq!(blocked_ver.body["code"], "03_003_GUARD");
+    let locked_state: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+        .bind(version2_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(locked_state, "locked", "锁定版本不得被编制版本自动作废");
+    let use_still_reserved: String = sqlx::query_scalar(
+        "SELECT state FROM ct_quote_use u JOIN ct_line l ON l.id = u.line_id WHERE l.version_id = $1 AND u.quote_line_id IS NOT NULL LIMIT 1",
+    )
+    .bind(version2_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(use_still_reserved, "reserved", "报价占用不得被自动释放");
+    // 销售无权废止（显式 deny）；主管携审批与处置依据废止锁定版本（SM0303-1-A07）
+    let void_by_sales = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-version/{version2_id}/sm0303-1-a07"),
+        Some(json!({"reason": "销售越权废止", "evidence_ids": [e_check], "approval_id": null})),
+        Some(row_version(&env, "ct_version", version2_id).await),
+    )
+    .await;
+    assert_eq!(void_by_sales.status, 403, "{}", void_by_sales.body);
+    let wf_void_v2 = insert_approval(
+        &env,
+        "ct_version",
+        version2_id,
+        "sm0303-1-a07",
+        row_version(&env, "ct_version", version2_id).await,
+        env.admin_account_id,
+        fx.manager2.account_id,
+    )
+    .await;
+    let void_v2 = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-version/{version2_id}/sm0303-1-a07"),
+    )
+    .bearer(Some(&env.admin_token))
+    .body(
+        json!({"reason": "换版废止原锁定版", "evidence_ids": [e_check], "approval_id": wf_void_v2}),
+    )
+    .idem(&key())
+    .if_match(row_version(&env, "ct_version", version2_id).await)
+    .send(&env.app)
+    .await;
+    assert_eq!(void_v2.status, 200, "{}", void_v2.body);
+    assert_eq!(void_v2.data()["state"], "void");
+
+    // 换版并废止原锁定版本后，新版本再次送审+签署+复核+齐签
     let ver4 = call(
         &env,
         &fx.owner.token,
@@ -1677,32 +1772,102 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     )
     .await;
     assert_eq!(sub4.status, 200, "{}", sub4.body);
-    for (side, signer, evidence) in [
-        ("seller", "甲方法定代表人", e_seller),
-        ("buyer", "乙方法定代表人", e_buyer2),
-    ] {
-        let s = call(
-            &env,
-            &fx.owner.token,
-            Method::POST,
-            &format!("/api/v1/staff/contract-versions/{version4_id}/signatures"),
-            Some(json!({"side": side, "signer": signer, "channel": "offline", "evidence_id": evidence, "signed_at": env.now})),
-            Some(row_version(&env, "ct_version", version4_id).await),
-        )
-        .await;
-        assert_eq!(s.status, 200, "{}", s.body);
-        let sid = Uuid::parse_str(s.data()["signature_id"].as_str().unwrap()).unwrap();
-        let c = call(
-            &env,
-            &env.admin_token,
-            Method::POST,
-            &format!("/api/v1/staff/signatures/{sid}/checks"),
-            Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "复核一致"})),
-            Some(row_version(&env, "ct_party_sign", sid).await),
-        )
-        .await;
-        assert_eq!(c.status, 200, "{}", c.body);
-    }
+    // 双人复核绑定登记人（B3-QA-01）：主管（非经办人）登记后自复核 → 409；另一主管复核通过
+    let s_admin = call(
+        &env,
+        &env.admin_token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version4_id}/signatures"),
+        Some(json!({"side": "seller", "signer": "甲方法定代表人", "channel": "offline", "evidence_id": e_seller, "signed_at": env.now})),
+        Some(row_version(&env, "ct_version", version4_id).await),
+    )
+    .await;
+    assert_eq!(s_admin.status, 200, "{}", s_admin.body);
+    let sign_admin_reg = Uuid::parse_str(s_admin.data()["signature_id"].as_str().unwrap()).unwrap();
+    let registrant_self = call(
+        &env,
+        &env.admin_token,
+        Method::POST,
+        &format!("/api/v1/staff/signatures/{sign_admin_reg}/checks"),
+        Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "登记人自复核"})),
+        Some(row_version(&env, "ct_party_sign", sign_admin_reg).await),
+    )
+    .await;
+    assert_eq!(registrant_self.status, 409, "{}", registrant_self.body);
+    assert_eq!(registrant_self.body["code"], "03_011_SIGN_STATE");
+    let checked_null: Option<Uuid> =
+        sqlx::query_scalar("SELECT checked_by FROM ct_party_sign WHERE id = $1")
+            .bind(sign_admin_reg)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(checked_null.is_none(), "自复核被拒后不得写入 checked_by");
+    let approve_by_other = call(
+        &env,
+        &fx.manager2.token,
+        Method::POST,
+        &format!("/api/v1/staff/signatures/{sign_admin_reg}/checks"),
+        Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "另一主管复核一致"})),
+        Some(row_version(&env, "ct_party_sign", sign_admin_reg).await),
+    )
+    .await;
+    assert_eq!(approve_by_other.status, 200, "{}", approve_by_other.body);
+    // 乙方：经办人登记（经办人兼登记人）→ 经办人自复核被拒 → 主管复核通过
+    let s_buyer = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version4_id}/signatures"),
+        Some(json!({"side": "buyer", "signer": "乙方法定代表人", "channel": "offline", "evidence_id": e_buyer2, "signed_at": env.now})),
+        Some(row_version(&env, "ct_version", version4_id).await),
+    )
+    .await;
+    assert_eq!(s_buyer.status, 200, "{}", s_buyer.body);
+    let sign_buyer_v4 = Uuid::parse_str(s_buyer.data()["signature_id"].as_str().unwrap()).unwrap();
+    let owner_self = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/signatures/{sign_buyer_v4}/checks"),
+        Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "经办人自复核"})),
+        Some(row_version(&env, "ct_party_sign", sign_buyer_v4).await),
+    )
+    .await;
+    assert_eq!(owner_self.status, 409, "{}", owner_self.body);
+    assert_eq!(owner_self.body["code"], "03_011_SIGN_STATE");
+    let approve_buyer_v4 = call(
+        &env,
+        &env.admin_token,
+        Method::POST,
+        &format!("/api/v1/staff/signatures/{sign_buyer_v4}/checks"),
+        Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "复核一致"})),
+        Some(row_version(&env, "ct_party_sign", sign_buyer_v4).await),
+    )
+    .await;
+    assert_eq!(approve_buyer_v4.status, 200, "{}", approve_buyer_v4.body);
+    // 齐签同样比对登记人：模拟复核人=登记人（SQL 篡改）→ 409 03_015_GUARD，恢复后齐签通过
+    sqlx::query("UPDATE ct_party_sign SET checked_by = registered_by WHERE id = $1")
+        .bind(sign_buyer_v4)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let bad_complete = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-1-a02"),
+        Some(action_body("登记人自复核齐签", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(bad_complete.status, 409, "{}", bad_complete.body);
+    assert_eq!(bad_complete.body["code"], "03_015_GUARD");
+    sqlx::query("UPDATE ct_party_sign SET checked_by = $2 WHERE id = $1")
+        .bind(sign_buyer_v4)
+        .bind(env.admin_employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
     let complete2 = call(
         &env,
         &fx.owner.token,
@@ -1781,20 +1946,7 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     .await;
     assert_eq!(pending2.status, 200, "{}", pending2.body);
 
-    // 生效条件未满足（未核验首款依据）→ 409 03_019_GUARD
-    let not_ready = call(
-        &env,
-        &fx.finance.token,
-        Method::POST,
-        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
-        Some(action_body("生效", None)),
-        Some(row_version(&env, "ct_contract", contract_id).await),
-    )
-    .await;
-    assert_eq!(not_ready.status, 409, "{}", not_ready.body);
-    assert_eq!(not_ready.body["code"], "03_019_GUARD");
-
-    // 核验生效依据：条件不属于约定 → 422；缺凭据文件 → 422；合法 → ready
+    // 核验生效依据：条件不属于约定 → 422 03_005_BASIS（本主流程生效条件为签齐，首款门槛见 it_03_06）
     let wrong_cond = call(
         &env,
         &fx.finance.token,
@@ -1806,28 +1958,6 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     .await;
     assert_eq!(wrong_cond.status, 422, "{}", wrong_cond.body);
     assert_eq!(wrong_cond.body["code"], "03_005_BASIS");
-    let bad_proof = call(
-        &env,
-        &fx.finance.token,
-        Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version4_id}/evidence"),
-        Some(json!({"condition_key": "first_payment", "proof_id": Uuid::new_v4(), "receipt_id": null})),
-        Some(row_version(&env, "ct_version", version4_id).await),
-    )
-    .await;
-    assert_eq!(bad_proof.status, 422, "{}", bad_proof.body);
-    assert_eq!(bad_proof.body["code"], "03_005_BASIS");
-    let evidence = call(
-        &env,
-        &fx.finance.token,
-        Method::POST,
-        &format!("/api/v1/staff/contract-versions/{version4_id}/evidence"),
-        Some(json!({"condition_key": "first_payment", "proof_id": e_check, "receipt_id": Uuid::new_v4()})),
-        Some(row_version(&env, "ct_version", version4_id).await),
-    )
-    .await;
-    assert_eq!(evidence.status, 200, "{}", evidence.body);
-    assert_eq!(evidence.data()["ready"], true);
 
     // 生效：finance 核验人 → active；商机 won + 成交金额；报价占用转生效；履约待办；分期节点事实与幂等通知
     let effect = call(
@@ -1850,7 +1980,7 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     .await
     .unwrap();
     assert_eq!(c_row.0, "active");
-    assert_eq!(c_row.1, Some(4));
+    assert_eq!(c_row.1, Some(3));
     assert!(c_row.2.is_some());
     let v_state: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
         .bind(version4_id)
@@ -2411,6 +2541,15 @@ async fn it_03_02_change_delivery_termination_void() {
     .await
     .unwrap();
     assert_eq!(notify_change, 1);
+    // B3-QA-04：变更生效后商机成交金额按唯一 active 版本净额重算（100000 → 92000）
+    let opp_after_change: (String, Option<String>) =
+        sqlx::query_as("SELECT state, won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp_after_change.0, "won");
+    assert_eq!(opp_after_change.1.as_deref(), Some("92000.00"));
     // 重复生效（新幂等键 + 当前版本）：返回原结果，不重复生成版本/不重复累加差额/不重复通知
     let change_repeat = call(
         &env,
@@ -2449,6 +2588,17 @@ async fn it_03_02_change_delivery_termination_void() {
             .await
             .unwrap();
     assert_eq!(notify_after_repeat, 1);
+    let opp_after_repeat: Option<String> =
+        sqlx::query_scalar("SELECT won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        opp_after_repeat.as_deref(),
+        Some("92000.00"),
+        "重复生效不得重复累加成交额"
+    );
     // 旧版本号（If-Match 过期）→ 412 STALE_VERSION
     let stale_change = Req::new(
         Method::POST,
@@ -2463,6 +2613,24 @@ async fn it_03_02_change_delivery_termination_void() {
     assert_eq!(stale_change.status, 412, "{}", stale_change.body);
     assert_eq!(stale_change.body["code"], "STALE_VERSION");
 
+    // B3-QA-04：同商机分签合同（20000）生效后成交额为 92000+20000=112000；随后变更 +1000 → 113000
+    let (_split_c, _split_v, _split_l) = drive_to_active(
+        &env,
+        &fx,
+        "同商机分签合同",
+        opp_id,
+        qlines[1],
+        "20000.00",
+        vec!["signed"],
+    )
+    .await;
+    let opp_split: Option<String> =
+        sqlx::query_scalar("SELECT won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp_split.as_deref(), Some("112000.00"), "分签累加后成交额");
     // 旧版本冲突：两个变更同基于 v2 送审；先 c_a 生效生成 v3，再 c_b 生效（原版 v2 已 replaced / 合同版次已变）→ 409 03_030_GUARD
     let line_v2: Uuid = sqlx::query_scalar("SELECT id FROM ct_line WHERE version_id = $1 LIMIT 1")
         .bind(new_version_id)
@@ -2482,6 +2650,28 @@ async fn it_03_02_change_delivery_termination_void() {
             .await
             .unwrap();
     assert_eq!(v3_fixed, "93000.00");
+    let opp_after_a: Option<String> =
+        sqlx::query_scalar("SELECT won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        opp_after_a.as_deref(),
+        Some("113000.00"),
+        "增项变更后成交额=93000+分签20000"
+    );
+    // 重复确认变更生效：不重复重算/累加
+    let effect_a_repeat = effect_change(&env, &fx.finance, change_a, sign_ev).await;
+    assert_eq!(effect_a_repeat.status, 200, "{}", effect_a_repeat.body);
+    assert_eq!(effect_a_repeat.data()["repeated"], true);
+    let opp_after_a_repeat: Option<String> =
+        sqlx::query_scalar("SELECT won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp_after_a_repeat.as_deref(), Some("113000.00"));
     let effect_b = effect_change(&env, &fx.finance, change_b, sign_ev).await;
     assert_eq!(effect_b.status, 409, "{}", effect_b.body);
     assert_eq!(effect_b.body["code"], "03_030_GUARD");
@@ -2654,7 +2844,8 @@ async fn it_03_02_change_delivery_termination_void() {
     .await;
     assert_eq!(early_finish.status, 409, "{}", early_finish.body);
     assert_eq!(early_finish.body["code"], "03_025_GUARD");
-    // 履约待办：pending 不可重试（422）；置失败后重试（034）→ 办理（032）→ 确认（033）
+    // 履约待办：执行人绑定与结论必填（B3-QA-03）
+    let project2 = create_staff(&env, "project2", "project_service", None).await;
     let job_id: Uuid = sqlx::query_scalar(
         "SELECT j.id FROM ct_delivery_job j JOIN ct_line l ON l.id = j.line_id WHERE l.version_id = $1 LIMIT 1",
     )
@@ -2673,24 +2864,7 @@ async fn it_03_02_change_delivery_termination_void() {
     .await;
     assert_eq!(retry_wrong_state.status, 422, "{}", retry_wrong_state.body);
     assert_eq!(retry_wrong_state.body["code"], "03_034_STATE");
-    sqlx::query("UPDATE ct_delivery_job SET state = 'failed', updated_at = $2 WHERE id = $1")
-        .bind(job_id)
-        .bind(env.now)
-        .execute(&env.pool)
-        .await
-        .unwrap();
-    let retry = Req::new(
-        Method::POST,
-        format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a07"),
-    )
-    .bearer(Some(&fx.project.token))
-    .body(json!({"reason": "已排除重复办理", "evidence_ids": null}))
-    .idem(&key())
-    .if_match(row_version(&env, "ct_delivery_job", job_id).await)
-    .send(&env.app)
-    .await;
-    assert_eq!(retry.status, 200, "{}", retry.body);
-    assert_eq!(retry.data()["state"], "pending");
+    // 执行人 A 领取
     let start_job = call(
         &env,
         &fx.project.token,
@@ -2702,6 +2876,7 @@ async fn it_03_02_change_delivery_termination_void() {
     .await;
     assert_eq!(start_job.status, 200, "{}", start_job.body);
     assert_eq!(start_job.data()["state"], "running");
+    // 未领取时无凭据确认 → 409；领取后缺结论 / 他人代确认 → 409
     let confirm_no_ev = call(
         &env,
         &fx.project.token,
@@ -2714,6 +2889,78 @@ async fn it_03_02_change_delivery_termination_void() {
     assert_eq!(confirm_no_ev.status, 409, "{}", confirm_no_ev.body);
     assert_eq!(confirm_no_ev.body["code"], "03_033_GUARD");
     let job_ev = seed_file(&env, "job-evidence").await;
+    let confirm_empty_conclusion = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a02"),
+    )
+    .bearer(Some(&fx.project.token))
+    .body(json!({"reason": "确认完成", "evidence_ids": [job_ev], "conclusion": "  "}))
+    .idem(&key())
+    .if_match(row_version(&env, "ct_delivery_job", job_id).await)
+    .send(&env.app)
+    .await;
+    assert_eq!(
+        confirm_empty_conclusion.status, 409,
+        "{}",
+        confirm_empty_conclusion.body
+    );
+    assert_eq!(confirm_empty_conclusion.body["code"], "03_033_GUARD");
+    let confirm_other = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a02"),
+    )
+    .bearer(Some(&project2.token))
+    .body(json!({"reason": "他人代确认", "evidence_ids": [job_ev], "conclusion": "代确认成功"}))
+    .idem(&key())
+    .if_match(row_version(&env, "ct_delivery_job", job_id).await)
+    .send(&env.app)
+    .await;
+    assert_eq!(confirm_other.status, 409, "{}", confirm_other.body);
+    assert_eq!(confirm_other.body["code"], "03_033_GUARD");
+    // 置失败：非执行人不可重试；执行人重试后再次办理并确认
+    sqlx::query("UPDATE ct_delivery_job SET state = 'failed', updated_at = $2 WHERE id = $1")
+        .bind(job_id)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let retry_other = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a07"),
+    )
+    .bearer(Some(&project2.token))
+    .body(json!({"reason": "他人重试", "evidence_ids": null}))
+    .idem(&key())
+    .if_match(row_version(&env, "ct_delivery_job", job_id).await)
+    .send(&env.app)
+    .await;
+    assert_eq!(retry_other.status, 409, "{}", retry_other.body);
+    assert_eq!(retry_other.body["code"], "03_034_GUARD");
+    let retry = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a07"),
+    )
+    .bearer(Some(&fx.project.token))
+    .body(json!({"reason": "已排除重复办理", "evidence_ids": null}))
+    .idem(&key())
+    .if_match(row_version(&env, "ct_delivery_job", job_id).await)
+    .send(&env.app)
+    .await;
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    assert_eq!(retry.data()["state"], "pending");
+    let restart_job = call(
+        &env,
+        &fx.project.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a01"),
+        Some(
+            json!({"reason": "重新办理", "evidence_ids": null, "conclusion": "已重新核对交付范围"}),
+        ),
+        Some(row_version(&env, "ct_delivery_job", job_id).await),
+    )
+    .await;
+    assert_eq!(restart_job.status, 200, "{}", restart_job.body);
+    assert_eq!(restart_job.data()["state"], "running");
     let confirm = Req::new(
         Method::POST,
         format!("/api/v1/staff/actions/ct-delivery-job/{job_id}/sm0311-1-a02"),
@@ -3747,6 +3994,29 @@ async fn it_03_03_authz_isolation_idempotency_portal_lists() {
         "协作人可见合同: {}",
         collab_view.body
     );
+    // B3-QA-07：受限账号（仅协作 1 份合同）分页 limit=1 应补齐可见项而非返回空页，has_more 准确
+    let restricted_page = call(
+        &env,
+        &fx.outsider.token,
+        Method::GET,
+        "/api/v1/staff/records/ct-contract?limit=1",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(restricted_page.status, 200, "{}", restricted_page.body);
+    let restricted_items = restricted_page.data()["items"].as_array().unwrap();
+    assert_eq!(
+        restricted_items.len(),
+        1,
+        "受限账号应返回可见记录: {}",
+        restricted_page.body
+    );
+    assert_eq!(restricted_items[0]["id"], contract_id.to_string());
+    assert_eq!(
+        restricted_page.body["page"]["has_more"], false,
+        "仅 1 条可见记录时不得标记还有下一页"
+    );
 
     // 拒绝审计留痕：越权尝试写入 deny 审计
     let deny_audit: i64 = sqlx::query_scalar(
@@ -4002,6 +4272,23 @@ async fn it_03_05_field_modes_contract_customer() {
         "事件详情 facts.signer 应默认掩码: {ev_signer}"
     );
     assert!(ev_detail.data()["facts"]["side"].is_string());
+    // B3-QA-06：审计中签署人姓名脱敏，不得明文落库
+    let audit_signer: Option<String> = sqlx::query_scalar(
+        "SELECT changes->'after'->>'signer' FROM sys_audit WHERE object_type = 'ct_party_sign' AND object_id = $1 AND action = 'ct_party_sign.sign' ORDER BY happened_at DESC LIMIT 1",
+    )
+    .bind(sign_id)
+    .fetch_optional(&env.pool)
+    .await
+    .unwrap();
+    let audit_signer = audit_signer.expect("签署审计记录应存在");
+    assert!(
+        !audit_signer.contains("甲方法定代表人") && !audit_signer.contains("乙方法定代表人"),
+        "审计签署人不得明文: {audit_signer}"
+    );
+    assert!(
+        audit_signer.contains('*') || audit_signer.contains("REDACTED"),
+        "审计签署人应脱敏: {audit_signer}"
+    );
 
     // 越权：非协作人不可见签署记录/版本详情（404 HIDDEN，不泄露存在性）
     let outsider_sign = call(
@@ -4169,7 +4456,8 @@ async fn it_03_05_field_modes_contract_customer() {
     )
     .await;
     assert_eq!(v_cut.status, 200, "{}", v_cut.body);
-    assert_eq!(v_cut.data()["fixed_amount"], "1***0");
+    // PRODUCT C-M01：金额掩码不显示位数，固定输出 `***`
+    assert_eq!(v_cut.data()["fixed_amount"], "***");
     assert!(v_cut.data()["parties"].get("buyer").is_none());
     assert_eq!(v_cut.data()["parties"]["seller"], "本方签约主体");
     assert_eq!(v_cut.data()["parties"]["signers"][0], "甲方法定代表人");
@@ -4290,5 +4578,400 @@ async fn it_03_05_field_modes_contract_customer() {
     assert_eq!(view_restored.data()["title"], "掩码合同");
     assert_eq!(view_restored.data()["amount"], "100000.00");
 
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-03-06：首款到账门槛（B3-QA-02）与 B4 夹具正向
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_03_06_first_payment_gate_and_b4_fixture() {
+    let env = TestEnv::setup().await;
+    let fx = base_fixtures(&env, "t6").await;
+    let stage = seed_pipeline_stage(&env, "open").await;
+    let opp_id = seed_opportunity(
+        &env,
+        fx.customer_id,
+        fx.owner.employee_id,
+        stage,
+        "100000.00",
+    )
+    .await;
+    let (_q, qlines) = seed_confirmed_quote(
+        &env,
+        fx.customer_id,
+        opp_id,
+        fx.owner.employee_id,
+        &[("标准版软件授权", "1", "100000.00")],
+    )
+    .await;
+    let _ = create_template_and_enable(&env, &fx).await;
+
+    // 起草 → 版本（生效条件：签齐 + 首款 50,000）→ 送审核准 → 签署双人复核 → 齐签 → 待生效
+    let created = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        "/api/v1/staff/contracts",
+        Some(json!({
+            "entity_id": env.entity_id,
+            "customer_id": fx.customer_id,
+            "title": "首款条件合同",
+            "kind": "软件销售",
+            "source": "quote",
+            "opportunity_id": opp_id
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let contract_id = Uuid::parse_str(created.data()["contract_id"].as_str().unwrap()).unwrap();
+    let ver = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/contracts/{contract_id}/versions"),
+        Some(standard_version_body(
+            Some(qlines[0]),
+            "100000.00",
+            vec!["signed", "first_payment"],
+            Some("50000.00"),
+            false,
+        )),
+        Some(1),
+    )
+    .await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    let version_id = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
+    let wf = insert_approval(
+        &env,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        1,
+        fx.owner.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let sub = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-version/{version_id}/sm0303-1-a01"),
+        Some(action_body("送审并核准", Some(wf))),
+        Some(1),
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    let e_seller = seed_file(&env, "fp-seller").await;
+    let e_buyer = seed_file(&env, "fp-buyer").await;
+    let e_check = seed_file(&env, "fp-check").await;
+    for (side, signer, evidence) in [
+        ("seller", "甲方法定代表人", e_seller),
+        ("buyer", "乙方法定代表人", e_buyer),
+    ] {
+        let s = call(
+            &env,
+            &fx.owner.token,
+            Method::POST,
+            &format!("/api/v1/staff/contract-versions/{version_id}/signatures"),
+            Some(json!({"side": side, "signer": signer, "channel": "offline", "evidence_id": evidence, "signed_at": env.now})),
+            Some(row_version(&env, "ct_version", version_id).await),
+        )
+        .await;
+        assert_eq!(s.status, 200, "{}", s.body);
+        let sid = Uuid::parse_str(s.data()["signature_id"].as_str().unwrap()).unwrap();
+        let c = call(
+            &env,
+            &env.admin_token,
+            Method::POST,
+            &format!("/api/v1/staff/signatures/{sid}/checks"),
+            Some(json!({"decision": "approve", "evidence_id": e_check, "reason": "复核一致"})),
+            Some(row_version(&env, "ct_party_sign", sid).await),
+        )
+        .await;
+        assert_eq!(c.status, 200, "{}", c.body);
+    }
+    let complete = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-1-a02"),
+        Some(action_body("签齐", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(complete.status, 200, "{}", complete.body);
+    let wf_pending = insert_approval(
+        &env,
+        "ct_contract",
+        contract_id,
+        "sm0302-2-a01",
+        row_version(&env, "ct_contract", contract_id).await,
+        fx.owner.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let pending = call(
+        &env,
+        &fx.owner.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a01"),
+        Some(action_body("待生效", Some(wf_pending))),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(pending.status, 200, "{}", pending.body);
+    assert_eq!(pending.data()["legal_state"], "pending");
+
+    // 1) 缺 receipt_id：即使有 ready 证明也不得 ready/生效/成交
+    let no_receipt = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version_id}/evidence"),
+        Some(json!({"condition_key": "first_payment", "proof_id": e_check, "receipt_id": null})),
+        Some(row_version(&env, "ct_version", version_id).await),
+    )
+    .await;
+    assert_eq!(no_receipt.status, 422, "{}", no_receipt.body);
+    assert_eq!(no_receipt.body["code"], "03_005_BASIS");
+    let basis_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_effect_basis WHERE version_id = $1")
+            .bind(version_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(basis_cnt, 0, "缺 receipt_id 不得写入生效依据");
+    let effect_guard = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
+        Some(action_body("首款未到账生效", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(effect_guard.status, 409, "{}", effect_guard.body);
+    assert_eq!(effect_guard.body["code"], "03_019_GUARD");
+    let state: String = sqlx::query_scalar("SELECT legal_state FROM ct_contract WHERE id = $1")
+        .bind(contract_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending");
+    let opp: (String, Option<String>) =
+        sqlx::query_as("SELECT state, won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp.0, "open", "首款未到账商机不得成交");
+    assert!(opp.1.is_none());
+
+    // 2) 任意 receipt_id 但 B4 fin_claim 未接入：不伪造已认领预收，拒绝且不 ready
+    let no_table = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version_id}/evidence"),
+        Some(json!({"condition_key": "first_payment", "proof_id": e_check, "receipt_id": Uuid::new_v4()})),
+        Some(row_version(&env, "ct_version", version_id).await),
+    )
+    .await;
+    assert_eq!(no_table.status, 422, "{}", no_table.body);
+    assert_eq!(no_table.body["code"], "03_005_BASIS");
+    let basis_cnt2: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_effect_basis WHERE version_id = $1")
+            .bind(version_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(basis_cnt2, 0);
+    let effect_guard2 = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
+        Some(action_body("无预收认领生效", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(effect_guard2.status, 409, "{}", effect_guard2.body);
+    assert_eq!(effect_guard2.body["code"], "03_019_GUARD");
+    let opp2: (String, Option<String>) =
+        sqlx::query_as("SELECT state, won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp2.0, "open");
+
+    // 3) B4 夹具正向（仅测试隔离库临时建 fin_claim 表，不属于 S1 迁移；B4 真实链路仍标跨批未验）
+    let owner_pool = hope_db::connect(&replace_db(&env.admin_url, &env.db_name))
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(
+        "CREATE TABLE fin_claim (id uuid PRIMARY KEY, receipt_id uuid NOT NULL, customer_id uuid NOT NULL, contract_id uuid, amount numeric(20,2) NOT NULL, status varchar(20) NOT NULL); GRANT SELECT, INSERT, UPDATE ON fin_claim TO hope_runtime;",
+    )
+    .execute(&owner_pool)
+    .await
+    .expect("fin_claim fixture");
+    let claim_ok = Uuid::new_v4();
+    let claim_small = Uuid::new_v4();
+    let claim_pending = Uuid::new_v4();
+    let claim_other = Uuid::new_v4();
+    for (id, cust, cid, amt, st) in [
+        (
+            claim_ok,
+            fx.customer_id,
+            Some(contract_id),
+            "50000.00",
+            "approved",
+        ),
+        (
+            claim_small,
+            fx.customer_id,
+            Some(contract_id),
+            "40000.00",
+            "approved",
+        ),
+        (
+            claim_pending,
+            fx.customer_id,
+            Some(contract_id),
+            "60000.00",
+            "pending",
+        ),
+        (
+            claim_other,
+            Uuid::new_v4(),
+            Some(contract_id),
+            "60000.00",
+            "approved",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO fin_claim (id, receipt_id, customer_id, contract_id, amount, status) VALUES ($1, $2, $3, $4, $5::numeric, $6)",
+        )
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind(cust)
+        .bind(cid)
+        .bind(amt)
+        .bind(st)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    // 负向：金额不足 / 未核实 / 归属客户不符 → 422；仍不 ready、不生效、商机不成交
+    for bad in [claim_small, claim_pending, claim_other] {
+        let r = call(
+            &env,
+            &fx.finance.token,
+            Method::POST,
+            &format!("/api/v1/staff/contract-versions/{version_id}/evidence"),
+            Some(json!({"condition_key": "first_payment", "proof_id": e_check, "receipt_id": bad})),
+            Some(row_version(&env, "ct_version", version_id).await),
+        )
+        .await;
+        assert_eq!(r.status, 422, "{}", r.body);
+        assert_eq!(r.body["code"], "03_005_BASIS");
+    }
+    let basis_cnt3: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_effect_basis WHERE version_id = $1")
+            .bind(version_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(basis_cnt3, 0, "无效认领不得写入生效依据");
+    let effect_guard3 = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
+        Some(action_body("认领无效生效", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(effect_guard3.status, 409, "{}", effect_guard3.body);
+    assert_eq!(effect_guard3.body["code"], "03_019_GUARD");
+
+    // 有效认领：ready=true（依据金额取认领额 50000.00）；认领被撤销后不得生效；恢复后生效并成交
+    let ok = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{version_id}/evidence"),
+        Some(
+            json!({"condition_key": "first_payment", "proof_id": e_check, "receipt_id": claim_ok}),
+        ),
+        Some(row_version(&env, "ct_version", version_id).await),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.data()["ready"], true);
+    let basis: (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT claim_id, amount::text FROM ct_effect_basis WHERE version_id = $1 AND condition_key = 'first_payment'",
+    )
+    .bind(version_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(basis.0, Some(claim_ok));
+    assert_eq!(basis.1.as_deref(), Some("50000.00"));
+    sqlx::query("UPDATE fin_claim SET status = 'revoked' WHERE id = $1")
+        .bind(claim_ok)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let effect_revoked = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
+        Some(action_body("认领已撤销生效", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(effect_revoked.status, 409, "{}", effect_revoked.body);
+    assert_eq!(effect_revoked.body["code"], "03_019_GUARD");
+    let opp3: String = sqlx::query_scalar("SELECT state FROM crm_opportunity WHERE id = $1")
+        .bind(opp_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(opp3, "open");
+    sqlx::query("UPDATE fin_claim SET status = 'approved' WHERE id = $1")
+        .bind(claim_ok)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let effect = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-contract/{contract_id}/sm0302-2-a03"),
+        Some(action_body("首款到账生效", None)),
+        Some(row_version(&env, "ct_contract", contract_id).await),
+    )
+    .await;
+    assert_eq!(effect.status, 200, "{}", effect.body);
+    assert_eq!(effect.data()["legal_state"], "active");
+    let opp4: (String, Option<String>) =
+        sqlx::query_as("SELECT state, won_amount::text FROM crm_opportunity WHERE id = $1")
+            .bind(opp_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(opp4.0, "won");
+    assert_eq!(opp4.1.as_deref(), Some("100000.00"));
+
+    sqlx::raw_sql("DROP TABLE fin_claim")
+        .execute(&owner_pool)
+        .await
+        .expect("drop fin_claim fixture");
+    owner_pool.close().await;
     env.cleanup().await;
 }

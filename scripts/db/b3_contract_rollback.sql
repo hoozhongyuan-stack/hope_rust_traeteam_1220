@@ -26,7 +26,7 @@ DROP TABLE IF EXISTS ct_version CASCADE;
 DROP TABLE IF EXISTS ct_contract CASCADE;
 DROP TABLE IF EXISTS ct_template CASCADE;
 
--- 4) 删除本迁移的 SQLx 记录，允许重新应用
-DELETE FROM _sqlx_migrations WHERE version = 20261224001100;
+-- 4) 删除 B3 S1 迁移的 SQLx 记录（0011 合同表与 0012 复核登记/模板事件增量），允许重新应用
+DELETE FROM _sqlx_migrations WHERE version IN (20261224001100, 20261225001200);
 
 COMMIT;
