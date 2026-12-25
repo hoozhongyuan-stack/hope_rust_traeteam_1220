@@ -990,3 +990,128 @@ python3 scripts/ci/check_docs.py
 - 新增集成测试 `apps/api/tests/b3_project_integration.rs::it_04_09_s2_patch_risk_member_change_fields_pagination`：覆盖风险受控枚举/阻断盘点/越权解除/解除留痕/重复解除、项目与风险字段补齐、成员增改删与越权/重复/`all` 拒绝、`018`/`016` 交期回传替换旧交期、`ended` 后 `017`/`014` 拒绝且结论保持 pending、终止未决轮次提示、事件脱敏、受限账号分页跨不可见前置记录补齐与游标翻页。
 - 扩展 `it_04_04` 断言 `018` 的 `ends_on/original_ends_on/plan_end/milestones` 与 `016` 退回不替换/确认替换旧交期响应；扩展 `it_04_06` 演练 0015 回退与重迁移（规则 178→170→178、风险两列 2→0→2）；`it_15_04` 规则数口径同步 178。
 - 本地门禁（真实 PostgreSQL 18 隔离库）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace --all-features -- --test-threads=4` 全绿；Rust **78** 项（单元 36 + 集成 42：b1 8 / b2 19 / b3 6 / b3_project 9）。实现提交 `813dd7d`；CI 运行 `51808212626` 四任务全部 `success`（文档与基线检查、探测业务目录、Rust、Node）。`docs/PROGRESS.md` 新增 S2 最小补丁后端行置「待验收」，S1/S2/S3 既有验收结论不变。
+
+## 17 B3 批次 S3：模块 05 工单管理（后端与契约，分支 `b3/ticket`）
+
+> 分支：`b3/ticket`（自 `origin/b3/project-frontend` `5b342a9` 新建；迁移自 0014 起只追加；不合并 main、不打 tag、不部署、不改前端）。
+> 依据：02 正式需求 §3、SRS §19；数据库详细设计 05.01–05.19 与 SM0501-1/SM0503-1/SM0504-1/SM0505-1/SM0506-1/SM0508-1/SM0513-1/SM0517-1；API 接口详细设计模块 05（API-05-001～API-05-079）；系统页面及交互详细设计 UI-05-01～12（客户门户 UI-05-01～03，员工端 UI-05-04～12）；跨模块衔接规则契约清单 CT-02/CT-08/CT-09/CT-10/CT-13；专项操作权限与状态机矩阵 G03；跨模块业务一致性检查报告。
+> 口径：沿用负责人批准的 A 口径（工单权益不建跨批 `svc_right`/`svc_right_entry` 表，按有效合同标的 `ct_line` 扣次并留痕；标准工作日 09:00–18:00 分优先级计时，合同服务日历优先）；与正式需求冲突处以正式需求为准并登记未决口径。
+
+### 17.1 工程结构
+
+- 新增 crate `crates/ticket`（`hope-ticket`）：`lib.rs`（工单号 `GD-YYYYMMDD-XXXXXX` 按北京时间、金额十进制解析与精度校验、凭据检测、审计脱敏 `redacted_value`/`redact_text`/`sanitize_summary`）、`models.rs`（请求 DTO）、`state.rs`（SM0501-1/SM0503-1/SM0504-1/SM0505-1/SM0506-1/SM0508-1/SM0513-1/SM0517-1 状态机与优先级映射）、`service.rs`（工单创建/核权/分派/沟通/优先级/发送与接收/时钟维护/审计与待办）、`ops.rs`（工时/远程授权/收费确认/解决方案/客户反馈/重开/评价/收费拟定）、`defs.rs`（服务组/分类/故障事件/工单/分派/商务确认流转与回访回调）、`query.rs`（19 类记录服务端筛选、游标分页、详情与字段策略裁剪）、`portal.rs`（客户门户列表/详情与披露 scope 复核）、`sla.rs`（日历、分优先级规则、合同服务条款解析、工作日加时/区间/自动关闭期限）、`worker.rs`（自动关闭、提前 1 工作日提醒、SLA 80% 预警与超时升级）。
+- `apps/api/src/handlers/ticket.rs`：API-05-001～079 处理器（业务操作 18、建档配置 4、资料维护 1、人工流转 18、门户读写与员工写）。所有写操作统一 `Idempotency-Key` 首响应快照、`If-Match`（缺失 428 `VERSION_REQUIRED`、旧版 412 `STALE_VERSION`）、逐对象鉴权（子对象写按子资源权限点并继承工单主体/客户/站点/协作范围）、同事务脱敏审计；状态动作按接口文档错误码返回（422 状态/凭据，409 守卫）。
+- `apps/api/src/routes.rs` 挂载 `/api/v1/portal/tickets*`、`/api/v1/staff/tickets*`、`/api/v1/staff/definitions/svc-*`、`/api/v1/staff/records/svc-*`、`/api/v1/staff/actions/svc-*/{id}/{action}`、`/api/v1/staff/ratings/{id}/callback`；`apps/api/src/handlers/records.rs` 将 19 个 `svc-*` 资源转交 `hope_ticket::query`（`05_0xx_FILTER/CURSOR/HIDDEN`、`page` 结构）；`apps/api/src/handlers/mod.rs` 登记 19 类 `row_version`。
+- `apps/worker/src/main.rs` 主循环接入 `hope_ticket::worker::run_ticket_worker(&pool, now)`（自动关闭、提前提醒、80% 预警与超时升级；幂等、可重入、失败可重试）。
+- `crates/core/src/permissions.rs` 登记 79 个 `API-05-xxx` 权限点；`crates/core/src/authz.rs` 将 `svc_*` 与 `crm_*`/`ct_*`/`pm_*` 同为业务对象（主体硬隔离 + 规则数据范围，客户门户由门户与子对象接口复核）；`crates/iam/src/service.rs` 的 `load_target`/`table_for_resource` 增加 19 类 `svc_*` 目标范围解析（客户/站点/主办/组/协办/提交人，配置对象共享可见，`entity_id` 取最新核权合同或客户最近合同）。
+
+### 17.2 迁移与回退
+
+- 迁移 `migrations/20261225001400_b3_ticket.sql`（只追加）：19 张 `svc_*` 表（字段、唯一性、索引、外键与 CHECK 按 05.01–05.19；跨批对象 `svc_scope.release_id/asset_id/env_id/right_id`、`svc_remote.env_id`、`svc_solution.release_id`、`svc_transition.history_id` 保留 UUID 列与索引不建物理外键）+ 标准日历种子 `sys_calendar(code='svc-standard', revision=1, Asia/Shanghai 周一至周五 09:00–18:00)` + 4 条 `svc_sla_rule`（standard rev1：P1 15/240、P2 30/480、P3 120/1080、P4 240/2700 分钟，`allow_pause=false`，`warn_rate=0.8`）+ 148 条 `svc_*` 最小权限规则（显式动作清单，无 `*` 通配）。
+- 回退 `scripts/db/b3_ticket_rollback.sql`（补偿迁移，须独立迁移账号在获准后执行）：仅删除本迁移 `svc_*` 规则、按外键依赖逆序删除 19 张 `svc_*` 表、删除本迁移 `svc-standard` 标准日历（无例外日时）及 `_sqlx_migrations` 20261225001400 记录；不删除、不改写任何 B1/B2/B3 既有规则与表数据（`sys_audit`/`wf_instance` 等保留）。
+- 回退顺序：`b3_ticket_rollback.sql`（0014）→ `b3_project_rollback.sql`（0012/0013）→ `b3_contract_rollback.sql`（0011/0012）→ B2（0010→…→0004）→ B1（0003/0002）。已在 `it_05_06_migration_rollback_preserves_b1_b2_b3` 演练并断言：回退后 19 张 `svc_*` 表与 148 条 `svc_*` 规则移除、非 `svc_*` 规则数量与 `ct_*`/`pm_*` 规则及表保持原样、重新迁移恢复 19 表与同等规则、标准日历恢复；生产回退须逐次另批并先确认无已验收业务数据或已备份。
+
+### 17.3 79 个接口与状态机落地
+
+- 接口分组（79 项，API-05-001～API-05-079）：业务操作 18 项（001 客户提交工单、002 客服代录、003 客户列表、004 客户详情、005 客户补充留言、006 核实工单权益、007 分派、008 处理记录、009 调整优先级、010 登记服务工时、011 客户授权远程、012 客户确认额外收费、013 提交解决方案、014 客户反馈方案、015 客户重开、016 客户评价、017 拟定商务确认、079 登记评价回访）；建档配置 4 项（018 服务组、019 分类、020 排班、021 内部故障事件）；资料维护 1 项（022 服务组 PATCH）；人工流转 18 项（023/024 服务组启停、025/026 分类启停、027–029 故障事件、030–034 工单动作、035–037 分派接收/退回/终止、038–040 收费确认流转）；记录列表 19 项（041–059）与记录详情 19 项（060–078）覆盖 19 类 `svc_*` 资源（服务组、排班、分类、故障事件、工单、权益判定、关联、分派、沟通、附件、状态轨迹、SLA 规则、时钟、暂停、工时、远程授权、商务确认、解决记录、评价）。
+- **SM0505-1 工单主档**：`new/queued/working/input/verify/closed/cancelled`，动作码 A01–A15 全部在 `state.rs` 定义；对外动作接口实现 API-05-030 A01 受理（须最新核权 `covered`、匹配服务组、按合同日历重基双钟）、031 A02 接单（仅当前主办且已接受有效分派）、032 A03 索取信息（仅主办、合同/规则允许暂停时暂停解决钟、首响继续）、033 A10 重派（主管、接任人在职、终止原分派并生成新分派、继承已耗时）、034 A11–A15 取消（按当前状态自动匹配实际动作码并返回 `action_code`，费用工时清楚、停止时钟、终止分派、释放权益占用）；A04–A09 由业务接口驱动（客户补充 API-05-005 `input→working`、方案 API-05-013 `working→verify`、客户反馈 API-05-014 `verify→closed/working`、重开 API-05-015 `closed→working`）；默认员工角色直接请求动作接口传 A04–A09 由 IAM 第一层 `403 no_matching_rule` 拒绝（不新增这些动作码 allow 规则），如经临时账户级 allow 规则穿过 IAM 则由处理器白名单统一 `422 05_030_STATE` 拒绝，双层防线避免绕过按钮外校验（决策 D-017、§17.11）。所有动作响应 `{id,status,row_version,action_code,history_id}`，`history_id` 取同事务审计事件 `sys_audit.id`；非法状态 422 `05_030～05_040_STATE`、守卫 409 `*_GUARD`、凭据/复核 422 `*_EVIDENCE`，与接口文档逐项对齐（如 05_002 身份未核验 409、05_006 权益核权/余额不足 409、05_079 已回访 409、回访时间 422）。
+- 其他状态机：SM0501-1 服务组启停、SM0503-1 分类启停、SM0504-1 内部故障事件（open/fixed/closed）、SM0506-1 权益判定（pending/disputed/covered/excluded，正常由服务端计算并禁止非法跳转）、SM0508-1 分派（pending/accepted/declined/ended）、SM0513-1 时钟（running/paused/verifying/stopped）、SM0517-1 商务确认（draft/pending/offered/accepted/cleared/declined，A01 有已通过审批单直接 offered，否则 pending 待审批；A04 核清、A05/A06 拒绝/撤回需依据）。
+- 列表/详情（041–078）：服务端按接口白名单筛选（非法 `422 05_0xx_FILTER`）、keyset 游标 `c:{micros}:{uuid}`（`limit` 1..=100，默认 20；非法游标 `400 05_0xx_CURSOR`）、`page.has_more/next_cursor`；金额/工时/次数按十进制字符串或整数输出；详情逐对象鉴权，不存在或不可见统一 `404 05_0xx_HIDDEN`；沿用 B2/B3 字段策略（`field_modes` full/masked/hidden）与默认敏感字段掩码，审计落脱敏后视图。
+
+### 17.4 SLA 计时与自动关闭 Worker（A 口径）
+
+- **默认标准日历**：`svc-standard` rev1，`Asia/Shanghai` 周一至周五 09:00–18:00；支持 `sys_calendar_day` 例外日（`is_workday`、`reason`）；分优先级默认时限（首响/解决）：P1 15/240、P2 30/480、P3 120/1080、P4 240/2700 分钟；工单提交按紧急度预置 P1～P4，受理时可核定；`warn_at` 按 `warn_rate=0.8` 在服务时间内折算，未到 80% 不预警。
+- **合同服务日历优先**：`sla::resolve_sla` 优先读取关联合同最新 `active` 版本 `ct_version.service_terms` 的扩展键（A 口径，未新增合同表列）：`calendar`（内联 `timezone/week_plan/exceptions`）或 `calendar_id`/`calendar_code`（指向 `sys_calendar` 有效版本）、`sla`（按优先级 `P1..P4` 或全局 `reply_minutes/resolve_minutes/allow_pause/warn_rate`）、`allow_pause`（允许 A03 暂停解决钟）、`auto_close`/`auto_close_days`（默认 3 个工作日）、`manual_confirm`（须人工确认不自动关闭）；缺失/无效键回退标准日历与标准规则。受理 A01 时按合同日历重基双钟并保留已耗服务秒；非法合同日历不阻断开单但回退标准并留审计依据。
+- **暂停/恢复**：A03 索取信息仅在规则或合同 `allow_pause=true` 时暂停解决钟（首响继续）并写 `svc_pause`；客户补充（API-05-005）恢复 `input→working` 并恢复解决钟；取消/完成停止全部时钟并闭合暂停区段。
+- **告警与升级**：提交即 P1/投诉分类生成升级待办（值班/主管）；Worker `sla_alerts` 对首次超时写 `svc_clock.breach_at` 并向主办/组主管生成 `svc_reply_breach`/`svc_resolve_breach` 升级待办（唯一键幂等、重复运行不重复升级、写 `svc_clock.breach` 审计）；对接近超时（`warn_at<=now<due_at`、未 breach）生成 80% 预警待办（`svc_reply_warn`/`svc_resolve_warn`，幂等）。
+- **自动关闭 Worker**：`run_ticket_worker` 在本批独立 Worker 主循环调用，逻辑可重入、失败可重试：① 到期关闭 `auto_close_due`：按 `svc_solution.close_due <= now`、`response IS NULL`、`close_type IS NULL`、`closed_at IS NULL`、工单 `status='verify'` 分批领取（`FOR UPDATE SKIP LOCKED`），同事务写解决方案 `close_type='automatic'`、`closed_at`、`close_reason`、工单 `closed`、状态轨迹与脱敏审计；例外不自动关闭：P1、投诉分类、最新权益判定 `disputed`、未清收费（pending/offered/accepted）、合同 `manual_confirm=true` 或 `auto_close=false`；重复执行与并发领取不重复关闭。② 提前 1 个工作日提醒：对未反馈且接近关闭期限的解决方案，按生效日历倒推 1 个工作日生成 `svc_solution` 的 `svc_auto_close_remind` 待办（唯一键幂等、`round_no` 区分轮次）。③ 清理关闭条件以服务日历计算 3 个工作日（`auto_close_deadline`），非自然日。
+
+### 17.5 工单权益与扣次（CT-08/CT-09/CT-10/CT-02/CT-13，A 口径）
+
+- **A 口径权益模型（B3-D-31）**：模块 07.17/07.18 的 `svc_right`/`svc_right_entry` 属 B4 且当前未建表；本批以客户生效合同 `ct_version(state='active')` 的标的 `ct_line.id` 作为 `svc_scope.right_id`，额度取合同 `service_terms.work_scope`/`work_scope.quota`（或服务标的 `ct_line.qty`），已用量按已核权且未取消的 `svc_scope.basis.deducted=true` 累计（取消单释放占用不计入已用；重开继承已耗时长且不新增 `svc_scope`/不重复扣次）。
+- **核权（API-05-006）**：校验合同归属客户、法律状态（`active`/`terminated`）与提交时点是否处于合同生效窗口（`effective_at <= submitted_at`，`ended_at` 为空或 `submitted_at < ended_at`；窗口外 `result='excluded'`、`deducted=false`、仍落 `svc_scope` 与审计）；校验标的服务期限；余额不足拒绝 `409 05_006_RIGHT_SCOPE`（不扣次、留 `svc_scope`/审计可追溯）；通过时同事务扣减并写 `svc_scope.basis` 流水（`quota/used_before/available_before/available_after/deducted/period_ok/submitted_at/note`，`note` 记录 right_id=ct_line.id），同事务写脱敏审计；重复核权按最新 revision 幂等返回剩余额度。
+- **CT-08/CT-09**：权益判定结果触发受理前置与关闭扣次校验；取消释放占用；重开不重复扣次；余额不足/争议收费/期限外均拒绝且可审计；收费确认（API-05-017/API-05-038–040）区分覆盖范围外/争议收费，争议不可直接收费（422），未清收费阻断取消与自动关闭。CT-10 告警与合同日历联动（见 §17.4；合同日历/时限优先于标准）。
+- **CT-02 咨询转工单与 CT-13 脱敏**：员工代录/智能客服转入（channel 含 `ai/chat/consult/agent/智能客服/转人工/在线咨询` 等）时校验 `source_ref` 对应的 `cms_chat` 关联 `iam_member` 启用且同客户，或 `crm_inquiry` 同客户且结果 `created/appended`（客户明确确认）；匿名咨询无 `member_id` 直接拒绝 `409 05_002_IDENTITY_UNVERIFIED`；仅保存必要摘要并经 `sanitize_summary`/`redact_text` 脱敏后用于审计与关联摘要，不写知识稿件（CT-13 知识沉淀/审核归模块 11/B5，本批只保证脱敏字段与原文可追溯，不宣称知识链路通过）。
+
+### 17.6 客户门户三页（UI-05-01～03，披露 scope 与隔离）
+
+- 门户接口：`POST /api/v1/portal/tickets`（001 提交）、`GET /api/v1/portal/tickets`（003 列表）、`GET /api/v1/portal/tickets/{id}`（004 进度详情），以及子动作 005 补充留言、011 远程授权、012 确认额外收费、014 反馈方案、015 重开、016 评价。全部要求客户端身份域（`realm=customer`）、`iam_member` 启用、会话站点准入（`iam_member_site`/`site_id` 与授权站点集合）与工单归属当前客户企业；子动作按 `portal_*` 权限点逐对象鉴权。
+- **可见范围**：列表/详情仅可见当前客户企业内满足任一通道的工单：本人提交；`iam_member.member_role='admin'`；或 `ct_disclosure`（未撤销、关联已核权合同版本）`scope` 含 `tickets/ticket/service/all`；无任何通道返回 `422 05_003_TICKET_SCOPE`（列表）/`422 05_004_TICKET_HIDDEN`（详情越权/非本企业/站点不匹配）。列表游标 `c:{micros}:{uuid}` 按 `(updated_at,id)` 倒序并逐行过滤不可见项；仅返回对客字段（id、ticket_no、title、submitted_at、status），不返回主办、工时分、成本、内部备注。
+- **详情裁剪**：仅返回 `svc_message.visibility='public'` 消息（内部备注不返回、不泄露存在性）；附件仅返回 `visible=true` 的 `file_id`；`verify/closed` 状态返回最新轮次方案摘要与 `row_version` 供 If-Match；门户写操作同走 `Idempotency-Key` 首响应快照、`If-Match` 428/412、同事务脱敏审计与状态机校验。
+- **提交回访与评价 scope**：客户提交评价（API-05-016）须为本人/可见工单且仅已关闭轮次一次（重复/未关闭 `409 05_016_RATED`），低分（≤2）自动生成主管回访待办；员工登记回访（API-05-079）须主管且限获派工单、`callback_at` 不早于评价且不晚于当前（`422 05_079_CALLBACK_TIME`）、仅一次（`409 05_079_CALLBACK_DONE`）、同幂等键重放返回首响应快照不重复写入。客户反馈（API-05-014）校验方案属于当前工单且为最新轮次（非当前方案 409）；客户重开（API-05-015）校验关闭后 7 个自然日内（超期 `422 05_015_NEW_TICKET_REQUIRED`），继承已耗时长且不重复扣次。
+
+### 17.7 最小权限规则（148 条，显式动作清单，无 `*` 通配）
+
+| 角色 | 工单权限（要点） | 范围 |
+|---|---|---|
+| `project_service`（0006，70 条） | 服务组/排班/分类/故障事件/工单/权益/关联/分派/沟通/附件/轨迹/SLA/时钟/暂停/工时/远程/收费/方案/评价 19 类 list/read 与档案/业务写；受理/接单/索取/重派/取消、启停、故障处理、分派接收退回终止、收费拟定/核清/拒绝、回访等显式动作；配置对象共享可见 | all_authorized（业务对象再按规则范围与对象级校验） |
+| `sales_manager`（0004，25 条） | 服务组/排班/分类/故障事件/工单/分派/收费/评价 list/read，受理、重派、取消、优先级、核权、派单终止、收费拒绝、回访等主管动作（不含档案创建/收费拟定等客服日常） | all_authorized |
+| `finance`（0007，6 条） | 工单/收费 list/read、收费核清 A04/A05（不含收费拟定/客户确认） | all_authorized |
+| `auditor`（0008，38 条） | 19 类 `svc_*` 记录 list/read 只读审计 | all_authorized |
+| `customer_member`（0009，9 条） | 门户 `svc_ticket` portal_create/portal_list/portal_read/portal_message/portal_reopen、`svc_solution` portal_feedback、`svc_rating` create、`svc_remote` portal_create、`svc_charge` portal_confirm（服务端按身份域、成员、站点与披露 scope 复核） | all_authorized |
+| `org_admin` / `sales` / `site_operator` / `product_admin` | 无 `svc_*` 规则（默认无权限，最小权限） | — |
+
+- 新迁移仅新增 `resource LIKE 'svc_%'` 规则，不修改 B1/B2/B3 既有规则；回退仅删除 `svc_*` 规则，不误删既有规则（`it_05_06` 断言非 `svc_*`、`ct_*`、`pm_*` 规则数量前后一致）。
+
+### 17.8 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增集成测试 `apps/api/tests/b3_ticket_integration.rs`（6 项，固定时钟，每用例独立隔离库）：
+  - `it_05_01_ticket_flow_state_idempotency_ifmatch`：员工代录→核权→分派→接单→处理记录（内部备注不外泄）→客户补充→工时→暂停→方案→客户反馈关闭；幂等首响应快照、缺 If-Match 428/旧版 412、非法动作 422 状态码、按钮外动作拒绝、客户重开继承时长且不重复扣次、取消释放权益占用、导出受限（管理员导出 `svc-ticket` 422 `INVALID_FIELD`）。
+  - `it_05_02_sla_calendar_holiday_contract_priority`：周五 17:50 P1 首响/解决时限跨周末与节假日顺延；P1 提交即通知值班/主管；标准日历节假日例外顺延；合同服务日历/时限优先并在受理时按合同日历重基（含周一合同节假日 → 周二 09:05 CST）；80% 预警幂等与超时 `breach_at`/升级待办幂等。
+  - `it_05_03_auto_close_worker_idempotent_and_exceptions`：3 工作日到期自动关闭、提前 1 工作日提醒、重复执行幂等；P1、投诉分类、争议权益、未清收费等例外不关闭。
+  - `it_05_04_rights_deduct_exhaust_dispute_consult_redaction`：按有效合同标的扣次与余额展示；余额不足 `409 05_006_RIGHT_SCOPE` 且审计/流水拒绝留痕；争议收费 422；期限外 `excluded` 不扣次；CT-02 匿名咨询拒绝 409、已确认会话转工单成功；CT-13 摘要脱敏入库。
+  - `it_05_05_portal_scope_visibility_feedback_rating_callback`：门户未披露/跨客户/非成员/无站点准入拒绝（05_003/05_004）；管理员与披露 scope 可见；详情不泄露内部备注与内部附件；反馈非当前方案 409；评价仅关闭轮次一次（重复 409 05_016_RATED）；回访绑定主管/时间/一次性与同幂等键重放；超期重开 422 05_015_NEW_TICKET_REQUIRED；导出受限 422 `INVALID_FIELD`。
+  - `it_05_06_migration_rollback_preserves_b1_b2_b3`：19 表/148 条 `svc_*` 规则/标准日历存在且无 `*` 通配；回退仅删本批内容并保留 B1/B2/B3 规则与表（`ct_*`/`pm_*` 等规则数量与表保持原样）；重新迁移恢复 19 表、148 条规则与标准日历；`it_15_04_migration_separation_audit_rollback` 已同步加入 S3 回退步骤并验证全链回退/重迁移。
+  - `it_05_07_action_whitelist_iam_403_and_handler_422`：A04–A09 默认角色 IAM 403 + 只读角色越权 403；临时账户级 allow 穿过 IAM 后处理器 422 `05_030_STATE`；428/412、状态与轨迹零变更、清理临时规则后恢复 403（§17.11 S3-FIX-03）。
+  - `it_05_08_auto_close_reopen_contract_boundary_and_portal_scope`：自动关闭 Worker 到期前后 1 秒 SLA 边界与幂等；门户未披露/跨企业 `05_004` 与重开 `05_015`；缺/旧 If-Match 428/412；自动关闭 `response IS NULL` 重开 `422 05_015` 且不写状态/时钟；客户确认关闭 7 自然日边界（超 1 秒 422、恰好 7 日 200）与同键幂等重放不重复轨迹/时钟/扣次（§17.11 S3-FIX-01）。
+  - `it_05_09_scope_reverify_revision_and_negative_paths`：核权 428/412、非主管越权 403 不扣次、同键重放、新键二次核权 200 幂等返回原 `scope_id`/`available` 不重复扣次、`disputed` 补齐资产后 `revision=2` 扣次、再次命中最新 `covered` 不新增行（§17.11 S3-FIX-02）。
+- 单元测试（`hope-ticket` 6 项）：`ticket_no_uses_beijing_date`、`credential_detection`、`money_parse_limits_scale`、`business_minutes_cross_weekend_and_night`、`business_seconds_between_skips_off_hours`、`holiday_exception_excludes_day`；`hope-core` 权限目录唯一性测试自动覆盖 79 个 `API-05-xxx`。
+- 本地门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace --all-features`（真实 PostgreSQL 18 隔离库）全绿；`python3 scripts/ci/check_docs.py` 与需求归档 `sha256sum -c` 通过。测试口径与 CI 结果见 `docs/PROGRESS.md` S3 行与交付汇报。
+
+### 17.9 契约差异与未决口径登记（B3-D-31～）
+
+| 编号 | 事项 | 依据/冲突 | 保守处理 | 影响/后续 |
+|---|---|---|---|---|
+| B3-D-31 | 跨批权益表 `svc_right`/`svc_right_entry`（07.17/07.18）未建 | 数据库详细设计 07.17/07.18 与 CT-08/CT-09 以权益次数表扣减；`svc_right` 及 `svc_right_entry` 属产品与软件资产 B4 | A 口径：以生效合同 `ct_version(state='active')` 的 `ct_line.id` 作 `svc_scope.right_id`，额度取合同 `service_terms.work_scope`/`quota`（缺省 `ct_line.qty`），已用按 `svc_scope.basis.deducted=true` 且未取消单累计；扣次流水写 `svc_scope.basis`（quota/used_before/available_before/available_after/deducted/period_ok/submitted_at）+ `sys_audit`；取消释放占用，重开不重复扣次，余额不足 `409 05_006_RIGHT_SCOPE` 并留拒绝流水/审计 | B4 建 `svc_right`/`svc_right_entry` 后接入真实权益余额与生效/续费联动；当前不建跨批表、不伪造资产权益状态，CT-08/CT-09 权益跨模块正向链路标为 B4 待联验 |
+| B3-D-32 | 合同服务条款扩展键 | 正式数据库/合同 `ct_version.service_terms` 未定义服务日历/SLA 专用键；A 口径要求合同日历优先 | 在 `ct_version.service_terms` 读取扩展键：`calendar`（内联 timezone/week_plan/exceptions）或 `calendar_id`/`calendar_code`、`sla`（按优先级或全局 reply_minutes/resolve_minutes/allow_pause/warn_rate）、`allow_pause`、`auto_close`、`auto_close_days`（默认 3 个工作日）、`manual_confirm`；未配置/无效回退 `svc-standard` 与标准 SLA；不新增合同表列、不改写合同模块结构 | 后续合同模板/UI 可正式登记服务条款字段；当前合同只读解析，不反向写合同表 |
+| B3-D-33 | 工时核准/暂停恢复无独立接口 | API-05-001～079 仅含 010 登记工时，无工时确认/计费与独立暂停/恢复端点；矩阵含工时与暂停状态 | 工时落 `svc_worklog`，取消校验存在未确认工时（`confirmed_minutes IS NULL`）返回 409 守卫；暂停经 A03 索取信息并受规则/合同 `allow_pause` 限制，恢复由客户补充（005）或方案处理驱动，不伪造审批/计费接口 | 工时审核/计费、临时恢复专用动作与审批中心（B5）/B4 财务按量结算衔接 |
+| B3-D-34 | 门户资产表缺席 | 07.18 资产实例等表属 B4；API-05-001/006 含 `asset_id/env_id/release_id` 字段 | 这些字段保留 UUID 列与索引，不建跨批外键；001/006 等接口仅接收/回显必要标识，不做资产归属校验（无表可验），不因此放宽合同/客户/站点与披露 scope 校验 | B4 建表后补资产/环境/版本归属校验与物理外键；当前字段视为提示性关联 |
+| B3-D-35 | 导出受限 | 02 正式需求 §3 与 A 口径要求导出不扩大权限；B2 通用导出白名单仅含 CRM 四类 | 不新增工单导出接口，不将 `svc_*` 加入 B2 通用导出白名单（请求 `object_type='svc-ticket'` 返回 `422 INVALID_FIELD`）；工单读取仅通过带逐对象鉴权/字段策略/审计的列表与详情接口，门户不返回内部字段 | 后续如需受控批量导出，须单列接口、字段白名单、审计与下载再鉴权并按重大范围另批 |
+| B3-D-36 | 动作码入口与内部流转 | API 接口文档模块 05 仅列 A01/A02/A03/A10/A11 五个工单动作端点；状态机 A04–A09 由业务动作驱动 | 保持 IAM 仅种子 A01/A02/A03/A10/A11，不新增 A04–A09 allow 规则（不放宽鉴权）；默认员工角色直连 A04–A09 由 IAM 第一层 `403 no_matching_rule` 拒绝并记拒绝审计，若经临时账户级 allow 规则穿过 IAM 则由处理器白名单统一 `422 05_030_STATE` 拒绝（A11 按当前状态映射实际 A11–A15）；A04–A09 仅由补留言/方案/反馈/重开等业务接口在状态机内驱动（决策 D-017、§17.11） | 前端/05 按双层拒绝验证“按钮外动作”不能绕过状态机与对象鉴权 |
+| B3-D-37 | 跨批标的外键不建 | 数据库详细设计跨模块关联；`svc_scope.release_id/asset_id/env_id/right_id`、`svc_remote.env_id`、`svc_solution.release_id`、`svc_transition.history_id` 指向 B4/B6 或历史表 | 保留 UUID 列与索引，不建物理外键；`svc_transition.history_id` 暂存同事务审计 id（与 B3 合同/项目一致） | 跨批表落地后按批次追加外键；不阻断本批状态机、审计与回退 |
+| B3-D-38 | 门户披露与成员准入 | API-05-001～005/011/012/014/015/016 要求客户门户；B3 合同未提供 `ct_disclosure` 维护接口（TBD-49） | 门户统一校验客户身份域、`iam_member` 启用、站点准入、`ct_disclosure` 未撤销且 `scope` 含 `tickets/ticket/service/all`（或本人提交、`member_role='admin'`）；无任何通道列表 `422 05_003_TICKET_SCOPE`、详情越权 `422 05_004_TICKET_HIDDEN`；仅返回对客消息与可见附件，不暴露内部备注/内部附件/内部轨迹；`ct_disclosure` 数据由既有合同/运维夹具维护 | `ct_disclosure` 授予/收回接口待合同模块后续批次补齐；当前不新增披露写接口、不放宽校验 |
+| B3-D-39 | CT-13 知识沉淀链路边界的脱敏 | CT-13 要求工单转知识脱敏、内部审核与对外独立审核；知识库与审核属模块 11/B5 | 本批在工单侧仅做摘要脱敏（`redact_text`/`sanitize_summary`）与审计脱敏，不生成知识稿件、不写模块 11 表、不宣称知识审核通过；原文留存于工单业务表并受逐对象鉴权与披露 scope 控制 | 模块 11/B5 接入工单脱敏摘要与审核流后完成 CT-13 正向验收 |
+| B3-D-40 | 通知与待办边界 | 工单 P1/投诉升级、分派待接收、退回重派、低分回访、自动关闭提醒与 SLA 预警/超时需通知 | 统一写 `desk_todo`（按 `(object_type, object_id, node_key, round_no, account_id)` 唯一键幂等）与同事务审计；不接短信/邮件/外部投递（B6 适配器），不因通知失败回滚业务事实 | B6 消息中心与投递适配器读取/推送；部署前替换带外投递适配器 |
+
+### 17.10 已知边界与后续批次
+
+- B3 S3 仅模块 05 工单管理后端与契约（19 张 `svc_*` 表、79 个接口、12 页服务端能力；客户门户 3 页 + 员工端 9 页）；前端（`apps/admin-web`、`apps/web`）未改动，由 04 按本契约对接；不合并 main、不打 tag、不部署。
+- B4：`svc_right`/`svc_right_entry` 真实权益、`fin_*` 应收/核销、资产与环境表、按量结算与工时计费；B5：审批中心创建/决定接口（收费/减免审批消费侧已按 `wf_instance` 预留）、知识库 CT-13 正向链路；B6：工作台/消息统一投递与报表。
+- 本批未宣称 §19 全量通过：已覆盖工单侧场景（SLA 计时与节假日、自动关闭 Worker、权益扣次与余额不足、回访幂等、门户披露与越权、428/412、回退演练）；§19 其余财务、资产、跨模块端到端验收留 B4/B6 与 05 独立验收。
+
+### 17.11 S3 前端联调只读缺陷与口径修复（分支 `b3/ticket-fix`，自 `origin/b3/ticket` `1a3322a` 新建，2026-12-25）
+
+> 依据：04 在 `b3/ticket-frontend`（`ac7665c`）的真实联调证据 `/home/trae/b3-ticket-frontend-evidence/e2e-results.json`、其 `PROGRESS` S3 前端行「遗留上报（后端只读未改）」及本文件 §17.9 `B3-D-36`；按负责人批准的 A 方案「先修后端再复跑」，不改前端页面代码；不合并 main、不打 tag、不部署。
+
+| 编号 | 现象（04 联调复现） | 根因 | 修复位置与口径 |
+|---|---|---|---|
+| S3-FIX-01（对应 04 遗留②） | 非客户确认自动关闭工单（`svc_solution.response IS NULL`）通过门户 `POST /api/v1/portal/tickets/{id}/reopen` 重开返回 500 `INTERNAL`（契约应 `422 05_015_NEW_TICKET_REQUIRED`，`portal-new-instead` 不展示），前端如实报错未伪造成功 | `crates/ticket/src/ops.rs::portal_reopen` 将可空列 `response` 解码为非空 `String`，`NULL` 触发 SQLx 解码错误并被映射为 500 | `response` 改为 `Option<String>`（`type SolutionRow`），仅 `response = Some("confirmed")` 的原结案轮次允许重开；自动关闭/未确认轮次统一返回 `422 05_015_NEW_TICKET_REQUIRED` 且不写时钟/轨迹/状态/版本（契约优先，对齐 API-05-015 错误码） |
+| S3-FIX-02（对应 04 遗留③） | 对已有 `svc_scope` 行的工单使用新 `Idempotency-Key` 再次调用 `POST /api/v1/staff/tickets/{id}/scopes` 返回 500 `INTERNAL`；同键重放正常、额度不重复扣 | `crates/ticket/src/service.rs::verify_scope` 将 `integer` 列 `svc_scope.revision` 解码为 `Uuid`，凡存在历史核权行即触发类型解码失败 | `revision` 解码类型改为 `i32`；最新 `covered` 命中时幂等返回原 `scope_id`/`available` 不新增行不重复扣次；最新为非 `covered`（如 `disputed`/`excluded`）时按 `MAX(revision)+1` 追加新版本并扣次（对齐 API-05-006 与幂等/扣次口径） |
+| S3-FIX-03（对应 04 遗留①，`B3-D-36` 口径） | 默认员工角色（`project_service` 等）直连 `POST /api/v1/staff/actions/svc-ticket/{id}/sm0505-1-a04`～`a09` 实测先命中 IAM 403 `no_matching_rule`（`iam_rule` 仅种子 A01/A02/A03/A10/A11 且记 deny 审计），而 §17.9 原写「直接 `422 05_030_STATE`」；临时插入账户级 allow 规则穿过后处理器实测 `422` | 口径歧义：正式 API 接口文档仅定义 A01/A02/A03/A10/A11 五个动作端点，A04–A09 非正式端点；IAM 规则面与处理器白名单两层既有行为未在文档区分 | 决策 `docs/PROJECT.md` D-017：选保守方向，**保持 IAM 仅种子 A01/A02/A03/A10/A11，不新增 A04–A09 allow 规则、不放宽鉴权**；默认直连返回 IAM 403 `no_matching_rule`（拒绝审计落库、状态/版本不变）；若经临时账户级 allow 穿过 IAM，处理器白名单仍 `422 05_030_STATE` 拒绝（双层防线）；更新 §17.3/§17.9 与追踪矩阵文案，不改前端、不改鉴权/租户隔离 |
+
+- 迁移：本次为服务端类型解码与文档口径修复，**无需新增迁移**（未建 0015）；现有 0014 迁移、回退脚本与 B1/B2/B3 既有规则保持不变。
+- 本地门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace --all-features`（真实 PostgreSQL 18 隔离库；Rust **92** 项 = 单元 42 + 集成 50：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 9）、`python3 scripts/ci/check_docs.py`、`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)`；迁移重复执行幂等、`hope-migrate check-separation`（`violations=0`）与 `it_05_06`/`it_15_04` 回退演练通过。实现提交 `b20316f`，CI run `51786188508` 四任务 success（文档与基线、探测业务目录、Rust、Node）。分支 `b3/ticket-fix`，`docs/PROGRESS.md` S3 后端行保持「待验收」待 05 独立验收。
+
+### 17.12 S3 SLA 三项验收阻断整改（分支 `b3/ticket-sla-fix`，自 `origin/b3/ticket-frontend` `7010a97`（含 `df0a1c4`）新建，2026-12-25）
+
+> 依据：05 独立验收 [docs/QUALITY.md](QUALITY.md) §19 阻断 `B3-S3-QA-01`～`03` 与 02 正式需求 §3.4.3/§3.4.4、§3.5、数据库详细设计 05.13/05.14；不改前端页面、不合并 main、不打 tag、不部署。
+
+| 编号 | 根因（QUALITY §19） | 统一修复位置与口径 |
+|---|---|---|
+| `B3-S3-QA-01` | `resume_resolve_clock` 将暂停区段 `service_seconds_between(started_at, now)` 累加进 `spent`；`svc_pause.excluded_seconds` 已算未扣；ops/worker/defs 同类累加 | `crates/ticket/src/sla.rs` 新增统一时间账户 `is_accruing` / `settled_spent_seconds` / `excluded_seconds` / `reanchor_clock`：仅 `running` 累计服务秒，`paused` / `verifying` / `stopped` 一律停表冻结；恢复时 `spent_seconds` 不增加、暂停区段秒数单列 `svc_pause.excluded_seconds`，`due_at/warn_at` 由恢复时刻按剩余时限顺延。`service.rs::resume_resolve_clock`、`ops.rs`（提交方案/客户退回/停止时钟）、`defs.rs`（受理重基/A03/A10/取消停钟）、`worker.rs`（自动关闭停钟）全部改用统一口径；旧日历结算已耗、新规则/新日历重算到期在受理重基与改优先级处显式区分 |
+| `B3-S3-QA-02` | Worker 超时查询包含 `paused`（及 `verifying`），暂停中 `due_at` 已过即写 `breach_at` 并生成升级待办 | `crates/ticket/src/worker.rs::sla_alerts` 首次超时查询改为 `status = 'running'`（80% 预警原已仅 `running`）；A03 暂停时 `reanchor_clock` 冻结到期，恢复后再按剩余时限起算；`paused` 且 `due_at` 已过不写 `breach_at`、不生成 `svc_resolve_breach` 待办 |
+| `B3-S3-QA-03` | 提交方案进入 `verifying` 未冻结/顺延 `due_at`；客户退回把等待时段 `service_seconds_between(started_at, now)` 计入已耗并缩短 `due_at`；Worker 对 `verifying` 判超时 | 提交方案（`ops.rs`）按统一账户结算 running 段后置 `verifying`，`due_at/warn_at` 冻结，并以 `svc_pause(kind='verify', basis=提交方案第 N 轮待客户确认)` 单列等待客户时段（与既有 `kind='input'` 共用同一时钟账户与闭合逻辑）；客户退回 `verifying→running` 不累计等待时段，关闭 `svc_pause` 记录 `excluded_seconds`，按剩余时限从退回时刻续算；确认关闭/自动关闭/取消均闭合 `svc_pause` 并按状态口径结算；`verifying` 不参与 Worker 超时升级 |
+
+- 迁移：**无需新增迁移（未建 0015）**；`svc_clock` 现有 `status/spent_seconds/warn_at/due_at/started_at/breach_at` 与 `svc_pause.kind/starts_at/ends_at/excluded_seconds` 已满足，0014 迁移与回退脚本、B1/B2/B3 既有规则不变。
+- 新增测试：`crates/ticket/src/sla.rs` 单测 3 项（暂停排除/等待客户冻结退回/停止与零耗时探针）覆盖统一账户；`apps/api/tests/b3_ticket_integration.rs` 新增 `it_05_10_sla_time_account_pause_verifying_and_worker`（暂停跨 2 服务小时恢复 `spent_seconds=0` 且 `due_at` 顺延无错位、保留暂停前段耗时、`verifying` 等待约 2 服务小时后退回 `spent/due_at` 不偏移、`paused`/`verifying` 且 `due_at` 已过 Worker 不写 `breach_at` 不生成升级待办）与 `it_05_11_sla_regression_thresholds_warn_calendar_auto_close_boundary`（P1–P4 阈值与 80% 预警、80% 待办幂等且未误升级、合同日历/时限优先重基、3 工作日自动关闭期限、到期前 1 秒不触发/到期即触发、自动关闭幂等）。
+- 本地门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --offline --workspace --jobs 3`（真实 PostgreSQL 18 隔离库；Rust **97** 项 = 单元 45 + 集成 52：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11）、`python3 scripts/ci/check_docs.py`、`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)`；迁移 15 文件两次幂等、`hope-migrate check-separation`（`violations=0`）与 `it_05_06` 回退/重迁移通过。实现提交 `0a9f890`，CI run `51796935951` 四任务 success（文档与基线、探测业务目录、Rust、Node）。分支 `b3/ticket-sla-fix`；`docs/PROGRESS.md` S3 后端行保持「待验收」，待 05 按 §19 探针复验后评估转段。

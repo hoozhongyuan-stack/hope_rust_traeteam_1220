@@ -137,6 +137,26 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "pm-handover" => ("pm_handover", "list", "read"),
         "pm-event" => ("pm_event", "list", "read"),
         "pm-accept-item" => ("pm_accept_item", "list", "read"),
+        // 模块 05 工单管理（B3 S3）：列表/详情走工单专用查询（筛选、游标分页与 05_0xx 错误码）
+        "svc-group" => ("svc_group", "list", "read"),
+        "svc-shift" => ("svc_shift", "list", "read"),
+        "svc-category" => ("svc_category", "list", "read"),
+        "svc-incident" => ("svc_incident", "list", "read"),
+        "svc-ticket" => ("svc_ticket", "list", "read"),
+        "svc-scope" => ("svc_scope", "list", "read"),
+        "svc-link" => ("svc_link", "list", "read"),
+        "svc-assignment" => ("svc_assignment", "list", "read"),
+        "svc-message" => ("svc_message", "list", "read"),
+        "svc-attachment" => ("svc_attachment", "list", "read"),
+        "svc-transition" => ("svc_transition", "list", "read"),
+        "svc-sla-rule" => ("svc_sla_rule", "list", "read"),
+        "svc-clock" => ("svc_clock", "list", "read"),
+        "svc-pause" => ("svc_pause", "list", "read"),
+        "svc-worklog" => ("svc_worklog", "list", "read"),
+        "svc-remote" => ("svc_remote", "list", "read"),
+        "svc-charge" => ("svc_charge", "list", "read"),
+        "svc-solution" => ("svc_solution", "list", "read"),
+        "svc-rating" => ("svc_rating", "list", "read"),
         _ => return None,
     })
 }
@@ -208,6 +228,17 @@ pub async fn list_records(
         let envelope = ok_page(&req_id, json!({"items": items}), page);
         return Ok(axum::Json(envelope).into_response());
     }
+    // 模块 05 工单管理：服务端筛选、游标分页与 05_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_ticket::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, page) =
+            hope_ticket::query::list_records(&state.pool, &principal, internal, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     if resource == "sys-audit" {
         let target = TargetObject {
             resource: "sys_audit",
@@ -269,6 +300,13 @@ async fn get_record_impl(
     if let Some(internal) = hope_delivery::query::internal_of(resource) {
         let data =
             hope_delivery::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
+    if let Some(internal) = hope_ticket::query::internal_of(resource) {
+        let data =
+            hope_ticket::query::get_record(&state.pool, &req_id, principal, internal, id, now)
                 .await
                 .map_err(|e| map_err(&req_id, e))?;
         return Ok(ApiOk::new(&req_id, data));
@@ -342,3 +380,5 @@ record_get_wrapper!(get_crm_contact, "crm-contact");
 record_get_wrapper!(get_ct_contract, "ct-contract");
 record_get_wrapper!(get_pm_project, "pm-project");
 record_get_wrapper!(get_pm_task, "pm-task");
+
+record_get_wrapper!(get_svc_group, "svc-group");

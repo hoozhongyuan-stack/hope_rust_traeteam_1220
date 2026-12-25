@@ -4836,6 +4836,43 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B3 S3 工单管理回退（须先于 B3 S2/B3 S1 回退：svc_transition/svc_charge 引用 wf_instance，
+    // svc_* 引用 ct_*/crm_*/pm_*；仅移除 0014 新增的 19 张 svc_* 表、148 条 svc_* 规则与标准日历，不误删既有规则）
+    let b3_svc_tables_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'svc\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_svc_tables_before, 19, "B3 S3 回退前应有 19 张 svc_* 表");
+    let b3_svc_rules_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'svc\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        b3_svc_rules_before, 148,
+        "B3 S3 回退前应有 148 条 svc_* 规则"
+    );
+    let rollback_b3_ticket = include_str!("../../../scripts/db/b3_ticket_rollback.sql");
+    sqlx::raw_sql(rollback_b3_ticket)
+        .execute(&migrator)
+        .await
+        .expect("b3 ticket rollback script");
+    let b3_svc_tables_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'svc\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_svc_tables_after, 0, "B3 S3 回退后 svc_* 表应移除");
+    let b3_svc_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'svc\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_svc_rules_after, 0, "B3 S3 回退后 svc_* 规则应移除");
+
     // B3 S2 项目交付回退（须先于 B3 S1 ct_* 回退：pm_project/pm_scope 等引用 ct_contract/ct_line；
     // 仅移除 0012 新增的 18 张 pm_* 表与 pm_* 规则（含 0015 增补 8 条，共 178 条），不得误删 B1/B2/B3 规则）
     let b3_pm_tables_before: i64 = sqlx::query_scalar(
@@ -5213,6 +5250,19 @@ async fn it_15_04_migration_separation_audit_rollback() {
     .await
     .unwrap();
     assert_eq!(b3_restored, 12, "重新迁移后 B3 合同表应恢复");
+    let b3_svc_restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'svc\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_svc_restored, 19, "重新迁移后 B3 S3 工单表应恢复");
+    let b3_svc_rules_restored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'svc\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_svc_rules_restored, 148, "重新迁移后 svc_* 规则应恢复");
 
     let _ = runtime.close().await;
     let _ = migrator.close().await;

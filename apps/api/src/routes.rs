@@ -2,7 +2,9 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, b2, b2_ops, b3, iam, project, public, records, settings, sites};
+use crate::handlers::{
+    auth, b2, b2_ops, b3, iam, project, public, records, settings, sites, ticket,
+};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -672,6 +674,116 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/portal/project-changes/{id}/decision",
             post(project::portal_change_decide),
+        )
+        // 模块 05 工单管理（B3 S3）：门户提交/进度/评价、受理派单处理、定义、状态机、回访、自动关闭 Worker 在 apps/worker
+        .route(
+            "/api/v1/portal/tickets",
+            post(ticket::portal_create_ticket).get(ticket::portal_tickets),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}",
+            get(ticket::portal_ticket_view),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/messages",
+            post(ticket::portal_ticket_message),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/remote-grants",
+            post(ticket::portal_remote_grant),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/charge-confirmations",
+            post(ticket::portal_charge_confirm),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/feedback",
+            post(ticket::portal_feedback),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/reopen",
+            post(ticket::portal_reopen),
+        )
+        .route(
+            "/api/v1/portal/tickets/{id}/ratings",
+            post(ticket::portal_rating),
+        )
+        .route("/api/v1/staff/tickets", post(ticket::staff_create_ticket))
+        .route(
+            "/api/v1/staff/tickets/{id}/scopes",
+            post(ticket::staff_scope),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/assignments",
+            post(ticket::staff_assign),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/messages",
+            post(ticket::staff_message),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/priority",
+            post(ticket::staff_priority),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/worklogs",
+            post(ticket::staff_worklog),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/solutions",
+            post(ticket::staff_solution),
+        )
+        .route(
+            "/api/v1/staff/tickets/{id}/charges",
+            post(ticket::staff_charge_create),
+        )
+        .route(
+            "/api/v1/staff/definitions/svc-group",
+            post(ticket::create_svc_group),
+        )
+        .route(
+            "/api/v1/staff/definitions/svc-category",
+            post(ticket::create_svc_category),
+        )
+        .route(
+            "/api/v1/staff/definitions/svc-shift",
+            post(ticket::create_svc_shift),
+        )
+        .route(
+            "/api/v1/staff/definitions/svc-incident",
+            post(ticket::create_svc_incident),
+        )
+        .route(
+            "/api/v1/staff/records/svc-group/{id}",
+            get(records::get_svc_group).patch(ticket::patch_svc_group),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-group/{id}/{action}",
+            post(ticket::transition_svc_group),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-category/{id}/{action}",
+            post(ticket::transition_svc_category),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-incident/{id}/{action}",
+            post(ticket::transition_svc_incident),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-ticket/{id}/{action}",
+            post(ticket::transition_svc_ticket),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-assignment/{id}/{action}",
+            post(ticket::transition_svc_assignment),
+        )
+        .route(
+            "/api/v1/staff/actions/svc-charge/{id}/{action}",
+            post(ticket::transition_svc_charge),
+        )
+        .route(
+            "/api/v1/staff/ratings/{id}/callback",
+            post(ticket::rating_callback),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(

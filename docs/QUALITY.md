@@ -1391,9 +1391,129 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **低优先观察（非阻断，跨批口径）**：SM0401-1 中 A01/A02/A03/A06 矩阵角色为“经理”，现规则 `self_and_collab` 允许项目成员（协作范围内、不跨项目）；A05 已按“验收人”允许项目成员/项目经理。该口径与 §17 一致、未在本轮四项阻断范围内，建议下一批与产品确认是否进一步收敛到经理/指定验收人。
 - **状态与交付**：`docs/PROGRESS.md` 未改，S2 仍为「待验收」；建议助理/负责人据此将 S2 转「已验收」并在 `PROGRESS.md` 引用本节与证据目录。本轮未改任何实现代码、未合并 main、未打 tag、未部署。
 
+## 19 B3 S3 模块 05 工单管理独立质量验收（不通过：3 项阻断；不可转「已验收」）
+
+> 验收日期：2026-12-25（北京时间）
+> 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md`，按指令未改 `docs/PROGRESS.md` 状态）
+> 验收对象：`origin/b3/ticket-frontend` HEAD `df0a1c4`（含后端修复 `ae8784b`、`b20316f`，迁移 `0014`；`gitDirty=false`；后端 `crates/`、`apps/api`、`apps/worker`、`apps/migrate`、`migrations/`、`scripts/` 相对 `origin/b3/ticket-fix` 零差异，差异仅前端与文档）
+> 范围：员工端 UI-05-04～12 九页 + 客户门户 UI-05-01～03 三页，79 个接口 API-05-001～079，19 张 `svc_*` 表，148 条 `svc_*` 最小权限规则
+> 验收依据：02 正式需求 §3.3–3.7、SRS §19、专项操作权限与状态机矩阵 SM0505/SM0508、API 详细设计 API-05-001～079、页面交互 UI-05-01～12、数据库设计 04 工单 19 表、TECH §17（B3-D-31～40）、PROJECT D-013/D-017、PRODUCT §10.5
+> 独立证据归档：`/home/trae/b3-qa-evidence/s3-ticket/`（`probes/probe.py`、`probe2.py`、`probe3.py`、`state-fixtures.json`、`part2-sla.json`、`part3.json`、`ssr-layer.json`、`migration-drill.log`、`probe-db-setup.log`；`gates/typecheck.log`、`test.log`、`build.log`、`rust-test.log`、`e2e.log`、`ci-*.log`、`ci-summary.jsonl`；`e2e/e2e-results.json` 与截图）
+
+### 19.1 结论
+
+**不通过。目标版本 `df0a1c4` 存在 3 项高等级阻断 `B3-S3-QA-01`～`03`，不可转「已验收」。** 独立复验以隔离 PostgreSQL 18 + 真实 `hope-api` + 独立 `hope-worker` + 真实 Chrome 执行黑盒探针与 E2E：状态机、扣次权益、门户披露/准入/内部备注三层、评价与回访幂等、自动关闭与重开零写入、越权隔离、迁移 0014 幂等/回退/重迁移、测试与 CI 真实性均通过；**SLA 解决钟的“暂停/等待客户时段不计时”语义整体失效**，暂停或等待客户期间仍被计入已耗时并触发超时升级，直接违背正式需求 §3.4.3“暂停解决计时”、§3.4.4“提交有效解决结果时暂止解决计时、等待客户确认的时段单列”和 §3.5“暂停中且未到期单独展示”。
+
+| 阻断编号 | 等级 | 结论 | 独立探针实测摘要 |
+|---|---|---|---|
+| `B3-S3-QA-01` | 高 | **未关闭（阻断）** | A03 暂停后跨 2 个服务小时再恢复：`spent_seconds=7085`（应 0）、`due_at` 比应得提前 7085s；`svc_pause.excluded_seconds=7085` 已算出但未从 `spent` 扣除，暂停区段实际计入解决时限（`service.rs:1010-1011`、`defs.rs:740-775`） |
+| `B3-S3-QA-02` | 高 | **未关闭（阻断）** | `input` 暂停状态把 `due_at` 置为 `now()-1s`（模拟暂停长时间到达原 projected 到期）后 Worker 2s tick：`breach_at` 写入、`desk_todo(svc_resolve_breach)` 生成 2 条（主办+主管），工单仍 `input`、解决钟仍 `paused`；暂停中误报超时升级（`worker.rs:246-247`、`defs.rs:772`） |
+| `B3-S3-QA-03` | 高 | **未关闭（阻断）** | 提交方案进入 `verifying`（代码注释“暂止”）后：① `due_at` 过期即被 Worker 记 `breach_at` 并生成 2 条升级待办；② 等待客户约 2 服务小时后客户退回，`spent_seconds=6794`、`due_at` 缩短 6794s（应 0 且完整 P2 8 服务小时）；等待确认时段未单列而是继续计时/吞时限（`ops.rs:376-395`、`ops.rs:571-590`、`worker.rs:246-247`） |
+
+### 19.2 独立环境与门禁实测
+
+- **环境**：隔离 PG18 集群 `/tmp/qa-s3-pgdata`（`127.0.0.1:55457`，`initdb` 新建，`hope_migrator` 迁移/DDL、`hope_runtime` 运行账号，`check-separation` `violations=0`）；Rust `rustc 1.100.1`（`RUSTUP_TOOLCHAIN=stable`，`/home/trae/sysroot2/cc-wrapper.sh`）；Node `v24.x` / pnpm `10.12.4`；Chrome `/opt/google/chrome/chrome` + `/home/trae/preview-pw/node_modules/playwright-core`。被测树 `df0a1c4` 干净（`gitDirty=false`）。
+- **Rust 本地门禁**（`gates/rust-test.log`）：`cargo fmt --all -- --check` 通过；`cargo test --offline --workspace --jobs 3` **92 passed / 0 failed / 0 ignored**（单元 42 = core 15、contract 10、crm 5、iam 2、settings 1、ticket 6、delivery 3；集成 50 = b1 8、b2 19、b3 6、b3_project 8、b3_ticket 9，含 `it_05_01`～`it_05_09`；无 `#[ignore]`、无 `todo!`/`unimplemented!` 占位）。
+- **前端本地门禁**（`gates/typecheck.log`、`test.log`、`build.log`，全部 `RC=0`）：`pnpm -r typecheck`、`pnpm -r test`、`pnpm -r build` 全过；`admin-web` 30 文件 **242 passed**（行 99.55% / 分支 92.23%），`web` 20 文件 **188 passed**（行 88.73% / 分支 81.28%）。
+- **真实浏览器 E2E**（独立库 `hope_b3_ticket_qa_e2e` + 真实 `hope-api:18458` + 独立 `hope-worker`(1s) + admin 生产构建 `:18461` + Nuxt 生产服务 `:18462`，`e2e/e2e-results.json`）：**21/21 场景、259/259 断言、12/12 页通过**，`gitCommit=df0a1c4a19460a513d6a6e8320a88c096db9d33e`、`gitDirty=false`。关键场景独立实测：`S-STF-403` 17/17（无权限直访 9 路由进 403 且零业务请求）、`S-STF-ACTION-ROUTES` 32/32（五码暴露、A04–A09 两层拒绝、A11 映射）、`S-STF-UI05-ELIG` 18/18、`S-STF-UI07-SOL-PAUSE` 9/9、`S-STF-UI08-SLA` 11/11、`S-STF-AUTO-CLOSE` 13/13、`S-STF-UI12-REVIEWS` 16/16、`S-STF-NO-EXPORT-CSRF` 4/4、`S-POR-UI01-SCOPE` 16/16、`S-POR-SITE-ADMISSION` 6/6、`S-POR-UI03-PROGRESS` 15/15（内部备注三层不泄露）、`S-POR-UI03-FEEDBACK-RATE-REOPEN` 15/15。注：E2E 的暂停/SLA 场景仅断言状态、暂停区段行与阶段标签，未校验暂停/等待客户后的已耗时与 `due_at` 数值，因此未拦住 19.1 三项阻断（见 19.5）。
+- **CI 独立核对**（`gates/ci-summary.jsonl`、`ci-*.log`，`gh run view --log` 实取）：`51788892217` → `ebc0b3c40a9ce9f40b2c280a26ce8f840b5df316`（`success`，4 任务全过）；`51789575671` → `dbf1161bb1d74111c77aa043eea70b972cebeaf9`（`success`，4 任务全过）；`51790236953` → `df0a1c4a19460a513d6a6e8320a88c096db9d33e`（`success`，4 任务全过）。三个运行均为 `b3/ticket-frontend` 推送、结论 `success`；日志中 Rust 各目标 `0 failed / 0 ignored`、Node 测试文件与用例全过，无被忽略失败。
+- **迁移 0014 与回退演练**（独立库 `hope_qa_s3_drill`，`probes/migration-drill.log`）：`migrate` 两次幂等（15 个迁移，0014 仅一次生效）；迁移后 `tables_total=143`（既有 124 + `svc_*` 19）、`rules_total=714`（既有 566 + `svc_*` 148；`ct=176`、`pm=170` 不变；`svc_*` 中 `resource='*'` 或 `action='*'` 通配规则 **0**）、`sys_calendar(svc-standard,rev1)=1`、`svc_sla_rule(standard,rev1)=4`、`cms_site=1`、`check-separation violations=0`。执行 `scripts/db/b3_ticket_rollback.sql`：`tables_total=124`、`svc_tables=0`、`rules_total=566`、`rules_svc=0`、`rules_ct=176`、`rules_pm=170`、`rules_other=566`、`cal_standard=0`、`_sqlx_migrations=14`（B1/B2/B3 规则零误删）。再次 `migrate` 恢复 `143/19/714/148`、`cal_standard=1`、`sla_rules=4`，`check-separation violations=0`。
+
+### 19.3 阻断逐项复验（编号 / 位置 / 复现 / 影响）
+
+探针以独立 PG18 库 `hope_qa_s3`（真实 `hope-migrate` 迁移+bootstrap、运行账号 `hope_runtime`）+ 真实 `hope-api:18457` + 独立 `hope-worker`(2s) 执行；全部业务写操作走真实 HTTP（`/auth/sessions`、`If-Match`、`Idempotency-Key`），仅时间推进用 SQL 夹具模拟（暂停/等待跨服务小时），其余数据均由真实 API 创建。
+
+1. **`B3-S3-QA-01` 解决钟暂停区段未从已耗时排除，恢复后剩余时限被缩短（高，阻断）**
+   - 位置：`crates/ticket/src/service.rs:1010-1011`（`resume_resolve_clock` 把 `service_seconds_between(started_at, now)` 作为 `extra_spent` 加到 `spent`，而 A03 已把 `started_at` 设为暂停时刻，故该段恰为暂停区段）；`crates/ticket/src/defs.rs:740-775`（A03 仅把时钟置 `paused`、写 `spent_seconds`/`started_at`，未重算或顺延 `due_at/warn_at`）；同类问题亦存在于 `crates/ticket/src/ops.rs:581`（客户退回）、`crates/ticket/src/worker.rs:65-84`（自动关闭停钟）与 `crates/ticket/src/defs.rs:979`（A11 取消停钟）对 `paused`/`verifying` 时段直接累加。
+   - 复现步骤：
+     1. 合同 `service_terms={"allow_pause":true}`，建 P2 工单经 A01→分派→接单→A02 至 `working`；
+     2. 主办调用 `POST /api/v1/staff/actions/svc-ticket/{id}/sm0505-1-a03` → `input`，解决钟 `paused`、生成未结束 `svc_pause`；
+     3. 夹具模拟暂停已跨 2 个服务小时（将解决钟 `started_at` 与 `svc_pause.starts_at` 置为 `now()-5h30m`；当前北京时间周五 21:xx，对应 16:0x→21:xx 共 2 服务小时）；
+     4. 客户门户 `POST /api/v1/portal/tickets/{id}/messages` 补充材料 → `working`。
+   - 预期：恢复后 `spent_seconds` 不增加（扣除暂停区段），`due_at = 恢复时刻 + 完整 P2 解决 8 服务小时`，暂停时长仅记入 `svc_pause.excluded_seconds`。
+   - 实测：`status=running`，`spent_seconds=7085`，`excluded_seconds=7085`（已算未减），`due_at` 比预期提前 **7085s**（约 1.97 服务小时）。
+   - 影响：合同允许的暂停越久，恢复后剩余时限越短，甚至恢复即超时；SLA 达标率、临期/超时升级、自动关闭基线与客户承诺全部失真。
+
+2. **`B3-S3-QA-02` 暂停中解决钟仍被 Worker 判超时并升级主管（高，阻断）**
+   - 位置：`crates/ticket/src/worker.rs:246-247`（`sla_alerts` 首次超时查询 `status IN ('running','paused','verifying') AND due_at <= $1`，未排除 `paused`）；叠加 `crates/ticket/src/defs.rs:772`（A03 暂停时 `due_at` 保持原 projected 值不冻结）。
+   - 复现步骤：合同 `allow_pause=true` 的 P2 工单进入 `working`→主办 A03→`input`/解决钟 `paused`；把该解决钟 `due_at` 置为 `now()-1s`（等价于暂停持续到原 projected 到期）；等待 Worker 一个 tick（约 3.2s）。
+   - 预期：暂停中时钟不计时、不产生超时；列表按“暂停中且未到期单独展示”（02 §3.5）。
+   - 实测：工单仍 `input`、解决钟仍 `paused`，但 `breach_at=2026-12-25 21:36:08+08` 已写入，`desk_todo(node_key='svc_resolve_breach')` 生成 **2** 条（主办 `wk` + 组长 `svc`），`sys_audit` 超时审计 1 条。
+   - 影响：暂停中的工单被误报超时并向主办与主管升级，产生错误考核和重复人工干预；与 QA-01 叠加形成“暂停越久越早超时”。
+
+3. **`B3-S3-QA-03` 等待客户确认（verifying 暂止）时段仍计时/升级，客户退回后补计耗时（高，阻断）**
+   - 位置：`crates/ticket/src/ops.rs:376-395`（提交方案把解决钟置 `verifying` 并冻结 `spent_seconds`，但未冻结/顺延 `due_at`）；`crates/ticket/src/ops.rs:571-590`（客户退回 `verifying→running` 时 `total = spent + service_seconds_between(started_at, now)` 把等待客户墙钟时间计入已耗时并重算更早 `due_at`）；`crates/ticket/src/worker.rs:246-247`（超时查询包含 `verifying`）。
+   - 复现步骤：
+     1. P2 工单 `working` 后提交解决方案 `POST /api/v1/staff/tickets/{id}/solutions` → 工单 `verify`、解决钟 `verifying`；把解决钟 `due_at` 置为 `now()-1s`（等价于等待客户期间到达原解决期限），等 Worker tick 3.2s → 检查 `breach_at` 与 `desk_todo`；
+     2. 另一 P2 工单提交方案后，将 `verifying` 解决钟 `started_at` 置为 `now()-5h30m`、`spent_seconds=0`（等价于等待客户约 2 服务小时），客户 `POST /portal/tickets/{id}/feedback` `resolved=false` 退回 → 检查解决钟 `spent_seconds` 与 `due_at`。
+   - 预期：按 02 §3.4.4，提交有效解决结果时暂止解决计时，等待客户确认时段“单列”不计入已耗服务时间、不触发解决超时；退回后保留暂停前已耗时（本例 0）继续累计，剩余仍为完整 P2 8 服务小时。
+   - 实测：① `verifying` 下 `breach_at=2026-12-25 21:36:48+08`，`svc_resolve_breach` 待办 **2** 条（主办+主管）；② 退回后 `status=running`、`spent_seconds=6794`、`due_at` 比完整 8 服务小时预期提前 **6794s**。
+   - 影响：P1–P3 解决时限（4h/8h/18h）均短于 3 工作日自动关闭窗口（27h），任何提交方案后等待客户确认或即将自动关闭的工单都会被误判超时并升级；客户退回后剩余处理时限被等待时段吞掉，SLA 与解决达标率、自动关闭前置判断均失真。
+
+### 19.4 其余验收项实测通过（需求 / 页面 / API / 表 / 证据映射）
+
+| 验收项 | 独立实测结果（真实探针/E2E） |
+|---|---|
+| 1 状态机（API-05-030/031/033/034，SM0505-1） | 仅 A01/A02/A03/A10/A11 白名单；A04–A09 默认 IAM **403** 且零副作用（状态/版本/时钟/轨迹/分派/权益指纹前后一致）；临时 allow 规则穿过 IAM 后处理器统一 **422 `05_030_STATE`** 且零副作用，删除临时规则后恢复 403；A11 按状态映射：new→A11、queued→A12、working→A13、input→A14、verify→A15，均 200 `cancelled`；已取消再 A11 422 |
+| 2 SLA 阈值/预警/升级/日历/自动关闭（API-05-041～053 相关 Worker） | `svc_sla_rule` P1 15/240、P2 30/480、P3 120/1080、P4 240/2700（分钟）、`warn_rate=0.80`、标准 `allow_pause=false`；P1–P4 双钟 `warn_at`（80%）与 `due_at` 与独立标准工作日算法误差 ≤1s；合同日历（周一至周五 10:00–16:00）优先重基 `source=contract` 且 due/warn 与独立算法一致；80% 预警生成 `svc_reply_warn` 待办未误升级；到期后写入 `breach_at` 并升级主办+主管（`svc_reply_breach` 各 1、审计 1、重复 tick 幂等）；自动关闭期限=提交方案后 3 工作日 27 服务小时；`close_due=now+1s` 轮询验证不提前关闭、到期后 1.56s 关闭；`manual_confirm` 无 `close_due` 且强制到期不关闭；自动关闭幂等可重入（关闭轨迹/审计各 1，`close_type=automatic`）；**暂停/等待客户时段计时缺陷见 19.3** |
+| 3 扣次与权益（API-05-005/006/007，19 张 `svc_*`） | 以生效合同 `ct_line` 为权益源：额度 1 首次核权 `covered/available=0`；同幂等键重放与新键在 `covered` 上均返回原 `scope_id`/`available`、`svc_scope` 不增行、`row_version` 不推进；第二单余额不足 **409 `05_006_RIGHT_SCOPE`**、`svc_scope=0`、`sys_audit(result=deny, code=05_006_RIGHT_SCOPE)=1`；取消释放后重核 `used_before=0` 成功；关闭后重开 `svc_scope=1`、额度仍占用（另一单仍 409），不重复扣次；`asset_required` 合同无资产核权 `disputed` revision=1，新键递增 revision=2（两行 `1|disputed`、`2|disputed`）；错误合同版本行 `excluded`、`NO_MATCHING_LINE`、不扣次 |
+| 4 门户（UI-05-01～03，API-05-001～029/075/079） | 提交创建绑定会话站点且同幂等键只建一单、双钟 running、列表可见；进度视图仅公开消息/公开附件；内部备注三层不泄露：① 后端 portal view JSON 无 `INTERNAL_NOTE_SECRET`、无 solution `cause/verification`，仅含公开标记与公开附件 ID；② Nuxt BFF `/api/portal/tickets/{id}` 与 SSR `/portal/tickets/{id}` HTML 均无内部标记，公开标记存在，响应 `Cache-Control: no-store, private, max-age=0`；③ 客户直连员工 `/staff/records/svc-message` 403、`svc-attachment` 403、`svc-ticket/{id}` 404 隐藏，均无内部/公开正文泄露；披露 scope：无披露/仅 `progress` 422 `05_004_TICKET_HIDDEN` 且列表不含，`tickets` 200，撤销后 422；未授权站点登录 403，跨站点会话 422/列表不含，授权后 200；过期成员 401；跨客户 422/列表不含；评价同键重放原 `rating_id`、新键 409 `05_016_RATED`；回访 05-079 同键幂等、新键 409 `05_079_CALLBACK_DONE`；正常关闭 7 日内重开 `working`、新轮时钟 revision=2 继承耗时、`svc_scope` 不增；超 7 日 422 `05_015_NEW_TICKET_REQUIRED`；自动关闭单重开 **422 `05_015_NEW_TICKET_REQUIRED`** 且 `svc_ticket/svc_clock/svc_transition/svc_solution/svc_scope` 前后快照完全一致 |
+| 5 越权与隔离（IAM + 对象范围 + 前端 403） | 只读角色 `prodadmin`（无 `svc_*` 权限）列表 403、详情 404 隐藏、A11 动作 403、建单 403、核权 403 且工单状态/版本/轨迹零变化；E2E `S-STF-403` 17/17 验证 9 路由 403 且零业务请求、按钮/导航裁剪；员工会话 `site1` 读 `site2` 工单 404 隐藏且列表不含；`entity1` 员工读 `entity2` 合同工单 404 隐藏且列表不含；无导出：GET `/staff/records/svc-ticket/export` 被 UUID 解析 400、POST `/staff/tickets/export` 404、全 12 页无导出按钮（E2E `S-STF-NO-EXPORT-CSRF` 4/4）；缺 CSRF 写请求拒绝且零写入（E2E） |
+| 6 迁移与回退（0014 / `b3_ticket_rollback.sql`） | 见 19.2：两次幂等（143 表/714 规则/19 `svc_*`/148 规则，通配 0）；账号分离 `violations=0`；回退后仅删本批（124 表、0 `svc_*`、566 规则，`ct=176`/`pm=170` 及非 B1/B2/B3 规则不变）；重迁移完整恢复（143/19/714/148、标准日历 1、SLA 4），`check-separation` 通过 |
+| 7 测试真实性 | 本地 Rust **92/92**、admin **242/242**、web **188/188**、E2E **21/21 场景 259/259 断言 12/12 页**；CI 三次运行 `51788892217`→`ebc0b3c`、`51789575671`→`dbf1161`、`51790236953`→`df0a1c4` 四任务均 `success`；`0 failed/0 ignored`，无跳过或伪造通过 |
+
+- **探针统计**：`probes/probe.py` 15/15 通过（状态机）；`probe2.py` 12 项中 10 通过、2 失败（QA-01/QA-02）；`probe3.py` 29 项中 27 通过、2 失败（QA-03 两个子项）；SSR/BFF 独立层 4/4 通过。合计 60 项实测断言 56 通过、4 失败，4 项失败均归并到 19.1 的 3 项阻断。
+
+### 19.5 非阻断观察与未测边界
+
+- **B3-S3-OBS-01（非阻断，测试覆盖缺口）**：现有 `it_05_01`～`it_05_09` 与 E2E `S-STF-UI07-SOL-PAUSE`/`S-STF-UI08-SLA` 只断言 `paused`/`input`/`verifying` 状态、`svc_pause` 行与阶段标签，未断言跨服务小时后的 `spent_seconds`/`due_at`，也未断言暂停中/等待客户中 Worker 的 `breach_at` 与升级待办，因此 19.1 三项阻断未被测试拦截；修复时需补对应回归断言（建议覆盖暂停恢复、暂停中 tick、verifying tick、客户退回四类）。
+- **B3-S3-OBS-02（非阻断，隐藏策略）**：无权限/跨站/跨主体读取单对象返回 404 隐藏而非 403（列表/动作/建单为 403），不泄露存在性；E2E 证明前端无权限直访 403 且零业务请求，按隐藏策略可接受，记录备查。
+- **B3-S3-OBS-03（未决跨批边界，非本轮阻断）**：`ct_disclosure` 授予/收回接口仍未建（TBD-49），本轮披露 scope 的准入/撤销由 SQL 夹具置数后用真实门户接口验证生效；`asset_id/env_id/release_id` 仅提示性 UUID、跨批权益表 07.17/07.18 属 B4、CT-13 知识链路属 B5、外部投递属 B6，均照 PROGRESS 边界不判通过。
+- **未测项**：性能压测未做（按指令）；未做生产部署/高可用/备份恢复演练；未对 79 个接口逐一做负向穷举（主流程与任务指定风险点均已真实探针/E2E 覆盖）；附件仅验证门户可见性白名单与元数据，未接真实 OSS 下载链路。
+- **状态与后续**：`docs/PROGRESS.md` 未改，S3 两行仍为「待验收」；本轮未改实现代码、未合并 main、未打 tag、未部署。建议修复 19.3 三项后由 05 复跑本目录探针（重点 4 条失败断言）及迁移/E2E 回归，再评估转「已验收」。
+
+## 20 B3 S3 模块 05 工单管理 SLA 阻断独立复验（通过：3 项阻断全部关闭，可转「已验收」）
+
+> 复验日期：2026-12-25（北京时间）
+> 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md`，并按指令将 `docs/PROGRESS.md` S3 前后端两行由「待验收」转「已验收」）
+> 复验对象：`origin/b3/ticket-frontend` HEAD `3c68231f812364d729c7d43515d777387453b7b6`（合并 `b3/ticket-sla-fix` `edbe60d`，含修复提交 `0a9f890`；`gitDirty=false`）
+> 对照基线：`b3/ticket-sla-fix`=`edbe60dd4b9aab0156ea4b47003117b1e400d57a`；`main`=`d8f85aa325d5994daf82c9f2ca3b8ab6e5251560`（未合并 main、未打 tag、未部署）
+> 验收依据：同 §19（02 正式需求 §3.4.3/§3.4.4/§3.5、SRS §19、TECH §17.12、PRODUCT §10.6、QUALITY §19）
+> 独立证据归档：`/home/trae/b3-qa-evidence/s3-reverify/`（`probe_sla_reverify.py`、`probes/probe.py`/`probe2.py`/`probe3.py`、`logs/*.log`、`probes/sla-reverify.json`、`probes/part2-sla.json`、`probes/part3.json`）；04 证据：`/home/trae/b3-ticket-sla-frontend-evidence/`
+
+### 20.1 结论
+
+**通过。目标版本 `3c68231` 的 3 项高等级阻断 `B3-S3-QA-01`～`03` 全部关闭，`B3-S3-OBS-01` 测试覆盖缺口已补齐并有独立实测；无残余阻断，S3 前后端可转「已验收」。** 本轮以全新隔离 PG18.7 + HEAD 真实编译 `hope-api`/`hope-worker` 按 §19 原始探针逐条复测（未只看新增测试），并覆盖暂停/等待客户各跨 2 个服务小时后的 `spent_seconds`、`due_at`、`svc_pause.excluded_seconds` 及 Worker 对 `paused`/`verifying` 不写 `breach_at`、不生成升级/预警待办；后端相对 `b3/ticket-sla-fix` 零差异，`PROGRESS.md` 复验前 S3 两行仍为「待验收」。压测按指令未做。
+
+| 阻断编号 | 等级 | 本轮结论 | 独立探针实测摘要 |
+|---|---|---|---|
+| `B3-S3-QA-01` | 高 | **关闭** | A03 暂停后夹具跨 2 服务小时（起点北京时间 16:00，区间服务秒恰 7200），门户补充恢复：`status=running`、`spent_seconds=0`、`due_at=2026-12-28 17:00+08`（恢复时刻 + 完整 P2 8 服务小时，误差 0.0s）；`svc_pause.ends_at` 已闭合且 `excluded_seconds=7200`；补充保留前段场景（暂停前已耗 3600s）恢复后 `spent_seconds=3600`、`due_at=恢复+剩余 7 服务小时`（误差 0.0s）、`excluded_seconds=7200` |
+| `B3-S3-QA-02` | 高 | **关闭** | `input` 暂停状态将解决钟 `due_at` 与 `warn_at` 均置为 `now()-1s` 后等待 Worker（2s 周期）多 tick：`breach_at` 为空、`desk_todo(svc_resolve_breach)` **0** 条、`svc_resolve_warn` **0** 条、`sys_audit(svc_clock.breach)` **0** 条；工单仍 `input`、解决钟仍 `paused` |
+| `B3-S3-QA-03` | 高 | **关闭** | ① 提交方案进入 `verifying` 后 `due_at`/`warn_at` 过期并多 tick：`breach_at` 为空、升级/预警待办与超时审计均 **0** 条、等待客户区段单列 `svc_pause(kind='verify')` 且未闭合；② 等待客户跨 2 服务小时后客户退回：`status=running`、`spent_seconds=0`、`due_at=退回+完整 P2 8 服务小时`（误差 0.0s）、`svc_pause.excluded_seconds=7200` 且 `ends_at` 闭合；补充保留前段场景（等待前已耗 3600s）退回后 `spent_seconds=3600`、`due_at=退回+剩余 7 服务小时`（误差 0.0s）、`excluded_seconds=7200` |
+| `B3-S3-OBS-01` | 非阻断（测试覆盖缺口） | **关闭** | 独立探针覆盖上述暂停/等待各跨 2 服务小时的 `spent_seconds`/`due_at`/`svc_pause.excluded_seconds` 与 Worker 负向；Rust 新增 `it_05_10`/`it_05_11` 与 6 项 `sla` 单测实跑通过；04 E2E 新增 15 项 OBS-01 断言全过（见 20.2） |
+
+### 20.2 独立环境、静态核对与门禁实测
+
+- **环境**：全新隔离 PG18.7 集群 `/tmp/qa-s3-reverify/pgdata`（`127.0.0.1:55477`，`initdb` 新建，`hope_migrator` 迁移/DDL、`hope_runtime` 运行账号；`check-separation`：`migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`）；Rust `1.100.1`（`RUSTUP_TOOLCHAIN=stable`，`CARGO_TARGET_DIR=/tmp/qa-s3-reverify/target`）；真实编译 `hope-migrate`、`hope-api`（`127.0.0.1:18477`）、独立 `hope-worker`（2s 周期）；被测树 HEAD `3c68231` 干净（`git symbolic-ref -q HEAD`=`refs/heads/b3/ticket-frontend`）。
+- **静态与基线核对**：
+  - `git diff --stat b3/ticket-sla-fix..HEAD -- crates apps/api apps/worker apps/migrate migrations scripts` 输出为空（后端 crate、API/Worker/Migrate、迁移与脚本相对 `b3/ticket-sla-fix` **0 行差异**）；全量差异仅 6 个文件：`apps/admin-web/src/lib/ticketLogic.ts`、`TicketSlaMonitorView.vue`、`ticketLogic.spec.ts`、`apps/admin-web/scripts/e2e-b3-ticket-staff-b.mjs`、`docs/PRODUCT.md`、`docs/PROGRESS.md`（未改后端）。
+  - 复验前 `git show HEAD:docs/PROGRESS.md` 第 28/29 行 S3 后端与前端状态均为「待验收」；`main` 仍为 `d8f85aa`，无新增 tag。
+  - 迁移 15 个文件连续执行两次均幂等；`tables=143`、`svc_sla_rule=4`、`iam_rule(svc_*)=148`、`svc_*` 通配规则 `0`、`_sqlx_migrations=15`。
+- **Rust 门禁**（`/home/trae/b3-qa-evidence/s3-reverify/logs/rust-test.log`）：`cargo build --offline -p hope-migrate -p hope-api -p hope-worker` 通过；`cargo test --offline --workspace --jobs 3` **97 passed / 0 failed / 0 ignored**（集成 52：b1 8、b2 19、b3 6、b3_project 8、b3_ticket 11，含 `it_05_10_sla_time_account_pause_verifying_and_worker`、`it_05_11_sla_regression_thresholds_warn_calendar_auto_close_boundary`；单元 45，含 6 项 `sla::tests`）。
+- **§19 原始探针逐条复测**（适配仅替换端口/库路径与输出目录，未削弱任何断言）：
+  - `probe.py`（状态机/初始化）**15/15** 通过；`probe2.py`（SLA/暂停/自动关闭）**12/12** 通过（§19 时为 10/12，失败 2 项为 QA-01/QA-02）；`probe3.py`（权益/门户/隔离/评价/重开）**29/29** 通过（§19 时为 27/29，失败 2 项为 QA-03 两个子项）。合计 **56/56**（§19 时 56/60，4 项失败全部关闭），日志 `logs/probe1.log`、`logs/probe2.log`、`logs/probe3.log`。
+  - 独立专项探针 `probe_sla_reverify.py` **16/16** 通过（`logs/probe-sla-reverify.log`、`probes/sla-reverify.json`），覆盖 20.1 全部数值断言，并回归 `running` 80% 预警、超时升级幂等（主办+主管各 1、审计 1）与 Worker 自动关闭（`close_type=automatic`、单条关闭轨迹）。
+- **前端展示修正与 04 证据核对**：`ticketLogic.ts` 新增 `isClockAccruing` 仅 `running` 计时/判超时/预警，`paused`/`verifying`/`stopped` 停表冻结已耗与 `due_at`、历史 `breach_at` 如实保留，摘要「计时中」与底部超时提示收口，与后端 `sla.rs::is_accruing` 一致；`TicketSlaMonitorView.vue` 增加冻结剩余提示与策略说明。04 门禁证据 `gates/typecheck-all.log`、`vitest-all.log`（admin 30 文件 243 项、web 20 文件 188 项全过）、`build-all.log`、`check_docs.log`、`sha256sums.log` 均通过；`e2e-results.json` 记录 `gitCommit=3c68231f812364d729c7d43515d777387453b7b6`、`gitDirty=false`，**21/21 场景、274/274 断言、12/12 页**，其中 B3-S3-OBS-01 **15/15** 断言全过；`ci/run-51802365154.json` 记录 head 与 HEAD 一致、`completed/success` 四任务全过。说明：本轮独立实测为服务端黑盒探针 + Rust 全量测试 + 静态差异/前端代码核对，浏览器 E2E 为复核 04 证据（gitCommit 与 HEAD 一致），未重复驱动 Chrome。
+
+### 20.3 残余边界与状态
+
+- **B3-S3-OBS-01 已关闭**：03 补充 `it_05_10`/`it_05_11` 与 `sla` 单测，04 补充 15 项真实 E2E 断言；本轮独立探针再次覆盖暂停/等待客户跨 2 服务小时及 Worker 负向，不再列为测试覆盖缺口。
+- **仍保留的非阻断/未测项**：`B3-S3-OBS-02`（隐藏策略 404）与 `B3-S3-OBS-03`（`ct_disclosure` 接口 TBD-49、跨批权益/知识/外部投递）维持 §19 登记；性能压测、生产部署/高可用/备份恢复演练未做（按指令）；未对 79 个接口逐一负向穷举。
+- **状态**：按指令将 `docs/PROGRESS.md` S3 后端与前端两行由「待验收」转「已验收」（验收人 05，验收日期 2026-12-25，依据本节 §20）；批次行「签约与履约」仍为「进行中」（§19 剩余财务/资产/跨模块端到端待 B4/B6）；未合并 main、未打 tag、未部署。
+
 ---
 
-## 19 B3 S2 最小补丁批次独立复验（`b3/project-patch` @ `92d2d6f`；通过，可转「已验收」）
+## 21 B3 S2 最小补丁批次独立复验（`b3/project-patch` @ `92d2d6f`；通过，可转「已验收」）
 
 > 复验日期：2026-12-25（北京时间；实测跨至 2026-12-26 00:02）
 > 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md` 并更新 `docs/PROGRESS.md` 本批对应行）
@@ -1401,7 +1521,7 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 > 依据：`docs/PROJECT.md` D-014～D-016（P0-3 A 本批执行范围）、`docs/TECH.md` §16.13、`docs/QUALITY.md` §18 遗留清单
 > 独立证据归档：`/home/trae/b3-qa-evidence/s2-patch-reverify/`（`probes/probe.py`、`probes/probe.log`、`probes/probe-results.json`、`probes/migration-drill.log`、`probes/rust-gates.log`、`probes/docs-gates.log`、`ci/`）
 
-### 19.1 结论
+### 21.1 结论
 
 **通过。本批无残余阻断，可转「已验收」。** 按 A 口径以隔离 PG18 + 真实 `hope-api` 黑盒探针逐项实测，**130/130 断言通过**（未依赖 03 自述与新测试是否通过）；迁移 0015 独立演练 **50/50 断言通过**；Rust `fmt/clippy/build/test` 全绿 **78 项**；文档与需求归档校验通过；CI `51808212626`（实现 `813dd7d`）与 `51809252401`（HEAD `92d2d6f`）四任务 `success`；本分支改动未触及 S1/S3 已验收代码与结论。另记录 4 项非阻断观察（见 19.4），均不阻断本批验收。
 
@@ -1414,7 +1534,7 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 | ⑤ 成员与披露 scope 维护鉴权 | **通过** | 规则仅 `project_service` `pm_project/member`（`self_and_collab`）；经理/交付主管 200，普通成员/非成员/销售/客户 403；`If-Match` 缺 428/旧 412（增改删）；`all/*/未知/混用/双 ID/无 ID` 均 422；员工手传 scope 422；跨客户 403、停用成员 422 `04_061_MEMBER`；去重规范顺序；重复有效成员 409 `04_061_DUPLICATE`；无变化 422 `04_061_EMPTY`；跨项目路径 404；删除物理移除并留痕；撤权后门户 017 立即 422；`/auth/me` 含 `API-04-095/096/097` |
 | ⑥ 迁移 0015、账号分离、S1/S3 边界 | **通过** | 两次 `migrate` 幂等；0015 回退 `574→566` 规则、`178→170` pm 规则、两列 `2→0`、0012/0013 保留；重迁移恢复；`b3_project_rollback` 后 `pm` 表 0/规则 0、`ct=176/cms_site=13/cms_%/crm_%=127/总 396` 不变；再迁移全恢复；运行账号 DDL `CREATE/ALTER` 均拒绝；`check-separation violations=0`；API 仅用 `DATABASE_URL` 启动；diff 未触及 `crates/contract`、`crates/iam`、`crates/ticket`、`apps/admin-web`、`apps/web`、`docs/requirements`、0012/0013；仅 `b1_integration` 回退断言随 0015 由 170→178 |
 
-### 19.2 独立环境与门禁实测
+### 21.2 独立环境与门禁实测
 
 - **环境**：隔离 PG18 集群 `/tmp/qa-s2patch-pgdata`（`127.0.0.1:55441`；`hope_migrator` 与 `hope_runtime` 分离，`check-separation` 输出 `migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`）；Rust `1.100.1`（`RUSTUP_TOOLCHAIN=stable`、`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/home/trae/cc`）；真实 `hope-api`（`/tmp/qa-s2patch/target/debug/hope-api`，`127.0.0.1:18093`，仅注入运行账号 `DATABASE_URL`，未注入 `MIGRATE_DATABASE_URL`）；独立库 `hope_qa_drill`（迁移演练）与 `hope_qa_probe`（黑盒探针，`hope-migrate migrate` + `bootstrap-admin` + `check-separation` 后启动）。被测树 `92d2d6f` 干净（复验期间未改实现）。
 - **Rust 门禁**（`probes/rust-gates.log`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` `rc=0`；`cargo build --workspace --all-targets` `rc=0`；`cargo test --workspace --all-features -- --test-threads=4` **78 passed / 0 failed**（单元 36：core 15、contract 10、crm 5、iam 2、settings 1、delivery 3；集成 42：`b1_integration` 8、`b2_integration` 19、`b3_integration` 6、`b3_project_integration` 9）。
@@ -1423,7 +1543,7 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **迁移 0015 与回退演练**（`probes/migration-drill.log`，50/50）：首次迁移 15 个文件、124 表、18 张 `pm_*`、574 条规则（`pm_*` 178、`ct_*` 176、`cms_site` 13、`cms_%/crm_%` 127），`pm_risk.closed_by`（uuid）与 `resolution_note`（text）存在，0015 规则 2 条 `all_authorized` + 6 条 `self_and_collab`（含 `member`、A04、A10～A13），`pm_*` 规则无重复；二次 `migrate` 幂等；执行 `scripts/db/b3_project_patch_rollback.sql` 后规则 574→566、`pm_*` 178→170、两列 0、0012/0013 记录保留、表仍 124、`ct=176`/`cms_%/crm_%=127` 不变；再 `migrate` 恢复 574/178/两列 2/0015 记录 1；执行 `scripts/db/b3_project_rollback.sql` 后 `pm_*` 表 0、`pm_*` 规则 0、总规则 396、`ct=176`、`cms_site=13`、`cms_%/crm_%=127`、0012/0013/0015 记录均移除；再 `migrate` 全恢复（124 表、18 pm 表、574 规则、178 pm 规则、0015 一次）且 `check-separation` 通过；运行账号执行 `CREATE TABLE`/`ALTER TABLE` 均被拒。
 - **S1/S3 边界**：`git diff --name-status 5b342a9..92d2d6f` 仅 `apps/api/src/{handlers/project.rs,routes.rs}`、`apps/api/tests/{b1_integration.rs,b3_project_integration.rs}`、`crates/core/src/permissions.rs`、`crates/delivery/src/{lib,models,portal,query,service}.rs`、`docs/{PROGRESS,PROJECT,TECH}.md`、新增 0015 迁移/回退与 `scripts/db/b3_project_rollback.sql`；未改 `crates/contract`、`crates/iam`、`crates/ticket`（S3 尚未开始）、`apps/admin-web`、`apps/web`、`docs/requirements` 及 0012/0013 迁移；`b1_integration` 仅将回退前 `pm_*` 规则断言由 170 改为 178（0015 增补 8 条）；S1/S3 既有验收结论与 `docs/QUALITY.md` §18 未被改写；S1/S2 相关集成与合同单测全绿。
 
-### 19.3 六项复验重点实测（真实 API 黑盒探针）
+### 21.3 六项复验重点实测（真实 API 黑盒探针）
 
 探针 `probes/probe.py` 全部业务写操作走真实 HTTP（`/auth/sessions`、`If-Match`、`Idempotency-Key`、CSRF），仅账号/合同/项目/审批/部分数据前置夹具用 SQL 构造；结果见 `probes/probe-results.json`（130/130）。
 
@@ -1454,7 +1574,7 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 
 6. **迁移 0015 与 S1/S3 边界**：见 19.2。
 
-### 19.4 非阻断观察、残余与未测项
+### 21.4 非阻断观察、残余与未测项
 
 - **残余阻断：0 项。**
 - **OBS-19-01（非阻断，文档/错误码口径）**：风险解除传入未知动作码 `sm0410-1-a99` 实测 **403 `FORBIDDEN`**（鉴权层先于服务端动作分支拒绝，fail-closed、零副作用），与 `docs/TECH.md` §16.13.1“动作编码未知同码（422 `04_006_STATE`）”措辞不一致；建议后续统一文案或在鉴权前做受控动作白名单校验。不影响 A 口径安全与状态正确性。
@@ -1462,7 +1582,7 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **OBS-19-03（非阻断，共享脱敏能力边界）**：`pm_event.body` 自由文本中紧邻中文的手机号（如“联系电话13800138000”）与任意 token 字符串（如“secret-token-123”）未被共享 `hope_core::redact_text` 识别，输出仍含明文；`changes` 敏感键与空格分隔手机号/邮箱均正确掩码。本批按 D-016 仅要求接入既有 `redacted_value`，该边界属核心脱敏既有能力（影响所有审计/日志文本），建议另立专项评估增强中文语境/任意凭据模式识别，不阻断本批。
 - **未测/未变更项**：前端未重跑（本分支 `apps/admin-web`/`apps/web` 零差异，S1/S2 前端已验收证据沿用 §18，S1/S3 结论未改）；S3 工单模块未开始；压测、真实 OSS/Worker、生产迁移/回退未执行（须另批）；B4/B5 及 D-016 未纳入本批的 013 变更可发现/展示、项目状态历史、计划修正接口继续排队，不判通过。
 
-### 19.5 状态与交付
+### 21.5 状态与交付
 
 - 按指令将 `docs/PROGRESS.md` 本批（`b3/project-patch` 最小补丁后端）行由「待验收」转「**已验收**」并更新文首北京时间；S1/S2/S3 既有验收结论未改。
-- 本轮仅追加 `docs/QUALITY.md` §19 并更新 `docs/PROGRESS.md` 本批行；未修改实现代码、未合并 main、未打 tag、未部署；证据目录 `/home/trae/b3-qa-evidence/s2-patch-reverify/`。
+- 本轮仅追加 `docs/QUALITY.md` §21 并更新 `docs/PROGRESS.md` 本批行；未修改实现代码、未合并 main、未打 tag、未部署；证据目录 `/home/trae/b3-qa-evidence/s2-patch-reverify/`。

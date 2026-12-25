@@ -67,6 +67,8 @@ export interface ApiRequestOptions {
   query?: Record<string, string | number | boolean | null | undefined>
   siteId?: string | null
   idempotencyScope?: string
+  /** 显式指定幂等键（用于同键重放核验/弱网重试）；指定后不由内容哈希重写，成功后也不清除显式键。 */
+  idempotencyKey?: string
   headers?: Record<string, string>
   /** 内部标记：CSRF_FAILED 后仅允许自动恢复并重试一次 */
   _csrfRetried?: boolean
@@ -172,7 +174,8 @@ export async function apiRequest<T = unknown>(
   if (write) {
     // 所有写请求统一携带幂等键与原版本头；具体后端强制校验的接口传入精确 row_version。
     const scope = options.idempotencyScope || `${upperMethod}:${path}`
-    headers['Idempotency-Key'] = idempotencyKeys.keyFor(scope, { method: upperMethod, path, body: options.body ?? null })
+    const explicitKey = options.idempotencyKey?.trim()
+    headers['Idempotency-Key'] = explicitKey || idempotencyKeys.keyFor(scope, { method: upperMethod, path, body: options.body ?? null })
     headers['If-Match'] = `"${options.version ?? 1}"`
     if (!csrfExempt && !csrfToken && bridge?.recoverCsrf) {
       try {
@@ -266,7 +269,7 @@ export async function apiRequest<T = unknown>(
     throw err
   }
 
-  if (write && options.idempotencyScope) {
+  if (write && options.idempotencyScope && !options.idempotencyKey?.trim()) {
     idempotencyKeys.reset(options.idempotencyScope)
   }
 
