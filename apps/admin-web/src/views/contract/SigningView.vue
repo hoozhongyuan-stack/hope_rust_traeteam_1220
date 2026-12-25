@@ -21,10 +21,13 @@ import {
   contractActions,
   contractStatusBand,
   describeB3Error,
+  firstPaymentGate,
+  isFirstPaymentKey,
   legalLabel,
   moneyOrMasked,
   signatureDecisionActions,
   signLabel,
+  signReviewBlockReason,
   signStatusLabel,
   textOrMasked,
   versionLabel,
@@ -73,9 +76,34 @@ const conditions = computed<string[]>(() => {
   }
   return []
 })
+const registrantAccountBySign = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const e of events.value) {
+    if (str(e, 'kind') !== 'sign') continue
+    const f = e.facts && typeof e.facts === 'object' && !Array.isArray(e.facts) ? (e.facts as Row) : {}
+    const sid = str(f, 'signature_id')
+    const actor = str(e, 'actor_id')
+    if (sid && actor) map[sid] = actor
+  }
+  return map
+})
+const signReviewReason = computed(() =>
+  signReviewBlockReason(signs.value, {
+    ownerEmployeeId: contract.value ? str(contract.value, 'owner_id') : '',
+    meEmployeeId: me.value?.employee_id || '',
+    meAccountId: me.value?.account_id || '',
+    registrantAccountBySign: registrantAccountBySign.value,
+  }),
+)
+const firstPaymentGateInfo = computed(() => firstPaymentGate(version.value, contract.value, basisList.value))
+const evidenceNeedsReceipt = computed(() => isFirstPaymentKey(evidenceDialog.conditionKey))
 const contractOpts = computed<B3ActionOption[]>(() =>
   contract.value
-    ? contractActions(contract.value, { hasLockedVersion: versions.value.some((v) => str(v, 'state') === 'locked') || str(version.value, 'state') === 'locked' })
+    ? contractActions(contract.value, {
+        hasLockedVersion: versions.value.some((v) => str(v, 'state') === 'locked') || str(version.value, 'state') === 'locked',
+        signCompleteBlockReason: signReviewReason.value,
+        effectBlockReason: firstPaymentGateInfo.value.blocked ? firstPaymentGateInfo.value.reason : '',
+      })
     : [],
 )
 
@@ -275,16 +303,21 @@ async function submitEvidence() {
   }
   try {
     const id = str(v, 'id')
-    await ctx.runWrite({
+    const res = await ctx.runWrite<Row>({
       ruleId: 'ct.evidence.verify',
       resource: 'ct-version',
       id,
       row: v,
       localBody: { state: v.state, revision: v.revision },
       send: (ver) => ctApi.verifyEvidence(id, built.body, ver),
-      successText: '生效依据已核验（结果以服务端 ready 字段为准；合同生效需另行执行 SM0302-2-A03）',
       throwOnError: true,
     })
+    if (res === undefined) throw new Error('__B3_VERSION_HANDLED__')
+    if (res.ready === true) {
+      ElMessage.success('生效依据已核验：服务端返回 ready=true（仍需由有权限人员执行合同生效 SM0302-2-A03）')
+    } else {
+      ElMessage.warning('已记录生效依据，但服务端核验 ready=false（仍有生效条件未满足），当前不可生效')
+    }
     evidenceDialog.visible = false
     await refreshAll()
   } catch (err) {
@@ -440,7 +473,7 @@ onMounted(async () => {
           <el-table-column label="操作（拒签/复核）" min-width="240">
             <template #default="{ row }">
               <div class="actions-row">
-                <template v-for="dec in signatureDecisionActions(row, { isContractOwner })" :key="dec.decision">
+                <template v-for="dec in signatureDecisionActions(row, { isContractOwner, isRegistrant: registrantAccountBySign[row.id] === me?.account_id })" :key="dec.decision">
                   <el-button
                     v-if="ctx.canDo('ct.sign.check')"
                     size="small"
@@ -454,15 +487,15 @@ onMounted(async () => {
                   </el-button>
                 </template>
               </div>
-              <div v-for="dec in signatureDecisionActions(row, { isContractOwner })" :key="`r-${dec.decision}`">
+              <div v-for="dec in signatureDecisionActions(row, { isContractOwner, isRegistrant: registrantAccountBySign[row.id] === me?.account_id })" :key="`r-${dec.decision}`">
                 <span v-if="dec.disabledReason" class="b3-inline-reason" :data-test="`sign-dual-reason-${row.id}`">{{ dec.disabledReason }}</span>
               </div>
             </template>
           </el-table-column>
         </el-table>
         <p v-if="!signs.length" class="muted" style="font-size: 12px" data-test="sign-empty">暂无签署记录</p>
-        <p class="muted" style="font-size: 12px">
-          双人复核：登记人/合同经办人不得复核本人提交的记录（前端禁用并提示，服务端亦拒绝）；签齐需双方签署记录均 signed 且经非经办人复核。文件未就绪时禁用上传（TBD-42）。
+        <p class="muted" style="font-size: 12px" data-test="sign-dual-policy-note">
+          双人复核（B3-QA-01）：复核人不得为合同经办人或该记录签署登记人；自复核/登记人自复核被拒返回 409 03_011_SIGN_STATE。齐签前双方签署记录均须 signed 且经双人复核（复核人非经办人且非登记人），否则禁止齐签并返回 409 03_015_GUARD。文件未就绪时禁用上传（TBD-42）。
         </p>
 
         <h3 class="b3-h3">生效条件清单与生效依据（API-03-005 / 046）</h3>
@@ -479,8 +512,17 @@ onMounted(async () => {
           <el-table-column label="预收 claim_id" min-width="150"><template #default="{ row }"><span class="mono" style="font-size: 11px">{{ row.claim_id || '—（B4 预收未接入）' }}</span></template></el-table-column>
         </el-table>
         <p v-if="!basisList.length" class="muted" style="font-size: 12px" data-test="sign-basis-empty">暂无生效依据</p>
+        <el-alert
+          v-if="firstPaymentGateInfo.applies && firstPaymentGateInfo.blocked"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="firstPaymentGateInfo.reason"
+          style="margin: 8px 0"
+          data-test="sign-first-payment-gate"
+        />
         <p class="muted" style="font-size: 12px">
-          首款到账条件需已认领预收款 receipt_id（B4 fin_claim，TBD-53）；无 receipt_id 时显示“待财务认领（B4）”，不得手填到账/核销结论，也不以尚未生成的应收核销为前提。
+          首款到账门槛（B3-QA-02）：首款条件必须提供 B4 已认领预收款 receipt_id（fin_claim approved、归属客户/合同一致、金额不低于约定首款）；无 receipt_id、认领金额不足或归属不符一律 422 03_005_BASIS；B4 未接入时如实阻断（不 ready、不生效、不成交、不生成履约待办），不显示可生效，也不得手填到账/核销结论。
         </p>
 
         <h3 class="b3-h3">合同主档签署/效力动作（SM0302-1 / SM0302-2；与 UI-03-02 同一动作码）</h3>
@@ -497,14 +539,14 @@ onMounted(async () => {
             >
               {{ opt.label }}
             </el-button>
-            <span v-if="opt.disabledReason" class="b3-inline-reason">{{ opt.disabledReason }}</span>
+            <span v-if="opt.disabledReason" class="b3-inline-reason" :data-test="`sign-contract-reason-${opt.act}`">{{ opt.disabledReason }}</span>
             <span v-else-if="opt.needsApproval === 'required'" class="b3-inline-reason" :data-test="`sign-approval-hint-${opt.act}`">
               需已通过审批单（审批中心 B5）；无审批凭据暂不能办理，不伪造通过。
             </span>
           </div>
         </div>
         <p class="muted" style="font-size: 12px">
-          合同当前：签署 {{ signLabel(contract?.sign_state) }} / 法律 {{ legalLabel(contract?.legal_state) }}；签齐进入待生效不记成交、不触发赢单；生效须待生效且日期/首款/约定凭据满足（服务端核验，不满足返回 409 GUARD）。
+          合同当前：签署 {{ signLabel(contract?.sign_state) }} / 法律 {{ legalLabel(contract?.legal_state) }}；签齐进入待生效不记成交、不触发赢单；生效须待生效且日期/首款/约定凭据满足（首款门槛未满足 422 03_005_BASIS，其余未满足 409 03_019_GUARD；齐签缺双人复核 409 03_015_GUARD）。
         </p>
 
         <h3 class="b3-h3">状态凭据时间线（ct_event，API-03-041 / 053）</h3>
@@ -559,7 +601,7 @@ onMounted(async () => {
           <el-input v-model="registerForm.evidenceId" class="mono" data-test="sign-evidence" />
         </el-form-item>
         <p class="muted" style="font-size: 12px; margin: 0">
-          电子签约未启用，仅可线下签署归档；登记者与复核人须为不同员工（当前合同经办人 {{ isContractOwner ? '为本账号，复核由另一名有权限人员办理' : '非本账号' }}）。
+          电子签约未启用，仅可线下签署归档；复核人不得为合同经办人或该记录签署登记人（违反返回 409 03_011_SIGN_STATE）。当前账号{{ isContractOwner ? '为合同经办人，不能复核该合同签署记录' : '非合同经办人，仍不可复核本人登记的记录' }}。
         </p>
       </el-form>
       <template #footer>
@@ -579,9 +621,18 @@ onMounted(async () => {
         <el-form-item label="证明材料 proof_id（sys_file ready UUID）" required>
           <el-input v-model="evidenceDialog.proofId" class="mono" data-test="sign-evidence-proof" />
         </el-form-item>
-        <el-form-item label="已认领预收款 receipt_id（首款到账条件；B4 未接入可留空）">
+        <el-alert
+          v-if="evidenceNeedsReceipt"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="首款到账门槛：必须提供 B4 已认领预收款 receipt_id（fin_claim approved、归属客户/合同一致、金额不低于约定首款）；无 receipt_id、认领金额不足或归属不符一律 422 03_005_BASIS；B4 未接入时如实阻断，不 ready、不生效、不成交（不显示可生效）。"
+          style="margin-bottom: 10px"
+          data-test="sign-first-payment-block"
+        />
+        <el-form-item :label="evidenceNeedsReceipt ? '已认领预收款 receipt_id（首款到账条件必填）' : '已认领预收款 receipt_id（非首款条件可留空）'" :required="evidenceNeedsReceipt">
           <el-input v-model="evidenceDialog.receiptId" class="mono" data-test="sign-evidence-receipt" />
-          <div class="muted" style="font-size: 12px; margin-top: 6px">首款到账需 receipt_id 为 B4 已认领预收款（fin_claim，TBD-53）；无 receipt_id 时待财务认领（B4），不得手填到账结论。</div>
+          <div class="muted" style="font-size: 12px; margin-top: 6px">首款到账需 receipt_id 为 B4 已认领预收款（fin_claim，TBD-53）；缺失/金额不足/归属不符服务端返回 422 03_005_BASIS；B4 未接入时如实标阻断，不得手填到账结论。</div>
         </el-form-item>
       </el-form>
       <template #footer>

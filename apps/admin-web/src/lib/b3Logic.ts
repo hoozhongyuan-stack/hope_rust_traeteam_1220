@@ -179,7 +179,15 @@ export function templateActions(row: Row): B3ActionOption[] {
   ]
 }
 
-export function contractActions(row: Row, opts: { hasLockedVersion?: boolean } = {}): B3ActionOption[] {
+export interface ContractActionOpts {
+  hasLockedVersion?: boolean
+  /** 齐签前校验未通过时的阻止原因（缺复核/复核人为经办人或登记人 → 409 03_015_GUARD） */
+  signCompleteBlockReason?: string
+  /** 生效前校验未通过时的阻止原因（首款门槛未满足 → 422 03_005_BASIS / 409 03_019_GUARD） */
+  effectBlockReason?: string
+}
+
+export function contractActions(row: Row, opts: ContractActionOpts = {}): B3ActionOption[] {
   const sign = str(row, 'sign_state')
   const legal = str(row, 'legal_state')
   const delivery = str(row, 'delivery_state')
@@ -193,6 +201,7 @@ export function contractActions(row: Row, opts: { hasLockedVersion?: boolean } =
       resource: 'ct-contract',
       ruleId: 'ct.contract.signComplete',
       reasonDefault: '双方线下签署件均已复核一致，确认签齐',
+      ...(opts.signCompleteBlockReason ? { disabledReason: opts.signCompleteBlockReason } : {}),
     })
   }
   if ((sign === 'partial' || sign === 'signed') && (legal === 'draft' || legal === 'pending')) {
@@ -248,6 +257,7 @@ export function contractActions(row: Row, opts: { hasLockedVersion?: boolean } =
       resource: 'ct-contract',
       ruleId: 'ct.contract.effect',
       reasonDefault: '生效条件核验满足，确认生效并固化版次',
+      ...(opts.effectBlockReason ? { disabledReason: opts.effectBlockReason } : {}),
     })
     out.push({
       label: '作废',
@@ -436,9 +446,20 @@ export function changeActions(row: Row): B3ActionOption[] {
   return out
 }
 
-export function jobActions(row: Row): B3ActionOption[] {
+export interface JobActionOpts {
+  /** 当前登录员工 employee_id（执行人归属校验，非执行人服务端返回 03_032/03_033/03_034_GUARD） */
+  meEmployeeId?: string
+}
+
+const JOB_OWNER_MISMATCH_033 = '仅任务执行人可确认，任务未领取或已由他人领取（服务端 409 03_033_GUARD）'
+const JOB_OWNER_MISMATCH_034 = '仅任务执行人可重试，任务未领取或已由他人领取（服务端 409 03_034_GUARD）'
+
+export function jobActions(row: Row, opts: JobActionOpts = {}): B3ActionOption[] {
   const state = str(row, 'state')
+  const ownerId = str(row, 'owner_id')
+  const me = opts.meEmployeeId || ''
   if (state === 'pending') {
+    const blocked = Boolean(ownerId) && ownerId !== me
     return [
       {
         label: '办理（领取）',
@@ -447,10 +468,12 @@ export function jobActions(row: Row): B3ActionOption[] {
         ruleId: 'ct.job.start',
         reasonDefault: '领取并办理该履约待办',
         needsConclusion: true,
+        disabledReason: blocked ? '任务已被他人领取，仅当前执行人可继续办理（服务端 409 03_032_GUARD）' : undefined,
       },
     ]
   }
   if (state === 'running' || state === 'unknown') {
+    const exempt = str(row, 'action') === 'exempt'
     return [
       {
         label: '确认完成',
@@ -458,8 +481,13 @@ export function jobActions(row: Row): B3ActionOption[] {
         resource: 'ct-delivery-job',
         ruleId: 'ct.job.confirm',
         reasonDefault: '已取得成功凭据或免立项理由，确认完成',
-        needsEvidenceOrConclusion: true,
-        evidenceHint: '须提供成功凭据文件 UUID（evidence_ids），或待办动作为免立项（exempt）时填写办理结论；若为 unknown 状态不可重发，只能确认或转失败。',
+        // 结论必填校验前置（API-03-033 必填 1~1000 字）；非免立项任务须提供成功凭据
+        needsConclusion: true,
+        needsEvidence: !exempt,
+        evidenceHint: exempt
+          ? '免立项（exempt）任务无需成功凭据，须填写办理结论与依据（≤1000 字）。'
+          : '须提供成功凭据文件 UUID（evidence_ids）；办理结论必填（≤1000 字）。非执行人或空结论 / 缺凭据由服务端返回 409 03_033_GUARD。',
+        disabledReason: !me || ownerId !== me ? JOB_OWNER_MISMATCH_033 : undefined,
       },
     ]
   }
@@ -471,6 +499,7 @@ export function jobActions(row: Row): B3ActionOption[] {
         resource: 'ct-delivery-job',
         ruleId: 'ct.job.retry',
         reasonDefault: '已排除重复，沿用原业务键重试',
+        disabledReason: !me || ownerId !== me ? JOB_OWNER_MISMATCH_034 : undefined,
       },
     ]
   }
@@ -484,22 +513,137 @@ export interface SignDecisionOption {
   disabledReason?: string
 }
 
-/** SM0306-1 签署决定：同人复核拦截（复核人不得为合同经办人，A1 / TBD-41）。 */
-export function signatureDecisionActions(row: Row, opts: { isContractOwner: boolean }): SignDecisionOption[] {
+/**
+ * SM0306-1 签署决定：双人复核拦截（A1 / B3-QA-01）：
+ * 核准/退回须由非合同经办人且非该记录签署登记人的另一名有权限员工执行，
+ * 违背时服务端返回 409 03_011_SIGN_STATE；前端按真实错误码禁用并紧邻说明。
+ */
+export function signatureDecisionActions(
+  row: Row,
+  opts: { isContractOwner: boolean; isRegistrant?: boolean },
+): SignDecisionOption[] {
   const status = str(row, 'status')
-  const dualBlock = opts.isContractOwner ? '需由另一名有权限人员复核（当前账号为合同经办人，双人复核拦截）' : ''
+  let dualBlock = ''
+  if (opts.isContractOwner && opts.isRegistrant) {
+    dualBlock = '当前账号为合同经办人且为签署登记人，不得复核本人登记记录（服务端 409 03_011_SIGN_STATE 双人复核）'
+  } else if (opts.isContractOwner) {
+    dualBlock = '当前账号为合同经办人，不得复核（服务端 409 03_011_SIGN_STATE 双人复核）'
+  } else if (opts.isRegistrant) {
+    dualBlock = '当前账号为签署登记人，不得自复核本人登记记录（服务端 409 03_011_SIGN_STATE 双人复核）'
+  }
+  const block = dualBlock ? { disabledReason: dualBlock } : {}
   const out: SignDecisionOption[] = []
   if (status === 'pending') {
     out.push({ label: '拒签', decision: 'reject', danger: true })
     out.push({ label: '发起复核（发现差异）', decision: 'review' })
   } else if (status === 'signed') {
     out.push({ label: '发起复核（发现差异）', decision: 'review' })
-    out.push({ label: '复核核准', decision: 'approve', ...(opts.isContractOwner ? { disabledReason: dualBlock } : {}) })
+    out.push({ label: '复核核准', decision: 'approve', ...block })
   } else if (status === 'review') {
-    out.push({ label: '复核核准', decision: 'approve', ...(opts.isContractOwner ? { disabledReason: dualBlock } : {}) })
-    out.push({ label: '复核退回', decision: 'return', danger: true, ...(opts.isContractOwner ? { disabledReason: dualBlock } : {}) })
+    out.push({ label: '复核核准', decision: 'approve', ...block })
+    out.push({ label: '复核退回', decision: 'return', danger: true, ...block })
   }
   return out
+}
+
+/** 最近一次签署尝试（按 side 取 attempt 最大记录）。 */
+export function latestSignsBySide(signs: Row[]): { seller: Row | null; buyer: Row | null } {
+  const pick = (side: string): Row | null => {
+    const rows = signs.filter((r) => str(r, 'side') === side)
+    if (!rows.length) return null
+    return [...rows].sort((a, b) => Number(b.attempt || 0) - Number(a.attempt || 0))[0] || null
+  }
+  return { seller: pick('seller'), buyer: pick('buyer') }
+}
+
+/**
+ * 齐签前校验（B3-QA-01）：双方均须已签齐且完成双人复核，复核人不得为合同经办人或该记录登记人；
+ * 任一不满足则明确阻止齐签（服务端 409 03_015_GUARD）。
+ */
+export function signReviewBlockReason(
+  signs: Row[],
+  opts: { ownerEmployeeId?: string; meEmployeeId?: string; meAccountId?: string; registrantAccountBySign?: Record<string, string> },
+): string {
+  const { seller, buyer } = latestSignsBySide(signs)
+  if (!seller || !buyer) {
+    return '双方签署记录不齐（需甲乙双方均完成签署并复核），禁止齐签（服务端 409 03_015_GUARD）'
+  }
+  for (const [label, row] of [
+    ['甲方', seller],
+    ['乙方', buyer],
+  ] as Array<[string, Row]>) {
+    const status = str(row, 'status')
+    if (status !== 'signed') {
+      return `${label}签署记录状态为「${signStatusLabel(status)}」，未完成签署/复核，禁止齐签（服务端 409 03_015_GUARD）`
+    }
+    const checkedBy = str(row, 'checked_by')
+    if (!checkedBy) {
+      return `${label}签署记录尚未完成双人复核（缺少复核人 checked_by），禁止齐签（服务端 409 03_015_GUARD）`
+    }
+    if (opts.ownerEmployeeId && checkedBy === opts.ownerEmployeeId) {
+      return `${label}签署记录由合同经办人复核，不符合双人复核，禁止齐签（服务端 409 03_015_GUARD）`
+    }
+    const registrantAccount = opts.registrantAccountBySign?.[str(row, 'id')] || ''
+    if (registrantAccount && opts.meAccountId && registrantAccount === opts.meAccountId && checkedBy === opts.meEmployeeId) {
+      return `${label}签署记录由签署登记人本人复核，不符合双人复核，禁止齐签（服务端 409 03_015_GUARD）`
+    }
+  }
+  return ''
+}
+
+/** 首款到账条件判定（与后端 is_first_payment_key 一致：first / payment / 首款）。 */
+export function isFirstPaymentKey(key: string): boolean {
+  const k = String(key || '')
+  const lower = k.toLowerCase()
+  return lower.includes('first') || lower.includes('payment') || k.includes('首款')
+}
+
+export interface FirstPaymentGate {
+  applies: boolean
+  blocked: boolean
+  reason: string
+}
+
+export const FIRST_PAYMENT_BLOCK_REASON =
+  '首款到账条件未满足：必须提供 B4 已认领预收款 receipt_id（fin_claim approved、归属客户/合同一致、金额不低于约定首款）；缺失、认领金额不足或归属不符一律 422 03_005_BASIS；B4 未接入时如实阻断，当前不可生效（服务端 409 03_019_GUARD），不成交、不生成履约待办。'
+
+/**
+ * 首款门槛前端预判：生效条件含首款类键且尚无带 claim_id 的有效依据时阻断生效按钮与提示，
+ * 不显示“可生效”；是否真正满足仍以服务端核验为准（422 03_005_BASIS）。
+ */
+export function firstPaymentGate(version: Row | null | undefined, contract: Row | null | undefined, basisList: Row[] | null | undefined): FirstPaymentGate {
+  const v = asRow(version)
+  const c = asRow(contract)
+  const rule = v.effective_rule && typeof v.effective_rule === 'object' && !Array.isArray(v.effective_rule) ? (v.effective_rule as Row) : {}
+  const events = Array.isArray(rule.events) ? rule.events.map(String) : []
+  const fpKeys = events.filter((k) => isFirstPaymentKey(k))
+  if (!fpKeys.length) return { applies: false, blocked: false, reason: '' }
+  if (str(c, 'legal_state') !== 'pending' && str(c, 'legal_state') !== 'draft') {
+    return { applies: true, blocked: false, reason: '' }
+  }
+  const basis = Array.isArray(basisList) ? basisList : []
+  const satisfied = fpKeys.every((k) =>
+    basis.some((b) => {
+      const r = asRow(b)
+      return str(r, 'condition_key') === k && Boolean(str(r, 'claim_id'))
+    }),
+  )
+  if (satisfied) return { applies: true, blocked: false, reason: '' }
+  return { applies: true, blocked: true, reason: FIRST_PAYMENT_BLOCK_REASON }
+}
+
+/** 合同当前锁定送签版本（用于编制新版本前提示走换版/废止审批，409 03_003_GUARD）。 */
+export function lockedVersionOf(versions: Row[] | null | undefined): Row | null {
+  const rows = Array.isArray(versions) ? versions : []
+  const locked = rows.filter((v) => str(v, 'state') === 'locked')
+  if (!locked.length) return null
+  return [...locked].sort((a, b) => Number(b.revision || 0) - Number(a.revision || 0))[0] || null
+}
+
+export function lockedVersionCreateReason(locked: Row | null | undefined): string {
+  if (!locked) return ''
+  const rev = String(locked.revision ?? '—')
+  return `存在锁定送签版本（第 ${rev} 版）：不可直接编制新版本（服务端 409 03_003_GUARD）；请由主管走换版（SM0302-1-A03/A04）或废止（SM0303-1-A06/A07 审批+处置依据）后再编制，本页不提供自动作废入口。`
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,13 +1167,19 @@ export function describeB3Error(err: B3ErrorLike | null | undefined): string {
   if (code === 'KEY_CONFLICT') return '幂等键与原请求内容不一致（KEY_CONFLICT）；请勿修改同一幂等键对应参数，核对后重试。'
   if (status === 403) return `${message || '无权限执行该操作'}（服务端逐对象鉴权拒绝，未泄露越权数据）`
   if (status === 404) return '对象不存在或当前账号不可见（已移除失效内容，不区分存在但无权）。'
-  if (code === '03_011_SIGN_STATE') return `${message || '当前签署阶段不支持该决定'}（409 ${code}；已刷新签署记录状态）`
+  if (code === '03_011_SIGN_STATE') return `${message || '当前签署阶段不支持该决定'}（409 03_011_SIGN_STATE；复核人不得为合同经办人或签署登记人，已刷新签署记录状态）`
   if (code.endsWith('_STATE')) return `${message || '当前状态无适用操作'}（422 ${code}；已刷新页面状态与可办按钮）`
   if (code === '03_012_LOCKED') return '合同资料已冻结（409 03_012_LOCKED），仅草稿/待生效可修改标题。'
   if (code === '03_012_EMPTY') return '无变更字段（422 03_012_EMPTY）：请修改标题后再提交。'
   if (code === '03_006_BASE') return '原版本已替代（409 03_006_BASE）：请刷新当前有效版本后再提交补充协议。'
   if (code === '03_004_SIGNATURE') return `${message || '仅锁定送签版本允许签署'}（422 03_004_SIGNATURE）`
-  if (code === '03_005_BASIS') return `${message || '生效依据不匹配'}（422 03_005_BASIS）`
+  if (code === '03_003_GUARD') return `${message || '已生效或锁定送签版本不可覆盖'}（409 03_003_GUARD；锁定版本须走换版 API-03-016 或废止 API-03-028 审批+处置依据，不提供自动作废）`
+  if (code === '03_015_GUARD') return `${message || '线下签署件未完成双人复核'}（409 03_015_GUARD；复核人不得为合同经办人或签署登记人，已刷新签署记录）`
+  if (code === '03_019_GUARD') return `${message || '生效条件未满足'}（409 03_019_GUARD；首款到账门槛见 422 03_005_BASIS，未满足前不生效、不成交）`
+  if (code === '03_032_GUARD') return `${message || '任务已被他人领取'}（409 03_032_GUARD；仅当前执行人可办理）`
+  if (code === '03_033_GUARD') return `${message || '仅任务执行人可确认且办理结论必填'}（409 03_033_GUARD；非执行人/空结论/缺成功凭据均被拒）`
+  if (code === '03_034_GUARD') return `${message || '仅任务执行人可重试'}（409 03_034_GUARD；非执行人不可重试）`
+  if (code === '03_005_BASIS') return `${message || '生效依据不匹配'}（422 03_005_BASIS；首款到账需 B4 已认领预收款 receipt_id，缺失/金额不足/归属不符均不可通过，当前不显示可生效）`
   if (code === '03_003_QUOTE_BALANCE') return `${message || '报价剩余额度不足'}（409 03_003_QUOTE_BALANCE；请保留输入并检查超量行）`
   if (code === '03_003_PLAN') return `${message || '固定价分期合计须等于含税合同额'}（422 03_003_PLAN）`
   if (code === '03_002_PARTY') return `${message || '签约主体/客户/商机不一致'}（409 03_002_PARTY；表单已保留）`

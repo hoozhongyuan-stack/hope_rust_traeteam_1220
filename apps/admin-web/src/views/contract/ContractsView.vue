@@ -25,6 +25,7 @@ import {
   derivedStatusText,
   describeB3Error,
   errText,
+  firstPaymentGate,
   hasMaskedAmount,
   jobActions,
   jobStateLabel,
@@ -32,6 +33,7 @@ import {
   moneyOrMasked,
   paymentTermFacts,
   signLabel,
+  signReviewBlockReason,
   textOrMasked,
   versionLabel,
   type B3ActionOption,
@@ -57,6 +59,7 @@ const detailError = ref('')
 const detailForbidden = ref('')
 const detailLoading = ref(false)
 const versions = ref<Row[]>([])
+const signs = ref<Row[]>([])
 const lines = ref<Row[]>([])
 const jobs = ref<Row[]>([])
 const members = ref<Row[]>([])
@@ -102,9 +105,34 @@ const activeVersion = computed<Row | null>(() => {
 
 const anyMaskedAmount = computed(() => Boolean(detail.value && hasMaskedAmount(detail.value)) || Boolean(activeVersion.value && hasMaskedAmount(activeVersion.value)))
 
+const registrantAccountBySign = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const e of events.value) {
+    if (str(e, 'kind') !== 'sign') continue
+    const f = e.facts && typeof e.facts === 'object' && !Array.isArray(e.facts) ? (e.facts as Row) : {}
+    const sid = str(f, 'signature_id')
+    const actor = str(e, 'actor_id')
+    if (sid && actor) map[sid] = actor
+  }
+  return map
+})
+const signReviewReason = computed(() =>
+  signReviewBlockReason(signs.value, {
+    ownerEmployeeId: detail.value ? str(detail.value, 'owner_id') : '',
+    meEmployeeId: session.me?.employee_id || '',
+    meAccountId: session.me?.account_id || '',
+    registrantAccountBySign: registrantAccountBySign.value,
+  }),
+)
+const firstPaymentGateInfo = computed(() => firstPaymentGate(activeVersion.value, detail.value, basisList.value))
+
 const actions = computed<B3ActionOption[]>(() => {
   if (!detail.value) return []
-  return contractActions(detail.value, { hasLockedVersion: versions.value.some((v) => str(v, 'state') === 'locked') })
+  return contractActions(detail.value, {
+    hasLockedVersion: versions.value.some((v) => str(v, 'state') === 'locked'),
+    signCompleteBlockReason: signReviewReason.value,
+    effectBlockReason: firstPaymentGateInfo.value.blocked ? firstPaymentGateInfo.value.reason : '',
+  })
 })
 
 const facts = computed(() => paymentTermFacts(activeVersion.value, detail.value))
@@ -161,6 +189,7 @@ function clearDetail() {
   detailError.value = ''
   detailForbidden.value = ''
   versions.value = []
+  signs.value = []
   lines.value = []
   jobs.value = []
   members.value = []
@@ -177,16 +206,18 @@ async function loadChildren(contractId: string) {
   const ver = activeVersion.value
   if (ver) {
     const vid = str(ver, 'id')
-    const [lRes, mRes, eRes, bRes] = await Promise.all([
+    const [lRes, mRes, eRes, bRes, sRes] = await Promise.all([
       ctApi.listLines({ version_id: vid, limit: 100 }).catch(() => ({ items: [] as Row[] })),
       ctApi.listMembers({ contract_id: contractId, limit: 50 }).catch(() => ({ items: [] as Row[] })),
       ctApi.listEvents({ version_id: vid, limit: 50 }).catch(() => ({ items: [] as Row[] })),
       ctApi.listBasis({ version_id: vid, limit: 50 }).catch(() => ({ items: [] as Row[] })),
+      ctApi.listSigns({ version_id: vid, limit: 50 }).catch(() => ({ items: [] as Row[] })),
     ])
     lines.value = lRes.items
     members.value = mRes.items
     events.value = eRes.items
     basisList.value = bRes.items
+    signs.value = await Promise.all(sRes.items.map((sg) => ctApi.getSign(str(sg, 'id')).catch(() => sg)))
     const jobLists = await Promise.all(
       lines.value.map(async (l) => {
         const lid = str(l, 'id')
@@ -204,6 +235,7 @@ async function loadChildren(contractId: string) {
     quoteUses.value = uses
   } else {
     lines.value = []
+    signs.value = []
     events.value = []
     basisList.value = []
     jobs.value = []
@@ -605,6 +637,15 @@ onMounted(async () => {
           已完成履约（completed）不等于已归档（TBD-48）；归档时间仅只读展示 archived_at。审批人通过/驳回、系统生效/替代无模块 03 路由（B5/系统，TBD-43/54）。
         </p>
 
+        <el-alert
+          v-if="firstPaymentGateInfo.applies && firstPaymentGateInfo.blocked"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="firstPaymentGateInfo.reason"
+          style="margin-bottom: 8px"
+          data-test="ct-first-payment-gate"
+        />
         <h3 class="b3-h3">收款节点约定与触发事实（A4）</h3>
         <el-alert type="info" :closable="false" show-icon :title="A4_PAYMENT_NOTE" style="margin-bottom: 8px" data-test="ct-a4-note" />
         <el-table :data="facts" size="small" border data-test="ct-payment-facts">
@@ -681,17 +722,19 @@ onMounted(async () => {
           </el-table-column>
           <el-table-column label="操作" min-width="170">
             <template #default="{ row }">
-              <template v-for="opt in jobActions(row)" :key="opt.act">
+              <template v-for="opt in jobActions(row, { meEmployeeId: session.me?.employee_id || '' })" :key="opt.act">
                 <el-button
                   v-if="ctx.canDo(opt.ruleId)"
                   size="small"
                   :type="opt.danger ? 'danger' : 'primary'"
                   plain
+                  :disabled="Boolean(opt.disabledReason)"
                   :data-test="`ct-job-${opt.act}-${row.id}`"
                   @click="openAction(row, opt, 'job')"
                 >
                   {{ opt.label }}
                 </el-button>
+                <span v-if="opt.disabledReason" class="b3-inline-reason" :data-test="`ct-job-reason-${opt.act}-${row.id}`">{{ opt.disabledReason }}</span>
               </template>
             </template>
           </el-table-column>

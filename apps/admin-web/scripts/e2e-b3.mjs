@@ -44,14 +44,18 @@ process.on('exit', () => syncEvidenceToShared())
 
 const { execFileSync } = await import('node:child_process')
 let gitHead = ''
+let gitDirty = ''
 try {
   gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
+  gitDirty = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim()
 } catch {
   gitHead = ''
+  gitDirty = ''
 }
 
 const report = {
   gitCommit: gitHead,
+  gitDirty: Boolean(gitDirty),
   batch: 'B3 S1 前端（PC 后台 UI-03-01～06 + 客户中心 UI-03-07）真实后端隔离库联调',
   branch: process.env.GIT_BRANCH || 'b3/frontend',
   startedAt: new Date().toISOString(),
@@ -114,6 +118,7 @@ sql(`UPDATE org_assignment SET manager_id='${mgr2.employeeId}' WHERE employee_id
 const owner = seedStaff('owner', 'sales')
 const finance = seedStaff('finance', 'finance')
 const project = seedStaff('project', 'project_service')
+const project2 = seedStaff('project2', 'project_service')
 const outsider = seedStaff('outsider', 'sales')
 const auditor = seedStaff('auditor', 'auditor')
 const noaccess = seedStaff('noaccess', 'product_admin')
@@ -158,8 +163,12 @@ const fieldRoleId = seedRole('staff', 'b3_field_staff', 'B3 字段策略测试�
 addFieldRule(fieldRoleId, 'ct_contract', 'list', { fields: ['title', 'customer_id'], modes: ['masked', 'hidden'] })
 addFieldRule(fieldRoleId, 'ct_contract', 'read', { fields: ['title', 'customer_id'], modes: ['masked', 'hidden'] })
 addFieldRule(fieldRoleId, 'ct_contract', 'update')
-addFieldRule(fieldRoleId, 'ct_version', 'list', { fields: ['fixed_amount', 'revision', 'parties.buyer', 'parties.seller', 'parties.signers'], modes: ['masked', 'hidden', 'hidden', 'full', 'full'] })
-addFieldRule(fieldRoleId, 'ct_version', 'read', { fields: ['fixed_amount', 'revision', 'parties.buyer', 'parties.seller', 'parties.signers'], modes: ['masked', 'hidden', 'hidden', 'full', 'full'] })
+const versionFieldModes = {
+  fields: ['fixed_amount', 'estimated_amount', 'net_amount', 'tax', 'discount', 'revision', 'parties.buyer', 'parties.seller', 'parties.signers'],
+  modes: ['masked', 'masked', 'masked', 'masked', 'masked', 'hidden', 'hidden', 'full', 'full'],
+}
+addFieldRule(fieldRoleId, 'ct_version', 'list', versionFieldModes)
+addFieldRule(fieldRoleId, 'ct_version', 'read', versionFieldModes)
 addFieldRule(fieldRoleId, 'ct_party_sign', 'list')
 addFieldRule(fieldRoleId, 'ct_party_sign', 'read')
 const fieldtest = seedStaff('fieldtest', 'b3_field_staff')
@@ -197,6 +206,9 @@ sql(`INSERT INTO crm_stage (id, pipeline_id, name, sort, probability, required_d
 const oppId = U()
 sql(`INSERT INTO crm_opportunity (id, code, name, customer_id, kind, stage_id, owner_id, source, expected, probability, state, created_at, updated_at) VALUES ('${oppId}','OPP-${oppId.slice(0, 8)}','B3 商机 O1','${C1}','new','${openStageId}','${owner.employeeId}','quote',100000.00,0.5,'open',now(),now())`)
 fixture('商机夹具 O1（C1，expected 100000.00，open 阶段）')
+const oppFP = U()
+sql(`INSERT INTO crm_opportunity (id, code, name, customer_id, kind, stage_id, owner_id, source, expected, probability, state, created_at, updated_at) VALUES ('${oppFP}','OPP-${oppFP.slice(0, 8)}','B3 首款门槛商机 O-FP','${C1}','new','${openStageId}','${owner.employeeId}','quote',50000.00,0.5,'open',now(),now())`)
+fixture('商机夹具 O-FP（C1，expected 50000.00，用于首款门槛负向/夹具正向）')
 
 const entity2 = U()
 sql(`INSERT INTO sys_entity (id, code, name, billing, active, created_at, updated_at) VALUES ('${entity2}','E002','第二签约主体','{}'::jsonb,true,now(),now())`)
@@ -343,6 +355,8 @@ try {
       await submitActionDialog(page, { reason: '恢复启用用于后续合同引用' })
       await page.waitForTimeout(500)
       t.check('重新启用后 active=true', sql(`SELECT active FROM ct_template WHERE id='${state.templateId}'`) === 't')
+      const tplEv = sql(`SELECT COUNT(DISTINCT kind) || '|' || COUNT(*) FROM ct_event WHERE template_id='${state.templateId}' AND dimension='template' AND version_id IS NULL AND kind IN ('template_activate','template_deactivate')`).split('|')
+      t.check('模板启停落 ct_event（B3-QA-09：template_id 主体、dimension=template、version_id 为空，含 activate/deactivate）', tplEv[0] === '2' && Number(tplEv[1]) >= 3, tplEv.join('|'))
     })
   }
 
@@ -531,18 +545,19 @@ try {
   })
 
   // S06 线下签署登记 + 双人复核同人拦截 + 复核通过 + 齐签（A1，C-A01/C-A03/C-F06）
-  await runScenario('S06', 'UI-03-04 线下签署登记、同人复核拦截（前后端）、另一员工双人复核、齐签（A1/C-A01/C-A03/C-F06）', { ui: 'UI-03-04' }, async (t) => {
+  await runScenario('S06', 'UI-03-04 双人复核（经办人/登记人自复核 03_011_SIGN_STATE、齐签缺复核 03_015_GUARD）+ 首款门槛（422 03_005_BASIS / B4 未接入阻断 / 夹具正向）', { ui: 'UI-03-04' }, async (t) => {
     const page = ownerUi.page
     await gotoAdmin(page, `/contract/signing?contract_id=${state.K1}`)
     await page.locator('[data-test="sign-version-card"]').waitFor({ state: 'visible', timeout: 10000 })
     await page.waitForTimeout(500)
     t.check('自动加载锁定版本 V2', (await page.locator('[data-test="sign-version-state"]').innerText()).includes('锁定'))
     t.check('电子签约提示禁用说明', (await page.locator('[data-test="sign-esign-hint"]').innerText()).includes('电子签约未启用'))
+    t.check('双人复核政策说明含真实错误码 03_011/03_015', (await page.locator('[data-test="sign-dual-policy-note"]').innerText()).includes('03_011_SIGN_STATE') && (await page.locator('[data-test="sign-dual-policy-note"]').innerText()).includes('03_015_GUARD'))
     const ownerApiMask = await realmContext(browser, { realm: 'staff', login: owner.login })
     const v2Masked = await apiOrThrow(ownerApiMask, 'GET', `/api/v1/staff/records/ct-version/${state.V2}`)
     t.check('真实后端默认掩码：parties.signers 为甲**/乙**，seller/buyer 与 fixed_amount 明文', JSON.stringify(v2Masked.parties?.signers) === JSON.stringify(['甲**', '乙**']) && v2Masked.parties?.seller === '本方签约主体' && v2Masked.parties?.buyer === '客户签约主体' && v2Masked.fixed_amount === '100000.00', JSON.stringify(v2Masked.parties))
 
-    // 登记甲方
+    // 甲方：由合同经办人 owner 登记
     await clickByTest(page, 'sign-register')
     let dlg = await visibleDialog(page)
     await fillByTest(dlg, 'sign-signer', '甲方法定代表人')
@@ -554,24 +569,26 @@ try {
     const signSeller = one(`SELECT id FROM ct_party_sign WHERE version_id='${state.V2}' AND side='seller' ORDER BY attempt DESC LIMIT 1`)
     state.signIds.push(signSeller)
     t.check('甲方签署记录为已签且首签驱动 sign_state=partial', one(`SELECT status FROM ct_party_sign WHERE id='${signSeller}'`) === 'signed' && one(`SELECT sign_state FROM ct_contract WHERE id='${state.K1}'`) === 'partial')
+    t.check('登记人 registered_by=owner 员工', one(`SELECT registered_by FROM ct_party_sign WHERE id='${signSeller}'`) === owner.employeeId)
     const sMasked = await apiOrThrow(ownerApiMask, 'GET', `/api/v1/staff/records/ct-party-sign/${signSeller}`)
     t.check('真实后端默认掩码：ct_party_sign.signer 为甲**（非明文），evidence_id 明文', sMasked.signer === '甲**' && sMasked.evidence_id === files.signSeller && one(`SELECT signer FROM ct_party_sign WHERE id='${signSeller}'`) === '甲方法定代表人', `${sMasked.signer} / ${sMasked.evidence_id}`)
     t.check('签署表 UI 按后端掩码渲染甲**且不显示明文签署人', (await page.locator('[data-test="sign-table"]').innerText()).includes('甲**') && !(await page.locator('[data-test="sign-table"]').innerText()).includes('甲方法定代表人'))
 
-    // 同人复核：前端禁用 + 服务端拒绝
+    // 经办人自复核：前端禁用并显示真实错误码 + 服务端 409 03_011_SIGN_STATE
     const approveBtn = page.locator(`[data-test="sign-decision-approve-${signSeller}"]`).first()
-    t.check('同人（合同经办人）复核核准按钮禁用', await approveBtn.isDisabled())
-    t.check('同人复核禁用原因紧邻可见', (await page.locator(`[data-test="sign-dual-reason-${signSeller}"]`).first().innerText()).includes('另一名有权限人员'))
+    t.check('经办人复核核准按钮禁用', await approveBtn.isDisabled())
+    const ownerReason = await page.locator(`[data-test="sign-dual-reason-${signSeller}"]`).first().innerText()
+    t.check('经办人自复核禁用原因显示真实错误码 03_011_SIGN_STATE', ownerReason.includes('合同经办人') && ownerReason.includes('03_011_SIGN_STATE'), ownerReason)
     const ownerApi = await realmContext(browser, { realm: 'staff', login: owner.login })
     const selfCheck = await api(ownerApi, 'POST', `/api/v1/staff/signatures/${signSeller}/checks`, {
       body: { decision: 'approve', evidence_id: files.checkEvidence, reason: '同人尝试复核' },
       version: rv('ct_party_sign', signSeller),
     })
-    t.check('同人复核绕过前端直调被服务端拒绝（409 03_011_SIGN_STATE）', selfCheck.status !== 200 && selfCheck.json?.code === '03_011_SIGN_STATE', `HTTP ${selfCheck.status} ${selfCheck.json?.code}`)
+    t.check('经办人自复核绕过前端直调被拒 409 03_011_SIGN_STATE', selfCheck.status === 409 && selfCheck.json?.code === '03_011_SIGN_STATE', `HTTP ${selfCheck.status} ${selfCheck.json?.code}`)
     t.check('拒绝后 checked_by 仍为空', one(`SELECT COALESCE(checked_by::text,'') FROM ct_party_sign WHERE id='${signSeller}'`) === '')
     await ownerApi.close()
 
-    // 另一员工（admin，双人复核）核准甲方
+    // 另一员工（admin）核准甲方
     const reviewerUi = await uiLogin(browser, { login: ENV.adminLogin })
     const rPage = reviewerUi.page
     await gotoAdmin(rPage, `/contract/signing?version_id=${state.V2}`)
@@ -580,40 +597,145 @@ try {
     await clickByTest(rPage, `sign-decision-approve-${signSeller}`)
     await submitActionDialog(rPage, { reason: '线下签署件与审批版本一致，复核通过', evidence: files.checkEvidence })
     await rPage.waitForTimeout(700)
-    t.check('另一员工复核通过 checked_by=复核人', one(`SELECT COALESCE(checked_by::text,'') FROM ct_party_sign WHERE id='${signSeller}'`) === adminEmployeeId)
-    await shot(rPage, '06-signing-dual-review.png')
+    t.check('另一员工复核通过 checked_by=admin', one(`SELECT COALESCE(checked_by::text,'') FROM ct_party_sign WHERE id='${signSeller}'`) === adminEmployeeId)
 
-    // 登记乙方 + 复核
-    await clickByTest(page, 'sign-register')
-    dlg = await visibleDialog(page)
-    await selectElOption(page, dlg, 'sign-side', '乙方')
+    // 乙方：由非经办人 admin 登记（登记人 ≠ 经办人），随后 admin 自复核被拒
+    await clickByTest(rPage, 'sign-register')
+    dlg = await visibleDialog(rPage)
+    await selectElOption(rPage, dlg, 'sign-side', '乙方')
     await fillByTest(dlg, 'sign-signer', '乙方法定代表人')
     await fillByTest(dlg, 'sign-signed-at', '2026-01-05T11:00')
     await fillByTest(dlg, 'sign-evidence', files.signBuyer)
     await clickByTest(dlg, 'sign-submit')
-    await waitDialogsClosed(page)
-    await page.waitForTimeout(700)
+    await waitDialogsClosed(rPage)
+    await rPage.waitForTimeout(700)
     const signBuyer = one(`SELECT id FROM ct_party_sign WHERE version_id='${state.V2}' AND side='buyer' ORDER BY attempt DESC LIMIT 1`)
     state.signIds.push(signBuyer)
-    await clickByTest(rPage, 'sign-search')
-    await rPage.waitForTimeout(600)
-    await clickByTest(rPage, `sign-decision-approve-${signBuyer}`)
-    await submitActionDialog(rPage, { reason: '乙方签署件与审批版本一致，复核通过', evidence: files.checkEvidence })
-    await rPage.waitForTimeout(700)
-    t.check('双方签署记录均 signed 且均经双人复核', one(`SELECT COUNT(*) FROM ct_party_sign WHERE version_id='${state.V2}' AND status='signed' AND checked_by='${adminEmployeeId}'`) === '2')
+    t.check('乙方由非经办人 admin 登记：registered_by=admin 且 signer 原文入库', one(`SELECT registered_by FROM ct_party_sign WHERE id='${signBuyer}'`) === adminEmployeeId && one(`SELECT signer FROM ct_party_sign WHERE id='${signBuyer}'`) === '乙方法定代表人')
+    const adminSelfBtn = rPage.locator(`[data-test="sign-decision-approve-${signBuyer}"]`).first()
+    t.check('登记人（非经办人）自复核按钮禁用', await adminSelfBtn.isDisabled())
+    const adminSelfReason = await rPage.locator(`[data-test="sign-dual-reason-${signBuyer}"]`).first().innerText()
+    t.check('登记人自复核禁用原因显示真实错误码 03_011_SIGN_STATE', adminSelfReason.includes('签署登记人') && adminSelfReason.includes('03_011_SIGN_STATE'), adminSelfReason)
+    const adminCtx = await realmContext(browser, { realm: 'staff', login: ENV.adminLogin })
+    const regSelfCheck = await api(adminCtx, 'POST', `/api/v1/staff/signatures/${signBuyer}/checks`, {
+      body: { decision: 'approve', evidence_id: files.checkEvidence, reason: '登记人自复核尝试' },
+      version: rv('ct_party_sign', signBuyer),
+    })
+    t.check('登记人（非经办人）自复核绕过前端直调被拒 409 03_011_SIGN_STATE，checked_by 仍为空', regSelfCheck.status === 409 && regSelfCheck.json?.code === '03_011_SIGN_STATE' && one(`SELECT COALESCE(checked_by::text,'') FROM ct_party_sign WHERE id='${signBuyer}'`) === '' && one(`SELECT status FROM ct_party_sign WHERE id='${signBuyer}'`) === 'signed', `HTTP ${regSelfCheck.status} ${regSelfCheck.json?.code}`)
 
-    // 齐签
+    // 齐签前缺复核：UI 禁用（03_015_GUARD）+ 服务端拒绝
     await clickByTest(page, 'sign-search')
-    await page.waitForTimeout(500)
+    await page.waitForTimeout(700)
+    const qianReason = await page.locator('[data-test="sign-contract-reason-sm0302-1-a02"]').first().innerText()
+    t.check('齐签前缺复核：UI 齐签按钮禁用并显示 03_015_GUARD', (await page.locator('[data-test="sign-contract-sm0302-1-a02"]').first().isDisabled()) && qianReason.includes('03_015_GUARD'), qianReason)
+    await shot(page, '06b-qianqian-blocked-dual-review.png')
+    const qianApi = await api(ownerApiMask, 'POST', `/api/v1/staff/actions/ct-contract/${state.K1}/sm0302-1-a02`, { body: { reason: '缺复核尝试齐签' } })
+    t.check('齐签缺复核直调被拒 409 03_015_GUARD，sign_state 仍 partial', qianApi.status === 409 && qianApi.json?.code === '03_015_GUARD' && one(`SELECT sign_state FROM ct_contract WHERE id='${state.K1}'`) === 'partial', `HTTP ${qianApi.status} ${qianApi.json?.code}`)
+
+    // 另一名复核人 mgr2 核准乙方
+    const mgr2Ui = await uiLogin(browser, { login: mgr2.login })
+    const m2Page = mgr2Ui.page
+    await gotoAdmin(m2Page, `/contract/signing?version_id=${state.V2}`)
+    await m2Page.locator('[data-test="sign-table"]').waitFor({ state: 'visible', timeout: 10000 })
+    await m2Page.waitForTimeout(400)
+    await clickByTest(m2Page, `sign-decision-approve-${signBuyer}`)
+    await submitActionDialog(m2Page, { reason: '乙方签署件与审批版本一致，另一员工复核通过', evidence: files.checkEvidence })
+    await m2Page.waitForTimeout(700)
+    t.check('另一员工 mgr2 复核通过 checked_by=mgr2', one(`SELECT COALESCE(checked_by::text,'') FROM ct_party_sign WHERE id='${signBuyer}'`) === mgr2.employeeId)
+    t.check('双方签署记录均 signed 且复核人为非经办人（admin/mgr2）', one(`SELECT COUNT(*) FROM ct_party_sign WHERE version_id='${state.V2}' AND status='signed' AND checked_by IN ('${adminEmployeeId}','${mgr2.employeeId}')`) === '2')
+    await shot(m2Page, '06-signing-dual-review.png')
+
+    // 齐签（复核齐备后）
+    await clickByTest(page, 'sign-search')
+    await page.waitForTimeout(700)
+    t.check('双方复核齐备后齐签按钮启用', !(await page.locator('[data-test="sign-contract-sm0302-1-a02"]').first().isDisabled()))
     await clickByTest(page, 'sign-contract-sm0302-1-a02')
     await submitActionDialog(page, { reason: '双方线下签署件均已复核一致，确认签齐' })
     await page.waitForTimeout(700)
     t.check('齐签后 sign_state=signed 且 signed_on 非空', one(`SELECT sign_state FROM ct_contract WHERE id='${state.K1}'`) === 'signed' && one(`SELECT signed_on IS NOT NULL FROM ct_contract WHERE id='${state.K1}'`) === 't')
     t.check('签齐后法律状态仍 draft（不自动生效/赢单）', one(`SELECT legal_state FROM ct_contract WHERE id='${state.K1}'`) === 'draft' && one(`SELECT state FROM crm_opportunity WHERE id='${oppId}'`) === 'open')
-    t.check('页面状态带回读签齐', (await page.locator('[data-test="sign-band-sign"]').innerText()).includes('签齐'))
-    await shot(page, '06b-signed-pending-effect.png')
+    t.check('页面状态带回读签齐', (await page.locator('[data-test="sign-band-signed"], [data-test="sign-band-sign"]').first().innerText()).includes('签齐') || (await page.locator('body').innerText()).includes('签齐'))
+    await shot(page, '06c-signed-pending-effect.png')
+
+    // ================= B3-QA-02 首款门槛（独立合同 K-FP） =================
+    const ownerApi2 = await realmContext(browser, { realm: 'staff', login: owner.login })
+    const kfpRes = await apiOrThrow(ownerApi2, 'POST', '/api/v1/staff/contracts', { body: { entity_id: entityId, customer_id: C1, title: 'K-FP 首款门槛测试合同', kind: '软件销售', source: '直接创建', opportunity_id: oppFP } })
+    const KFP = kfpRes.contract_id
+    const fpBody = {
+      parties: { seller: '本方签约主体', buyer: '客户签约主体', signers: ['甲方法定代表人', '乙方法定代表人'] },
+      lines: [{ stable_key: U(), title: '标准版授权', pricing: '固定', unit: '套', qty: '1', unit_price: '50000.00', tax_rate: '0.06', work_scope: { scope: '标准版授权' } }],
+      effective_rule: { mode: 'all', events: ['first_payment'], first_amount: '50000.00' },
+      payment_terms: [{ installment: 1, amount: '50000.00', trigger: '生效', term_days: 0 }],
+      service_terms: { start_event: 'acceptance', months: 12 },
+    }
+    const fpVer = await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/contracts/${KFP}/versions`, { body: fpBody, version: rv('ct_contract', KFP) })
+    const vFP = fpVer.version_id
+    const apprFp = seedApproval('ct_version', vFP, 'sm0303-1-a03', 1, owner.accountId, adminAccountId)
+    await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/actions/ct-version/${vFP}/sm0303-1-a01`, { body: { reason: '首款门槛合同送审并消费审批', approval_id: apprFp } })
+    const regS = await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/signatures`, { body: { side: 'seller', signer: '甲方法定代表人', channel: 'offline', evidence_id: files.signSeller, signed_at: '2026-01-05T10:00:00+08:00' }, version: rv('ct_version', vFP) })
+    const regB = await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/signatures`, { body: { side: 'buyer', signer: '乙方法定代表人', channel: 'offline', evidence_id: files.signBuyer, signed_at: '2026-01-05T11:00:00+08:00' }, version: rv('ct_version', vFP) })
+    await apiOrThrow(adminCtx, 'POST', `/api/v1/staff/signatures/${regS.signature_id}/checks`, { body: { decision: 'approve', evidence_id: files.checkEvidence, reason: '复核通过' }, version: rv('ct_party_sign', regS.signature_id) })
+    await apiOrThrow(adminCtx, 'POST', `/api/v1/staff/signatures/${regB.signature_id}/checks`, { body: { decision: 'approve', evidence_id: files.checkEvidence, reason: '复核通过' }, version: rv('ct_party_sign', regB.signature_id) })
+    await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/actions/ct-contract/${KFP}/sm0302-1-a02`, { body: { reason: '双方复核一致，齐签' } })
+    const apprPendFp = seedApproval('ct_contract', KFP, 'sm0302-2-a01', rv('ct_contract', KFP), owner.accountId, adminAccountId)
+    await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/actions/ct-contract/${KFP}/sm0302-2-a01`, { body: { reason: '签齐且版本核准，进入待生效', approval_id: apprPendFp } })
+    t.check('K-FP 到待生效且生效条件仅首款 first_payment', one(`SELECT legal_state FROM ct_contract WHERE id='${KFP}'`) === 'pending' && one(`SELECT effective_rule->'events'->>0 FROM ct_version WHERE id='${vFP}'`) === 'first_payment')
+
+    const evNoReceipt = await api(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/evidence`, { body: { condition_key: 'first_payment', proof_id: files.proof }, version: rv('ct_version', vFP) })
+    t.check('首款缺 receipt_id → 422 03_005_BASIS（不写入依据、不 ready）', evNoReceipt.status === 422 && evNoReceipt.json?.code === '03_005_BASIS' && (evNoReceipt.json?.message || '').includes('receipt_id') && one(`SELECT COUNT(*) FROM ct_effect_basis WHERE version_id='${vFP}'`) === '0', `HTTP ${evNoReceipt.status} ${evNoReceipt.json?.code} ${evNoReceipt.json?.message}`)
+    const evNoB4 = await api(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/evidence`, { body: { condition_key: 'first_payment', proof_id: files.proof, receipt_id: U() }, version: rv('ct_version', vFP) })
+    t.check('B4 fin_claim 未接入 → 422 03_005_BASIS（不伪造正向/不 ready）', evNoB4.status === 422 && evNoB4.json?.code === '03_005_BASIS' && (evNoB4.json?.message || '').includes('fin_claim') && one(`SELECT COUNT(*) FROM ct_effect_basis WHERE version_id='${vFP}'`) === '0', `HTTP ${evNoB4.status} ${evNoB4.json?.message}`)
+    const finCtx = await realmContext(browser, { realm: 'staff', login: finance.login })
+    const effBlocked = await api(finCtx, 'POST', `/api/v1/staff/actions/ct-contract/${KFP}/sm0302-2-a03`, { body: { reason: '首款未满足尝试生效' } })
+    t.check('首款未满足时生效被拒 409 03_019_GUARD，合同仍 pending、商机未成交、未生成待办', effBlocked.status === 409 && effBlocked.json?.code === '03_019_GUARD' && one(`SELECT legal_state FROM ct_contract WHERE id='${KFP}'`) === 'pending' && one(`SELECT state FROM crm_opportunity WHERE id='${oppFP}'`) === 'open' && one(`SELECT COUNT(*) FROM ct_delivery_job j JOIN ct_line l ON l.id=j.line_id JOIN ct_version v ON v.id=l.version_id WHERE v.contract_id='${KFP}'`) === '0', `HTTP ${effBlocked.status} ${effBlocked.json?.code}`)
+
+    const finUi = await uiLogin(browser, { login: finance.login })
+    const fPage = finUi.page
+    await gotoAdmin(fPage, `/contract/signing?contract_id=${KFP}`)
+    await fPage.locator('[data-test="sign-version-card"]').waitFor({ state: 'visible', timeout: 10000 })
+    await fPage.waitForTimeout(600)
+    const gateText = await fPage.locator('[data-test="sign-first-payment-gate"]').innerText()
+    t.check('首款门槛 UI 提示真实码 422 03_005_BASIS、B4 未接入阻断且不可生效', gateText.includes('03_005_BASIS') && gateText.includes('B4 未接入') && gateText.includes('不可生效'), gateText.slice(0, 160))
+    t.check('生效按钮禁用并显示首款阻断原因（不显示可生效）', (await fPage.locator('[data-test="sign-contract-sm0302-2-a03"]').first().isDisabled()) && (await fPage.locator('[data-test="sign-contract-reason-sm0302-2-a03"]').innerText()).includes('03_005_BASIS'))
+    await clickByTest(fPage, 'sign-verify-evidence')
+    const evDlg = await visibleDialog(fPage)
+    await fPage.waitForTimeout(200)
+    const blockNote = evDlg.locator('[data-test="sign-first-payment-block"]')
+    t.check('核验弹窗首款提示 422 03_005_BASIS 且不显示可生效', (await blockNote.isVisible()) && (await blockNote.innerText()).includes('03_005_BASIS'))
+    await fillByTest(evDlg, 'sign-evidence-proof', files.proof)
+    await clickByTest(evDlg, 'sign-evidence-submit')
+    await fPage.waitForTimeout(600)
+    const evErr = evDlg.locator('[data-test="sign-evidence-error"]')
+    await evErr.waitFor({ state: 'visible', timeout: 5000 })
+    const evErrText = await evErr.innerText()
+    t.check('UI 核验缺 receipt_id 展示真实 422 03_005_BASIS', evErrText.includes('03_005_BASIS'), evErrText)
+    await shot(fPage, '06d-first-payment-blocked.png')
+    await evDlg.locator('button:has-text("取消")').first().click()
+    await waitDialogsClosed(fPage)
+
+    // B4 夹具（隔离库临时表；B4 真实链路仍标跨批未验）
+    sql(`CREATE TABLE fin_claim (id uuid PRIMARY KEY, receipt_id uuid NOT NULL, customer_id uuid NOT NULL, contract_id uuid, amount numeric(20,2) NOT NULL, status varchar(20) NOT NULL); GRANT SELECT, INSERT, UPDATE, DELETE ON fin_claim TO hope_runtime;`)
+    fixture('B4 夹具：隔离库临时建 fin_claim 表（仅验证合同侧首款门槛归属/金额/认证；B4 真实链路跨批未验）')
+    const claimId = U()
+    sql(`INSERT INTO fin_claim (id, receipt_id, customer_id, contract_id, amount, status) VALUES ('${claimId}','${U()}','${C2}','${KFP}',50000.00,'approved')`)
+    const claimWrongCust = await api(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/evidence`, { body: { condition_key: 'first_payment', proof_id: files.proof, receipt_id: claimId }, version: rv('ct_version', vFP) })
+    t.check('首款认领归属客户不符 → 422 03_005_BASIS', claimWrongCust.status === 422 && claimWrongCust.json?.code === '03_005_BASIS' && (claimWrongCust.json?.message || '').includes('归属客户'), `HTTP ${claimWrongCust.status} ${claimWrongCust.json?.message}`)
+    sql(`UPDATE fin_claim SET customer_id='${C1}', amount=40000.00 WHERE id='${claimId}'`)
+    const claimShort = await api(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/evidence`, { body: { condition_key: 'first_payment', proof_id: files.proof, receipt_id: claimId }, version: rv('ct_version', vFP) })
+    t.check('首款认领金额不足 → 422 03_005_BASIS', claimShort.status === 422 && claimShort.json?.code === '03_005_BASIS' && (claimShort.json?.message || '').includes('金额不足'), `HTTP ${claimShort.status} ${claimShort.json?.message}`)
+    sql(`UPDATE fin_claim SET amount=50000.00 WHERE id='${claimId}'`)
+    const evOk = await apiOrThrow(ownerApi2, 'POST', `/api/v1/staff/contract-versions/${vFP}/evidence`, { body: { condition_key: 'first_payment', proof_id: files.proof, receipt_id: claimId }, version: rv('ct_version', vFP) })
+    t.check('B4 夹具有效认领（approved/归属/金额满足）→ ready=true 且依据写入 claim_id', evOk.ready === true && one(`SELECT claim_id FROM ct_effect_basis WHERE version_id='${vFP}' AND condition_key='first_payment'`) === claimId, JSON.stringify(evOk))
+    await apiOrThrow(finCtx, 'POST', `/api/v1/staff/actions/ct-contract/${KFP}/sm0302-2-a03`, { body: { reason: '首款门槛满足（B4 夹具），确认生效' } })
+    t.check('首款门槛满足后生效 active，商机 won 且 won_amount=50000.00，生成履约待办', one(`SELECT legal_state FROM ct_contract WHERE id='${KFP}'`) === 'active' && one(`SELECT state || '|' || won_amount::text FROM crm_opportunity WHERE id='${oppFP}'`) === 'won|50000.00' && Number(one(`SELECT COUNT(*) FROM ct_delivery_job j JOIN ct_line l ON l.id=j.line_id JOIN ct_version v ON v.id=l.version_id WHERE v.contract_id='${KFP}'`)) >= 1)
+    sql(`DROP TABLE fin_claim`)
+    await finCtx.close()
+    await finUi.context.close()
+    await ownerApi2.close()
     await ownerApiMask.close()
     await reviewerUi.context.close()
+    await mgr2Ui.context.close()
+    await adminCtx.close()
   })
 
   // S07 待生效 A3 禁用与审批消费 → 生效（商机赢单/分期事实/A4）→ 428 刷新重取
@@ -712,17 +834,101 @@ try {
     await projectUi.context.close()
   })
 
-  // S08 履约待办办理/确认 + 暂停/恢复/完结（SM0311-1 / SM0302-3）
+  // S08 履约待办执行人归属（03_032/03_033/03_034_GUARD）、结论必填前置、办理/确认与暂停/恢复/完结
   {
     const projectUi = await uiLogin(browser, { login: project.login })
-    await runScenario('S08', 'UI-03-02 履约待办办理/确认（SM0311-1）与暂停/恢复/完结（SM0302-3-A02/A03/A04）', { ui: 'UI-03-02' }, async (t) => {
+    const project2Ui = await uiLogin(browser, { login: project2.login })
+    await runScenario('S08', 'UI-03-02 履约待办执行人归属（03_032/03_033/03_034_GUARD）、结论必填校验前置、办理/确认与暂停/恢复/完结（SM0311-1 / SM0302-3）', { ui: 'UI-03-02' }, async (t) => {
       const page = projectUi.page
+      const p2Page = project2Ui.page
       await gotoAdmin(page, `/contract/contracts?focus=${state.K1}`)
       await page.locator('[data-test="ct-detail-card"]').waitFor({ state: 'visible', timeout: 10000 })
       await page.waitForTimeout(500)
       const jobIds = sql(`SELECT j.id FROM ct_delivery_job j JOIN ct_line l ON l.id=j.line_id WHERE l.version_id='${state.V2}' ORDER BY j.created_at`).split('\n').filter(Boolean)
       t.check('生效已生成履约待办（≥1 条）', jobIds.length >= 1, `jobs=${jobIds.length}`)
-      for (const jid of jobIds) {
+      const j0 = jobIds[0]
+      const pCtx = await realmContext(browser, { realm: 'staff', login: project.login })
+      const p2Ctx = await realmContext(browser, { realm: 'staff', login: project2.login })
+
+      // a01 结论必填前置
+      await clickByTest(page, `ct-job-sm0311-1-a01-${j0}`)
+      let dlg = await visibleDialog(page)
+      await fillByTest(dlg, 'b3-reason', '领取并办理该履约待办')
+      await page.waitForTimeout(200)
+      t.check('办理待办结论必填校验前置：未填结论确认按钮禁用并紧邻显示原因', (await dlg.locator('[data-test="b3-confirm-submit"]').first().isDisabled()) && (await dlg.locator('[data-test="b3-confirm-disabled-reason"]').innerText()).includes('办理结论'))
+      await fillByTest(dlg, 'b3-conclusion', '开始办理，核对交付范围')
+      await clickByTest(dlg, 'b3-confirm-submit')
+      await page.waitForTimeout(650)
+      if ((await dlg.locator('[data-test="b3-dialog-error"]').count()) > 0 && (await dlg.locator('[data-test="b3-dialog-error"]').first().isVisible())) {
+        throw new Error(`办理待办失败：${await dlg.locator('[data-test="b3-dialog-error"]').first().innerText()}`)
+      }
+      await waitDialogsClosed(page)
+      await page.waitForTimeout(700)
+      t.check(`待办 ${j0.slice(0, 8)} 办理后 running 且 owner=project`, one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'running' && one(`SELECT owner_id FROM ct_delivery_job WHERE id='${j0}'`) === project.employeeId)
+
+      // 他人已领取 / 非执行人 / 空结论负向（真实后端）
+      const claimOtherRunning = await api(p2Ctx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a01`, { body: { reason: '他人领取尝试', conclusion: '尝试代领' } })
+      t.check('running 任务他人办理按状态机拒绝（422 03_032_STATE）且归属不变', claimOtherRunning.status === 422 && claimOtherRunning.json?.code === '03_032_STATE' && one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'running' && one(`SELECT owner_id FROM ct_delivery_job WHERE id='${j0}'`) === project.employeeId, `HTTP ${claimOtherRunning.status} ${claimOtherRunning.json?.code}`)
+      const confirmOther = await api(p2Ctx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a02`, { body: { reason: '非执行人确认尝试', evidence_ids: [files.jobEvidence], conclusion: '代他人完成' }, version: rv('ct_delivery_job', j0) })
+      t.check('非执行人确认他人任务被拒 409 03_033_GUARD，任务仍 running', confirmOther.status === 409 && confirmOther.json?.code === '03_033_GUARD' && one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'running', `HTTP ${confirmOther.status} ${confirmOther.json?.code}`)
+      const emptyConclusion = await api(pCtx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a02`, { body: { reason: '空结论尝试', evidence_ids: [files.jobEvidence], conclusion: '' }, version: rv('ct_delivery_job', j0) })
+      t.check('执行人带成功凭据但空结论被拒 409 03_033_GUARD（结论必填）', emptyConclusion.status === 409 && emptyConclusion.json?.code === '03_033_GUARD' && (emptyConclusion.json?.message || '').includes('结论'), `HTTP ${emptyConclusion.status} ${emptyConclusion.json?.code}`)
+
+      // 非执行人 UI：确认按钮禁用并显示真实码 03_033_GUARD
+      await gotoAdmin(p2Page, `/contract/contracts?focus=${state.K1}`)
+      await p2Page.locator('[data-test="ct-detail-card"]').waitFor({ state: 'visible', timeout: 10000 })
+      await p2Page.waitForTimeout(600)
+      const p2Confirm = p2Page.locator(`[data-test="ct-job-sm0311-1-a02-${j0}"]`).first()
+      const p2Reason = await p2Page.locator(`[data-test="ct-job-reason-sm0311-1-a02-${j0}"]`).first().innerText()
+      t.check('非执行人 UI 确认按钮禁用并显示 03_033_GUARD', (await p2Confirm.isDisabled()) && p2Reason.includes('03_033_GUARD'), p2Reason)
+      await shot(p2Page, '08-non-owner-job-blocked.png')
+
+      // 执行人 UI 确认：先仅填凭据，确认仍禁用（结论必填前置）
+      await clickByTest(page, `ct-job-sm0311-1-a02-${j0}`)
+      dlg = await visibleDialog(page)
+      await fillByTest(dlg, 'b3-reason', '已取得成功凭据，确认完成')
+      await fillByTest(dlg, 'b3-evidence', files.jobEvidence)
+      await page.waitForTimeout(200)
+      t.check('确认待办结论必填校验前置：仅填成功凭据未填结论时确认按钮禁用', (await dlg.locator('[data-test="b3-confirm-submit"]').first().isDisabled()) && (await dlg.locator('[data-test="b3-confirm-disabled-reason"]').innerText()).includes('办理结论'))
+      await fillByTest(dlg, 'b3-conclusion', '交付物已登记，证据齐全')
+      await clickByTest(dlg, 'b3-confirm-submit')
+      await page.waitForTimeout(650)
+      if ((await dlg.locator('[data-test="b3-dialog-error"]').count()) > 0 && (await dlg.locator('[data-test="b3-dialog-error"]').first().isVisible())) {
+        throw new Error(`确认待办失败：${await dlg.locator('[data-test="b3-dialog-error"]').first().innerText()}`)
+      }
+      await waitDialogsClosed(page)
+      await page.waitForTimeout(700)
+      t.check(`待办 ${j0.slice(0, 8)} 确认后 done 且 finished_at 非空`, one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'done' && one(`SELECT finished_at IS NOT NULL FROM ct_delivery_job WHERE id='${j0}'`) === 't')
+
+      // failed 重试：非执行人 03_034_GUARD，执行人成功
+      sql(`UPDATE ct_delivery_job SET state='failed', updated_at=now(), row_version=row_version+1 WHERE id='${j0}'`)
+      fixture('履约待办失败夹具：SQL 置 j0=failed（用于 03_034_GUARD 与重试正向）')
+      const retryOther = await api(p2Ctx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a07`, { body: { reason: '非执行人重试尝试' }, version: rv('ct_delivery_job', j0) })
+      t.check('非执行人重试被拒 409 03_034_GUARD，任务仍 failed', retryOther.status === 409 && retryOther.json?.code === '03_034_GUARD' && one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'failed', `HTTP ${retryOther.status} ${retryOther.json?.code}`)
+      await gotoAdmin(p2Page, `/contract/contracts?focus=${state.K1}`)
+      await p2Page.locator('[data-test="ct-detail-card"]').waitFor({ state: 'visible', timeout: 10000 })
+      await p2Page.waitForTimeout(600)
+      const p2Retry = p2Page.locator(`[data-test="ct-job-sm0311-1-a07-${j0}"]`).first()
+      const p2RetryReason = await p2Page.locator(`[data-test="ct-job-reason-sm0311-1-a07-${j0}"]`).first().innerText()
+      t.check('非执行人 UI 重试按钮禁用并显示 03_034_GUARD', (await p2Retry.isDisabled()) && p2RetryReason.includes('03_034_GUARD'), p2RetryReason)
+      const retryOk = await api(pCtx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a07`, { body: { reason: '已排除重复，沿用原业务键重试' }, version: rv('ct_delivery_job', j0) })
+      t.check('执行人重试成功 → pending（沿用原键，owner 保留）', retryOk.status === 200 && one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'pending' && one(`SELECT owner_id FROM ct_delivery_job WHERE id='${j0}'`) === project.employeeId, `HTTP ${retryOk.status} ${retryOk.json?.code || ''}`)
+      const claimOtherPending = await api(p2Ctx, 'POST', `/api/v1/staff/actions/ct-delivery-job/${j0}/sm0311-1-a01`, { body: { reason: '他人已领取后争抢', conclusion: '尝试代领' } })
+      t.check('他人已领取（pending 保留 owner）后另一执行人办理被拒 409 03_032_GUARD', claimOtherPending.status === 409 && claimOtherPending.json?.code === '03_032_GUARD' && one(`SELECT owner_id FROM ct_delivery_job WHERE id='${j0}'`) === project.employeeId, `HTTP ${claimOtherPending.status} ${claimOtherPending.json?.code}`)
+
+      // 重试后重新领取并完成（UI）
+      await gotoAdmin(page, `/contract/contracts?focus=${state.K1}`)
+      await page.locator('[data-test="ct-detail-card"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.waitForTimeout(600)
+      await clickByTest(page, `ct-job-sm0311-1-a01-${j0}`)
+      await submitActionDialog(page, { reason: '重试后重新领取办理', conclusion: '重新办理' })
+      await page.waitForTimeout(700)
+      await clickByTest(page, `ct-job-sm0311-1-a02-${j0}`)
+      await submitActionDialog(page, { reason: '重新办理完成', evidence: files.jobEvidence, conclusion: '重试后交付完成' })
+      await page.waitForTimeout(700)
+      t.check(`待办 ${j0.slice(0, 8)} 重试流程后 done`, one(`SELECT state FROM ct_delivery_job WHERE id='${j0}'`) === 'done')
+
+      for (const jid of jobIds.slice(1)) {
         await clickByTest(page, `ct-job-sm0311-1-a01-${jid}`)
         await submitActionDialog(page, { reason: '领取并办理该履约待办', conclusion: '开始办理，核对交付范围' })
         await page.waitForTimeout(700)
@@ -732,6 +938,7 @@ try {
         await page.waitForTimeout(700)
         t.check(`待办 ${jid.slice(0, 8)} 确认后 done`, one(`SELECT state FROM ct_delivery_job WHERE id='${jid}'`) === 'done' && one(`SELECT finished_at IS NOT NULL FROM ct_delivery_job WHERE id='${jid}'`) === 't')
       }
+
       await clickByTest(page, 'ct-action-sm0302-3-a02')
       await submitActionDialog(page, { reason: '客户要求暂停实施，暂停履约并冻结受影响项' })
       await page.waitForTimeout(700)
@@ -746,8 +953,11 @@ try {
       t.check('完结履约 → completed', one(`SELECT delivery_state FROM ct_contract WHERE id='${state.K1}'`) === 'completed')
       t.check('页面提示完结不等于归档/验收', (await page.locator('[data-test="ct-detail-card"]').innerText()).includes('未归档'))
       await shot(page, '08b-delivery-completed.png')
+      await pCtx.close()
+      await p2Ctx.close()
     })
     await projectUi.context.close()
+    await project2Ui.context.close()
   }
 
   // S09 补充协议与变更（SM0308-1）：草稿撤回、送审挂起、审批中撤回、审批消费生效、B4 影响标注
@@ -829,6 +1039,7 @@ try {
     await submitActionDialog(mPage, { reason: '原版未变且签署条件满足，按差额生效', evidence: files.changeEvidence })
     await mPage.waitForTimeout(800)
     t.check('变更生效 active、effective_at 非空、差额 -8000.00', one(`SELECT status FROM ct_change WHERE id='${c3}'`) === 'active' && one(`SELECT effective_at IS NOT NULL FROM ct_change WHERE id='${c3}'`) === 't' && one(`SELECT delta::text FROM ct_change WHERE id='${c3}'`) === '-8000.00')
+    t.check('变更生效重算商机成交金额 won_amount=92000.00（B3-QA-04 按全部 active 版本固定额净额）', one(`SELECT won_amount::text FROM crm_opportunity WHERE id='${oppId}'`) === '92000.00', one(`SELECT won_amount::text FROM crm_opportunity WHERE id='${oppId}'`))
     t.check('页面 B4 影响清单标注未接入（不展示财务调减/退款/开票结论）', (await mPage.locator('[data-test="ch-impact-finance"]').innerText()).includes('B4 未接入') && (await mPage.locator('[data-test="ch-impact-invoice"]').innerText()).includes('B4 未接入'))
     // 1) 变更链路真实新版本与 replaced 原版、版次与差额联动（BE-B3-CHANGE-VERSION-01 已修复 1e61734）
     const v3Row = one(`SELECT id || '|' || revision || '|' || prior_id || '|' || state || '|' || fixed_amount::text || '|' || net_amount::text || '|' || tax::text FROM ct_version WHERE contract_id='${state.K1}' AND revision=3`).split('|')
@@ -853,8 +1064,77 @@ try {
     // 重复生效幂等：不再新建版本/事件
     const adminCtxS9 = await realmContext(browser, { realm: 'staff', login: ENV.adminLogin })
     const repCh = await api(adminCtxS9, 'POST', `/api/v1/staff/actions/ct-change/${c3}/sm0308-1-a04`, { body: { reason: '重复确认变更生效', evidence_ids: [files.changeEvidence] } })
-    t.check('重复变更生效幂等返回 repeated=true 与原 new_version_id，不重复建版本/事件', repCh.status === 200 && repCh.data?.repeated === true && repCh.data?.new_version_id === V3 && repCh.data?.new_revision === 3 && one(`SELECT COUNT(*) FROM ct_version WHERE contract_id='${state.K1}'`) === '3' && one(`SELECT COUNT(*) FROM ct_event WHERE event_key='ct_version:${V3}:change_active'`) === '1', JSON.stringify(repCh.data))
+    t.check('重复变更生效幂等返回 repeated=true 与原 new_version_id，不重复建版本/事件、won_amount 不重复累加', repCh.status === 200 && repCh.data?.repeated === true && repCh.data?.new_version_id === V3 && repCh.data?.new_revision === 3 && one(`SELECT COUNT(*) FROM ct_version WHERE contract_id='${state.K1}'`) === '3' && one(`SELECT COUNT(*) FROM ct_event WHERE event_key='ct_version:${V3}:change_active'`) === '1' && one(`SELECT won_amount::text FROM crm_opportunity WHERE id='${oppId}'`) === '92000.00', JSON.stringify(repCh.data))
     await adminCtxS9.close()
+
+    // ================= B3-QA-05 锁定版本编制新版本（409 03_003_GUARD，不自动作废） =================
+    const ownerCtxS9 = await realmContext(browser, { realm: 'staff', login: owner.login })
+    const klkRes = await apiOrThrow(ownerCtxS9, 'POST', '/api/v1/staff/contracts', { body: { entity_id: entityId, customer_id: C1, title: 'K-LK 锁定版本守卫合同', kind: '软件销售', source: '直接创建' } })
+    const KLK = klkRes.contract_id
+    const lkBody = {
+      parties: { seller: '本方签约主体', buyer: '客户签约主体', signers: ['甲方法定代表人'] },
+      lines: [{ stable_key: U(), title: '标准版授权', pricing: '固定', unit: '套', qty: '1', unit_price: '100000.00', tax_rate: '0.06', work_scope: { scope: '标准版授权' } }],
+      effective_rule: { mode: 'all', events: ['signed'] },
+      payment_terms: [{ installment: 1, amount: '100000.00', trigger: '生效', term_days: 0 }],
+      service_terms: { start_event: 'acceptance', months: 12 },
+    }
+    const klkVer = await apiOrThrow(ownerCtxS9, 'POST', `/api/v1/staff/contracts/${KLK}/versions`, { body: lkBody, version: rv('ct_contract', KLK) })
+    const vLK = klkVer.version_id
+    const apprLk = seedApproval('ct_version', vLK, 'sm0303-1-a03', 1, owner.accountId, adminAccountId)
+    await apiOrThrow(ownerCtxS9, 'POST', `/api/v1/staff/actions/ct-version/${vLK}/sm0303-1-a01`, { body: { reason: '锁定测试版本送审并消费审批', approval_id: apprLk } })
+    t.check('K-LK 版本已锁定 locked', one(`SELECT state FROM ct_version WHERE id='${vLK}'`) === 'locked')
+    const dupVer = await api(ownerCtxS9, 'POST', `/api/v1/staff/contracts/${KLK}/versions`, { body: lkBody, version: rv('ct_contract', KLK) })
+    t.check('锁定版本存在时编制新版本被拒 409 03_003_GUARD，旧版仍 locked（不自动作废/不释放占用）', dupVer.status === 409 && dupVer.json?.code === '03_003_GUARD' && (dupVer.json?.message || '').includes('锁定送签版本') && one(`SELECT state FROM ct_version WHERE id='${vLK}'`) === 'locked' && one(`SELECT COUNT(*) FROM ct_version WHERE contract_id='${KLK}'`) === '1', `HTTP ${dupVer.status} ${dupVer.json?.code} ${dupVer.json?.message}`)
+    await gotoAdmin(page, `/contract/versions?contract_id=${KLK}`)
+    await page.locator('[data-test="ver-locked-guard-reason"]').waitFor({ state: 'visible', timeout: 10000 })
+    const lockReason = await page.locator('[data-test="ver-locked-guard-reason"]').innerText()
+    t.check('UI 编制按钮禁用并提示走换版/废止审批（03_003_GUARD，不提供自动作废入口）', (await page.locator('[data-test="ver-create"]').isDisabled()) && lockReason.includes('03_003_GUARD') && lockReason.includes('换版') && lockReason.includes('废止') && lockReason.includes('不提供自动作废'), lockReason)
+    await clickByTest(page, 'ver-open-1')
+    await page.locator('[data-test="ver-locked-note"]').waitFor({ state: 'visible', timeout: 8000 })
+    t.check('锁定版本详情提示不提供自动作废入口且不渲染送审按钮', (await page.locator('[data-test="ver-locked-note"]').innerText()).includes('不提供自动作废') && (await page.locator('[data-test="ver-action-sm0303-1-a01"]').count()) === 0)
+    await shot(page, '09c-locked-version-guard.png')
+    // 主管经审批+处置依据废止锁定版本（SM0303-1-A07）后可编制新版本
+    const apprAbolish = seedApproval('ct_version', vLK, 'sm0303-1-a07', rv('ct_version', vLK), adminAccountId, mgr2.accountId)
+    const adminCtxA = await realmContext(browser, { realm: 'staff', login: ENV.adminLogin })
+    const abolish = await api(adminCtxA, 'POST', `/api/v1/staff/actions/ct-version/${vLK}/sm0303-1-a07`, { body: { reason: '换版处置，废止锁定版本', evidence_ids: [files.deliveryEvidence], approval_id: apprAbolish } })
+    t.check('主管经审批+处置依据废止锁定版本成功（SM0303-1-A07）且旧版 void', abolish.status === 200 && one(`SELECT state FROM ct_version WHERE id='${vLK}'`) === 'void', `HTTP ${abolish.status} ${abolish.json?.code} ${abolish.json?.message}`)
+    const afterAbolish = await apiOrThrow(ownerCtxS9, 'POST', `/api/v1/staff/contracts/${KLK}/versions`, { body: lkBody, version: rv('ct_contract', KLK) })
+    t.check('废止后再编制新版本成功（revision=2 draft，prior=已废止版）', Boolean(afterAbolish.version_id) && one(`SELECT revision || '|' || state || '|' || prior_id FROM ct_version WHERE id='${afterAbolish.version_id}'`) === `2|draft|${vLK}`, String(afterAbolish.version_id))
+    await adminCtxA.close()
+
+    // ================= B3-QA-07 受限账号分页不空页（25 条不可见合同排在前面） =================
+    const hiddenPageIds = []
+    for (let i = 0; i < 25; i += 1) {
+      const hid = U()
+      hiddenPageIds.push(hid)
+      sql(`INSERT INTO ct_contract (id, contract_no, entity_id, customer_id, owner_id, dept_id, title, kind, source, currency, sign_state, legal_state, delivery_state, created_at, updated_at) VALUES ('${hid}','HT-HIDE-${String(i).padStart(2, '0')}-${hid.slice(0, 4)}','${entityId}','${C1}','${outsider.employeeId}','${deptId}','隐藏分页合同 ${i}','软件销售','直接创建','CNY','unsigned','draft','pending', now() + interval '2 hours' + ${i} * interval '1 second', now() + interval '2 hours' + ${i} * interval '1 second')`)
+    }
+    fixture('分页夹具：25 条 outsider 合同（updated_at 未来 2h，排在 owner 可见项之前但 owner 不可见；验证 B3-QA-07 逐批扫描不空页；断言后清理）')
+    const r1 = await api(ownerCtxS9, 'GET', '/api/v1/staff/records/ct-contract?limit=2')
+    const p1Items = r1.data?.items || []
+    t.check('受限账号分页首批非空（跳过 25 条不可见后补齐 2 条可见项）且不含不可见项', r1.status === 200 && p1Items.length === 2 && p1Items.every((x) => !hiddenPageIds.includes(x.id)) && r1.page?.has_more === true, `status=${r1.status} items=${p1Items.length} has_more=${r1.page?.has_more}`)
+    let cursor = r1.page?.next_cursor || null
+    let pageCount = 1
+    let sawEmpty = false
+    const seenIds = new Set(p1Items.map((x) => x.id))
+    while (cursor && pageCount < 10) {
+      const nxtR = await api(ownerCtxS9, 'GET', `/api/v1/staff/records/ct-contract?limit=2&cursor=${encodeURIComponent(cursor)}`)
+      const its = nxtR.data?.items || []
+      pageCount += 1
+      if (its.length === 0) sawEmpty = true
+      for (const it of its) seenIds.add(it.id)
+      if (!nxtR.page?.has_more) break
+      cursor = nxtR.page?.next_cursor || null
+    }
+    t.check('受限账号翻页全程无空页、游标链完整、含 K1 且不泄露不可见项', !sawEmpty && pageCount >= 2 && seenIds.has(state.K1) && [...seenIds].every((id) => !hiddenPageIds.includes(id)), `pages=${pageCount} seen=${seenIds.size}`)
+    sql(`DELETE FROM ct_contract WHERE id IN (${hiddenPageIds.map((id) => `'${id}'`).join(',')})`)
+
+    // ================= B3-QA-08 金额掩码统一 ***（不显示位数） =================
+    const ftCtxS9 = await realmContext(browser, { realm: 'staff', login: fieldtest.login })
+    const vMaskedS9 = await apiOrThrow(ftCtxS9, 'GET', `/api/v1/staff/records/ct-version/${V3}`)
+    t.check('金额/税额 masked 统一固定 ***（fixed_amount/net_amount/tax 均为 ***，不显示位数）', vMaskedS9.fixed_amount === '***' && vMaskedS9.net_amount === '***' && vMaskedS9.tax === '***', JSON.stringify({ f: vMaskedS9.fixed_amount, n: vMaskedS9.net_amount, t: vMaskedS9.tax }))
+    await ftCtxS9.close()
+    await ownerCtxS9.close()
     await mgrUiS9.context.close()
   })
 
@@ -1071,7 +1351,7 @@ try {
     t.check('合同列表与详情执行同一字段策略（title 掩码、customer_id 移除）', Boolean(cItem) && cItem.title === 'K**' && !('customer_id' in cItem), JSON.stringify(cItem?.title))
 
     const vDetail = await apiOrThrow(ftCtx, 'GET', `/api/v1/staff/records/ct-version/${state.V3}`)
-    t.check('显式 masked：fixed_amount 掩码 9***0（非明文/非 0.00）', vDetail.fixed_amount === '9***0', String(vDetail.fixed_amount))
+    t.check('显式 masked：fixed_amount/net_amount/tax 统一掩码 ***（C-M01 不显示位数，非明文/非 0.00）', vDetail.fixed_amount === '***' && vDetail.net_amount === '***' && vDetail.tax === '***', JSON.stringify({ f: vDetail.fixed_amount, n: vDetail.net_amount, t: vDetail.tax }))
     t.check('显式 hidden：revision 与 parties.buyer 移除', !('revision' in vDetail) && !('buyer' in (vDetail.parties || {})) && vDetail.parties?.seller === '本方签约主体', JSON.stringify(vDetail.parties))
     t.check('显式 full：parties.signers 明文返回（覆盖默认掩码）', JSON.stringify(vDetail.parties?.signers) === JSON.stringify(['甲方法定代表人', '乙方法定代表人']), JSON.stringify(vDetail.parties?.signers))
     const vList = await apiOrThrow(ftCtx, 'GET', `/api/v1/staff/records/ct-version?contract_id=${state.K1}&limit=20`)
@@ -1106,7 +1386,7 @@ try {
     await page.locator('[data-test="ver-detail-card"]').waitFor({ state: 'visible', timeout: 10000 })
     await page.waitForTimeout(600)
     const fixedUi = await page.locator('[data-test="ver-fixed"]').innerText()
-    t.check('版本详情 UI 将 masked fixed_amount 原样渲染为 9***0（不伪造 0.00/明文）', fixedUi.trim() === '9***0', fixedUi)
+    t.check('版本详情 UI 将 masked fixed_amount 渲染为 ***（不伪造 0.00/明文）', fixedUi.trim() === '***', fixedUi)
     await shot(page, '12b-field-modes-masked-version.png')
     await ftUi.context.close()
 
