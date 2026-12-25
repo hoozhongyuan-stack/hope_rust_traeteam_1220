@@ -1,3 +1,4 @@
+pub mod mask;
 pub mod models;
 pub mod portal;
 pub mod query;
