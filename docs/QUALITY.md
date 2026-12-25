@@ -679,3 +679,171 @@ $ gh run view 51595339603 --json headSha,headBranch,conclusion,event
 $ python3 scripts/ci/check_docs.py   # 通过
 $ (cd docs/requirements && sha256sum -c SHA256SUMS.txt)   # 13/13 OK
 ```
+
+---
+
+## 15 B3 S1 模块 03 合同管理独立质量验收（不通过，5 项阻断；不可转「已验收」）
+
+> 验收日期：2026-12-25（北京时间）
+> 验收人：助理（按负责人本轮授权独立质量验收；只读审查，未修改任何实现、迁移、契约或前端代码，仅在三分支分别追加本节 `QUALITY.md`）
+> 验收对象：`b3/contract`=`76d2d13`（修复 `1e61734`）、`b3/frontend`=`d11332e`（合并 `76d2d13`/`26b03c4` 后复跑）、`b3/product`=`26b03c4`；基线 `origin/main`=`d8f85aa` 未被替换，三分支未合并 main、无 tag、未部署。
+> 验收依据：02 正式需求 §1/§5、SRS §19、数据库详细设计 03.01–03.12、API 接口详细设计 API-03-001～058、专项权限与状态机矩阵（模块 03 无 G 专项；按 DB/SM03xx/UI-03 口径）、SRS §19 页面交互、`PRODUCT.md` 3.4/5.5/6.8/6.9、`TECH.md` §15、`PROJECT.md` D-010。压测按指令未做。
+
+### 15.1 结论
+
+**不通过。当前不可转「已验收」，`docs/PROGRESS.md` 应保持「待验收」。** 核心表结构、58 接口、迁移回退、幂等首响应、If-Match 428/412、审批凭据一次性消费与复用拒绝、变更生成新版本/原版替代、字段策略裁剪与客户门户 scope/撤权、纯 org_admin/只读最小权限等主体能力经独立实测通过；但独立黑盒探针在真实 `hope-api` + 隔离 PostgreSQL 18 上确认 **5 项阻断**，其中两项直接违反 A1 双人复核与 §19 首款到账/成交门槛，另有一项状态机越权与一项商机成交金额与生效版本不一致：
+
+| 编号 | 等级 | 结论 | 摘要 |
+|---|---|---|---|
+| `B3-QA-01` | 高，阻断 | 未关闭 | 签署复核只校验“非合同经办人”，不校验“非登记人”；主管/协作人登记后可自复核，齐签亦只比对经办人 |
+| `B3-QA-02` | 高，阻断 | 未关闭 | 首款到账条件不校验 `receipt_id` 是否存在/金额，凭一份 ready 证明即可 `ready=true` 并生效、触发商机成交 |
+| `B3-QA-03` | 中高，阻断 | 未关闭 | 履约待办确认/重试不校验执行人归属，其他 `project_service` 可确认他人已领取任务；`conclusion` 可空完成（API-03-033 必填） |
+| `B3-QA-04` | 中，阻断 | 未关闭 | 变更生效生成新 active 版本（如 92,000）后，`crm_opportunity.won_amount` 仍为旧值 100,000，与 `TECH.md` §15.5 定义不符 |
+| `B3-QA-05` | 中，阻断 | 未关闭 | `API-03-003` 编制新版本遇到既有 `locked` 且 `sign_state=unsigned` 版本时自动 `void` 并释放报价占用，绕过主管换版 `API-03-016`/废止 `API-03-028` 的权限、处置依据与审批校验 |
+
+另有非阻断观察 5 项（15.5）。**§19 仅 S1 合同侧可证部分通过，跨批/顺延项一律不写成通过**（15.4）。
+
+### 15.2 已独立实测通过项与证据
+
+环境：全新独立 PostgreSQL 18.7 集群（`/tmp/b3qa-pg`，127.0.0.1:55435；`hope_migrator`/`hope_runtime` 分离）；Rust 1.100.1（`RUSTUP_TOOLCHAIN=stable`）编译 `b3/contract` 真实 `hope-api` 与 `hope-migrate`；`b3/frontend` 工作树 Node v22.23.4/pnpm 10.12.4（CI 为 Node 24，关键计数以本地实测与 CI 记录交叉核对）；真实 Chromium `/opt/google/chrome/chrome` + `playwright-core`（`/home/trae/preview-pw`）+ 真实 `hope-api` + Vite preview + Nuxt server。独立证据归档：`/home/trae/b3-qa-evidence/`（`e2e/e2e-results.json`、26 张截图、`probes/` 日志与探针脚本/夹具 SQL）。
+
+```text
+# 1) 分支与基线
+$ git rev-parse b3/contract b3/frontend b3/product
+76d2d1385c29ee1b9979d1bc905e7176ef578c78
+d11332e7983e49c00a1221d68426ddaa31b5f152
+26b03c4cc4ace65c7aa47e35be4f8f8d177f2712
+$ git merge-base --is-ancestor 1e61734 b3/contract && echo yes    # yes
+$ git merge-base --is-ancestor 76d2d13 b3/frontend && echo yes    # yes
+$ git merge-base --is-ancestor 26b03c4 b3/frontend && echo yes    # yes
+$ git ls-remote --tags origin | wc -l                              # 0
+
+# 2) Rust 门禁（b3/contract 76d2d13 工作树；隔离库）
+$ cargo fmt --all -- --check                                      # rc=0
+$ cargo clippy --workspace --all-targets --all-features -- -D warnings   # rc=0
+$ cargo test --workspace --all-features -- --test-threads=4       # rc=0
+# 单元 31（core 15 + contract 8 + crm 5 + iam 2 + settings 1）
+# 集成 32（b1_integration 8 + b2_integration 19 + b3_integration 5）= 63 passed, 0 failed
+# b3_integration 5 项：it_03_01~it_03_05 全 ok（含 it_15_04 回退、it_03_04 回退演练）
+
+# 3) 迁移/回退独立演练（全新 hope_b3_qa，不用测试夹具）
+$ hope-migrate migrate   # 连续两次均 migrations applied（幂等）
+$ hope-migrate check-separation
+migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0
+$ psql ... 迁移后：ct_tables=12 rules_total=396 rules_ct=176 rules_cms_site=13 rules_b2=169
+$ psql -f scripts/db/b3_contract_rollback.sql
+DELETE 176 / ALTER TABLE / DROP TABLE ×12 / DELETE 1
+$ psql ... 回退后：ct_tables_after=0 rules_total_after=220 rules_ct_after=0
+rules_cms_site_after=13 rules_b2_after=169 won_col_after=0
+$ hope-migrate migrate   # 重新迁移：ct_tables_remigrated=12 rules_ct_remigrated=176
+# 结论：回退不误删 B1 cms_site(13) / B2(169) 规则；重迁移恢复；账号分离 violations=0。
+
+# 4) Node 门禁（b3/frontend d11332e 工作树）
+$ pnpm install --frozen-lockfile      # Done（14.7s）
+$ pnpm -r typecheck                   # admin vue-tsc + web nuxi typecheck 通过 rc=0
+$ pnpm -r test
+# admin-web：22 文件 180 项通过；行覆盖 99.28% / 分支 93.33%
+# web：16 文件 156 项通过；All files 行覆盖 86.42%
+$ pnpm -r build                       # Nuxt 4 node-server + Vite 构建成功 rc=0
+
+# 5) 真实浏览器独立复跑（b3/frontend d11332e；全新库+真实 hope-api+Vite preview+Nuxt+Chromium）
+$ B3_API_BASE=http://localhost:18083 B3_UI_BASE=http://localhost:15174 B3_WEB_BASE=http://localhost:13001 \
+  B3_PG_HOST=127.0.0.1 B3_PG_PORT=55435 B3_PG_DB=hope_b3_ui B3_PG_USER=trae \
+  B3_PLAYWRIGHT_CORE=/home/trae/preview-pw/node_modules/playwright-core/index.mjs \
+  B3_CHROME_BIN=/opt/google/chrome/chrome B3_OUT_DIR=/tmp/b3qa-e2e-out \
+  node apps/admin-web/scripts/e2e-b3.mjs
+# FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
+# e2e-results.json：gitCommit=d11332e7983e49c00a1221d68426ddaa31b5f152，13/13，179 断言，30 夹具，26 截图
+```
+
+4 项通过证据摘要：
+
+1. **12 张表 / 58 接口 / 字段策略 / 门户**：`migrations/20261224001100_b3_contract.sql` 12 表字段名/类型与 DB 设计 03.01–03.12 逐表核对一致（`ct_effect_basis.claim_id` 无外键、`ct_event.history_id` 不建外键按 TECH B3-D-02/03 登记）；路由与 `records.rs`/`routes.rs` 挂载 API-03-001～058（含 12 类列表/详情 `03_0xx_FILTER/CURSOR/HIDDEN`）；真实 `it_03_05` 与 E2E S12/S11 验证默认掩码（`signer=甲**`、`parties.signers`、`facts.signer`）、自定义 `field_modes` full/masked/hidden、列表/详情一致、掩码禁回填、门户先 scope 后 field_modes（`amount hidden`、`title K**`、`contract_no` 掩码、`file_id` 掩码而 `binding_id` 明文）；独立黑盒探针（`/home/trae/b3-qa-evidence/probes/b3qa-probe.log`）：门户 scope `["body"]` 无 amount/无凭据；更新 `["body","amount","signature"]` 后返回 `amount="1000.00"`；`revoked_at` 置位后详情 `403 03_009_REVOKED`、凭据 `409 03_010_DISCLOSURE`、列表为空；未披露 404。
+2. **生效幂等 / 商机成交 / 分签 / 手工赢单**：`it_03_01`、E2E S07/S09 与代码核对：`ct_event.event_key=ct_contract:{id}:effect` + 合同行锁 `FOR UPDATE`，重复生效返回 `repeated=true`，不重复商机赢单/待办/分期事件/通知；分签按同商机全部 active 版本固定额累加（100,000→120,000）；`advance_stage` 仍拒绝 `outcome='won'`（`422 02_016_WON`）；B2 手工赢单拦截有效。商机变更后金额滞后见 B3-QA-04。
+3. **变更生效 / 审批消费 / If-Match**：`it_03_02`、E2E S09 与独立探针确认：变更送审携带 `sm0308-1-a03` 已通过审批单时一次性消费并进入 `signing`；`API-03-030` 同事务生成 `revision=原版+1`、`prior_id=原版`、active 新版本，原版 `replaced`，合同 `active_revision`/`ct_change.new_id` 更新；固定 100,000 + delta -8,000 → 新版本 92,000，未税 86,792.45 + 税 5,207.55 = 92,000，分期 50,000/30,000/12,000/0；重复生效 `repeated=true` 不重建版本/事件；旧版本冲突 `409 03_030_GUARD`；`ct_change` 两变更同基于 v2 后者被拒；审批单对象/动作/源版本不符、非申请人、复核人=申请人、复用均 `422` 且不消费；独立探针 If-Match：缺 `428 VERSION_REQUIRED`、旧 `412 STALE_VERSION`、当前版本进入业务校验（`422 03_020_EVIDENCE` 缺审批），全部 22 个动作/业务写函数均调用 `check_if_match(true)` 或版本校验。
+4. **最小权限 / 隔离**：独立探针：纯 `org_admin` 列表 `403 FORBIDDEN`、起草 `403`；`auditor` 列表 `200`（4 条可见）、写动作 `403`、PATCH `403`；跨主体详情 `404 03_048_HIDDEN`/跨主体起草 `403`（`it_03_03`）；其他销售列表为空/详情隐藏/动作 403；客户跨企业/跨站/成员站点撤销（`it_03_03`、E2E S11：C2 不可见 C1、站点授权失效 `409 03_008_PORTAL_CONTRACT`、撤权即时移除）；路径/门户外员工会话隔离 302/401。迁移 0001/0002/0010 核对：`org_admin` 无 `*` 通配、仅模板配置 5 条；176 条 `ct_*` 规则无通配；`sales` 显式 deny 主管/核验/交付动作；`auditor` 仅读；`customer_member` 仅门户只读。
+
+### 15.3 阻断项（复现步骤、预期、实测、影响与修复）
+
+#### B3-QA-01（高，阻断）双人复核只校验“非经办人”，非经办人登记后可自复核；齐签同口径
+
+- **位置**：`crates/contract/src/service.rs:1788-1794`（`check_signature` 仅 `employee == contract.owner_id` 拒绝 `approve/return`）、`:2117-2123`（齐签仅要求 `checked_by != contract.owner_id`）；`ct_party_sign` 无登记人字段，登记事件仅写 `ct_event`/审计 actor。
+- **预期**：02 正式需求 §1.3、SRS §19、`PRODUCT.md` 3.4.4/6.9.1（C-A01/C-A03/C-F06）：“登记人/上传人不得复核本人提交的记录”“复核人≠登记人”“双人复核由另一名有权限人员执行”；同人 `API-03-011 decision=approve` 必须拒绝，`checked_by` 不得写成登记人；齐签也必须确认复核人不是该记录登记人。
+- **实测（真实 `hope-api` + 隔离库，`b3qa-probe.log`）**：合同 A 经办人为 `qa_owner`；其主管 `qa_mgr`（`sales_manager`，非经办人，具备 `ct_version.sign`/`ct_party_sign.check`）调用 `API-03-004` 登记甲方签署件 → `200 partial`；随后**同一 `qa_mgr` 账号**调用 `API-03-011 decision=approve` → **`200 {"status":"signed","row_version":2}`**；DB `ct_party_sign.status=signed`、`checked_by=qa_mgr.employee_id`；`ct_event` 两条记录 `sign` 与 `sign_check` 的 `actor_id` 为同一账号。预期应为 `409 03_011_SIGN_STATE`/`403` 且 `checked_by IS NULL`。
+- **影响**：A1 双人复核可被主管或有效协作人（具备登记权限的非经办人）单人绕过；齐签校验也接受该自复核记录，签署归档的“双人”保证失效。现有测试/E2E S06 仅用“经办人本人登记后自复核”覆盖，未覆盖“非经办人登记后自复核”。
+- **复现**：全新库迁移/bootstap 后，以主管身份对下属合同调用 `POST /api/v1/staff/contract-versions/{id}/signatures`（`If-Match` 为版本 `row_version`），再以同一账号调用 `POST /api/v1/staff/signatures/{signature_id}/checks`（`decision=approve`、ready 文件、同版本 `If-Match`），均返回 200。
+- **修复与复验**：在 `ct_party_sign` 记录登记人（新增列需新迁移与回退；或同事务以 `ct_event`/审计 actor 反查并锁定）；`approve/return` 同时拒绝 `employee == 登记人` 与 `employee == owner_id`；齐签读取登记人并拒绝 `checked_by == 登记人`；前端按登记人禁用复核按钮。补集成负向（主管/协作人自登记自复核、齐签拒绝）与正向（另一名复核人通过）；重跑 Rust、E2E S06（新增非经办人自复核被拒断言）。
+
+#### B3-QA-02（高，阻断）首款到账条件未校验 `receipt_id`/金额即 `ready=true` 并可生效、触发成交
+
+- **位置**：`crates/contract/src/service.rs:1400-1453`（`evaluate_ready`：首款条件直接取 `effective_rule.first_amount` 作为 `ct_effect_basis.amount`，只要有该 basis 行且 `got >= req` 即满足）、`:1455-1543`（`verify_evidence`：`receipt_id` 可空，`amount` 固定写规则 `first_amount`，不校验收款凭据/金额/归属）、`:2779-2784`（生效前仅调用 `evaluate_ready`）。
+- **预期**：`PRODUCT.md` 6.8.1 C-N05、6.8.5 C-P01、6.8.7 §19.3 合同生效规则、02 正式需求 §1.3/§5.1：“首款到账需已认领预收款 `receipt_id`（B4 `fin_claim`，TBD-53）”；无 `receipt_id` 核验不得 `ready`，合同保持 `pending`、商机不 `won`；S1 至少应强制 `receipt_id` 存在（金额/归属/余额由 B4 夹具或后续接口校验），未满足前不得宣称首款条件通过。
+- **实测（真实 `hope-api` + 隔离库）**：合同 B `legal_state=pending`、`sign_state=signed`，版本生效条件 `events=["first_payment"]`、`first_amount=50000.00`。以 `finance` 账号调用 `API-03-005` `{condition_key:"first_payment", proof_id:<ready 文件>, receipt_id:null}` → **`200 {"ready":true}`**；随后 `API-03-019` 生效 → **`200 legal_state=active`**；DB 合同 `active/1`、商机 `opp2 state=won won_amount=100000.00`。预期缺 `receipt_id` 应 `422 03_005_BASIS` 或 `ready=false` 且 `API-03-019` `409 03_019_GUARD`。现有 `it_03_01` 仅以随机 UUID 作为 `receipt_id` 走“正向”，未断言缺 `receipt_id`/无效认领时不得生效。
+- **影响**：§19“已签待生效、首款尚未到账、商机未成交”核心口径失效；伪造/任意 ready 文件即可提前确认成交、生成履约待办与分期触发事实；`TECH.md` B3-D-03 称“与依据金额比对”实际未发生（amount 来自规则自身）。
+- **复现**：见上；`receipt_id:null` 仍 200。
+- **修复与复验**：首款条件（`is_first_payment_key`）无 `receipt_id` 时拒绝（`422 03_005_BASIS` 或 `ready=false`）；S1 不伪造 B4 校验：在 B4 `fin_claim` 就绪前将“首款到账正向”如实标为跨批未验/阻断，不得用随机 UUID 当已认领预收；补负向测试（缺 `receipt_id` → 不 ready/不生效/商机不 won）与 B4 夹具正向（有效 claim 金额/归属满足）；同步修正 `TECH.md` §15.5/B3-D-03 与 §19 验收表述。
+
+#### B3-QA-03（中高，阻断）履约待办确认/重试未校验执行人，且 `conclusion` 可空完成
+
+- **位置**：`crates/contract/src/service.rs:4032-4175`（`transition_job`）：`sm0311-1-a01` 校验占用（`job.owner_id` 非空且非本人则 409），但 `sm0311-1-a02/a03` 与 `sm0311-1-a07` 无 owner 校验；`a02/a03` 仅在 `evidence_ids` 为空且非 exempt 时要求 `conclusion`，带成功凭据即可空结论完成。
+- **预期**：矩阵 `SM0311-1-A01/A02/A03/A07` 办理资格均为“执行人”；API-03-032/033 `conclusion` 为必填（“办理结论与依据 字符串≤1000 是”）；`PRODUCT.md` 3.4.2/5.5.2 同。
+- **实测（真实 `hope-api` + 隔离库）**：`qa_proj1` 调用 `API-03-032` 领取 jobC → `200 running owner=proj1`；`qa_proj2`（另一 `project_service`，非 owner）调用 `API-03-033` `{conclusion:"", evidence_ids:[ready 文件]}` → **`200 {"state":"done","row_version":3}`**；DB job `state=done`、`owner_id` 仍为 `proj1`、`outcome` 保留 `proj1领取`。预期非执行人拒绝（`403/409 03_033_GUARD`），空 `conclusion` 拒绝（`422/409`）。
+- **影响**：任一 `project_service` 员工可代他人完成/重试待办并留空办理结论；违反执行人逐对象鉴权与 API-03-033 必填契约；待办完成会解锁合同完结（025），影响履约真实性。
+- **复现**：准备 pending `ct_delivery_job`，执行人 A `A01` 领取，执行人 B 携任一 ready 文件调用 `A02` 且 `conclusion=""`，返回 200。
+- **修复与复验**：`a02/a03/a07` 要求 `job.owner_id == Some(employee)`（未领取/占用情形按状态返回 `409 03_033_GUARD`/`03_032_GUARD`）；`a02/a03` 强制 `conclusion` 非空 1..=1000；补负向（其他执行人、空结论）与正向测试及 E2E S08 断言。
+
+#### B3-QA-04（中，阻断）变更生效后 `crm_opportunity.won_amount` 未随唯一 active 版本固定额重算
+
+- **位置**：`crates/contract/src/service.rs:3699-3955`（`transition_change` 生成新版本、替代旧版、更新合同 `active_revision`，但从未重算/更新 `crm_opportunity.won_amount` 或调用 `mark_opportunity_won_by_contract`）；`apply_effect` `:2933-2954` 才按 `SUM(active.fixed_amount)` 写入；`crates/crm/src/crm.rs:2063-2119`。
+- **预期**：`TECH.md` §15.5 第 1 条定义 `won_amount = 该商机下全部生效合同固定含税额之和`；02 正式需求 §1.4“变更净额…不能将新旧版本重复相加”、§19.2 减价 8,000 后合同额 92,000，关联商机成交金额应与当前生效版本一致（至少不保留旧整单 100,000）。
+- **实测（真实 `hope-api` + 隔离库）**：合同 D `active_revision=1`、`v1 active 100000.00`、商机 O3 `state=won won_amount=100000.00`；`API-03-006` 提交减免 `delta=-8000.00`、`impact.line_ids=[lD]` → 审批消费送审 `signing` → `API-03-030` 生效 `200`；DB：合同 `active_revision=2`，版本 `1:replaced:100000.00, 2:active:92000.00`，`ct_change new_id=v2`，但 **`crm_opportunity.won_amount` 仍为 `100000.00`**。预期应为 `92000.00`（增项变更同理应增加）。现有 `it_03_02`/E2E S09 未断言变更后商机金额。
+- **影响**：成交金额与合同生效版本脱节；减价/增补后商机与经营统计沿用旧整单额，违反“不得新旧重复相加/按净额”口径；与重放安全无关但属跨模块（合同→商机）一致性缺陷。
+- **复现**：合同存在 active 版本且商机已 won，提交负差额变更并生效后查询 `crm_opportunity.won_amount`。
+- **修复与复验**：`API-03-030` 生效事务内按商机重算当前全部 active 版本固定额（复用 `mark_opportunity_won_by_contract` 或等价 SQL），确保重复确认不重复累加；补正/负差额与同商机多合同（分签）组合测试；E2E S09 增商机 `won_amount` 断言。
+
+#### B3-QA-05（中，阻断）`API-03-003` 编制新版本自动 `void` 既有 `locked` 版本，绕过换版/废止权限与凭据校验
+
+- **位置**：`crates/contract/src/service.rs:738-782`（`create_version`：`prior.state == "locked"` 且 `contract.sign_state == "unsigned"` 时直接调用 `void_version_rows` 置 `void` 并释放 `ct_quote_use`，不要求主管角色、`reason` 处置依据 `evidence_ids`、`API-03-016` 换版或 `API-03-028` 废止审批）。
+- **预期**：矩阵 `SM0302-1-A03/A04` 换版=主管+未生效且原签件依法处置；`SM0303-1-A06/A07` 废止=主管+换版且有处置依据+按原单审批条件；`PRODUCT.md` 3.4.3“编制版本仅对草稿合同或允许改版阶段”“锁定版本需先换版或废止”；代码注释自身也写“锁定送签版本需先换版或废止后再编制新版本”。
+- **实测（静态+权限核对）**：`ct_contract.version` 默认授予 `sales`（`self_and_collab`）；`ct_version sm0303-1-a06/a07` 仅 `sales_manager` 且销售被显式 deny；但 `create_version` 对 `locked + unsigned` 的草稿合同直接放行并自动作废锁定版，经办销售无需主管/证据/审批即可令已审批锁定送审版作废、释放报价占用并新编草稿。与 `API-03-028` 需要证据+审批的行为不一致（可用现成模板/版本夹具复现：销售送审锁定后直接 `POST /contracts/{id}/versions` → 200，旧版 `void`）。
+- **影响**：状态机与最小权限旁路；已批准锁定版本可被经办人绕过主管换版/废止流程作废并重编，审计仅留新版本创建而不补换版/废止依据；报价占用释放不受控。
+- **修复与复验**：`create_version` 遇 `prior.state == "locked"` 一律 `409 03_003_GUARD`（要求先 `API-03-016` 换版或 `API-03-028` 废止，并在 `sign_state=unsigned` 时保留处置依据/主管校验）；对 `draft/review` 的自动覆盖按 A 口径在 TECH 明示；补负向测试（销售对 locked 版本编制新版本 → 409，旧版仍 locked、占用未释放）及换版/废止后正向。
+
+### 15.4 §19 分期、例外与规则实现/顺延核对（不得把顺延写成通过）
+
+| 范围 | 已实现并可证（S1） | 未实现/按批次顺延（不判通过） |
+|---|---|---|
+| §19.1 分期示例（`C-P01`） | S1 合同侧：`payment_terms` 合计=含税固定额 `422 03_003_PLAN`、`split_by_ratio` 50/30/15/5 及尾差入末期单测；生效写 `ct_event kind=installment_trigger`（生效期 50,000）与 3 条 `installment_pending`（30,000/15,000/5,000）、幂等 `notify(target=finance)` 与负责人 `desk_todo`；不写 `fin_*`/`perf_*`；`it_03_01` 断言数值与计数（实测 1 trigger/3 pending/1 notify/1 todo） | 事件 2–8 的应收/到账/核销/预收/开票/逾期（`fin_plan`/`fin_receivable`/`fin_claim`/`fin_allocation`/`fin_receipt`/`fin_invoice`）属 B4；上线/验收/质保节点由 S2/B4 触发；页面仅占位“—（B4 未接入）”。**仅判 S1 合同侧事实通过，§19.1 全表未通过** |
+| §19.2 例外（`C-P02`） | ① 减价 8,000：变更仅确认差额、新版本 92,000、原版 `replaced`、不写 `fin_*`（实测/E2E S09）；② 同客户多合同独立建档/版本金额不混算（架构/夹具支持；B3 分签累加另证）；③ 新增报表：草稿变更不改 active 版本/固定额、不写 `fin_*`；④ 上线凭据重复提交：重复生效 `repeated=true`，事件/待办按唯一键不重复（实测/E2E S07） | ① B4 调减应收/反核销/可退余额/退款/发票调整；② B4 跨合同到账分配（12,000/18,000，剩 7,000）；③ S3 工单缺陷/新需求区分与 B4 额外应收；④ S2 上线确认去重与 B4 应收调整；⑤ 客户账单异议属 B4 `UI-06-10`，S1 无接口/页面，**不判通过** |
+| §19.3 合同生效 | 签齐/指定日期/其他条件凭据校验；生效前 `legal_state=pending`、商机不 `won`；生效固定版次、`active_revision`、报价占用转 active、履约待办；重复生效幂等 | **首款到账条件未按门槛实现（B3-QA-02 阻断）**；首款认领/核销/财务计划 B4（TBD-53）；**本规则不通过** |
+| §19.3 签署方式/客户在线确认 | 线下签署归档（电子签约拒绝 `422 03_004_SIGNATURE`）；双人复核流程名义存在（正常另一员工可复核；同人经办人自复核被拒） | **非经办人登记后自复核可绕过（B3-QA-01 阻断）**；客户在线确认无接口（TBD-40，04 禁用并提示、E2E 无确认按钮）；验收在线确认归 S2；**本规则不通过** |
+| §19.3 合同与项目/验收/工单/维护权益 | 合同按明细生成 `ct_delivery_job`（唯一键幂等）；变更按差额/补充协议挂原合同不重复计整单；合同侧不伪造验收/权益结论 | 项目立项/任务/里程碑/验收 S2；工单受理/SLA/关闭/重开/评价 S3；维护权益/续费 B4；**仅 S1 合同侧边界通过，其余顺延** |
+| §19.3 应收与开票/对账/退款与调整 | 合同动作不写 `fin_*`/`perf_*`（静态检索 0 写入）；生效/变更/终止仅写事实与幂等通知/待办；页面 A4 文案扫描 0 “已收款/已到账/已核销/已开票”（E2E S07/S11） | 应收/开票/对账/退款/反核销/业绩调整均属 B4；S1 页面不显示已收款。财务侧规则**未验证、不判通过** |
+
+### 15.5 非阻断观察、残余与未测项
+
+- **B3-QA-06（中低，非阻断，建议修复）审计明文记录签署人**：独立探针 `sys_audit` `ct_party_sign.sign` 的 `changes.after.signer="甲签署人"`（`service.rs:1331-1340`），`crates/core/src/redact.rs` 敏感键未含 `signer`；`auditor` 拥有 `sys_audit list/read`，可读明文签署人，与合同响应默认掩码 `甲**` 口径不一致。未发现口令/令牌/证件号/银行卡/联系方式明文写入。建议审计统一脱敏签署人或只落 actors/不可逆标识。
+- **B3-QA-07（低，非阻断）列表分页按行鉴权前先 `LIMIT limit+1`**：`crates/contract/src/query.rs:292-340` 先取 `limit+1` 再逐行 `evaluate` 丢弃无权行，受限账号在混合可见数据下可能返回不足页/空页但 `has_more=true`（游标仍推进、不泄露数据）。建议在 SQL 加入主体/范围谓词或循环补齐后再分页；补混合权限分页测试。
+- **B3-QA-08（低，非阻断，口径差异）屏蔽金额保留首尾数字**：`crates/contract/src/mask.rs:46-50` 对 `fixed_amount` 掩码输出 `9***0`/`1***0`，与 `PRODUCT.md` 6.8.4 `C-M01`“不显示位数”字面不一致（`TECH.md` B3-D-16 已登记“保留首尾”）。未泄露完整值；需 02/03 统一文档或改为固定 `***`。
+- **B3-QA-09（低，非阻断）模板状态历史未落 `ct_event`/`sys_state_history`**：`transition_template`（`service.rs:1914-1998`）仅写 `sys_audit` 并回传 `history_id`，无 `ct_event`；`sys_state_history` 未建（TECH B3-D-02 登记）。`C-N02` 期望 `sys_state_history` 记录 A01/A02，后续建表时需补映射或明确以审计为唯一轨迹。
+- **B3-QA-10（低，非阻断）04 联调证据可追溯性与可复现性**：共享 `/home/trae/b3-frontend-evidence/e2e-results.json` 记 `gitCommit=7171c0b`，但 `7171c0b` 脚本仅 148 个 `t.check`，179 条断言与 `ea1fffd` 一致；`ea1fffd` 同时改了 `apps/web/app/pages/portal/contracts/[id].vue`、`apps/web/shared/utils/contract-portal.ts` 两处生产代码与 e2e 脚本，故 `gitCommit` 不能证明执行树；独立复跑在本轮 `d11332e` 干净工作树 13/13、179 断言通过（证据 `/home/trae/b3-qa-evidence/e2e/`）。另：脚本在 127.0.0.1 下 Playwright APIRequestContext 对 `Secure` Cookie 不发（`set-cookie` 带 `Secure`），本轮以 `localhost` 三基址复跑全过；`B3_PLAYWRIGHT_CORE` 指向目录会因辅助函数直接 `import` 目录报 `ERR_UNSUPPORTED_DIR_IMPORT`（应指向 `index.mjs`）。建议 04 固化干净提交号、三基址同 host、环境变量说明与默认路径。
+- **残余边界（随 04/03 登记，不阻断本结论）**：客户在线确认合同无接口（TBD-40，04 禁用并提示、E2E 验证无确认/拒签按钮）；电签未启用；`API-15-010` 客户下载属 B6；披露收回无 HTTP 接口（TBD-49，04 禁用、后端撤权即时生效）；`ct_member` 写入口未提供；审批中心 B5 创建/决定接口未提供（本批以 `wf_instance` 夹具验证消费侧）；`ct_version` 版本列表投影不含 `fixed_amount/parties`（按契约仅详情携带）。
+- **未测/限制**：按指令未做压测；未做动态渗透、性能/备份恢复/离线安装；本地 Node 22 与 CI Node 24 不同，Node 关键计数以本地实测与 04 CI 记录交叉核对；真实浏览器证据为本轮独立复跑（`/home/trae/b3-qa-evidence/e2e/`），未覆盖 04 共享目录。
+
+### 15.6 最小修复集、复验条件与状态建议
+
+**最小修复集（仅以下 5 项阻断关闭后方可复验；不改范围）**：
+1. `B3-QA-01`：签署复核绑定登记人并拒绝自复核（主管/协作人/经办人），齐签同步校验登记人；前端按登记人禁用；新增正负向测试与 E2E S06 断言。
+2. `B3-QA-02`：首款条件缺 `receipt_id` 不得 `ready`/生效；B4 未提供前首款正向如实标阻断/夹具待验，不以随机 UUID 当已认领预收；补负向与 B4 夹具正向；修正 TECH §15.5/B3-D-03、§19.3 表述。
+3. `B3-QA-03`：履约待办 A02/A03/A07 校验 `owner_id==执行人`，A02/A03 强制 `conclusion` 非空；补负向/正向测试与 E2E S08。
+4. `B3-QA-04`：变更生效同事务重算商机 `won_amount`（正/负差额、分签多合同、重复确认幂等）；补集成测试与 E2E S09 断言。
+5. `B3-QA-05`：`create_version` 不得自动作废 `locked` 版本，统一要求 `API-03-016`/`API-03-028` 主管/证据/审批路径；补负向测试。
+6. 非阻断项随修复一并处理/登记：B3-QA-06 审计签署人脱敏、B3-QA-07 分页可见性、B3-QA-08 掩码口径与文档统一、B3-QA-09 模板历史轨迹、B3-QA-10 04 证据提交号与复跑说明；同步更新 `TECH.md`/`PRODUCT.md`/`PROGRESS.md`（不由本轮验收人改实现/契约/台账状态）。
+
+**复验条件**：
+1. `b3/contract`、`b3/frontend`、`b3/product` 提交上述修复并在三分支分别回填本记录与复验结论；CI 四任务（文档/Rust/迁移分离/Node）`success`。
+2. 本地独立复跑：`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace --all-features` 全绿（63 + 新增）；迁移两次幂等与 `b3_contract_rollback.sql` 演练继续断言 B1 `cms_site=13`/B2 规则不变；`pnpm -r typecheck/test/build` 通过；真实浏览器 E2E 在最终干净提交上 13/13（扩充 S06/S07/S08/S09 与新增版本旁路断言）并保存可核验 JSON/截图。
+3. 复验时逐项重跑本文件 15.3 的 5 个探针场景，确认拒绝码/状态与 DB 不变；并保持 15.2 全部已通过项无回归；`§19.1/19.2/19.3` 表按实测更新，跨批/顺延项继续不得写成通过。
+4. 未获负责人另行批准前：不得合并 `main`、不得打 tag、不得部署/生产操作、不得压测；复验通过前 `docs/PROGRESS.md` B3 S1 保持「待验收」，不得转「已验收」。
+
+**当前状态建议**：B3 S1「待验收」保持；**不通过，不可转「已验收」**。本记录随本轮提交单独追加于 `b3/contract`、`b3/frontend`、`b3/product` 三处 `docs/QUALITY.md`（不改实现代码）。
