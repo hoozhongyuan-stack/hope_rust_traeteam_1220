@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, Method, Request};
 use chrono::{DateTime, TimeZone, Utc};
 use hope_api::routes;
 use hope_api::state::AppState;
-use hope_core::{Config, FixedClock};
+use hope_core::{Clock, Config, FixedClock};
 use hope_db::bootstrap::{BootstrapParams, bootstrap_admin};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -177,6 +177,7 @@ struct TestEnv {
     admin_url: String,
     db_name: String,
     now: DateTime<Utc>,
+    clock: Arc<FixedClock>,
     admin_account_id: Uuid,
     admin_employee_id: Uuid,
     entity_id: Uuid,
@@ -291,6 +292,7 @@ impl TestEnv {
             admin_url,
             db_name,
             now,
+            clock,
             admin_account_id: boot.account_id,
             admin_employee_id: boot.employee_id,
             entity_id: boot.entity_id,
@@ -3104,5 +3106,741 @@ async fn it_05_09_scope_reverify_revision_and_negative_paths() {
         .await
         .unwrap();
     assert_eq!(td_rows, 2, "命中最新 covered 不再新增 revision");
+    env.cleanup().await;
+}
+
+async fn stop_reply_clock_with_public_reply(env: &TestEnv, worker: &StaffFixture, ticket_id: Uuid) {
+    let rv = row_version(env, "svc_ticket", ticket_id).await;
+    let resp = call(
+        env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{ticket_id}/messages"),
+        Some(json!({"visibility": "public", "body": "已收到工单，正在排查", "file_ids": null})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "staff public reply: {}", resp.body);
+    let reply_status: String = sqlx::query_scalar(
+        "SELECT status FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'reply' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(ticket_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(reply_status, "stopped", "对客有效回复应停止首响钟");
+}
+
+async fn create_portal_ticket_id(
+    env: &TestEnv,
+    cookie: &str,
+    category_id: Uuid,
+    title: &str,
+    urgency: &str,
+) -> Uuid {
+    let resp = portal_call(
+        env,
+        cookie,
+        Method::POST,
+        "/api/v1/portal/tickets",
+        Some(json!({"category_id": category_id, "title": title, "details": "系统提示 502 无法访问", "urgency": urgency})),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "portal create: {}", resp.body);
+    Uuid::parse_str(resp.data()["id"].as_str().unwrap()).unwrap()
+}
+
+type ClockRow = (
+    String,
+    i64,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
+async fn resolve_clock_row(env: &TestEnv, ticket_id: Uuid) -> ClockRow {
+    sqlx::query_as(
+        "SELECT status, spent_seconds, warn_at, due_at, breach_at FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(ticket_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// IT-05-10：SLA 统一时间账户（暂停排除、等待客户冻结、Worker 不误报）—— B3-S3-QA-01/02/03
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_05_10_sla_time_account_pause_verifying_and_worker() {
+    let env = TestEnv::setup().await; // 2026-01-05 周一 10:00 北京时间
+    let svc = create_staff(&env, "svc", "project_service").await;
+    let worker = create_staff(&env, "worker", "project_service").await;
+    let (group_id, category_id, _) = setup_defs(&env, &svc, &worker, false).await;
+    let customer_id = Uuid::new_v4();
+    let (_, _, cookie) = create_customer_member(
+        &env,
+        &format!("buyer-{}", env.suffix),
+        customer_id,
+        &[],
+        false,
+    )
+    .await;
+    let _contact_id = seed_contact(&env, customer_id).await;
+    let (contract_id, _vid, line_id) = seed_contract(
+        &env,
+        customer_id,
+        json!({"quota": 10, "unit": "count"}),
+        json!({"allow_pause": true}),
+    )
+    .await;
+    let solve_target = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap(); // 周一 18:00 CST
+
+    // ---- 探针 1：暂停跨 2 服务小时恢复后 spent=0，due 不缩短（P2 解决 8 服务小时）----
+    let t1 = create_portal_ticket_id(&env, &cookie, category_id, "暂停零耗时探针", "P2").await;
+    goto_working(&env, &svc, &worker, t1, contract_id, line_id, group_id).await;
+    stop_reply_clock_with_public_reply(&env, &worker, t1).await;
+    let (_, _, _, due0, _) = resolve_clock_row(&env, t1).await;
+    assert_eq!(due0, Some(solve_target), "P2 解决钟初始到期=周一 18:00 CST");
+    let rv = row_version(&env, "svc_ticket", t1).await;
+    let a3 = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{t1}/sm0505-1-a03"),
+        Some(action_body("等待客户补充")),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(a3.status, 200, "A03 pause: {}", a3.body);
+    let (status, spent, _, due_paused, _) = resolve_clock_row(&env, t1).await;
+    assert_eq!(status, "paused");
+    assert_eq!(spent, 0);
+    assert_eq!(due_paused, Some(solve_target), "暂停时到期冻结不变");
+    let open_pause: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT kind, ends_at FROM svc_pause WHERE clock_id = (SELECT id FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1) ORDER BY starts_at DESC LIMIT 1",
+    )
+    .bind(t1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(open_pause.0, "input");
+    assert!(open_pause.1.is_none(), "暂停区段进行中");
+    // 推进 2 服务小时（10:00→12:00），暂停中已耗保持 0、到期冻结
+    env.clock.advance(chrono::Duration::minutes(120));
+    let (status, spent, _, due_paused, _) = resolve_clock_row(&env, t1).await;
+    assert_eq!(status, "paused");
+    assert_eq!(spent, 0, "暂停区段不得累计已耗");
+    assert_eq!(due_paused, Some(solve_target), "等待期间到期保持冻结");
+    // 负向：暂停中即使 due_at 已过，Worker 也不写 breach_at / 不生成升级待办
+    let clock_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(t1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE svc_clock SET due_at = $2 WHERE id = $1")
+        .bind(clock_id)
+        .bind(env.clock.now() - chrono::Duration::seconds(1))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    hope_ticket::worker::run_ticket_worker(&env.pool, env.clock.now())
+        .await
+        .expect("worker while paused");
+    let (_, _, _, _, breach_paused) = resolve_clock_row(&env, t1).await;
+    assert!(
+        breach_paused.is_none(),
+        "paused 且 due_at 已过不得写 breach_at"
+    );
+    let breach_todo: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_breach'",
+    )
+    .bind(t1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(breach_todo, 0, "paused 不得生成升级待办");
+    // 客户补充恢复：spent=0，due=恢复时刻 + 完整 8 服务小时（周二 11:00 CST）
+    let rv = row_version(&env, "svc_ticket", t1).await;
+    let sup = portal_call(
+        &env,
+        &cookie,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1}/messages"),
+        Some(json!({"kind": "supplement", "body": "补充材料", "file_ids": null})),
+        Some(rv),
+        None,
+    )
+    .await;
+    assert_eq!(sup.status, 200, "supplement: {}", sup.body);
+    assert_eq!(sup.data()["status"], "working");
+    let (status, spent, _, due_resumed, _) = resolve_clock_row(&env, t1).await;
+    assert_eq!(status, "running");
+    assert_eq!(spent, 0, "暂停 2 服务小时恢复后 spent_seconds=0");
+    assert_eq!(
+        due_resumed,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 3, 0, 0).unwrap()),
+        "恢复后到期=12:00 CST + 8 服务小时=周二 11:00 CST"
+    );
+    let pause_closed: (Option<DateTime<Utc>>, i64) = sqlx::query_as(
+        "SELECT ends_at, excluded_seconds FROM svc_pause WHERE clock_id = $1 ORDER BY starts_at DESC LIMIT 1",
+    )
+    .bind(clock_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pause_closed.0,
+        Some(Utc.with_ymd_and_hms(2026, 1, 5, 4, 0, 0).unwrap())
+    );
+    assert_eq!(pause_closed.1, 7200, "暂停区段单列 2 服务小时");
+
+    // ---- 探针 1b：暂停前已有耗时保留，不因恢复被额外累加 ----
+    let t1b = create_portal_ticket_id(&env, &cookie, category_id, "暂停保留前段耗时", "P2").await;
+    goto_working(&env, &svc, &worker, t1b, contract_id, line_id, group_id).await;
+    stop_reply_clock_with_public_reply(&env, &worker, t1b).await;
+    env.clock.advance(chrono::Duration::minutes(30)); // 12:00→12:30 CST
+    let rv = row_version(&env, "svc_ticket", t1b).await;
+    let a3b = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{t1b}/sm0505-1-a03"),
+        Some(action_body("等待客户补充")),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(a3b.status, 200, "A03 pause b: {}", a3b.body);
+    let (_, spent_paused, _, due_paused, _) = resolve_clock_row(&env, t1b).await;
+    assert_eq!(spent_paused, 1800, "暂停时结算 30 分钟服务耗时");
+    assert_eq!(
+        due_paused,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 3, 0, 0).unwrap()),
+        "暂停时到期冻结在周二 11:00 CST"
+    );
+    env.clock.advance(chrono::Duration::minutes(120)); // 12:30→14:30 CST
+    let rv = row_version(&env, "svc_ticket", t1b).await;
+    let supb = portal_call(
+        &env,
+        &cookie,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t1b}/messages"),
+        Some(json!({"kind": "supplement", "body": "补充材料 b", "file_ids": null})),
+        Some(rv),
+        None,
+    )
+    .await;
+    assert_eq!(supb.status, 200, "supplement b: {}", supb.body);
+    let (status, spent_resumed, _, due_resumed, _) = resolve_clock_row(&env, t1b).await;
+    assert_eq!(status, "running");
+    assert_eq!(spent_resumed, 1800, "暂停时段不计入，保留前段 30 分钟");
+    assert_eq!(
+        due_resumed,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 5, 0, 0).unwrap()),
+        "14:30 CST 剩余 7.5 服务小时 → 周二 13:00 CST"
+    );
+
+    // ---- 探针 3：verifying 等待客户停表冻结；到期不误报；退回后剩余时限不被吞 ----
+    let t3 =
+        create_portal_ticket_id(&env, &cookie, category_id, "等待客户确认暂止探针", "P2").await;
+    goto_working(&env, &svc, &worker, t3, contract_id, line_id, group_id).await;
+    stop_reply_clock_with_public_reply(&env, &worker, t3).await;
+    env.clock.advance(chrono::Duration::minutes(20)); // 14:30→14:50 CST
+    let rv = row_version(&env, "svc_ticket", t3).await;
+    let sol = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{t3}/solutions"),
+        Some(json!({"cause": "配置错误", "solution": "修正配置", "verification": "验证通过", "proof_id": null, "release_id": null})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(sol.status, 200, "solution: {}", sol.body);
+    let solution_id = Uuid::parse_str(sol.data()["solution_id"].as_str().unwrap()).unwrap();
+    let (status, spent_verify, _, due_verify, _) = resolve_clock_row(&env, t3).await;
+    assert_eq!(status, "verifying");
+    assert_eq!(spent_verify, 1200, "提交方案结算 20 分钟服务耗时");
+    assert_eq!(
+        due_verify,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 5, 30, 0).unwrap()),
+        "提交方案时到期冻结在周二 13:30 CST"
+    );
+    let verify_pause: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT kind, ends_at FROM svc_pause WHERE clock_id = (SELECT id FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1) ORDER BY starts_at DESC LIMIT 1",
+    )
+    .bind(t3)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(verify_pause.0, "verify", "等待客户确认时段单列 svc_pause");
+    assert!(verify_pause.1.is_none());
+    let verify_clock_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(t3)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    env.clock.advance(chrono::Duration::minutes(120)); // 14:50→16:50 CST，等待 2 服务小时
+    let (status, spent_frozen, _, due_frozen, _) = resolve_clock_row(&env, t3).await;
+    assert_eq!(status, "verifying");
+    assert_eq!(spent_frozen, 1200, "等待客户期间停表");
+    assert_eq!(
+        due_frozen,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 5, 30, 0).unwrap()),
+        "等待期间到期冻结"
+    );
+    // 负向：verifying 即使 due_at 已过也不写 breach_at / 不生成升级待办
+    sqlx::query("UPDATE svc_clock SET due_at = $2 WHERE id = $1")
+        .bind(verify_clock_id)
+        .bind(env.clock.now() - chrono::Duration::seconds(1))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    hope_ticket::worker::run_ticket_worker(&env.pool, env.clock.now())
+        .await
+        .expect("worker while verifying");
+    let (_, _, _, _, breach_verify) = resolve_clock_row(&env, t3).await;
+    assert!(
+        breach_verify.is_none(),
+        "verifying 且 due_at 已过不得写 breach_at"
+    );
+    let verify_breach_todo: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_breach'",
+    )
+    .bind(t3)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(verify_breach_todo, 0, "verifying 不得生成升级待办");
+    // 客户退回：保留等待前 20 分钟已耗，剩余 7 小时 40 分继续（16:50 CST → 周二 15:30 CST）
+    let rv = row_version(&env, "svc_ticket", t3).await;
+    let fb = portal_call(
+        &env,
+        &cookie,
+        Method::POST,
+        &format!("/api/v1/portal/tickets/{t3}/feedback"),
+        Some(json!({"solution_id": solution_id, "resolved": false, "reason": "仍未解决"})),
+        Some(rv),
+        None,
+    )
+    .await;
+    assert_eq!(fb.status, 200, "feedback return: {}", fb.body);
+    assert_eq!(fb.data()["status"], "working");
+    let (status, spent_ret, _, due_ret, breach_ret) = resolve_clock_row(&env, t3).await;
+    assert_eq!(status, "running");
+    assert_eq!(spent_ret, 1200, "等待客户 2 服务小时不计入已耗");
+    assert_eq!(
+        due_ret,
+        Some(Utc.with_ymd_and_hms(2026, 1, 6, 7, 30, 0).unwrap()),
+        "退回后剩余 7h40m：16:50 CST → 周二 15:30 CST"
+    );
+    assert!(breach_ret.is_none(), "退回不得误报超时");
+    let verify_pause_closed: (Option<DateTime<Utc>>, i64) = sqlx::query_as(
+        "SELECT ends_at, excluded_seconds FROM svc_pause WHERE clock_id = $1 ORDER BY starts_at DESC LIMIT 1",
+    )
+    .bind(verify_clock_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(verify_pause_closed.0, Some(env.clock.now()));
+    assert_eq!(
+        verify_pause_closed.1, 7200,
+        "等待客户确认时段单列 2 服务小时"
+    );
+    // 退回后再跑 Worker 不误报（剩余时限未耗尽）
+    hope_ticket::worker::run_ticket_worker(&env.pool, env.clock.now())
+        .await
+        .expect("worker after return");
+    let (_, _, _, _, breach_after_return) = resolve_clock_row(&env, t3).await;
+    assert!(
+        breach_after_return.is_none(),
+        "退回后剩余时限未耗尽不得超时"
+    );
+
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-05-11：SLA 回归（P1–P4 阈值、80% 预警、合同日历优先、3 工作日自动关闭、1 秒边界）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_05_11_sla_regression_thresholds_warn_calendar_auto_close_boundary() {
+    let env = TestEnv::setup().await; // 周一 10:00 北京时间
+    let svc = create_staff(&env, "svc", "project_service").await;
+    let worker = create_staff(&env, "worker", "project_service").await;
+    let (group_id, category_id, _) = setup_defs(&env, &svc, &worker, false).await;
+    let customer_id = Uuid::new_v4();
+    let (_, _, cookie) = create_customer_member(
+        &env,
+        &format!("buyer-{}", env.suffix),
+        customer_id,
+        &[],
+        false,
+    )
+    .await;
+    let contact_id = seed_contact(&env, customer_id).await;
+
+    // 1) P1–P4 标准阈值与 80% 预警率固定
+    let rules: Vec<(String, i32, i32, f64, bool)> = sqlx::query_as(
+        "SELECT priority, reply_minutes, resolve_minutes, warn_rate::float8, allow_pause FROM svc_sla_rule WHERE policy = 'standard' AND revision = 1 ORDER BY priority",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rules,
+        vec![
+            ("P1".to_string(), 15, 240, 0.80, false),
+            ("P2".to_string(), 30, 480, 0.80, false),
+            ("P3".to_string(), 120, 1080, 0.80, false),
+            ("P4".to_string(), 240, 2700, 0.80, false),
+        ]
+    );
+    // 周一 10:00 CST 建单：双钟 warn_at(80%)/due_at 与独立标准工作日算法一致
+    let cst = |day: u32, hour: u32, min: u32| -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, day, hour - 8, min, 0)
+            .unwrap()
+    };
+    type SlaExpect = (
+        &'static str,
+        (DateTime<Utc>, DateTime<Utc>),
+        (DateTime<Utc>, DateTime<Utc>),
+    );
+    let expected: [SlaExpect; 4] = [
+        (
+            "P1",
+            (cst(5, 10, 12), cst(5, 10, 15)),
+            (cst(5, 13, 12), cst(5, 14, 0)),
+        ),
+        (
+            "P2",
+            (cst(5, 10, 24), cst(5, 10, 30)),
+            (cst(5, 16, 24), cst(5, 18, 0)),
+        ),
+        (
+            "P3",
+            (cst(5, 11, 36), cst(5, 12, 0)),
+            (cst(6, 15, 24), cst(7, 10, 0)),
+        ),
+        (
+            "P4",
+            (cst(5, 13, 12), cst(5, 14, 0)),
+            (cst(9, 10, 0), cst(12, 10, 0)),
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (priority, (reply_warn, reply_due), (resolve_warn, resolve_due)) in expected {
+        let (t, _) = create_ticket_staff(
+            &env,
+            &svc,
+            customer_id,
+            contact_id,
+            category_id,
+            &format!("阈值-{priority}"),
+            priority,
+        )
+        .await;
+        ids.push((priority, t));
+        for (clock_type, expect_warn, expect_due) in [
+            ("reply", reply_warn, reply_due),
+            ("resolve", resolve_warn, resolve_due),
+        ] {
+            let row: (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+                "SELECT warn_at, due_at FROM svc_clock WHERE ticket_id = $1 AND clock_type = $2 ORDER BY round_no DESC, revision DESC LIMIT 1",
+            )
+            .bind(t)
+            .bind(clock_type)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+            assert!(
+                (row.0.unwrap() - expect_warn).num_seconds().abs() <= 1,
+                "{priority} {clock_type} warn_at 偏差: {:?} vs {expect_warn}",
+                row.0
+            );
+            assert!(
+                (row.1.unwrap() - expect_due).num_seconds().abs() <= 1,
+                "{priority} {clock_type} due_at 偏差: {:?} vs {expect_due}",
+                row.1
+            );
+        }
+    }
+
+    // 2) 80% 预警生成主办/主管待办且未误升级；1 秒超时边界：到期前 1s 不触发、到期即触发
+    let p2_ticket = ids.iter().find(|(p, _)| *p == "P2").unwrap().1;
+    let p2_resolve: Uuid = sqlx::query_scalar(
+        "SELECT id FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE svc_clock SET warn_at = $2, due_at = $3 WHERE id = $1")
+        .bind(p2_resolve)
+        .bind(env.now - chrono::Duration::minutes(1))
+        .bind(env.now + chrono::Duration::hours(1))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    hope_ticket::worker::run_ticket_worker(&env.pool, env.now)
+        .await
+        .expect("worker warn");
+    let warn_todo: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_warn'",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(warn_todo, 1, "80% 预警生成待办");
+    let breach_todo0: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_breach'",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(breach_todo0, 0, "80% 预警不得误升级");
+    hope_ticket::worker::run_ticket_worker(&env.pool, env.now)
+        .await
+        .expect("worker warn rerun");
+    let warn_todo2: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_warn'",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(warn_todo2, 1, "80% 预警幂等");
+    let boundary = env.now + chrono::Duration::minutes(10);
+    sqlx::query("UPDATE svc_clock SET warn_at = $2, due_at = $3, breach_at = NULL WHERE id = $1")
+        .bind(p2_resolve)
+        .bind(env.now - chrono::Duration::minutes(1))
+        .bind(boundary)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    hope_ticket::worker::run_ticket_worker(&env.pool, boundary - chrono::Duration::seconds(1))
+        .await
+        .expect("worker before boundary");
+    let breach_before: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT breach_at FROM svc_clock WHERE id = $1")
+            .bind(p2_resolve)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(breach_before.is_none(), "到期前 1 秒不得触发超时");
+    hope_ticket::worker::run_ticket_worker(&env.pool, boundary)
+        .await
+        .expect("worker at boundary");
+    let breach_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT breach_at FROM svc_clock WHERE id = $1")
+            .bind(p2_resolve)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(breach_at, Some(boundary), "到期即触发超时（1 秒边界）");
+    let breach_todo: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_breach'",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(breach_todo >= 1, "超时升级待办生成");
+    hope_ticket::worker::run_ticket_worker(&env.pool, boundary + chrono::Duration::seconds(1))
+        .await
+        .expect("worker breach rerun");
+    let breach_todo2: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'svc_ticket' AND object_id = $1 AND node_key = 'svc_resolve_breach'",
+    )
+    .bind(p2_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(breach_todo2, breach_todo, "超时升级幂等");
+
+    // 3) 合同服务日历与时限优先（10:00–16:00、P2 首响 60 分/解决 180 分），受理重基
+    let cal_customer = Uuid::new_v4();
+    let cal_contact = seed_contact(&env, cal_customer).await;
+    let (cal_ticket, _) = create_ticket_staff(
+        &env,
+        &svc,
+        cal_customer,
+        cal_contact,
+        category_id,
+        "合同日历优先",
+        "P2",
+    )
+    .await;
+    let terms = json!({
+        "allow_pause": true,
+        "calendar": {
+            "timezone": "Asia/Shanghai",
+            "week_plan": [
+                {"weekday":1,"start":"10:00","end":"16:00"},
+                {"weekday":2,"start":"10:00","end":"16:00"},
+                {"weekday":3,"start":"10:00","end":"16:00"},
+                {"weekday":4,"start":"10:00","end":"16:00"},
+                {"weekday":5,"start":"10:00","end":"16:00"}
+            ]
+        },
+        "sla": {"P2": {"reply_minutes": 60, "resolve_minutes": 180}}
+    });
+    let (cal_contract, cal_vid, cal_line) = seed_contract(
+        &env,
+        cal_customer,
+        json!({"quota": 5, "unit": "count"}),
+        terms,
+    )
+    .await;
+    let _ = cal_vid;
+    let rv = row_version(&env, "svc_ticket", cal_ticket).await;
+    let scope = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{cal_ticket}/scopes"),
+        Some(json!({"contract_id": cal_contract, "right_id": cal_line, "reason": "合同权益核实"})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(scope.status, 200, "scope: {}", scope.body);
+    let rv = row_version(&env, "svc_ticket", cal_ticket).await;
+    let acc = call(
+        &env,
+        &svc.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/svc-ticket/{cal_ticket}/sm0505-1-a01"),
+        Some(action_body("受理")),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(acc.status, 200, "accept: {}", acc.body);
+    for (clock_type, due_hour, warn_hour_min) in [
+        ("reply", 11u32, (10u32, 48u32)),
+        ("resolve", 13u32, (12u32, 24u32)),
+    ] {
+        let row: (Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, i32, i32) = sqlx::query_as(
+            "SELECT warn_at, due_at, COALESCE(calendar_snapshot->>'source',''), COALESCE((calendar_snapshot->'rule'->>'reply_minutes')::int, 0), COALESCE((calendar_snapshot->'rule'->>'resolve_minutes')::int, 0) FROM svc_clock WHERE ticket_id = $1 AND clock_type = $2 ORDER BY round_no DESC, revision DESC LIMIT 1",
+        )
+        .bind(cal_ticket)
+        .bind(clock_type)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.2, "contract", "合同日历优先 source=contract");
+        assert_eq!(row.3, 60);
+        assert_eq!(row.4, 180);
+        assert_eq!(
+            row.1,
+            Some(
+                Utc.with_ymd_and_hms(2026, 1, 5, due_hour - 8, 0, 0)
+                    .unwrap()
+            ),
+            "{clock_type} 合同时限到期"
+        );
+        let expect_warn = Utc
+            .with_ymd_and_hms(2026, 1, 5, warn_hour_min.0 - 8, warn_hour_min.1, 0)
+            .unwrap();
+        assert_eq!(row.0, Some(expect_warn), "{clock_type} 合同 80% 预警");
+    }
+
+    // 4) 3 工作日自动关闭期限、到期前 1 秒不关闭、到期即关闭、幂等重入
+    let close_customer = Uuid::new_v4();
+    let close_contact = seed_contact(&env, close_customer).await;
+    let (close_contract, _cv, close_line) = seed_contract(
+        &env,
+        close_customer,
+        json!({"quota": 5, "unit": "count"}),
+        json!({}),
+    )
+    .await;
+    let (close_ticket, _) = create_ticket_staff(
+        &env,
+        &svc,
+        close_customer,
+        close_contact,
+        category_id,
+        "自动关闭边界",
+        "P2",
+    )
+    .await;
+    goto_working(
+        &env,
+        &svc,
+        &worker,
+        close_ticket,
+        close_contract,
+        close_line,
+        group_id,
+    )
+    .await;
+    stop_reply_clock_with_public_reply(&env, &worker, close_ticket).await;
+    let rv = row_version(&env, "svc_ticket", close_ticket).await;
+    let sol = call(
+        &env,
+        &worker.token,
+        Method::POST,
+        &format!("/api/v1/staff/tickets/{close_ticket}/solutions"),
+        Some(json!({"cause": "原因", "solution": "方案", "verification": "验证", "proof_id": null, "release_id": null})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(sol.status, 200, "solution: {}", sol.body);
+    let solution_id = Uuid::parse_str(sol.data()["solution_id"].as_str().unwrap()).unwrap();
+    let close_due = DateTime::parse_from_rfc3339(sol.data()["close_due"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    // 周一 10:00 CST 起 3 工作日 = 27 服务小时 → 周四 10:00 CST
+    assert_eq!(
+        close_due,
+        Utc.with_ymd_and_hms(2026, 1, 8, 2, 0, 0).unwrap(),
+        "3 工作日自动关闭期限"
+    );
+    let c_before =
+        hope_ticket::worker::run_ticket_worker(&env.pool, close_due - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+    assert_eq!(c_before, 0, "到期前 1 秒不得提前关闭");
+    let c_at = hope_ticket::worker::run_ticket_worker(&env.pool, close_due)
+        .await
+        .unwrap();
+    assert_eq!(c_at, 1, "到期即自动关闭（1 秒边界）");
+    let (status, response, close_type): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT t.status, s.response, s.close_type FROM svc_ticket t JOIN svc_solution s ON s.ticket_id = t.id WHERE t.id = $1 AND s.id = $2",
+    )
+    .bind(close_ticket)
+    .bind(solution_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "closed");
+    assert!(response.is_none(), "自动结案不冒充客户确认");
+    assert_eq!(close_type.as_deref(), Some("automatic"));
+    let c_again =
+        hope_ticket::worker::run_ticket_worker(&env.pool, close_due + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+    assert_eq!(c_again, 0, "自动关闭幂等重入");
+    // 自动关闭停止 verifying 解决钟时不得计入等待时段
+    let close_clock_spent: i64 = sqlx::query_scalar(
+        "SELECT spent_seconds FROM svc_clock WHERE ticket_id = $1 AND clock_type = 'resolve' ORDER BY round_no DESC, revision DESC LIMIT 1",
+    )
+    .bind(close_ticket)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(close_clock_spent, 0, "自动关闭停表不累计等待客户时段");
+
+    let _ = cookie;
     env.cleanup().await;
 }

@@ -11,7 +11,10 @@ use crate::service::{
     is_admin_or_manager, notify_account, portal_ticket_for_customer, stop_reply_clock_pub,
     text_field, ticket_row, write_transition,
 };
-use crate::sla::{self, ClockSnapshot, auto_close_deadline, compute_warn_due};
+use crate::sla::{
+    self, ClockSnapshot, auto_close_deadline, compute_warn_due, excluded_seconds, reanchor_clock,
+    settled_spent_seconds,
+};
 use crate::{parse_money, require_text};
 
 fn money_equal(a: &str, b: &bigdecimal::BigDecimal) -> bool {
@@ -383,12 +386,24 @@ pub async fn submit_solution(
     .map_err(ApiError::internal)?;
     if let Some((cid, snap_val, started_at, spent)) = clock {
         let snap = ClockSnapshot::from_json(&snap_val)?;
-        let total = spent + snap.calendar.service_seconds_between(started_at, ctx.now);
+        // 统一时间账户：running 结算至提交时刻后停表冻结到期（due_at 不变），等待客户时段单列
+        let account = reanchor_clock(&snap, "resolve", "running", started_at, spent, ctx.now);
         sqlx::query(
-            "UPDATE svc_clock SET status = 'verifying', spent_seconds = $2, started_at = $3, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
+            "UPDATE svc_clock SET status = 'verifying', spent_seconds = $2, started_at = $3, warn_at = $4, due_at = $5, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
         )
         .bind(cid)
-        .bind(total)
+        .bind(account.spent_seconds)
+        .bind(ctx.now)
+        .bind(account.warn_at)
+        .bind(account.due_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        sqlx::query(
+            "INSERT INTO svc_pause (clock_id, kind, basis, starts_at) VALUES ($1,'verify',$2,$3) ON CONFLICT (clock_id, starts_at) DO UPDATE SET kind = 'verify', basis = EXCLUDED.basis, ends_at = NULL, excluded_seconds = 0, updated_at = EXCLUDED.starts_at, row_version = svc_pause.row_version + 1",
+        )
+        .bind(cid)
+        .bind(format!("提交方案第 {round} 轮，等待客户确认"))
         .bind(ctx.now)
         .execute(&mut **tx)
         .await
@@ -578,16 +593,26 @@ pub async fn portal_feedback(
         .map_err(ApiError::internal)?;
         if let Some((cid, snap_val, started_at, spent)) = clock {
             let snap = ClockSnapshot::from_json(&snap_val)?;
-            let total = spent + snap.calendar.service_seconds_between(started_at, ctx.now);
-            let (warn_at, due_at) = compute_warn_due(&snap, "resolve", ctx.now, total);
+            // 统一时间账户：verifying 等待时段不计入已耗；退回后按剩余时限继续
+            let account = reanchor_clock(&snap, "resolve", "verifying", started_at, spent, ctx.now);
+            let excluded = excluded_seconds(&snap.calendar, "verifying", started_at, ctx.now);
+            sqlx::query(
+                "UPDATE svc_pause SET ends_at = $2, excluded_seconds = $3, updated_at = $2, row_version = row_version + 1 WHERE clock_id = $1 AND ends_at IS NULL",
+            )
+            .bind(cid)
+            .bind(ctx.now)
+            .bind(excluded)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
             sqlx::query(
                 "UPDATE svc_clock SET status = 'running', started_at = $2, spent_seconds = $3, warn_at = $4, due_at = $5, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
             )
             .bind(cid)
             .bind(ctx.now)
-            .bind(total)
-            .bind(warn_at)
-            .bind(due_at)
+            .bind(account.spent_seconds)
+            .bind(account.warn_at)
+            .bind(account.due_at)
             .execute(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
@@ -634,7 +659,17 @@ async fn stop_resolve_clock(
     .map_err(ApiError::internal)?;
     if let Some((cid, snap_val, started_at, spent)) = clock {
         let snap = ClockSnapshot::from_json(&snap_val)?;
-        let total = spent + snap.calendar.service_seconds_between(started_at, now);
+        let total = settled_spent_seconds(&snap.calendar, from, started_at, spent, now);
+        let excluded = excluded_seconds(&snap.calendar, from, started_at, now);
+        sqlx::query(
+            "UPDATE svc_pause SET ends_at = $2, excluded_seconds = $3, updated_at = $2, row_version = row_version + 1 WHERE clock_id = $1 AND ends_at IS NULL",
+        )
+        .bind(cid)
+        .bind(now)
+        .bind(excluded)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
         sqlx::query(
             "UPDATE svc_clock SET status = 'stopped', spent_seconds = $2, stopped_at = $3, updated_at = $3, row_version = row_version + 1 WHERE id = $1",
         )
