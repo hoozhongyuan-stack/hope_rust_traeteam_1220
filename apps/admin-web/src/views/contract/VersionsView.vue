@@ -20,6 +20,8 @@ import {
   buildVersionBody,
   describeB3Error,
   errText,
+  lockedVersionCreateReason,
+  lockedVersionOf,
   moneyOrMasked,
   paymentTermFacts,
   textOrMasked,
@@ -85,7 +87,29 @@ const form = reactive({
   serviceTerms: { startEvent: 'acceptance', months: 12, exceptionsText: '' },
 })
 
+const lockedVersion = ref<Row | null>(null)
+const guardContractId = ref('')
+const lockedCreateReason = computed(() => lockedVersionCreateReason(lockedVersion.value))
+
 const canCreate = () => ctx.canDo('ct.version.create')
+
+/** 检测合同是否存在锁定送签版本：存在则不可编制新版本（409 03_003_GUARD），提示走换版/废止审批，不提供自动作废入口。 */
+async function refreshLockedGuard(cidOverride?: string) {
+  const cid = (cidOverride ?? form.contractId ?? filters.contractId ?? '').trim()
+  if (!cid) {
+    lockedVersion.value = null
+    guardContractId.value = ''
+    return
+  }
+  try {
+    const res = await ctApi.listVersions({ contract_id: cid, limit: 50 })
+    lockedVersion.value = lockedVersionOf(res.items)
+    guardContractId.value = cid
+  } catch {
+    lockedVersion.value = null
+    guardContractId.value = ''
+  }
+}
 
 const actions = computed<B3ActionOption[]>(() => (detail.value ? versionActions(detail.value) : []))
 const facts = computed(() => paymentTermFacts(detail.value, contract.value))
@@ -172,9 +196,14 @@ async function refreshDetail() {
   if (selectedId.value) await openDetail(selectedId.value)
 }
 
-function openCreate() {
+async function openCreate() {
   if (!canCreate()) {
     ElMessage.warning('当前账号缺少 API-03-003（编制合同版本）权限点。')
+    return
+  }
+  await refreshLockedGuard(filters.contractId)
+  if (lockedVersion.value) {
+    ElMessage.warning(lockedCreateReason.value)
     return
   }
   formError.value = ''
@@ -224,6 +253,10 @@ function removeTerm(idx: number) {
 async function submitCreate() {
   formError.value = ''
   const contractId = form.contractId.trim()
+  if (lockedVersion.value && contractId === guardContractId.value) {
+    formError.value = lockedCreateReason.value
+    return
+  }
   const input: VersionFormInput = {
     parties: form.parties,
     lines: form.lines,
@@ -307,6 +340,7 @@ async function submitAction(payload: B3ActionPayload) {
 
 onMounted(async () => {
   if (typeof route.query.contract_id === 'string') filters.contractId = route.query.contract_id
+  await refreshLockedGuard(filters.contractId)
   if (typeof route.query.version_id === 'string') {
     await load(true)
     await openDetail(route.query.version_id)
@@ -325,7 +359,8 @@ onMounted(async () => {
       extra-meta="REQ-03-1.1/1.2 / API-03-003/027/028/037/038/039/049"
     >
       <template #actions>
-        <el-button type="primary" data-test="ver-create" :disabled="!canCreate()" @click="openCreate">编制合同版本</el-button>
+        <el-button type="primary" data-test="ver-create" :disabled="!canCreate() || Boolean(lockedVersion)" @click="openCreate">编制合同版本</el-button>
+        <span v-if="lockedVersion" class="b3-inline-reason" data-test="ver-locked-guard-reason">{{ lockedCreateReason }}</span>
       </template>
     </PageHeader>
 
@@ -398,6 +433,15 @@ onMounted(async () => {
           <el-tag v-if="contract" :type="b3Tone(contract.legal_state)">合同法律状态：{{ contract.legal_state }}</el-tag>
         </div>
 
+        <el-alert
+          v-if="detail.state === 'locked'"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="锁定送签版本不可直接编制新版本（服务端 409 03_003_GUARD）；请由主管走换版（SM0302-1-A03/A04）或废止（SM0303-1-A06/A07 审批+处置依据）后再编制，本页不提供自动作废入口。"
+          style="margin-bottom: 10px"
+          data-test="ver-locked-note"
+        />
         <div class="actions-row" style="margin-bottom: 12px" data-test="ver-actions">
           <div v-for="opt in actions" :key="opt.act" class="b3-action-item">
             <el-button
@@ -531,9 +575,18 @@ onMounted(async () => {
 
     <el-dialog v-model="createVisible" title="编制合同版本（API-03-003）" width="860px" style="max-width: calc(100vw - 32px); max-height: 88vh">
       <el-alert v-if="formError" type="error" :closable="false" show-icon :title="formError" style="margin-bottom: 12px" data-test="ver-form-error" />
+      <el-alert
+        v-if="lockedVersion"
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="lockedCreateReason"
+        style="margin-bottom: 12px"
+        data-test="ver-locked-guard-dialog"
+      />
       <el-form label-position="top">
         <el-form-item label="合同 contract_id（必填，If-Match 取合同 row_version）" required>
-          <el-input v-model="form.contractId" class="mono" data-test="ver-form-contract" />
+          <el-input v-model="form.contractId" class="mono" data-test="ver-form-contract" @blur="refreshLockedGuard()" />
         </el-form-item>
         <div class="b3-grid-3">
           <el-form-item label="甲方 seller" required><el-input v-model="form.parties.seller" data-test="ver-form-seller" /></el-form-item>
@@ -612,7 +665,8 @@ onMounted(async () => {
       </el-form>
       <template #footer>
         <el-button :disabled="saving" @click="createVisible = false">取消编辑</el-button>
-        <el-button type="primary" :loading="saving" data-test="ver-submit" @click="submitCreate">保存版本</el-button>
+        <el-button type="primary" :loading="saving" :disabled="saving || Boolean(lockedVersion)" data-test="ver-submit" @click="submitCreate">保存版本</el-button>
+        <div v-if="lockedVersion" class="b3-inline-reason" data-test="ver-submit-locked-reason">{{ lockedCreateReason }}</div>
       </template>
     </el-dialog>
 

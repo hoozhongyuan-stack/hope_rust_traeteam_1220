@@ -18,6 +18,12 @@ import {
   buildTemplateBody,
   buildVersionBody,
   b3Tone,
+  firstPaymentGate,
+  isFirstPaymentKey,
+  latestSignsBySide,
+  lockedVersionCreateReason,
+  lockedVersionOf,
+  signReviewBlockReason,
   changeActions,
   changeCompareRows,
   changeLabel,
@@ -157,6 +163,15 @@ describe('SM03 动作矩阵', () => {
     expect(opts.find((o) => o.act === 'sm0302-2-a01')?.disabledReason).toBeUndefined()
   })
 
+  it('合同主档 action opts：齐签缺复核与生效首款门槛禁用并显示原因', () => {
+    const opts = contractActions(
+      { sign_state: 'partial', legal_state: 'pending', delivery_state: 'pending' },
+      { hasLockedVersion: true, signCompleteBlockReason: '缺复核 03_015_GUARD', effectBlockReason: '首款未满足 03_005_BASIS' },
+    )
+    expect(opts.find((o) => o.act === 'sm0302-1-a02')?.disabledReason).toContain('03_015_GUARD')
+    expect(opts.find((o) => o.act === 'sm0302-2-a03')?.disabledReason).toContain('03_005_BASIS')
+  })
+
   it('合同主档待生效态：复审、生效、作废 a06', () => {
     const opts = contractActions({ sign_state: 'signed', legal_state: 'pending', delivery_state: 'pending' }, { hasLockedVersion: true })
     expect(opts.map((o) => o.act)).toEqual(expect.arrayContaining(['sm0302-1-a04', 'sm0302-2-a02', 'sm0302-2-a03', 'sm0302-2-a06', 'sm0302-3-a01']))
@@ -212,21 +227,83 @@ describe('SM03 动作矩阵', () => {
     expect(changeActions({ status: 'active' })).toEqual([])
   })
 
-  it('履约待办动作：pending 办理、running/unknown 确认、failed 重试', () => {
+  it('履约待办动作：pending 办理、running/unknown 确认（结论必填+非豁免须凭据）、failed 重试', () => {
     expect(jobActions({ state: 'pending' })[0]).toMatchObject({ act: 'sm0311-1-a01', needsConclusion: true })
-    expect(jobActions({ state: 'running' })[0]).toMatchObject({ act: 'sm0311-1-a02', needsEvidenceOrConclusion: true })
-    expect(jobActions({ state: 'unknown' })[0].act).toBe('sm0311-1-a03')
-    expect(jobActions({ state: 'failed' })[0]).toMatchObject({ act: 'sm0311-1-a07' })
+    const running = jobActions({ state: 'running', owner_id: 'e1', action: 'authorize' }, { meEmployeeId: 'e1' })[0]!
+    expect(running).toMatchObject({ act: 'sm0311-1-a02', needsConclusion: true, needsEvidence: true })
+    expect(running.disabledReason).toBeUndefined()
+    expect(jobActions({ state: 'unknown', owner_id: 'e1', action: 'exempt' }, { meEmployeeId: 'e1' })[0]).toMatchObject({
+      act: 'sm0311-1-a03',
+      needsConclusion: true,
+      needsEvidence: false,
+    })
+    expect(jobActions({ state: 'failed', owner_id: 'e1' }, { meEmployeeId: 'e1' })[0]).toMatchObject({ act: 'sm0311-1-a07' })
     expect(jobActions({ state: 'done' })).toEqual([])
   })
 
-  it('签署决定：同人复核禁用并提示，换人后可核准/退回', () => {
+  it('履约待办执行人归属（B3-QA-03）：他人已领取/非执行人被禁用并显示真实 03_032/033/034_GUARD；缺 me 同样禁用', () => {
+    const claimed = jobActions({ state: 'pending', owner_id: 'emp-a' }, { meEmployeeId: 'emp-b' })[0]!
+    expect(claimed.disabledReason).toContain('03_032_GUARD')
+    expect(jobActions({ state: 'pending', owner_id: 'emp-a' }, { meEmployeeId: 'emp-a' })[0]!.disabledReason).toBeUndefined()
+    const confirmOther = jobActions({ state: 'running', owner_id: 'emp-a', action: 'authorize' }, { meEmployeeId: 'emp-b' })[0]!
+    expect(confirmOther.disabledReason).toContain('03_033_GUARD')
+    expect(jobActions({ state: 'running', action: 'authorize' }, { meEmployeeId: 'emp-a' })[0]!.disabledReason).toContain('03_033_GUARD')
+    const retryOther = jobActions({ state: 'failed', owner_id: 'emp-a' }, { meEmployeeId: 'emp-b' })[0]!
+    expect(retryOther.disabledReason).toContain('03_034_GUARD')
+    expect(jobActions({ state: 'failed', owner_id: 'emp-a' }, { meEmployeeId: 'emp-a' })[0]!.disabledReason).toBeUndefined()
+  })
+
+  it('签署决定（B3-QA-01）：经办人/登记人/双重身份复核禁用并显示 03_011_SIGN_STATE，换人后可核准/退回', () => {
     expect(signatureDecisionActions({ status: 'pending' }, { isContractOwner: false }).map((d) => d.decision)).toEqual(['reject', 'review'])
     const signedOwner = signatureDecisionActions({ status: 'signed' }, { isContractOwner: true })
-    expect(signedOwner.find((d) => d.decision === 'approve')?.disabledReason).toContain('另一名有权限人员')
+    expect(signedOwner.find((d) => d.decision === 'approve')?.disabledReason).toContain('合同经办人')
+    expect(signedOwner.find((d) => d.decision === 'approve')?.disabledReason).toContain('03_011_SIGN_STATE')
+    const registrant = signatureDecisionActions({ status: 'signed' }, { isContractOwner: false, isRegistrant: true })
+    expect(registrant.find((d) => d.decision === 'approve')?.disabledReason).toContain('签署登记人')
+    expect(registrant.find((d) => d.decision === 'approve')?.disabledReason).toContain('03_011_SIGN_STATE')
+    const both = signatureDecisionActions({ status: 'review' }, { isContractOwner: true, isRegistrant: true })
+    expect(both.find((d) => d.decision === 'approve')?.disabledReason).toContain('经办人且为签署登记人')
+    expect(both.find((d) => d.decision === 'return')?.disabledReason).toContain('03_011_SIGN_STATE')
     const reviewOther = signatureDecisionActions({ status: 'review' }, { isContractOwner: false })
     expect(reviewOther.map((d) => d.decision)).toEqual(['approve', 'return'])
+    expect(reviewOther[0]?.disabledReason).toBeUndefined()
     expect(signatureDecisionActions({ status: 'returned' }, { isContractOwner: false })).toEqual([])
+  })
+
+  it('齐签前双人复核校验（B3-QA-01）：缺记录/退回/缺复核/经办人复核/登记人自复核均阻止并提示 03_015_GUARD', () => {
+    const s = (side: string, attempt: number, status: string, checkedBy: string | null = null, id = `${side}${attempt}`) => ({
+      id,
+      side,
+      attempt,
+      status,
+      checked_by: checkedBy,
+    })
+    expect(signReviewBlockReason([], {})).toContain('03_015_GUARD')
+    expect(signReviewBlockReason([s('seller', 1, 'signed', 'emp-m')], {})).toContain('双方签署记录不齐')
+    expect(signReviewBlockReason([s('seller', 1, 'signed', 'emp-m'), s('buyer', 1, 'review', null)], {})).toContain('乙方签署记录状态')
+    expect(signReviewBlockReason([s('seller', 1, 'signed', null), s('buyer', 1, 'signed', 'emp-m')], {})).toContain('缺少复核人')
+    expect(signReviewBlockReason([s('seller', 1, 'signed', 'emp-owner'), s('buyer', 1, 'signed', 'emp-m')], { ownerEmployeeId: 'emp-owner' })).toContain('合同经办人复核')
+    expect(
+      signReviewBlockReason([s('seller', 1, 'signed', 'emp-me'), s('buyer', 1, 'signed', 'emp-m')], {
+        ownerEmployeeId: 'emp-owner',
+        meEmployeeId: 'emp-me',
+        meAccountId: 'acc-me',
+        registrantAccountBySign: { seller1: 'acc-me' },
+      }),
+    ).toContain('签署登记人本人复核')
+    // 最新 attempt 优先：旧退回不阻塞新签齐记录
+    expect(
+      signReviewBlockReason([s('seller', 1, 'returned', null), s('seller', 2, 'signed', 'emp-m'), s('buyer', 1, 'signed', 'emp-m')], {
+        ownerEmployeeId: 'emp-owner',
+        meEmployeeId: 'emp-me',
+        meAccountId: 'acc-me',
+        registrantAccountBySign: { seller2: 'acc-other' },
+      }),
+    ).toBe('')
+    const latest = latestSignsBySide([s('seller', 1, 'returned'), s('seller', 2, 'signed', 'emp-m'), s('buyer', 1, 'signed', 'emp-m')])
+    expect(latest.seller?.attempt).toBe(2)
+    expect(latest.buyer?.side).toBe('buyer')
+    expect(latestSignsBySide([])).toEqual({ seller: null, buyer: null })
   })
 })
 
@@ -447,6 +524,51 @@ describe('请求体构造与校验', () => {
   })
 })
 
+describe('首款门槛与锁定版本守卫（B3-QA-02/05）', () => {
+  it('isFirstPaymentKey 与后端一致：first/payment/首款', () => {
+    expect(isFirstPaymentKey('first_payment')).toBe(true)
+    expect(isFirstPaymentKey('payment')).toBe(true)
+    expect(isFirstPaymentKey('首款到账')).toBe(true)
+    expect(isFirstPaymentKey('signed')).toBe(false)
+    expect(isFirstPaymentKey('date')).toBe(false)
+  })
+
+  it('firstPaymentGate：非首款不适用；首款无有效 claim 阻断；有 claim_id 依据放行；非待生效不阻断', () => {
+    const vSigned = { effective_rule: { mode: 'all', events: ['signed'] } }
+    expect(firstPaymentGate(vSigned, { legal_state: 'pending' }, [])).toEqual({ applies: false, blocked: false, reason: '' })
+    const vFp = { effective_rule: { mode: 'all', events: ['signed', 'first_payment'] } }
+    const blocked = firstPaymentGate(vFp, { legal_state: 'pending' }, [{ condition_key: 'signed', claim_id: null }])
+    expect(blocked.applies).toBe(true)
+    expect(blocked.blocked).toBe(true)
+    expect(blocked.reason).toContain('03_005_BASIS')
+    expect(blocked.reason).toContain('B4 未接入')
+    expect(firstPaymentGate(vFp, { legal_state: 'pending' }, null).blocked).toBe(true)
+    const ok = firstPaymentGate(vFp, { legal_state: 'pending' }, [
+      { condition_key: 'first_payment', claim_id: 'claim-1' },
+    ])
+    expect(ok).toEqual({ applies: true, blocked: false, reason: '' })
+    expect(firstPaymentGate(vFp, { legal_state: 'active' }, []).blocked).toBe(false)
+    expect(firstPaymentGate(null, null, []).blocked).toBe(false)
+  })
+
+  it('lockedVersionOf / lockedVersionCreateReason：锁定版本提示走换版或废止审批（409 03_003_GUARD）', () => {
+    expect(lockedVersionOf([])).toBeNull()
+    expect(lockedVersionOf([{ id: 'v1', revision: 1, state: 'draft' }])).toBeNull()
+    const locked = lockedVersionOf([
+      { id: 'v1', revision: 1, state: 'locked' },
+      { id: 'v2', revision: 2, state: 'locked' },
+      { id: 'v3', revision: 3, state: 'void' },
+    ])
+    expect(locked?.id).toBe('v2')
+    const reason = lockedVersionCreateReason(locked)
+    expect(reason).toContain('03_003_GUARD')
+    expect(reason).toContain('换版')
+    expect(reason).toContain('废止')
+    expect(reason).toContain('不提供自动作废')
+    expect(lockedVersionCreateReason(null)).toBe('')
+  })
+})
+
 describe('A4 收款节点事实与派生状态', () => {
   it('仅合同侧可证事实标记触发，不宣称已收款', () => {
     const version = {
@@ -489,6 +611,14 @@ describe('错误文案与对照', () => {
     expect(describeB3Error({ code: '03_012_EMPTY' })).toContain('无变更字段')
     expect(describeB3Error({ code: '03_006_BASE' })).toContain('原版本已替代')
     expect(describeB3Error({ code: '03_004_SIGNATURE' })).toContain('03_004_SIGNATURE')
+    expect(describeB3Error({ code: '03_003_GUARD' })).toContain('03_003_GUARD')
+    expect(describeB3Error({ code: '03_003_GUARD' })).toContain('废止')
+    expect(describeB3Error({ code: '03_015_GUARD', message: '未完成双人复核' })).toContain('03_015_GUARD')
+    expect(describeB3Error({ code: '03_019_GUARD' })).toContain('03_019_GUARD')
+    expect(describeB3Error({ code: '03_032_GUARD' })).toContain('03_032_GUARD')
+    expect(describeB3Error({ code: '03_033_GUARD', message: '仅任务执行人可确认' })).toContain('03_033_GUARD')
+    expect(describeB3Error({ code: '03_034_GUARD' })).toContain('03_034_GUARD')
+    expect(describeB3Error({ code: '03_011_SIGN_STATE', message: '复核人不得为合同经办人或签署登记人' })).toContain('03_011_SIGN_STATE')
     expect(describeB3Error({ code: '03_005_BASIS' })).toContain('03_005_BASIS')
     expect(describeB3Error({ code: '03_003_QUOTE_BALANCE' })).toContain('报价剩余额度')
     expect(describeB3Error({ code: '03_003_PLAN' })).toContain('分期合计')
