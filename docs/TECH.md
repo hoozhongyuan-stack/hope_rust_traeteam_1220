@@ -950,3 +950,11 @@ python3 scripts/ci/check_docs.py
 | S2 九场景增强与证据字段 | `apps/admin-web/scripts/e2e-b3-project.mjs`、`e2e-b3-project-helpers.mjs`、`e2e-b3-helpers.mjs`、`e2e-b3.mjs` | 场景总数保持 S2 9 / S1 13，断言在 S01（`/auth/me` 三位与页面无两位文案）、S03（仅 059 账号菜单/路由/零详情请求对照、受限成员分页补齐、游标 400 与门户权限失效 403 真实码 UI）、S07（QA-01 仅 progress 不冻结且查看/确认拒绝；QA-02 复核人无权限/离职 025 UI `04_025_EVIDENCE` 与门户 `04_014_ROUND`、025 通过四类事实各 1、防重放、撤销调整）、S09（QA-03 非成员 project_service A05/A07/A08/A09 全 403 零业务效果；QA-04 合同变更 v2 后按 `stable_key` 触发分期与收口 `ct_delivery_job`）内扩充。两个 `e2e-results.json` 均记录 `gitCommit` 与 `gitDirty` 及 `summary.assertions`；脚本仓库根由 `import.meta.url` 推导（或 `*_REPO_ROOT` 覆盖），无硬编码工作区路径；门户游标界面断言仅改写真实请求 query 中的 `cursor` 参数后交由真实 Nuxt BFF 与 `hope-api` 处理，不模拟响应 |
 
 - 回滚：本轮仅前端代码、测试、E2E 脚本与文档变更，无数据库结构或规则变更；代码回退按前端提交逆序 `git revert` 即可，数据库回退仍按 §16.10 `scripts/db/b3_s2_fix_rollback.sql` 单独审批执行。
+
+### 16.12 S2 验收收口、分支文档同步与非阻断观察（2026-12-25）
+
+- **验收结论**：05 第二轮独立复验通过（[docs/QUALITY.md](QUALITY.md) §18；验收人 05，验收日期 2026-12-25；复验提交 `4975ea3`；CI 运行 `51751029496`（`1467c65`）与 `51752579861`（`c9a5c65`）四任务均 `success`）。`docs/PROGRESS.md` 的 S2 后端与 S2 前端两行由「待验收」转「已验收」；B3 批次整体为「进行中」，S3（模块 05 工单管理及 §19 剩余验收）未开始。测试规模：Rust **77** 项、admin **212** 项、web **175** 项、S2 真实浏览器 E2E **9 场景 226 断言**、S1 回归 **13 场景 223 断言**。
+- **分支文档同步**：`b3/project` 与 `b3/product` 以仅文档提交同步 `docs/`（含补齐 `docs/PRODUCT.md`、并入 `b3/project-fix` 的阻断整改记录与本 §16.10、`PROGRESS`、`QUALITY §17/§18`、追踪矩阵），不重写代码历史、不做无意义合并；跨分支缺失/不齐的本地文件引用统一保留为路径文本，确保三分支 `docs/` 完全一致且文档基线链接校验通过；不改动 05 的 `QUALITY.md` 记录内容。
+- **非阻断观察（留待后续）**：
+  - **B3-S2-OBS-01（文档）**：`docs/PRODUCT.md` 仍缺模块 04 S2 的 3.5/5.x/6.x 补充（UI-04 页面清单、SM04 动作码、§19 S2 验收场景），由 **02** 补档；不阻断 S2 验收。
+  - **SM0401-1 口径差异**：A01/A02/A03/A06 矩阵角色为「经理」，现权限规则 `self_and_collab` 允许项目成员（协作范围内、不跨项目）；A05 已按「验收人」允许项目成员/项目经理。该口径留待**下一批**与产品确认是否进一步收敛到经理/指定验收人。
