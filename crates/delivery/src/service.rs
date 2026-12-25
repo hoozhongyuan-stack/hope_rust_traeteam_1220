@@ -193,6 +193,162 @@ async fn project_member_active(
     Ok(exists)
 }
 
+/// 交付主管：项目经理的直属/上级管理链，或项目经理所在部门（含祖先部门）的在任负责人；
+/// 且在任员工。用于 A07/A08/A09–A13 服务端对象级校验与对象协作范围。
+async fn is_project_supervisor(
+    tx: &mut Transaction<'_, Postgres>,
+    employee_id: Uuid,
+    manager_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    if employee_id == manager_id {
+        return Ok(true);
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM org_employee WHERE id = $1 AND state = 'active')",
+    )
+    .bind(employee_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !active {
+        return Ok(false);
+    }
+    let in_chain: bool = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE up(emp, mgr, depth) AS (
+            SELECT e.id, a.manager_id, 1
+            FROM org_employee e
+            LEFT JOIN org_assignment a ON a.employee_id = e.id AND a.primary_job
+              AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            WHERE e.id = $1
+            UNION ALL
+            SELECT u.mgr, a2.manager_id, u.depth + 1
+            FROM up u
+            JOIN org_assignment a2 ON a2.employee_id = u.mgr AND a2.primary_job
+              AND a2.starts_at <= $2 AND (a2.ends_at IS NULL OR a2.ends_at > $2)
+            WHERE u.mgr IS NOT NULL AND u.depth < 10
+        )
+        SELECT EXISTS (SELECT 1 FROM up WHERE mgr = $3 AND depth >= 1)
+        "#,
+    )
+    .bind(manager_id)
+    .bind(now)
+    .bind(employee_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if in_chain {
+        return Ok(true);
+    }
+    let is_head: bool = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE dept_tree(id) AS (
+            SELECT a.dept_id
+            FROM org_assignment a
+            WHERE a.employee_id = $1 AND a.primary_job
+              AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            UNION ALL
+            SELECT d.parent_id FROM org_dept d JOIN dept_tree t ON d.id = t.id
+            WHERE d.parent_id IS NOT NULL
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM org_head h JOIN dept_tree t ON t.id = h.dept_id
+            WHERE h.employee_id = $3
+              AND h.starts_at <= $2 AND (h.ends_at IS NULL OR h.ends_at > $2)
+        )
+        "#,
+    )
+    .bind(manager_id)
+    .bind(now)
+    .bind(employee_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(is_head)
+}
+
+/// 线下复核人资格：在职员工 + 启用后台账号 + 有效角色/账号规则具备项目验收权限。
+pub(crate) async fn verifier_eligible(
+    tx: &mut Transaction<'_, Postgres>,
+    employee_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM org_employee WHERE id = $1 AND state = 'active')",
+    )
+    .bind(employee_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !active {
+        return Ok(false);
+    }
+    let permitted: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM iam_account a
+            JOIN iam_binding b ON b.account_id = a.id
+            JOIN iam_rule r ON r.effect = 'allow'
+                AND (r.role_id = b.role_id OR r.account_id = a.id)
+            WHERE a.realm = 'staff' AND a.employee_id = $1 AND a.state = 'active'
+              AND b.revoked_at IS NULL AND b.starts_at <= $2
+              AND (b.ends_at IS NULL OR b.ends_at > $2)
+              AND r.starts_at <= $2 AND (r.ends_at IS NULL OR r.ends_at > $2)
+              AND (
+                  r.resource = 'pm_acceptance'
+                  OR (r.resource = 'pm_project' AND r.action IN ('acceptance', 'sm0401-1-a05', '*'))
+                  OR r.resource = '*'
+              )
+        )
+        "#,
+    )
+    .bind(employee_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(permitted)
+}
+
+/// 主管动作对象级校验（矩阵 SM0401-1）：
+/// A05 验收通过限项目经理或项目成员；A07/A08/A09–A13 限项目经理或交付主管。
+async fn authorize_project_transition(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    project: &ProjectRow,
+    edge_code: &str,
+) -> AppResult<()> {
+    let employee = staff_employee(ctx).await?;
+    match edge_code {
+        "SM0401-1-A05" => {
+            if employee == project.manager_id
+                || project_member_active(tx, project.id, employee, ctx.now).await?
+            {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "仅项目经理或项目实施成员可执行验收通过",
+                ))
+            }
+        }
+        "SM0401-1-A07" | "SM0401-1-A08" | "SM0401-1-A09" | "SM0401-1-A10" | "SM0401-1-A11"
+        | "SM0401-1-A12" | "SM0401-1-A13" => {
+            if employee == project.manager_id
+                || is_project_supervisor(tx, employee, project.manager_id, ctx.now).await?
+            {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(
+                    "仅项目经理或交付主管可执行暂停/复工/终止动作",
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn approval_target(
     tx: &mut Transaction<'_, Postgres>,
     project: &ProjectRow,
@@ -318,10 +474,12 @@ async fn scoped_projects(
     sqlx::query_scalar(
         r#"
         SELECT DISTINCT p.id
-        FROM pm_scope s JOIN pm_project p ON p.id = s.project_id
+        FROM pm_scope s
+        JOIN ct_line sl ON sl.id = s.line_id
+        JOIN ct_line al ON al.version_id = $2 AND al.stable_key = sl.stable_key
+        JOIN pm_project p ON p.id = s.project_id
         WHERE p.contract_id = $1 AND s.released_at IS NULL
           AND p.status <> 'ended'
-          AND s.line_id IN (SELECT id FROM ct_line WHERE version_id = $2)
         ORDER BY p.id
         "#,
     )
@@ -667,10 +825,27 @@ pub async fn create_project(
         let Some(line_qty) = line_qty else {
             return Err(ApiError::invalid_field("line_id", "标的须属于合同对应版本"));
         };
+        let stable_key: Option<Uuid> =
+            sqlx::query_scalar("SELECT stable_key FROM ct_line WHERE id = $1 AND version_id = $2")
+                .bind(sc.line_id)
+                .bind(version_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+        let Some(stable_key) = stable_key else {
+            return Err(ApiError::invalid_field("line_id", "标的须属于合同对应版本"));
+        };
         let allocated: BigDecimal = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0)::numeric(20,6) FROM pm_scope WHERE line_id = $1 AND released_at IS NULL",
+            r#"
+            SELECT COALESCE(SUM(s.quantity), 0)::numeric(20,6)
+            FROM pm_scope s
+            JOIN ct_line sl ON sl.id = s.line_id
+            JOIN pm_project p ON p.id = s.project_id
+            WHERE sl.stable_key = $1 AND p.contract_id = $2 AND s.released_at IS NULL
+            "#,
         )
-        .bind(sc.line_id)
+        .bind(stable_key)
+        .bind(input.contract_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
@@ -1776,9 +1951,10 @@ pub async fn create_acceptance(
         "items": items
     });
     // 冻结授权验收人：优先项目客户验收联系人对应的启用成员，其次项目客户成员（授予验收范围者）
-    let reviewer_id: Option<Uuid> = sqlx::query_scalar(
+    // 仅可从 pm_member.rights 含 acceptance 披露 scope 的成员中冻结。
+    let candidates: Vec<(Uuid, Value)> = sqlx::query_as(
         r#"
-        SELECT m.id
+        SELECT m.id, pm.rights
         FROM pm_member pm
         JOIN iam_member m ON m.id = pm.member_id
         WHERE pm.project_id = $1 AND pm.member_id IS NOT NULL
@@ -1787,16 +1963,19 @@ pub async fn create_acceptance(
         ORDER BY
           CASE WHEN m.contact_id IS NOT NULL AND m.contact_id = $4 THEN 0 ELSE 1 END,
           pm.starts_at, m.id
-        LIMIT 1
         "#,
     )
     .bind(project_id)
     .bind(ctx.now)
     .bind(project.customer_id)
     .bind(project.acceptance_contact_id)
-    .fetch_optional(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let reviewer_id: Option<Uuid> = candidates
+        .into_iter()
+        .find(|(_, rights)| crate::portal::scope_permits(rights, "acceptance"))
+        .map(|(id, _)| id);
     let acceptance_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO pm_acceptance
@@ -2259,6 +2438,7 @@ pub async fn transition_project(
     };
     let edge = find_transition(&SM0401_1, &project.status, &edge_code)
         .ok_or_else(|| state_err("当前状态无适用边"))?;
+    authorize_project_transition(tx, ctx, &project, &edge_code).await?;
 
     let mut changes = json!({});
     let mut audit_after = json!({"status": edge.to, "reason": input.reason.trim()});
@@ -2409,19 +2589,35 @@ pub async fn transition_project(
             )
             .await?;
             // 整体核准：最新整体验收轮次须通过；线上客户确认或线下凭据+双人复核
-            let acc =
-                sqlx::query_as::<_, (Uuid, String, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
-                    r#"
-                SELECT id, conclusion, reviewer_id, signed_file_id, verified_by
+            let acc = sqlx::query_as::<
+                _,
+                (
+                    Uuid,
+                    Option<Uuid>,
+                    String,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                r#"
+                SELECT id, milestone_id, conclusion, reviewer_id, signed_file_id, verified_by
                 FROM pm_acceptance WHERE project_id = $1 AND milestone_id IS NULL
                 ORDER BY round_no DESC LIMIT 1
                 "#,
-                )
-                .bind(id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
-            let Some((acc_id, conclusion_state, reviewer_id, signed_file_id, verified_by)) = acc
+            )
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            let Some((
+                acc_id,
+                acc_milestone_id,
+                conclusion_state,
+                reviewer_id,
+                signed_file_id,
+                verified_by,
+            )) = acc
             else {
                 return Err(guard_err("缺少整体验收轮次"));
             };
@@ -2436,10 +2632,15 @@ pub async fn transition_project(
                     if verifier == project.manager_id {
                         return Err(ev_err("线下验收复核人不得为项目经理本人"));
                     }
+                    if !verifier_eligible(tx, verifier, ctx.now).await? {
+                        return Err(ev_err("线下验收复核人须为在职且有项目验收权限的员工"));
+                    }
                     if !hope_contract::service::file_ready(tx, proof).await? {
                         return Err(ev_err("线下验收凭据文件无效"));
                     }
                 }
+                // 与在线通过路径一致：同事务写验收节点事实、CT-06 触发/通知/待办（事件键幂等）
+                on_acceptance_passed(tx, ctx, &project, acc_id, acc_milestone_id).await?;
             } else if conclusion_state == "pending" {
                 // 线下补签路径：须双人复核且复核人非项目经理；缺复核一律拒绝
                 let Some(proof) = signed_file_id else {
@@ -2450,6 +2651,9 @@ pub async fn transition_project(
                 };
                 if verifier == project.manager_id {
                     return Err(ev_err("线下验收复核人不得为项目经理本人"));
+                }
+                if !verifier_eligible(tx, verifier, ctx.now).await? {
+                    return Err(ev_err("线下验收复核人须为在职且有项目验收权限的员工"));
                 }
                 if !hope_contract::service::file_ready(tx, proof).await? {
                     return Err(ev_err("线下验收凭据文件无效"));
@@ -2479,6 +2683,8 @@ pub async fn transition_project(
                     true,
                 )
                 .await?;
+                // 与在线通过路径一致：同事务写验收节点事实、CT-06 触发/通知/待办（事件键幂等）
+                on_acceptance_passed(tx, ctx, &project, acc_id, acc_milestone_id).await?;
             } else {
                 return Err(guard_err("整体验收未通过"));
             }

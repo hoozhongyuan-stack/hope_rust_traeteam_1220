@@ -737,6 +737,34 @@ async fn act_project(
     .await
 }
 
+async fn submit_project_a05(
+    env: &TestEnv,
+    token: &str,
+    project_id: Uuid,
+    applicant: Uuid,
+    conclusion: &str,
+) -> Resp {
+    let rv = row_version(env, "pm_project", project_id).await;
+    let appr = insert_approval(
+        env,
+        "pm_project",
+        project_id,
+        "sm0401-1-a05",
+        rv,
+        applicant,
+        env.admin_account_id,
+    )
+    .await;
+    act_project(
+        env,
+        token,
+        project_id,
+        "sm0401-1-a05",
+        json!({"reason":"整体通过","evidence_ids":null,"approval_id":appr,"conclusion":conclusion}),
+    )
+    .await
+}
+
 async fn fixture_portal_member(env: &TestEnv, project_id: Uuid, member_id: Uuid, rights: Value) {
     sqlx::query(
         "INSERT INTO pm_member (project_id, member_id, role, rights, starts_at, created_at, updated_at) VALUES ($1, $2, 'client', $3, $4, $4, $4)",
@@ -3202,6 +3230,17 @@ async fn it_04_04_portal_acceptance_review_offline_dual_review_and_change() {
     let self_review = portal_decide(&env, &buyer_token, acc_id, json!({"round_no":1,"items":[{"delivery_id":del_id,"passed":true,"comment":null}],"comment":"线下已签"}), Some(row_version(&env, "pm_acceptance", acc_id).await)).await;
     assert_eq!(self_review.status, 422, "{}", self_review.body);
     assert_eq!(self_review.body["code"], "04_014_ROUND");
+    // 复核人虽非项目经理但在职且无项目验收权限 → 拒绝
+    let no_perm_verifier = create_staff(&env, "op", "site_operator", None).await;
+    sqlx::query("UPDATE pm_acceptance SET verified_by = $2 WHERE id = $1")
+        .bind(acc_id)
+        .bind(no_perm_verifier.employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let no_perm_review = portal_decide(&env, &buyer_token, acc_id, json!({"round_no":1,"items":[{"delivery_id":del_id,"passed":true,"comment":null}],"comment":"线下已签"}), Some(row_version(&env, "pm_acceptance", acc_id).await)).await;
+    assert_eq!(no_perm_review.status, 422, "{}", no_perm_review.body);
+    assert_eq!(no_perm_review.body["code"], "04_014_ROUND");
     // 独立复核人（admin）且证据有效 → 允许在线确认通过
     sqlx::query("UPDATE pm_acceptance SET verified_by = $2 WHERE id = $1")
         .bind(acc_id)
@@ -3569,5 +3608,831 @@ async fn it_04_06_migration_rollback_preserves_b1_b2_b3() {
             .unwrap();
     assert_eq!(pm_rules_restored, 170);
     migrator.close().await;
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-04-07：B3 S2 阻断修复负向与回归——验收披露 scope、025 线下补签节点/CT-06 与撤销调整、
+// A05/A07/A08/A09 对象级越权、线下复核人在职/权限、受限账号门户分页与权限目录编号。
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn it_04_07_s2_blockers_scope_offline_authz_pagination() {
+    let env = TestEnv::setup().await;
+    let pm = create_staff(&env, "pm", "project_service", None).await;
+    let pm2 = create_staff(&env, "pm2", "project_service", None).await;
+    let lead = create_staff(&env, "lead", "project_service", None).await;
+    let sales = create_staff(&env, "sales", "sales", None).await;
+    let no_perm = create_staff(&env, "op", "site_operator", None).await;
+    let gone = create_staff(&env, "gone", "project_service", None).await;
+    sqlx::query("UPDATE org_employee SET state = 'departed' WHERE id = $1")
+        .bind(gone.employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let customer_id = Uuid::new_v4();
+    let (_, limited_member, limited_token) = create_customer_member(
+        &env,
+        &format!("limited-{}", env.suffix),
+        customer_id,
+        &[env.site_id],
+    )
+    .await;
+
+    // ---- B3-S2-QA-01：验收人冻结过滤 acceptance scope；reviewer_id 命中不得绕过披露 scope ----
+    let (contract_id, version_id, line_id) = seed_active_contract(
+        &env,
+        customer_id,
+        sales.employee_id,
+        "验收阻断合同",
+        "100000.00",
+        "1",
+        "100000.00",
+        standard_terms(),
+    )
+    .await;
+    let (p, _) = create_project_api(
+        &env,
+        &pm.token,
+        contract_id,
+        pm.employee_id,
+        line_id,
+        "1",
+        "验收阻断项目",
+    )
+    .await;
+    let _ = add_milestone(
+        &env,
+        &pm.token,
+        p,
+        "M1",
+        "验收节点",
+        pm.employee_id,
+        "2026-02-01",
+        "1",
+    )
+    .await;
+    let a01 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a01",
+        action_body("编制计划", None),
+    )
+    .await;
+    assert_eq!(a01.status, 200, "{}", a01.body);
+    let a02 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a02",
+        action_body("开工", None),
+    )
+    .await;
+    assert_eq!(a02.status, 200, "{}", a02.body);
+    let delivery_file = seed_file(&env, "d1").await;
+    let del_resp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p}/deliveries"),
+        Some(json!({"code":"D1","file_id":delivery_file})),
+        Some(row_version(&env, "pm_project", p).await),
+    )
+    .await;
+    assert_eq!(del_resp.status, 200, "{}", del_resp.body);
+    let delivery_id = Uuid::parse_str(del_resp.data()["delivery_id"].as_str().unwrap()).unwrap();
+    fixture_portal_member(&env, p, limited_member, json!({"scopes":["progress"]})).await;
+    let acc_resp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p}/acceptances"),
+        Some(json!({"milestone_id":null,"delivery_ids":[delivery_id],"due_on":"2026-01-01"})),
+        Some(row_version(&env, "pm_project", p).await),
+    )
+    .await;
+    assert_eq!(acc_resp.status, 200, "{}", acc_resp.body);
+    let acc_id = Uuid::parse_str(acc_resp.data()["acceptance_id"].as_str().unwrap()).unwrap();
+    let reviewer: Option<Uuid> =
+        sqlx::query_scalar("SELECT reviewer_id FROM pm_acceptance WHERE id = $1")
+            .bind(acc_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(reviewer, None, "仅 progress 成员不得被冻结为授权验收人");
+    // 模拟历史已冻结仅 progress 成员：查看/确认都必须被拒且不触发节点/分期
+    sqlx::query("UPDATE pm_acceptance SET reviewer_id = $2 WHERE id = $1")
+        .bind(acc_id)
+        .bind(limited_member)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let denied_view = Req::new(Method::GET, format!("/api/v1/portal/acceptances/{acc_id}"))
+        .cookie(Some(&limited_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(denied_view.status, 422, "{}", denied_view.body);
+    assert_eq!(denied_view.body["code"], "04_017_ROUND");
+    let denied_decide = portal_decide(
+        &env,
+        &limited_token,
+        acc_id,
+        json!({"round_no":1,"items":[{"delivery_id":delivery_id,"passed":true,"comment":null}],"comment":"越权通过"}),
+        Some(row_version(&env, "pm_acceptance", acc_id).await),
+    )
+    .await;
+    assert_eq!(denied_decide.status, 422, "{}", denied_decide.body);
+    assert_eq!(denied_decide.body["code"], "04_014_ROUND");
+    let conclusion: String =
+        sqlx::query_scalar("SELECT conclusion FROM pm_acceptance WHERE id = $1")
+            .bind(acc_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(conclusion, "pending", "被拒的确认不得改变验收结论");
+    let node_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+        .bind(format!("pm_node:acceptance:{acc_id}:passed"))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(node_count, 0, "未通过确认不得写验收节点事实");
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE v.contract_id = $1 AND e.kind = 'installment_trigger'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(trigger_count, 0, "未通过确认不得触发验收分期");
+
+    // ---- B3-S2-QA-02 + 线下复核人在职/有权限：025 线下补签通过写节点/CT-06；撤销写调整事实 ----
+    let signed_file = seed_file(&env, "offline-025").await;
+    sqlx::query(
+        "UPDATE pm_acceptance SET reviewer_id = NULL, signed_file_id = $2, verified_by = $3 WHERE id = $1",
+    )
+    .bind(acc_id)
+    .bind(signed_file)
+    .bind(no_perm.employee_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let a03 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a03",
+        action_body("提验", None),
+    )
+    .await;
+    assert_eq!(a03.status, 200, "{}", a03.body);
+    let bad_no_perm = submit_project_a05(&env, &pm.token, p, pm.account_id, "整体核准通过").await;
+    assert_eq!(bad_no_perm.status, 422, "{}", bad_no_perm.body);
+    assert_eq!(bad_no_perm.body["code"], "04_025_EVIDENCE");
+    sqlx::query("UPDATE pm_acceptance SET verified_by = $2 WHERE id = $1")
+        .bind(acc_id)
+        .bind(gone.employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let bad_departed = submit_project_a05(&env, &pm.token, p, pm.account_id, "整体核准通过").await;
+    assert_eq!(bad_departed.status, 422, "{}", bad_departed.body);
+    assert_eq!(bad_departed.body["code"], "04_025_EVIDENCE");
+    let still_pending: String =
+        sqlx::query_scalar("SELECT conclusion FROM pm_acceptance WHERE id = $1")
+            .bind(acc_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(still_pending, "pending");
+    // 独立复核人（admin：在职且有项目验收读取权限）线下补签通过
+    sqlx::query("UPDATE pm_acceptance SET verified_by = $2 WHERE id = $1")
+        .bind(acc_id)
+        .bind(env.admin_employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let passed = submit_project_a05(&env, &pm.token, p, pm.account_id, "整体核准通过").await;
+    assert_eq!(passed.status, 200, "{}", passed.body);
+    assert_eq!(passed.data()["status"], "accepted");
+    let acc_state: (String, Option<Uuid>) =
+        sqlx::query_as("SELECT conclusion, verified_by FROM pm_acceptance WHERE id = $1")
+            .bind(acc_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(acc_state.0, "passed");
+    assert_eq!(acc_state.1, Some(env.admin_employee_id));
+    let node_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+        .bind(format!("pm_node:acceptance:{acc_id}:passed"))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(node_count, 1, "025 线下补签须写验收节点事实");
+    let triggers: Vec<Value> = sqlx::query_scalar(
+        "SELECT e.facts FROM ct_event e WHERE e.version_id = $1 AND e.kind = 'installment_trigger' AND (e.facts->>'installment') = '3'",
+    )
+    .bind(version_id)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(triggers.len(), 1, "025 线下补签须触发验收分期一次");
+    assert_eq!(triggers[0]["amount"], "15000.00");
+    assert_eq!(triggers[0]["trigger_source"], "pm_acceptance");
+    let notify_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+            .bind(format!(
+                "ct_notify:installment:{contract_id}:{version_id}:3"
+            ))
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(notify_count, 1, "验收分期幂等财务通知一次");
+    let todo_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'ct_contract' AND object_id = $1 AND node_key = 'installment:3'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(todo_count, 1, "验收分期负责人待办一次");
+    let fin_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'fin\\_%'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(fin_tables, 0, "只写事实不建 fin_* 应收");
+    // 重复调用不新增节点/触发/通知/待办
+    let repeat = submit_project_a05(&env, &pm.token, p, pm.account_id, "重复通过").await;
+    assert_eq!(repeat.status, 422, "{}", repeat.body);
+    let node_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+        .bind(format!("pm_node:acceptance:{acc_id}:passed"))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(node_count, 1);
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE v.contract_id = $1 AND e.kind = 'installment_trigger' AND (e.facts->>'installment') = '3'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(trigger_count, 1);
+    // 撤销验收：写调整事实与调整通知，不删除原 trigger
+    let acc_rv = row_version(&env, "pm_acceptance", acc_id).await;
+    let rev_appr = insert_approval(
+        &env,
+        "pm_acceptance",
+        acc_id,
+        "sm0415-1-a03",
+        acc_rv,
+        pm.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let revoke = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-acceptance/{acc_id}/sm0415-1-a03"),
+        Some(action_body("撤销验收", Some(rev_appr))),
+        Some(acc_rv),
+    )
+    .await;
+    assert_eq!(revoke.status, 200, "{}", revoke.body);
+    assert_eq!(revoke.data()["conclusion"], "revoked");
+    let trigger_kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE v.contract_id = $1 AND e.kind = 'installment_trigger' AND (e.facts->>'installment') = '3'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(trigger_kept, 1, "撤销不得删除原触发事实");
+    let adjust_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE v.contract_id = $1 AND e.kind = 'installment_adjust' AND (e.facts->>'installment') = '3'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(adjust_count, 1, "撤销须写调整事实一次");
+    let adjust_notify: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event e JOIN ct_version v ON v.id = e.version_id WHERE v.contract_id = $1 AND e.kind = 'notify' AND e.event_key LIKE 'ct_na:%'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(adjust_notify, 1, "撤销须写幂等调整通知一次");
+
+    // ---- B3-S2-QA-03：非成员 project_service 对 A05/A07/A08/A09 越权一律 403；交付主管正向允许 ----
+    let (c2, _v2c, l2c) = seed_active_contract(
+        &env,
+        customer_id,
+        sales.employee_id,
+        "越权阻断合同",
+        "100000.00",
+        "1",
+        "100000.00",
+        standard_terms(),
+    )
+    .await;
+    let (p2, _) = create_project_api(
+        &env,
+        &pm.token,
+        c2,
+        pm.employee_id,
+        l2c,
+        "1",
+        "越权阻断项目",
+    )
+    .await;
+    let _ = add_milestone(
+        &env,
+        &pm.token,
+        p2,
+        "M1",
+        "验收节点",
+        pm.employee_id,
+        "2026-02-01",
+        "1",
+    )
+    .await;
+    let p2_a01 = act_project(
+        &env,
+        &pm.token,
+        p2,
+        "sm0401-1-a01",
+        action_body("编制计划", None),
+    )
+    .await;
+    assert_eq!(p2_a01.status, 200, "{}", p2_a01.body);
+    let p2_a02 = act_project(
+        &env,
+        &pm.token,
+        p2,
+        "sm0401-1-a02",
+        action_body("开工", None),
+    )
+    .await;
+    assert_eq!(p2_a02.status, 200, "{}", p2_a02.body);
+    for (action, status) in [
+        ("sm0401-1-a09", "running"),
+        ("sm0401-1-a07", "running"),
+        ("sm0401-1-a08", "paused"),
+        ("sm0401-1-a05", "review"),
+    ] {
+        sqlx::query("UPDATE pm_project SET status = $2 WHERE id = $1")
+            .bind(p2)
+            .bind(status)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let denied = act_project(
+            &env,
+            &pm2.token,
+            p2,
+            action,
+            action_body("非成员越权", None),
+        )
+        .await;
+        assert_eq!(denied.status, 403, "{action}: {}", denied.body);
+    }
+    sqlx::query("UPDATE pm_project SET status = 'running' WHERE id = $1")
+        .bind(p2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    // 交付主管（项目经理的直属上级）可执行 A07/A08/A09
+    sqlx::query(
+        "UPDATE org_assignment SET manager_id = $2 WHERE employee_id = $1 AND primary_job AND ends_at IS NULL",
+    )
+    .bind(pm.employee_id)
+    .bind(lead.employee_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let p2_rv = row_version(&env, "pm_project", p2).await;
+    let pause_appr = insert_approval(
+        &env,
+        "pm_project",
+        p2,
+        "sm0401-1-a07",
+        p2_rv,
+        lead.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let pause = act_project(
+        &env,
+        &lead.token,
+        p2,
+        "sm0401-1-a07",
+        json!({"reason":"主管暂停","evidence_ids":null,"approval_id":pause_appr}),
+    )
+    .await;
+    assert_eq!(pause.status, 200, "{}", pause.body);
+    assert_eq!(pause.data()["status"], "paused");
+    let resume = act_project(
+        &env,
+        &lead.token,
+        p2,
+        "sm0401-1-a08",
+        action_body("主管复工", None),
+    )
+    .await;
+    assert_eq!(resume.status, 200, "{}", resume.body);
+    assert_eq!(resume.data()["status"], "running");
+    let end = act_project(
+        &env,
+        &lead.token,
+        p2,
+        "sm0401-1-a09",
+        action_body("主管终止", None),
+    )
+    .await;
+    assert_eq!(end.status, 200, "{}", end.body);
+    assert_eq!(end.data()["status"], "ended");
+
+    // ---- 受限账号门户列表分页不提前截断（前两条仅 acceptance 不可见，后两条含 progress 可见） ----
+    let pag_customer = Uuid::new_v4();
+    let (_, pag_member, pag_token) = create_customer_member(
+        &env,
+        &format!("pager-{}", env.suffix),
+        pag_customer,
+        &[env.site_id],
+    )
+    .await;
+    let hidden1 = Uuid::new_v4();
+    let hidden2 = Uuid::new_v4();
+    let visible1 = Uuid::new_v4();
+    let visible2 = Uuid::new_v4();
+    for (id, ts, rights) in [
+        (
+            hidden1,
+            "2026-01-04T12:00:00Z",
+            json!({"scopes":["acceptance"]}),
+        ),
+        (
+            hidden2,
+            "2026-01-03T12:00:00Z",
+            json!({"scopes":["acceptance"]}),
+        ),
+        (
+            visible1,
+            "2026-01-02T12:00:00Z",
+            json!({"scopes":["progress"]}),
+        ),
+        (
+            visible2,
+            "2026-01-01T12:00:00Z",
+            json!({"scopes":["progress"]}),
+        ),
+    ] {
+        let updated_at = chrono::DateTime::parse_from_rfc3339(ts)
+            .unwrap()
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO pm_project (id, project_no, name, contract_id, customer_id, manager_id, target, plan_start, plan_end, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, '分页目标', '2026-01-05', '2026-03-31', 'running', $7, $7)",
+        )
+        .bind(id)
+        .bind(format!("PM-PAG-{}", &id.simple().to_string()[..8]))
+        .bind(format!("分页项目-{}", &id.simple().to_string()[..4]))
+        .bind(contract_id)
+        .bind(pag_customer)
+        .bind(pm.employee_id)
+        .bind(updated_at)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pm_member (project_id, member_id, role, rights, starts_at, created_at, updated_at) VALUES ($1, $2, 'client', $3, $4, $4, $4)",
+        )
+        .bind(id)
+        .bind(pag_member)
+        .bind(rights)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    let page1 = Req::new(Method::GET, "/api/v1/portal/projects?limit=1")
+        .cookie(Some(&pag_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(page1.status, 200, "{}", page1.body);
+    let items1 = page1.data()["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 1, "不可见前置项不得导致提前截断为空页");
+    assert_eq!(items1[0]["id"], json!(visible1));
+    assert_eq!(page1.body["page"]["has_more"], true);
+    let cursor = page1.body["page"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let page2 = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/projects?limit=1&cursor={cursor}"),
+    )
+    .cookie(Some(&pag_token))
+    .send(&env.app)
+    .await;
+    assert_eq!(page2.status, 200, "{}", page2.body);
+    let items2 = page2.data()["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["id"], json!(visible2));
+    assert_eq!(page2.body["page"]["has_more"], false);
+
+    // 权限目录三位编号与未改前端兼容别名
+    let me = call(&env, &pm.token, Method::GET, "/api/v1/auth/me", None, None).await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    let perms = me.data()["permissions"].as_array().unwrap();
+    assert!(perms.iter().any(|p| p["api_id"] == "API-04-077"));
+    assert!(perms.iter().any(|p| p["api_id"] == "API-04-77"));
+
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-04-08：B3-S2-QA-04 回归——合同变更生成新版本（新 ct_line UUID、同 stable_key）后，
+// 迁移 0013 修复既有引用；即便引用未同步，scoped_projects/complete_project_job_if_done
+// 仍按 stable_key 解析，CT-06 验收触发一次且履约待办收口 done。
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn it_04_08_contract_change_stable_key_ct06_and_job_done() {
+    let env = TestEnv::setup().await;
+    let pm = create_staff(&env, "pm", "project_service", None).await;
+    let sales = create_staff(&env, "sales", "sales", None).await;
+    let finance = create_staff(&env, "finance", "finance", None).await;
+    let customer_id = Uuid::new_v4();
+    seed_customer(&env, customer_id, "变更回归客户").await;
+    let (contract_id, v1, l1) = drive_contract_active_api(
+        &env,
+        &sales,
+        &finance,
+        customer_id,
+        "1",
+        "100000.00",
+        "100000.00",
+        "变更回归合同",
+    )
+    .await;
+    let (p, _) = create_project_api(
+        &env,
+        &pm.token,
+        contract_id,
+        pm.employee_id,
+        l1,
+        "1",
+        "变更回归项目",
+    )
+    .await;
+    let stable_key: Uuid = sqlx::query_scalar("SELECT stable_key FROM ct_line WHERE id = $1")
+        .bind(l1)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // 合同补充协议：减价 1000 元生效生成 v2（新 ct_line UUID，沿用同一 stable_key）
+    let change_resp = call(
+        &env,
+        &sales.token,
+        Method::POST,
+        &format!("/api/v1/staff/contract-versions/{v1}/changes"),
+        Some(json!({
+            "kind": "reduce",
+            "delta": "-1000.00",
+            "impact": {"line_ids": [l1]},
+            "reason": "补充协议减价 1000 元"
+        })),
+        Some(row_version(&env, "ct_version", v1).await),
+    )
+    .await;
+    assert_eq!(change_resp.status, 200, "{}", change_resp.body);
+    let change_id = Uuid::parse_str(change_resp.data()["change_id"].as_str().unwrap()).unwrap();
+    let wf = insert_approval(
+        &env,
+        "ct_change",
+        change_id,
+        "sm0308-1-a03",
+        row_version(&env, "ct_change", change_id).await,
+        sales.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let submit = call(
+        &env,
+        &sales.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-change/{change_id}/sm0308-1-a01"),
+        Some(action_body("变更送审并核准", Some(wf))),
+        Some(row_version(&env, "ct_change", change_id).await),
+    )
+    .await;
+    assert_eq!(submit.status, 200, "{}", submit.body);
+    assert_eq!(submit.data()["status"], "signing");
+    let sign_ev = seed_file(&env, "change-sign").await;
+    let effect = call(
+        &env,
+        &finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/ct-change/{change_id}/sm0308-1-a04"),
+        Some(json!({"reason":"补充协议生效","evidence_ids":[sign_ev],"approval_id":null})),
+        Some(row_version(&env, "ct_change", change_id).await),
+    )
+    .await;
+    assert_eq!(effect.status, 200, "{}", effect.body);
+    assert_eq!(effect.data()["status"], "active");
+    let v2 = Uuid::parse_str(effect.data()["new_version_id"].as_str().unwrap()).unwrap();
+    let (l2, l2_stable): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, stable_key FROM ct_line WHERE version_id = $1")
+            .bind(v2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_ne!(l2, l1, "新版本标的生成新 UUID");
+    assert_eq!(l2_stable, stable_key, "变更生成新版本须保持同一 stable_key");
+
+    // 变更后既有引用仍指向旧版标的：先验证迁移 0013 修复指向 active 版本对应标的（重复执行幂等）
+    let scope_line_before: Uuid =
+        sqlx::query_scalar("SELECT line_id FROM pm_scope WHERE project_id = $1")
+            .bind(p)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(scope_line_before, l1);
+    let job_before: Uuid = sqlx::query_scalar(
+        "SELECT line_id FROM ct_delivery_job WHERE action = 'project' AND line_id = $1",
+    )
+    .bind(l1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(job_before, l1);
+    let migration_0013 = include_str!("../../../migrations/20261225001300_b3_s2_fix.sql");
+    sqlx::raw_sql(migration_0013)
+        .execute(&env.pool)
+        .await
+        .expect("apply 0013 repair");
+    sqlx::raw_sql(migration_0013)
+        .execute(&env.pool)
+        .await
+        .expect("re-apply 0013 repair idempotent");
+    let scope_line_after: Uuid =
+        sqlx::query_scalar("SELECT line_id FROM pm_scope WHERE project_id = $1")
+            .bind(p)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        scope_line_after, l2,
+        "迁移后 pm_scope 指向 active 版本对应标的"
+    );
+    let job_after: Uuid = sqlx::query_scalar(
+        "SELECT line_id FROM ct_delivery_job WHERE action = 'project' AND line_id = $1",
+    )
+    .bind(l2)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        job_after, l2,
+        "迁移后 ct_delivery_job 指向 active 版本对应标的"
+    );
+
+    // 模拟迁移后再次变更未重指向：代码按 stable_key 解析仍保证 CT-06 触发与履约待办收口
+    sqlx::query("UPDATE pm_scope SET line_id = $2 WHERE project_id = $1")
+        .bind(p)
+        .bind(l1)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ct_delivery_job SET line_id = $1 WHERE action = 'project' AND line_id = $2",
+    )
+    .bind(l1)
+    .bind(l2)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let _ = add_milestone(
+        &env,
+        &pm.token,
+        p,
+        "M1",
+        "验收节点",
+        pm.employee_id,
+        "2026-02-01",
+        "1",
+    )
+    .await;
+    let a01 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a01",
+        action_body("编制计划", None),
+    )
+    .await;
+    assert_eq!(a01.status, 200, "{}", a01.body);
+    let a02 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a02",
+        action_body("开工", None),
+    )
+    .await;
+    assert_eq!(a02.status, 200, "{}", a02.body);
+    let dfile = seed_file(&env, "change-delivery").await;
+    let del_resp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p}/deliveries"),
+        Some(json!({"code":"D1","file_id":dfile})),
+        Some(row_version(&env, "pm_project", p).await),
+    )
+    .await;
+    assert_eq!(del_resp.status, 200, "{}", del_resp.body);
+    let delivery_id = Uuid::parse_str(del_resp.data()["delivery_id"].as_str().unwrap()).unwrap();
+    let a03 = act_project(
+        &env,
+        &pm.token,
+        p,
+        "sm0401-1-a03",
+        action_body("提验", None),
+    )
+    .await;
+    assert_eq!(a03.status, 200, "{}", a03.body);
+    let acc_resp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p}/acceptances"),
+        Some(json!({"milestone_id":null,"delivery_ids":[delivery_id],"due_on":"2026-01-01"})),
+        Some(row_version(&env, "pm_project", p).await),
+    )
+    .await;
+    assert_eq!(acc_resp.status, 200, "{}", acc_resp.body);
+    let acc_id = Uuid::parse_str(acc_resp.data()["acceptance_id"].as_str().unwrap()).unwrap();
+    let signed_file = seed_file(&env, "change-offline").await;
+    sqlx::query("UPDATE pm_acceptance SET signed_file_id = $2, verified_by = $3 WHERE id = $1")
+        .bind(acc_id)
+        .bind(signed_file)
+        .bind(env.admin_employee_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let passed = submit_project_a05(&env, &pm.token, p, pm.account_id, "变更后整体核准通过").await;
+    assert_eq!(passed.status, 200, "{}", passed.body);
+    assert_eq!(passed.data()["status"], "accepted");
+
+    // CT-06 验收节点事实/分期触发/通知/待办均落在 active v2 上，且仅一次
+    let node_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ct_event WHERE version_id = $1 AND event_key = $2",
+    )
+    .bind(v2)
+    .bind(format!("pm_node:acceptance:{acc_id}:passed"))
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(node_count, 1, "变更后验收节点事实写 active 版本一次");
+    let triggers: Vec<Value> = sqlx::query_scalar(
+        "SELECT facts FROM ct_event WHERE version_id = $1 AND kind = 'installment_trigger' AND (facts->>'installment') = '3'",
+    )
+    .bind(v2)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(triggers.len(), 1, "变更后 CT-06 验收分期仍触发一次");
+    assert_eq!(triggers[0]["amount"], "15000.00");
+    assert_eq!(triggers[0]["trigger_source"], "pm_acceptance");
+    let notify_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ct_event WHERE event_key = $1")
+            .bind(format!("ct_notify:installment:{contract_id}:{v2}:3"))
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(notify_count, 1);
+    let todo_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'ct_contract' AND object_id = $1 AND node_key = 'installment:3'",
+    )
+    .bind(contract_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(todo_count, 1);
+    let job_state: String = sqlx::query_scalar(
+        "SELECT state FROM ct_delivery_job WHERE action = 'project' AND business_key = $1",
+    )
+    .bind(format!("{contract_id}:{v1}"))
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(job_state, "done", "合同变更后项目通过须仍能收口履约待办");
+
     env.cleanup().await;
 }

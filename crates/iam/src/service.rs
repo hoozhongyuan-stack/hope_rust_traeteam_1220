@@ -355,6 +355,55 @@ async fn fill_pm_project_target(
             t.collaborator_employee_ids.push(e);
         }
     }
+    // 交付主管对象范围：项目经理的上级管理链与项目经理部门（含祖先部门）在任负责人。
+    let supervisor_chain: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE up(emp, mgr, depth) AS (
+            SELECT $1::uuid, a.manager_id, 1
+            FROM org_assignment a
+            WHERE a.employee_id = $1 AND a.primary_job
+              AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            UNION ALL
+            SELECT u.mgr, a.manager_id, u.depth + 1
+            FROM up u
+            JOIN org_assignment a ON a.employee_id = u.mgr AND a.primary_job
+              AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            WHERE u.mgr IS NOT NULL AND u.depth < 10
+        )
+        SELECT DISTINCT mgr FROM up WHERE mgr IS NOT NULL
+        "#,
+    )
+    .bind(row.2)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let dept_heads: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE dept_tree(id) AS (
+            SELECT a.dept_id
+            FROM org_assignment a
+            WHERE a.employee_id = $1 AND a.primary_job
+              AND a.starts_at <= $2 AND (a.ends_at IS NULL OR a.ends_at > $2)
+            UNION ALL
+            SELECT d.parent_id FROM org_dept d JOIN dept_tree t ON d.id = t.id
+            WHERE d.parent_id IS NOT NULL
+        )
+        SELECT DISTINCT h.employee_id
+        FROM org_head h JOIN dept_tree t ON t.id = h.dept_id
+        WHERE h.starts_at <= $2 AND (h.ends_at IS NULL OR h.ends_at > $2)
+        "#,
+    )
+    .bind(row.2)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    for e in supervisor_chain.into_iter().chain(dept_heads) {
+        if !t.collaborator_employee_ids.contains(&e) {
+            t.collaborator_employee_ids.push(e);
+        }
+    }
     Ok(())
 }
 
@@ -3511,6 +3560,27 @@ pub async fn me_view(pool: &PgPool, principal: &Principal, now: DateTime<Utc>) -
                 "resource": point.resource,
                 "action": point.action,
             }));
+            // 兼容桥接：本分支仅改后端与目录三位编号，未改动的 04 前端仍按旧两位编号判定
+            // API-04-77～094；同时输出旧编号别名，待前端目录同步后移除（TECH §16.10）。
+            if let (Some(alias_id), Some(alias_code)) = (
+                point
+                    .api_id
+                    .strip_prefix("API-04-0")
+                    .filter(|rest| rest.len() == 2)
+                    .map(|rest| format!("API-04-{rest}")),
+                point
+                    .code
+                    .strip_prefix("api.04.0")
+                    .filter(|rest| rest.len() == 2)
+                    .map(|rest| format!("api.04.{rest}")),
+            ) {
+                permissions.push(json!({
+                    "api_id": alias_id,
+                    "code": alias_code,
+                    "resource": point.resource,
+                    "action": point.action,
+                }));
+            }
         }
     }
     Ok(json!({

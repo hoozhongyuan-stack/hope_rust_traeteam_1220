@@ -31,7 +31,7 @@ DROP TABLE IF EXISTS pm_member CASCADE;
 DROP TABLE IF EXISTS pm_scope CASCADE;
 DROP TABLE IF EXISTS pm_project CASCADE;
 
--- 3) 删除本迁移的 SQLx 记录，允许重新应用
-DELETE FROM _sqlx_migrations WHERE version = 20261224001200;
+-- 3) 删除本迁移及其后 S2 修复迁移（20261225001300）的 SQLx 记录，允许重新应用
+DELETE FROM _sqlx_migrations WHERE version IN (20261224001200, 20261225001300);
 
 COMMIT;
