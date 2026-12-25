@@ -231,3 +231,49 @@ pub struct ChangeDecision {
     #[serde(default)]
     pub evidence_id: Option<Uuid>,
 }
+
+/// S2 最小补丁：新增项目成员（员工成员传 employee_id；客户披露成员传 member_id 与 scope）
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMember {
+    #[serde(default)]
+    pub employee_id: Option<Uuid>,
+    #[serde(default)]
+    pub member_id: Option<Uuid>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub progress: Option<bool>,
+    #[serde(default)]
+    pub deliveries: Option<bool>,
+    #[serde(default)]
+    pub acceptance: Option<bool>,
+    #[serde(default)]
+    pub change: Option<bool>,
+    #[serde(default)]
+    pub starts_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+/// S2 最小补丁：修改项目成员角色、客户披露 scope 或有效期
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMember {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub progress: Option<bool>,
+    #[serde(default)]
+    pub deliveries: Option<bool>,
+    #[serde(default)]
+    pub acceptance: Option<bool>,
+    #[serde(default)]
+    pub change: Option<bool>,
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+}

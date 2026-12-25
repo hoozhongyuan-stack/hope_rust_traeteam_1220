@@ -11,9 +11,9 @@ use hope_core::response::ok_page;
 use hope_core::{ApiError, Page, Principal, Realm, TargetObject};
 use hope_delivery::models::{
     ActionReq, ChangeDecision, CreateAcceptance, CreateChange, CreateDefect, CreateDelivery,
-    CreateDeployment, CreateHandover, CreateMilestone, CreateProject, CreateRequirement,
-    CreateRisk, CreateTask, CreateTemplate, CreateWorklog, DecideAcceptance, PatchProject,
-    PatchTask,
+    CreateDeployment, CreateHandover, CreateMember, CreateMilestone, CreateProject,
+    CreateRequirement, CreateRisk, CreateTask, CreateTemplate, CreateWorklog, DecideAcceptance,
+    PatchProject, PatchTask, UpdateMember,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -533,6 +533,185 @@ transition_handler!(
     "pm_acceptance",
     hope_delivery::service::transition_acceptance
 );
+transition_handler!(
+    transition_risk,
+    "pm_risk",
+    "pm_risk",
+    hope_delivery::service::transition_risk
+);
+
+/// S2 最小补丁：新增项目成员/客户披露成员。
+pub async fn create_member(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(project_id): Path<Uuid>,
+    ApiJson(body): ApiJson<CreateMember>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "pm_project",
+        project_id,
+        "member",
+    )
+    .await?;
+    let action = "pm_project.member";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "pm_project",
+        Some(project_id),
+        hope_delivery::service::create_member(
+            &mut tx,
+            &wctx,
+            project_id,
+            if_match(&headers),
+            &body
+        )
+        .await
+    );
+    let id = id_from(&data, "id");
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("pm_member", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// S2 最小补丁：修改项目成员角色/客户披露 scope/有效期。
+pub async fn update_member(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((project_id, id)): Path<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<UpdateMember>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "pm_project",
+        project_id,
+        "member",
+    )
+    .await?;
+    let action = "pm_project.member.update";
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "pm_project",
+        Some(project_id),
+        hope_delivery::service::update_member(
+            &mut tx,
+            &wctx,
+            project_id,
+            id,
+            if_match(&headers),
+            &body
+        )
+        .await
+    );
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("pm_member", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
+/// S2 最小补丁：移除项目成员/撤回客户披露。
+pub async fn remove_member(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    Auth(principal): Auth,
+    Path((project_id, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    authorize_existing(
+        &state,
+        &req_id,
+        &principal,
+        "pm_project",
+        project_id,
+        "member",
+    )
+    .await?;
+    let action = "pm_project.member.remove";
+    let payload = json!({"project_id": project_id, "id": id});
+    let mut tx = match start_write(&state, &principal, action, &headers, &payload)
+        .await
+        .map_err(|e| api_err(&req_id, e))?
+    {
+        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
+        WriteStart::Tx(tx) => tx,
+    };
+    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
+    let data = svc_try!(
+        state,
+        tx,
+        req_id,
+        principal,
+        action,
+        "pm_project",
+        Some(project_id),
+        hope_delivery::service::remove_member(&mut tx, &wctx, project_id, id, if_match(&headers))
+            .await
+    );
+    finish_write_snapshot(
+        &state,
+        tx,
+        &principal,
+        action,
+        &headers,
+        ("pm_member", id),
+        Some(&data),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
 
 // ---------------------------------------------------------------------------
 // 客户门户（API-04-012 ~ 014、016 ~ 018）

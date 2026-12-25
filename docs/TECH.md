@@ -958,3 +958,35 @@ python3 scripts/ci/check_docs.py
 - **非阻断观察（留待后续）**：
   - **B3-S2-OBS-01（文档）**：`docs/PRODUCT.md` 仍缺模块 04 S2 的 3.5/5.x/6.x 补充（UI-04 页面清单、SM04 动作码、§19 S2 验收场景），由 **02** 补档；不阻断 S2 验收。
   - **SM0401-1 口径差异**：A01/A02/A03/A06 矩阵角色为「经理」，现权限规则 `self_and_collab` 允许项目成员（协作范围内、不跨项目）；A05 已按「验收人」允许项目成员/项目经理。该口径留待**下一批**与产品确认是否进一步收敛到经理/指定验收人。
+
+### 16.13 B3 S2 最小补丁批次（分支 `b3/project-patch`，A 口径）
+
+> 范围：自 `origin/b3/project-frontend` 最新提交新建 `b3/project-patch`，落实 S2 验收与复验遗留清单的最小补丁（P0-3 A 第 1～3 组）：风险误录解除与留痕、`ended` 项目拒绝客户在线查看/确认轮次、变更 `ends_on` 回传替换旧交期、S2 缺失响应字段与受限列表分页、成员与披露 scope 维护接口。不合并 main、不打 tag、不部署；不改动 S1/S3 已通过验收结论。
+
+#### 16.13.1 契约与行为增量
+
+| 项 | 端点/对象 | 契约与行为 |
+|---|---|---|
+| 风险误录解除 | `POST /api/v1/staff/actions/pm-risk/{id}/{action}`（`sm0410-1-a02` 未逾期 / `sm0410-1-a03` 逾期） | 服务端按 `due_on` 与北京时间当日派生 open/overdue；写 `closed_at`、`closed_by`、`resolution_note`（`ActionReq.reason` 1～1000 字，必填处置结论）、`row_version+1`；已关闭重复解除 `422 04_006_STATE`；动作编码未知同码；项目 `archived/ended` `409 04_006_GUARD`；操作资格限风险责任人、项目经理或交付主管（其余 `403 FORBIDDEN`）；同事务写 `pm_event(kind=risk_closed)` 与 `sys_audit(pm_risk.sm0410-1-a02/a03)`；解除后不再计入 A03 阻断风险；响应 `{id,status:"closed",closed_at,closed_by,resolution_note,row_version,action_code,history_id}` |
+| 严重度受控枚举 | `POST .../risks`（API-04-006）、`POST .../defects`（API-04-008） | `severity` 仅接受受控枚举：阻断级 `blocker/block/critical/fatal/stop/p0/阻断/致命/严重`；非阻断级 `high/major/medium/normal/low/minor/info/高/中/低/一般/提示`；未知值拒绝 `422 04_006_SEVERITY` / `04_008_SEVERITY`；`is_blocking` 改为白名单判定，`high`/`高` 保持既有非阻断口径 |
+| `ended` 后门户轮次 | `GET /api/v1/portal/acceptances/{id}`（017）、`POST .../decision`（014） | 读取项目 `status`；`ended` 项目返回 `422 04_017_ROUND`“项目已终止，验收轮次不可见” / `422 04_014_ROUND`“项目已终止，验收轮次不可确认”，不写轮次/明细/整改任务/事件；`draft` 仍按轮次不可见/失效；`029` 终止（A09～A13）时统计 `pending_acceptances` 并在事件 `changes` 写 `pending_acceptances` 与 `pending_acceptance_warning`（存在未决轮次时提示） |
+| 变更交期 `ends_on` | `GET /api/v1/portal/project-changes/{id}`（018）、`POST .../decision`（016）、A05/A06 门户确认/退回 | `018` 新增 `ends_on`（`after_spec` 新交期）、`original_ends_on`（`before_spec` 原交期/项目 `plan_end`）、`plan_end`（项目当前交期）、`milestones`（公开里程碑调整摘要：仅 `id/code/title/due_on/result`，过滤项目归属）；`016` 确认时以 `ends_on` 更新 `pm_project.plan_end` 替换旧交期（`plan_end_from/plan_end_to/plan_end_replaced` 写入审计/事件基线），响应新增 `ends_on/previous_plan_end/plan_end/plan_end_replaced`；退回不替换交期 |
+| 成员与披露 scope 维护 | `POST /api/v1/staff/projects/{id}/members`、`PATCH|DELETE /api/v1/staff/projects/{project_id}/members/{id}` | 鉴权沿用既有 `ScopeSpec` 规则口径：`pm_project/member`（`self_and_collab`，仅 `project_service` 种子），服务端再限项目经理或交付主管（其余 403）；员工成员传 `employee_id`（`role` 默认 `member`，`rights` 由服务端模板写 `{"scopes":["all"],"source":"manual"}`，禁止手传 scope）；客户披露成员传 `member_id`（须本项目客户且有效启用，`role` 默认 `client`，仅接受 `progress/deliveries/acceptance/change` 受控 scope，允许 `scopes` 数组或四布尔开关二选一，禁止 `all/*`），`rights={"scopes":[规范顺序]}`；重复有效成员 `409 04_061_DUPLICATE`；`PATCH` 改角色/披露 scope/`ends_at`（无变化 `422 04_061_EMPTY`）；`DELETE` 物理移除成员记录（审计保留前后快照）；均要求 `If-Match`（缺 428/旧 412）、幂等首响应快照、写 `sys_audit` 与 `pm_event(member_added/updated/removed)`；权限目录新增 `API-04-095/096`（风险解除 A02/A03）与 `API-04-097`（成员维护） |
+
+#### 16.13.2 缺失响应字段与列表分页
+
+- `crates/delivery/src/query.rs` 补齐业务已存字段：`059` 列表 `manager_id/plan_start/plan_end` 与详情 `target/early_limit`；`pm_scope` `quantity/scope/released_at`；`pm_member` `member_id/role/rights/starts_at/ends_at` 与 `employee_name`/`member_name`（按 `rights` 可见时派生四 scope 布尔）；`pm_template` `spec`；`pm_milestone` `criteria` 等；`pm_requirement` `detail/criteria/reason`；`pm_task` 列表 `owner_id/planned_hours/progress/start_on`；`pm_worklog` `worked_on/hours/content/approved_by/billable`；`pm_risk` `severity/owner_id/description/mitigation/closed_by/resolution_note`；`pm_change` `before_spec/after_spec/delta`；`pm_defect` `found_version/environment/detail/severity/...`；`pm_deployment` `checklist/rollback_plan/...`；`pm_acceptance` `manifest/comment/requested_at/...`；`pm_event` `body/published/happened_at`（详情 `body/changes`）；`pm_accept_item` `passed/issue/fix_task_id`。
+- `pm_event` 列表/详情返回前对 `body`、`changes` 统一经 `hope_core::redacted_value` 脱敏（手机号/邮箱/密钥等不落明文输出）；`pm_member` 的 `scopes` 仅在 `rights` 通过字段策略后仍可见时派生，避免绕过 `field_modes` 隐藏。
+- 受限账号列表分页改为游标分批扫描循环补齐：按 `(updated_at,id)` 降序每批 `max(limit+1,50)`，逐行加载目标与鉴权、跳过不可见对象，直至可见项达 `limit` 或耗尽；`has_more`/`next_cursor` 以最后可见项为界，避免首批不足、空页或重复/漏项。
+
+#### 16.13.3 迁移与回退
+
+- 新建 `migrations/20261225001500_b3_project_patch.sql`：`pm_risk` 增加 `closed_by uuid REFERENCES org_employee(id)`、`resolution_note text`；为 `project_service` 种子 8 条最小权限规则：`pm_risk` 的 `sm0410-1-a02`/`sm0410-1-a03`（`all_authorized`，服务端再做对象级资格）、`pm_project` 的 `member`、`sm0401-1-a04`、`sm0401-1-a10`～`a13`（`self_and_collab`）；不改写 0012/0013 既有迁移与数据。
+- 回退 `scripts/db/b3_project_patch_rollback.sql`：按精确条件删除 0015 新增 8 条规则与 `pm_risk` 两列并移除 0015 SQLx 记录，不触碰 0012/0013 及其他批次；`scripts/db/b3_project_rollback.sql` 已纳入 `20261225001500` 记录清理，重迁移可恢复 0015（含列与规则）。回退会丢失 `closed_by/resolution_note` 列数据，审计与 `pm_event` 仍保留；生产回退须逐次另批。
+- 迁移规模：共 15 个迁移文件；本地真实 PostgreSQL 18 两次 `hope-migrate migrate` 幂等、`check-separation` 输出 `violations=0`。
+
+#### 16.13.4 测试与门禁
+
+- 新增集成测试 `apps/api/tests/b3_project_integration.rs::it_04_09_s2_patch_risk_member_change_fields_pagination`：覆盖风险受控枚举/阻断盘点/越权解除/解除留痕/重复解除、项目与风险字段补齐、成员增改删与越权/重复/`all` 拒绝、`018`/`016` 交期回传替换旧交期、`ended` 后 `017`/`014` 拒绝且结论保持 pending、终止未决轮次提示、事件脱敏、受限账号分页跨不可见前置记录补齐与游标翻页。
+- 扩展 `it_04_04` 断言 `018` 的 `ends_on/original_ends_on/plan_end/milestones` 与 `016` 退回不替换/确认替换旧交期响应；扩展 `it_04_06` 演练 0015 回退与重迁移（规则 178→170→178、风险两列 2→0→2）；`it_15_04` 规则数口径同步 178。
+- 本地门禁（真实 PostgreSQL 18 隔离库）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --workspace --all-features -- --test-threads=4` 全绿；Rust **78** 项（单元 36 + 集成 42：b1 8 / b2 19 / b3 6 / b3_project 9）。`docs/PROGRESS.md` 新增 S2 最小补丁后端行置「待验收」，S1/S2/S3 既有验收结论不变。

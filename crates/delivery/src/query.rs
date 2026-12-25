@@ -24,8 +24,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_project",
         list_no: "059",
         detail_no: "077",
-        list_cols: "t.id, t.project_no, t.name, t.status, t.contract_id, t.customer_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_no, t.name, t.contract_id, t.customer_id, t.manager_id, t.acceptance_contact_id, t.plan_start, t.plan_end, t.started_at, t.completed_at, t.budget_hours::text AS budget_hours, t.status, t.early_approval_id, t.archived_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.project_no, t.name, t.status, t.contract_id, t.customer_id, t.manager_id, t.plan_start, t.plan_end, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_no, t.name, t.contract_id, t.customer_id, t.manager_id, t.acceptance_contact_id, t.target, t.plan_start, t.plan_end, t.started_at, t.completed_at, t.budget_hours::text AS budget_hours, t.status, t.early_approval_id, t.early_limit, t.archived_at, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("contract_id", "uuid"),
             ("customer_id", "uuid"),
@@ -40,8 +40,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_scope",
         list_no: "060",
         detail_no: "078",
-        list_cols: "t.id, t.project_id, t.line_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.line_id, t.quantity::text AS quantity, t.released_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.project_id, t.line_id, t.quantity::text AS quantity, t.scope, t.released_at, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.line_id, t.quantity::text AS quantity, t.scope, t.released_at, t.created_at, t.updated_at, t.row_version",
         filters: &[("project_id", "uuid"), ("line_id", "uuid")],
     },
     PmResourceSpec {
@@ -49,8 +49,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_member",
         list_no: "061",
         detail_no: "079",
-        list_cols: "t.id, t.starts_at, t.ends_at, t.project_id, t.employee_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.employee_id, t.member_id, t.role, t.starts_at, t.ends_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.project_id, t.employee_id, t.member_id, t.role, t.rights, t.starts_at, t.ends_at, (SELECT e.name FROM org_employee e WHERE e.id = t.employee_id) AS employee_name, (SELECT COALESCE(mem.display_name, a.login) FROM iam_member mem JOIN iam_account a ON a.id = mem.account_id WHERE mem.id = t.member_id) AS member_name, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.employee_id, t.member_id, t.role, t.rights, t.starts_at, t.ends_at, (SELECT e.name FROM org_employee e WHERE e.id = t.employee_id) AS employee_name, (SELECT COALESCE(mem.display_name, a.login) FROM iam_member mem JOIN iam_account a ON a.id = mem.account_id WHERE mem.id = t.member_id) AS member_name, t.created_at, t.updated_at, t.row_version",
         filters: &[("project_id", "uuid"), ("employee_id", "uuid")],
     },
     PmResourceSpec {
@@ -58,8 +58,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_template",
         list_no: "062",
         detail_no: "080",
-        list_cols: "t.id, t.code, t.revision, t.name, t.active, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.code, t.revision, t.name, t.active, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.code, t.revision, t.name, t.spec, t.active, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.code, t.revision, t.name, t.spec, t.active, t.created_at, t.updated_at, t.row_version",
         filters: &[("active", "bool")],
     },
     PmResourceSpec {
@@ -67,8 +67,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_milestone",
         list_no: "063",
         detail_no: "081",
-        list_cols: "t.id, t.code, t.title, t.due_on, t.result, t.project_id, t.template_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.code, t.template_id, t.title, t.owner_id, t.baseline_on, t.due_on, t.confirmed_at, t.proof_id, t.result, t.weight::text AS weight, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.code, t.title, t.owner_id, t.baseline_on, t.due_on, t.criteria, t.confirmed_at, t.proof_id, t.result, t.weight::text AS weight, t.project_id, t.template_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.code, t.template_id, t.title, t.owner_id, t.baseline_on, t.due_on, t.criteria, t.confirmed_at, t.proof_id, t.result, t.weight::text AS weight, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("template_id", "uuid"),
@@ -80,8 +80,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_requirement",
         list_no: "064",
         detail_no: "082",
-        list_cols: "t.id, t.code, t.title, t.priority, t.state, t.project_id, t.ticket_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.code, t.ticket_id, t.line_id, t.author_id, t.title, t.priority, t.state, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.code, t.title, t.detail, t.criteria, t.priority, t.state, t.project_id, t.ticket_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.code, t.ticket_id, t.line_id, t.author_id, t.title, t.detail, t.criteria, t.priority, t.state, t.reason, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("ticket_id", "uuid"),
@@ -93,7 +93,7 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_task",
         list_no: "065",
         detail_no: "083",
-        list_cols: "t.id, t.title, t.due_on, t.state, t.project_id, t.milestone_id, t.updated_at, t.row_version",
+        list_cols: "t.id, t.title, t.owner_id, t.planned_hours::text AS planned_hours, t.start_on, t.due_on, t.progress::text AS progress, t.state, t.project_id, t.milestone_id, t.updated_at, t.row_version",
         detail_cols: "t.id, t.project_id, t.milestone_id, t.requirement_id, t.parent_id, t.title, t.owner_id, t.planned_hours::text AS planned_hours, t.start_on, t.due_on, t.progress::text AS progress, t.state, t.finished_at, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
@@ -118,8 +118,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_worklog",
         list_no: "067",
         detail_no: "085",
-        list_cols: "t.id, t.task_id, t.employee_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.task_id, t.employee_id, t.worked_on, t.hours::text AS hours, t.approved_by, t.billable, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.task_id, t.employee_id, t.worked_on, t.hours::text AS hours, t.content, t.approved_by, t.billable, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.task_id, t.employee_id, t.worked_on, t.hours::text AS hours, t.content, t.approved_by, t.billable, t.created_at, t.updated_at, t.row_version",
         filters: &[("task_id", "uuid"), ("employee_id", "uuid")],
     },
     PmResourceSpec {
@@ -127,8 +127,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_risk",
         list_no: "068",
         detail_no: "086",
-        list_cols: "t.id, t.due_on, t.project_id, t.task_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.task_id, t.owner_id, t.severity, t.due_on, t.closed_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.severity, t.owner_id, t.description, t.mitigation, t.due_on, t.closed_at, t.closed_by, t.resolution_note, t.project_id, t.task_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.task_id, t.owner_id, t.severity, t.description, t.mitigation, t.due_on, t.closed_at, t.closed_by, t.resolution_note, t.created_at, t.updated_at, t.row_version",
         filters: &[("project_id", "uuid"), ("task_id", "uuid")],
     },
     PmResourceSpec {
@@ -136,8 +136,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_change",
         list_no: "069",
         detail_no: "087",
-        list_cols: "t.id, t.request_no, t.status, t.project_id, t.requirement_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.request_no, t.requirement_id, t.contract_change_id, t.delta::text AS delta, t.approval_id, t.client_proof_id, t.status, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.request_no, t.status, t.project_id, t.requirement_id, t.delta::text AS delta, t.before_spec, t.after_spec, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.request_no, t.requirement_id, t.contract_change_id, t.before_spec, t.after_spec, t.delta::text AS delta, t.approval_id, t.client_proof_id, t.status, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("requirement_id", "uuid"),
@@ -149,8 +149,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_defect",
         list_no: "070",
         detail_no: "088",
-        list_cols: "t.id, t.status, t.project_id, t.task_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.task_id, t.found_version, t.environment, t.severity, t.owner_id, t.fix_version, t.proof_id, t.status, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.status, t.found_version, t.environment, t.detail, t.severity, t.owner_id, t.fix_version, t.proof_id, t.project_id, t.task_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.task_id, t.found_version, t.environment, t.detail, t.severity, t.owner_id, t.fix_version, t.proof_id, t.status, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("task_id", "uuid"),
@@ -162,8 +162,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_deployment",
         list_no: "071",
         detail_no: "089",
-        list_cols: "t.id, t.result, t.project_id, t.env_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.env_id, t.release_id, t.operator_id, t.window_at, t.result, t.actual_at, t.proof_id, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.result, t.project_id, t.env_id, t.release_id, t.operator_id, t.window_at, t.checklist, t.rollback_plan, t.actual_at, t.proof_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.env_id, t.release_id, t.operator_id, t.window_at, t.checklist, t.rollback_plan, t.result, t.actual_at, t.proof_id, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("env_id", "uuid"),
@@ -184,8 +184,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_acceptance",
         list_no: "073",
         detail_no: "091",
-        list_cols: "t.id, t.request_no, t.round_no, t.due_on, t.conclusion, t.project_id, t.milestone_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.milestone_id, t.request_no, t.round_no, t.requested_at, t.due_on, t.conclusion, t.reviewer_id, t.signed_file_id, t.verified_by, t.decided_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.request_no, t.round_no, t.requested_at, t.due_on, t.manifest, t.conclusion, t.reviewer_id, t.signed_file_id, t.verified_by, t.decided_at, t.comment, t.project_id, t.milestone_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.milestone_id, t.request_no, t.round_no, t.requested_at, t.due_on, t.manifest, t.conclusion, t.reviewer_id, t.signed_file_id, t.verified_by, t.decided_at, t.comment, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("project_id", "uuid"),
             ("milestone_id", "uuid"),
@@ -206,8 +206,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_event",
         list_no: "075",
         detail_no: "093",
-        list_cols: "t.id, t.kind, t.project_id, t.actor_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.project_id, t.actor_id, t.kind, t.published, t.happened_at, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.kind, t.body, t.published, t.happened_at, t.project_id, t.actor_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.project_id, t.actor_id, t.kind, t.body, t.changes, t.published, t.happened_at, t.created_at, t.updated_at, t.row_version",
         filters: &[("project_id", "uuid"), ("actor_id", "uuid")],
     },
     PmResourceSpec {
@@ -215,8 +215,8 @@ pub const PM_RESOURCES: &[PmResourceSpec] = &[
         table: "pm_accept_item",
         list_no: "076",
         detail_no: "094",
-        list_cols: "t.id, t.acceptance_id, t.delivery_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.acceptance_id, t.delivery_id, t.passed, t.fix_task_id, t.created_at, t.updated_at, t.row_version",
+        list_cols: "t.id, t.acceptance_id, t.delivery_id, t.passed, t.issue, t.fix_task_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.acceptance_id, t.delivery_id, t.passed, t.issue, t.fix_task_id, t.created_at, t.updated_at, t.row_version",
         filters: &[("acceptance_id", "uuid"), ("delivery_id", "uuid")],
     },
 ];
@@ -284,6 +284,38 @@ fn apply_field_policy(value: &mut Value, fields: &hope_core::FieldModes) {
     }
 }
 
+/// 记录返回前的派生/脱敏处理：
+/// - pm_event：body 与 changes 统一经核心脱敏，避免公开/日志字段泄露敏感值；
+/// - pm_member：在 rights 仍可见时补解析后的四个 scope 布尔值（rights 被字段策略隐藏时不补，防止绕过裁剪）。
+fn decorate_row(resource: &str, value: &mut Value) {
+    if resource == "pm_event" {
+        if let Some(map) = value.as_object_mut() {
+            for key in ["body", "changes"] {
+                if let Some(v) = map.get_mut(key) {
+                    *v = crate::redacted_value(v);
+                }
+            }
+        }
+        return;
+    }
+    if resource == "pm_member" {
+        let Some(rights) = value.get("rights").cloned() else {
+            return;
+        };
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "scopes".to_string(),
+                serde_json::json!({
+                    "progress": crate::portal::scope_permits(&rights, "progress"),
+                    "deliveries": crate::portal::scope_permits(&rights, "deliveries"),
+                    "acceptance": crate::portal::scope_permits(&rights, "acceptance"),
+                    "change": crate::portal::scope_permits(&rights, "change"),
+                }),
+            );
+        }
+    }
+}
+
 pub async fn list_records(
     pool: &PgPool,
     principal: &Principal,
@@ -319,7 +351,6 @@ pub async fn list_records(
     };
     let mut clauses: Vec<String> = Vec::new();
     let mut bind_values: Vec<String> = Vec::new();
-    let mut idx = 1usize;
     for (k, v) in query {
         if matches!(k.as_str(), "cursor" | "limit") {
             continue;
@@ -331,6 +362,7 @@ pub async fn list_records(
             .find(|(name, _)| *name == k)
             .map(|(_, kind)| *kind)
             .unwrap_or("");
+        let idx = bind_values.len() + 1;
         let expr = if kind == "bool" {
             format!("t.{k} = ${idx}::boolean")
         } else if kind.starts_with("enum:") {
@@ -340,7 +372,6 @@ pub async fn list_records(
         };
         clauses.push(expr);
         bind_values.push(validated);
-        idx += 1;
     }
     let mut cursor_ts: Option<DateTime<Utc>> = None;
     let mut cursor_id: Option<Uuid> = None;
@@ -356,68 +387,99 @@ pub async fn list_records(
         cursor_ts = Some(ts);
         cursor_id = Some(id);
     }
-    if let (Some(ts), Some(cid)) = (cursor_ts, cursor_id) {
-        clauses.push(format!("(t.updated_at, t.id) < (${idx}, ${})", idx + 1));
-        bind_values.push(ts.to_rfc3339());
-        bind_values.push(cid.to_string());
-        idx += 2;
-    }
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
+    let initial_cursor = match (cursor_ts, cursor_id) {
+        (Some(ts), Some(cid)) => Some((ts, cid)),
+        _ => None,
     };
-    let sql = format!(
-        "SELECT to_jsonb(x) AS row FROM (SELECT {} FROM {} t {} ORDER BY t.updated_at DESC, t.id DESC LIMIT ${} OFFSET 0) x ORDER BY x.updated_at DESC, x.id DESC",
-        spec.list_cols, spec.table, where_sql, idx
-    );
-    let mut q = sqlx::query(&sql);
-    for v in &bind_values {
-        if let Ok(ts) = DateTime::parse_from_rfc3339(v) {
-            q = q.bind(ts.with_timezone(&Utc));
-        } else if let Ok(id) = Uuid::parse_str(v) {
-            q = q.bind(id);
-        } else if v == "true" || v == "false" {
-            q = q.bind(v == "true");
+    // 游标分批扫描并向后续批次补齐：先按可见性过滤再截断，避免受限账号首批不足 limit 或提前断页
+    let batch = (limit + 1).max(50);
+    let mut scan_cursor = initial_cursor;
+    let mut items: Vec<Value> = Vec::new();
+    let mut next_key: Option<(DateTime<Utc>, Uuid)> = None;
+    let mut has_more = false;
+    'outer: loop {
+        let mut scan_clauses = clauses.clone();
+        let mut scan_binds = bind_values.clone();
+        let mut scan_idx = scan_binds.len() + 1;
+        if let Some((ts, cid)) = scan_cursor {
+            scan_clauses.push(format!(
+                "(t.updated_at, t.id) < (${scan_idx}, ${})",
+                scan_idx + 1
+            ));
+            scan_binds.push(ts.to_rfc3339());
+            scan_binds.push(cid.to_string());
+            scan_idx += 2;
+        }
+        let where_sql = if scan_clauses.is_empty() {
+            String::new()
         } else {
-            q = q.bind(v.clone());
-        }
-    }
-    q = q.bind(limit + 1);
-    let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
-    let has_more = rows.len() as i64 > limit;
-    let mut items = Vec::new();
-    let mut last_key: Option<(DateTime<Utc>, Uuid)> = None;
-    for (pos, row) in rows.into_iter().enumerate() {
-        if pos as i64 >= limit {
-            break;
-        }
-        let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
-        let id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| ApiError::internal("row id missing"))?;
-        let updated_at = value
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc));
-        let target = match hope_iam::load_target(pool, spec.resource, id, now).await {
-            Ok(t) => t,
-            Err(_) => continue,
+            format!("WHERE {}", scan_clauses.join(" AND "))
         };
-        let decision = evaluate(principal, &rules, &target, spec.resource, "list", now);
-        if decision.allowed {
-            apply_field_policy(&mut value, &decision.fields);
-            if let Some(ts) = updated_at {
-                last_key = Some((ts, id));
+        let sql = format!(
+            "SELECT to_jsonb(x) AS row FROM (SELECT {} FROM {} t {} ORDER BY t.updated_at DESC, t.id DESC LIMIT ${} OFFSET 0) x ORDER BY x.updated_at DESC, x.id DESC",
+            spec.list_cols, spec.table, where_sql, scan_idx
+        );
+        let mut q = sqlx::query(&sql);
+        for v in &scan_binds {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(v) {
+                q = q.bind(ts.with_timezone(&Utc));
+            } else if let Ok(id) = Uuid::parse_str(v) {
+                q = q.bind(id);
+            } else if v == "true" || v == "false" {
+                q = q.bind(v == "true");
+            } else {
+                q = q.bind(v.clone());
             }
-            items.push(value);
         }
+        q = q.bind(batch);
+        let rows = q.fetch_all(pool).await.map_err(ApiError::internal)?;
+        let fetched = rows.len() as i64;
+        let mut last_row_key: Option<(DateTime<Utc>, Uuid)> = None;
+        let mut capped = false;
+        for row in rows {
+            let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
+            let id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::internal("row id missing"))?;
+            let updated_at = value
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            if let Some(ts) = updated_at {
+                last_row_key = Some((ts, id));
+            }
+            let target = match hope_iam::load_target(pool, spec.resource, id, now).await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let decision = evaluate(principal, &rules, &target, spec.resource, "list", now);
+            if decision.allowed {
+                if items.len() as i64 >= limit {
+                    has_more = true;
+                    capped = true;
+                    break;
+                }
+                apply_field_policy(&mut value, &decision.fields);
+                decorate_row(spec.resource, &mut value);
+                if let Some(ts) = updated_at {
+                    next_key = Some((ts, id));
+                }
+                items.push(value);
+            }
+        }
+        if capped || fetched < batch {
+            break 'outer;
+        }
+        let Some(key) = last_row_key else {
+            break 'outer;
+        };
+        scan_cursor = Some(key);
     }
     let next_cursor = if has_more {
-        last_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
+        next_key.map(|(ts, id)| format!("c:{}:{}", ts.timestamp_micros(), id))
     } else {
         None
     };
@@ -476,5 +538,6 @@ pub async fn get_record(
         .ok_or_else(hidden)?;
     let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
     apply_field_policy(&mut value, &decision.fields);
+    decorate_row(spec.resource, &mut value);
     Ok(value)
 }

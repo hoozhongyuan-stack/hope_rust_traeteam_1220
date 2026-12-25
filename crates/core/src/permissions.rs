@@ -2441,6 +2441,27 @@ pub const B1_PERMISSIONS: &[PermissionPoint] = &[
         "read",
         "验收明细详情",
     ),
+    p(
+        "API-04-095",
+        "api.04.095",
+        "pm_risk",
+        "sm0410-1-a02",
+        "解除项目风险（未逾期）",
+    ),
+    p(
+        "API-04-096",
+        "api.04.096",
+        "pm_risk",
+        "sm0410-1-a03",
+        "解除项目风险（逾期）",
+    ),
+    p(
+        "API-04-097",
+        "api.04.097",
+        "pm_project",
+        "member",
+        "维护项目成员与披露范围",
+    ),
 ];
 
 pub fn catalog() -> &'static [PermissionPoint] {
@@ -2480,5 +2501,9 @@ mod tests {
         assert!(find_by_api_id("API-04-094").is_some());
         assert!(find_by_api_id("API-04-77").is_none());
         assert!(find_by_api_id("API-04-94").is_none());
+        // S2 最小补丁新增权限点：风险解除与成员/披露维护
+        assert!(find_by_api_id("API-04-095").is_some());
+        assert!(find_by_api_id("API-04-096").is_some());
+        assert!(find_by_api_id("API-04-097").is_some());
     }
 }

@@ -596,6 +596,14 @@ pub fn router(state: AppState) -> Router {
             post(project::create_handover),
         )
         .route(
+            "/api/v1/staff/projects/{id}/members",
+            post(project::create_member),
+        )
+        .route(
+            "/api/v1/staff/projects/{project_id}/members/{id}",
+            axum::routing::patch(project::update_member).delete(project::remove_member),
+        )
+        .route(
             "/api/v1/staff/definitions/pm-template",
             post(project::create_template),
         )
@@ -642,6 +650,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/actions/pm-acceptance/{id}/{action}",
             post(project::transition_acceptance),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-risk/{id}/{action}",
+            post(project::transition_risk),
         )
         .route("/api/v1/portal/projects", get(project::portal_projects))
         .route("/api/v1/portal/projects/{id}", get(project::portal_project))

@@ -8,15 +8,15 @@ use uuid::Uuid;
 
 use crate::models::{
     ActionReq, CreateAcceptance, CreateChange, CreateDefect, CreateDelivery, CreateDeployment,
-    CreateHandover, CreateMilestone, CreateProject, CreateRequirement, CreateRisk, CreateTask,
-    CreateTemplate, CreateWorklog, PatchProject, PatchTask,
+    CreateHandover, CreateMember, CreateMilestone, CreateProject, CreateRequirement, CreateRisk,
+    CreateTask, CreateTemplate, CreateWorklog, PatchProject, PatchTask, UpdateMember,
 };
 use crate::state::{
     SM0401_1, SM0404_1, SM0405_1, SM0406_1, SM0407_1, SM0411_1, SM0412_1, SM0413_1, SM0415_1,
 };
 use crate::{
     is_blocking, money, new_pm_code, parse_decimal, parse_signed_decimal, project_no,
-    redacted_value, require_text, today_beijing,
+    redacted_value, require_text, severity_allowed, today_beijing,
 };
 
 #[derive(Debug, Clone, FromRow)]
@@ -1422,6 +1422,12 @@ pub async fn create_risk(
         ));
     }
     require_text("severity", &input.severity, 1, 16)?;
+    if !severity_allowed(&input.severity) {
+        return Err(ApiError::state_conflict(
+            "04_006_SEVERITY",
+            "严重度须为受控枚举值（低/中/高/阻断/严重/致命或 low/medium/high/critical 等）",
+        ));
+    }
     require_text("description", &input.description, 1, 2000)?;
     require_text("mitigation", &input.mitigation, 1, 2000)?;
     let risk_id: Uuid = sqlx::query_scalar(
@@ -1618,6 +1624,12 @@ pub async fn create_defect(
     require_text("environment", &input.environment, 1, 80)?;
     require_text("detail", &input.detail, 1, 4000)?;
     require_text("severity", &input.severity, 1, 16)?;
+    if !severity_allowed(&input.severity) {
+        return Err(ApiError::state_conflict(
+            "04_008_SEVERITY",
+            "严重度须为受控枚举值（低/中/高/阻断/严重/致命或 low/medium/high/critical 等）",
+        ));
+    }
     if !employee_active(tx, input.owner_id).await? {
         return Err(ApiError::invalid_field("owner_id", "责任人不存在或已离职"));
     }
@@ -2778,9 +2790,22 @@ pub async fn transition_project(
             .fetch_one(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
+            let pending_acceptances: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pm_acceptance WHERE project_id = $1 AND conclusion = 'pending'",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
             changes = json!({
                 "from_status": project.status,
                 "undelivered_milestones": undelivered,
+                "pending_acceptances": pending_acceptances,
+                "pending_acceptance_warning": if pending_acceptances > 0 {
+                    Some("项目存在未决验收轮次，终止后客户不可在线确认")
+                } else {
+                    None
+                },
                 "evidence_ids": evidence_ids,
                 "reason": input.reason.trim()
             });
@@ -4119,4 +4144,668 @@ pub(crate) fn due_or_fallback_due(due_on: NaiveDate, now: DateTime<Utc>) -> Naiv
     } else {
         today + Duration::days(3)
     }
+}
+
+// ---------------------------------------------------------------------------
+// S2 最小补丁：风险误录解除（SM0410-1 A02/A03，P0-3 A 第 1 组）
+// ---------------------------------------------------------------------------
+
+pub async fn transition_risk(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    id: Uuid,
+    action_code: &str,
+    if_match: Option<&str>,
+    input: &ActionReq,
+) -> AppResult<Value> {
+    let employee_id = staff_employee(ctx).await?;
+    let act = action_code.to_ascii_lowercase();
+    if !matches!(act.as_str(), "sm0410-1-a02" | "sm0410-1-a03") {
+        return Err(ApiError::state_conflict("04_006_STATE", "未知动作编码"));
+    }
+    require_text("reason", &input.reason, 1, 1000)?;
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, NaiveDate, Option<DateTime<Utc>>, i64)>(
+        "SELECT project_id, owner_id, severity, due_on, closed_at, row_version FROM pm_risk WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    check_if_match(true, if_match, row.5)?;
+    if row.4.is_some() {
+        return Err(ApiError::state_conflict(
+            "04_006_STATE",
+            "风险已解除，不可重复解除",
+        ));
+    }
+    let project = load_project_plain(tx, row.0).await?;
+    if matches!(project.status.as_str(), "archived" | "ended") {
+        return Err(ApiError::guard("04_006_GUARD", "项目已归档或终止"));
+    }
+    if employee_id != row.1
+        && employee_id != project.manager_id
+        && !is_project_supervisor(tx, employee_id, project.manager_id, ctx.now).await?
+    {
+        return Err(ApiError::forbidden(
+            "仅风险责任人、项目经理或交付主管可解除风险",
+        ));
+    }
+    let from = if row.3 < today_beijing(ctx.now) {
+        "overdue"
+    } else {
+        "open"
+    };
+    let reason = input.reason.trim();
+    let rv: i64 = sqlx::query_scalar(
+        r#"
+        UPDATE pm_risk
+        SET closed_at = $2, closed_by = $3, resolution_note = $4, updated_at = $2,
+            row_version = row_version + 1
+        WHERE id = $1
+        RETURNING row_version
+        "#,
+    )
+    .bind(id)
+    .bind(ctx.now)
+    .bind(employee_id)
+    .bind(reason)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    bump_project(tx, project.id, ctx.now).await?;
+    let audit_id = write_audit_redacted(
+        tx,
+        ctx,
+        &format!("pm_risk.{act}"),
+        "pm_risk",
+        Some(id),
+        Some(json!({"closed_at": null, "row_version": row.5})),
+        Some(json!({
+            "closed_at": ctx.now,
+            "closed_by": employee_id,
+            "resolution_note": reason,
+            "from": from,
+            "to": "closed",
+            "action_code": act,
+            "severity": row.2,
+            "owner_id": row.1
+        })),
+        project.entity_id,
+        Some(project.customer_id),
+    )
+    .await?;
+    write_pm_event(
+        tx,
+        ctx,
+        project.id,
+        "risk_closed",
+        reason,
+        Some(json!({
+            "risk_id": id,
+            "from": from,
+            "to": "closed",
+            "action_code": act,
+            "severity": row.2,
+            "owner_id": row.1,
+            "closed_by": employee_id,
+            "resolution_note": reason,
+            "history_id": audit_id
+        })),
+        false,
+    )
+    .await?;
+    Ok(json!({
+        "id": id,
+        "status": "closed",
+        "closed_at": ctx.now,
+        "closed_by": employee_id,
+        "resolution_note": reason,
+        "row_version": rv,
+        "action_code": act,
+        "history_id": audit_id
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// S2 最小补丁：项目成员与客户披露 scope 维护（增/改/删）
+// 鉴权沿用既有 ScopeSpec 规则口径：pm_project/member（self_and_collab），
+// 服务端再限项目经理或交付主管；员工成员 rights 由服务端模板生成，客户披露只允许四个受控 scope。
+// ---------------------------------------------------------------------------
+
+const MEMBER_SCOPES: &[&str] = &["progress", "deliveries", "acceptance", "change"];
+
+#[derive(Debug, Clone, FromRow)]
+struct MemberRow {
+    employee_id: Option<Uuid>,
+    member_id: Option<Uuid>,
+    role: String,
+    rights: Value,
+    starts_at: DateTime<Utc>,
+    ends_at: Option<DateTime<Utc>>,
+    row_version: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct MemberViewRow {
+    id: Uuid,
+    project_id: Uuid,
+    employee_id: Option<Uuid>,
+    member_id: Option<Uuid>,
+    role: String,
+    rights: Value,
+    starts_at: DateTime<Utc>,
+    ends_at: Option<DateTime<Utc>>,
+    row_version: i64,
+    employee_name: Option<String>,
+    member_name: Option<String>,
+}
+
+fn member_view(row: MemberViewRow) -> Value {
+    let scopes = json!({
+        "progress": crate::portal::scope_permits(&row.rights, "progress"),
+        "deliveries": crate::portal::scope_permits(&row.rights, "deliveries"),
+        "acceptance": crate::portal::scope_permits(&row.rights, "acceptance"),
+        "change": crate::portal::scope_permits(&row.rights, "change"),
+    });
+    json!({
+        "id": row.id,
+        "project_id": row.project_id,
+        "employee_id": row.employee_id,
+        "member_id": row.member_id,
+        "role": row.role,
+        "rights": row.rights,
+        "scopes": scopes,
+        "starts_at": row.starts_at,
+        "ends_at": row.ends_at,
+        "row_version": row.row_version,
+        "employee_name": row.employee_name,
+        "member_name": row.member_name
+    })
+}
+
+fn canonical_scopes(raw: &[String]) -> AppResult<Vec<String>> {
+    let mut picked: Vec<String> = Vec::new();
+    for item in raw {
+        let s = item.trim().to_ascii_lowercase();
+        if s == "all" || s == "*" {
+            return Err(ApiError::invalid_field(
+                "scopes",
+                "客户披露范围不允许 all/*，须逐项授予 progress/deliveries/acceptance/change",
+            ));
+        }
+        if !MEMBER_SCOPES.contains(&s.as_str()) {
+            return Err(ApiError::invalid_field(
+                "scopes",
+                "未知披露范围，仅支持 progress/deliveries/acceptance/change",
+            ));
+        }
+        if !picked.contains(&s) {
+            picked.push(s);
+        }
+    }
+    Ok(MEMBER_SCOPES
+        .iter()
+        .filter(|m| picked.iter().any(|p| p == **m))
+        .map(|s| s.to_string())
+        .collect())
+}
+
+fn parse_member_scopes(
+    scopes: Option<&Vec<String>>,
+    booleans: [Option<bool>; 4],
+) -> AppResult<Option<Vec<String>>> {
+    let any_bool = booleans.iter().any(Option::is_some);
+    match (scopes, any_bool) {
+        (Some(_), true) => Err(ApiError::invalid_field(
+            "scopes",
+            "请仅使用 scopes 数组或四个布尔开关之一，不可同时提交",
+        )),
+        (Some(list), false) => Ok(Some(canonical_scopes(list)?)),
+        (None, true) => {
+            let picked: Vec<String> = MEMBER_SCOPES
+                .iter()
+                .zip(booleans.iter())
+                .filter(|(_, b)| **b == Some(true))
+                .map(|(name, _)| name.to_string())
+                .collect();
+            Ok(Some(picked))
+        }
+        (None, false) => Ok(None),
+    }
+}
+
+async fn load_member_view(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> AppResult<MemberViewRow> {
+    let sql = r#"
+        SELECT m.id, m.project_id, m.employee_id, m.member_id, m.role,
+               COALESCE(m.rights, '{}'::jsonb) AS rights, m.starts_at, m.ends_at, m.row_version,
+               (SELECT e.name FROM org_employee e WHERE e.id = m.employee_id) AS employee_name,
+               (SELECT COALESCE(mem.display_name, a.login)
+                  FROM iam_member mem JOIN iam_account a ON a.id = mem.account_id
+                 WHERE mem.id = m.member_id) AS member_name
+        FROM pm_member m WHERE m.id = $1
+    "#;
+    sqlx::query_as::<_, MemberViewRow>(sql)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn member_role(raw: Option<&str>, default: &str) -> AppResult<String> {
+    let role = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default);
+    require_text("role", role, 1, 32)?;
+    Ok(role.to_string())
+}
+
+async fn require_member_maintainer(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    project: &ProjectRow,
+) -> AppResult<Uuid> {
+    let employee_id = staff_employee(ctx).await?;
+    if employee_id != project.manager_id
+        && !is_project_supervisor(tx, employee_id, project.manager_id, ctx.now).await?
+    {
+        return Err(ApiError::forbidden(
+            "仅项目经理或交付主管可维护项目成员与披露范围",
+        ));
+    }
+    Ok(employee_id)
+}
+
+pub async fn create_member(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    project_id: Uuid,
+    if_match: Option<&str>,
+    input: &CreateMember,
+) -> AppResult<Value> {
+    let project = load_project_for_update(tx, project_id).await?;
+    check_if_match(true, if_match, project.row_version)?;
+    require_member_maintainer(tx, ctx, &project).await?;
+    match (input.employee_id, input.member_id) {
+        (Some(_), Some(_)) => Err(ApiError::invalid_field(
+            "employee_id",
+            "员工成员与客户披露成员须二选一",
+        )),
+        (None, None) => Err(ApiError::invalid_field(
+            "employee_id",
+            "须提供 employee_id（员工成员）或 member_id（客户披露成员）",
+        )),
+        (Some(emp), None) => {
+            if parse_member_scopes(
+                input.scopes.as_ref(),
+                [
+                    input.progress,
+                    input.deliveries,
+                    input.acceptance,
+                    input.change,
+                ],
+            )?
+            .is_some()
+            {
+                return Err(ApiError::invalid_field(
+                    "scopes",
+                    "员工成员 rights 由服务端模板生成，不可手工设置披露范围",
+                ));
+            }
+            if !employee_active(tx, emp).await? {
+                return Err(ApiError::state_conflict(
+                    "04_061_EMPLOYEE",
+                    "员工不存在或已离职",
+                ));
+            }
+            let role = member_role(input.role.as_deref(), "member").await?;
+            let dup: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM pm_member
+                    WHERE project_id = $1 AND employee_id = $2
+                      AND starts_at <= $3 AND (ends_at IS NULL OR ends_at > $3)
+                )
+                "#,
+            )
+            .bind(project_id)
+            .bind(emp)
+            .bind(ctx.now)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            if dup {
+                return Err(ApiError::conflict(
+                    "04_061_DUPLICATE",
+                    "该员工已是项目有效成员",
+                ));
+            }
+            let starts_at = input.starts_at.unwrap_or(ctx.now);
+            if let Some(ends_at) = input.ends_at
+                && ends_at <= starts_at
+            {
+                return Err(ApiError::invalid_field("ends_at", "有效期结束须晚于开始"));
+            }
+            let rights = json!({"scopes": ["all"], "source": "manual"});
+            let row_id: Uuid = sqlx::query_scalar(
+                r#"
+                INSERT INTO pm_member
+                    (project_id, employee_id, member_id, role, rights, starts_at, ends_at, created_at, updated_at)
+                VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $7)
+                RETURNING id
+                "#,
+            )
+            .bind(project_id)
+            .bind(emp)
+            .bind(&role)
+            .bind(&rights)
+            .bind(starts_at)
+            .bind(input.ends_at)
+            .bind(ctx.now)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            bump_project(tx, project_id, ctx.now).await?;
+            let view = member_view(load_member_view(tx, row_id).await?);
+            write_audit_redacted(
+                tx,
+                ctx,
+                "pm_project.member",
+                "pm_member",
+                Some(row_id),
+                None,
+                Some(view.clone()),
+                project.entity_id,
+                Some(project.customer_id),
+            )
+            .await?;
+            write_pm_event(
+                tx,
+                ctx,
+                project_id,
+                "member_added",
+                &format!("添加项目员工成员（角色：{role}）"),
+                Some(json!({"member_row_id": row_id, "employee_id": emp, "role": role, "starts_at": starts_at, "ends_at": input.ends_at})),
+                false,
+            )
+            .await?;
+            Ok(view)
+        }
+        (None, Some(member)) => {
+            let info: Option<(Uuid, String, Option<DateTime<Utc>>)> =
+                sqlx::query_as("SELECT customer_id, state, ends_at FROM iam_member WHERE id = $1")
+                    .bind(member)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let Some((customer_id, state, member_ends)) = info else {
+                return Err(ApiError::invalid_field("member_id", "客户成员不存在"));
+            };
+            if customer_id != project.customer_id {
+                return Err(ApiError::forbidden("客户成员不属于该项目客户"));
+            }
+            if state != "active" || member_ends.is_some_and(|e| e <= ctx.now) {
+                return Err(ApiError::state_conflict(
+                    "04_061_MEMBER",
+                    "客户成员未启用或已失效",
+                ));
+            }
+            let role = member_role(input.role.as_deref(), "client").await?;
+            let scopes = parse_member_scopes(
+                input.scopes.as_ref(),
+                [
+                    input.progress,
+                    input.deliveries,
+                    input.acceptance,
+                    input.change,
+                ],
+            )?
+            .unwrap_or_default();
+            let dup: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM pm_member
+                    WHERE project_id = $1 AND member_id = $2
+                      AND starts_at <= $3 AND (ends_at IS NULL OR ends_at > $3)
+                )
+                "#,
+            )
+            .bind(project_id)
+            .bind(member)
+            .bind(ctx.now)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            if dup {
+                return Err(ApiError::conflict(
+                    "04_061_DUPLICATE",
+                    "该客户成员已在此项目披露名单中",
+                ));
+            }
+            let starts_at = input.starts_at.unwrap_or(ctx.now);
+            if let Some(ends_at) = input.ends_at
+                && ends_at <= starts_at
+            {
+                return Err(ApiError::invalid_field("ends_at", "有效期结束须晚于开始"));
+            }
+            let rights = json!({"scopes": scopes});
+            let row_id: Uuid = sqlx::query_scalar(
+                r#"
+                INSERT INTO pm_member
+                    (project_id, employee_id, member_id, role, rights, starts_at, ends_at, created_at, updated_at)
+                VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $7)
+                RETURNING id
+                "#,
+            )
+            .bind(project_id)
+            .bind(member)
+            .bind(&role)
+            .bind(&rights)
+            .bind(starts_at)
+            .bind(input.ends_at)
+            .bind(ctx.now)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            bump_project(tx, project_id, ctx.now).await?;
+            let view = member_view(load_member_view(tx, row_id).await?);
+            write_audit_redacted(
+                tx,
+                ctx,
+                "pm_project.member",
+                "pm_member",
+                Some(row_id),
+                None,
+                Some(view.clone()),
+                project.entity_id,
+                Some(project.customer_id),
+            )
+            .await?;
+            write_pm_event(
+                tx,
+                ctx,
+                project_id,
+                "member_added",
+                &format!("添加客户披露成员（角色：{role}）"),
+                Some(json!({"member_row_id": row_id, "member_id": member, "role": role, "scopes": scopes, "starts_at": starts_at, "ends_at": input.ends_at})),
+                false,
+            )
+            .await?;
+            Ok(view)
+        }
+    }
+}
+
+pub async fn update_member(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    project_id: Uuid,
+    member_row_id: Uuid,
+    if_match: Option<&str>,
+    input: &UpdateMember,
+) -> AppResult<Value> {
+    let _employee = staff_employee(ctx).await?;
+    let project = load_project_for_update(tx, project_id).await?;
+    require_member_maintainer(tx, ctx, &project).await?;
+    let row = sqlx::query_as::<_, MemberRow>(
+        r#"
+        SELECT employee_id, member_id, role,
+               COALESCE(rights, '{}'::jsonb) AS rights, starts_at, ends_at, row_version
+        FROM pm_member WHERE id = $1 AND project_id = $2 FOR UPDATE
+        "#,
+    )
+    .bind(member_row_id)
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    check_if_match(true, if_match, row.row_version)?;
+    let mut new_role = row.role.clone();
+    let mut new_rights = row.rights.clone();
+    let mut new_ends_at = row.ends_at;
+    let mut changed = false;
+    if let Some(role) = input.role.as_deref() {
+        let role = member_role(Some(role), &row.role).await?;
+        if role != new_role {
+            new_role = role;
+            changed = true;
+        }
+    }
+    if let Some(scopes) = parse_member_scopes(
+        input.scopes.as_ref(),
+        [
+            input.progress,
+            input.deliveries,
+            input.acceptance,
+            input.change,
+        ],
+    )? {
+        if row.member_id.is_none() {
+            return Err(ApiError::invalid_field(
+                "scopes",
+                "员工成员 rights 由服务端模板生成，不可手工设置披露范围",
+            ));
+        }
+        let rights = json!({"scopes": scopes});
+        if rights != new_rights {
+            new_rights = rights;
+            changed = true;
+        }
+    }
+    if let Some(ends_at) = input.ends_at
+        && ends_at <= row.starts_at
+    {
+        return Err(ApiError::invalid_field("ends_at", "有效期结束须晚于开始"));
+    }
+    if let Some(ends_at) = input.ends_at
+        && Some(ends_at) != new_ends_at
+    {
+        new_ends_at = Some(ends_at);
+        changed = true;
+    }
+    if !changed {
+        return Err(ApiError::state_conflict("04_061_EMPTY", "无更新字段"));
+    }
+    let rv: i64 = sqlx::query_scalar(
+        r#"
+        UPDATE pm_member
+        SET role = $2, rights = $3, ends_at = $4, updated_at = $5, row_version = row_version + 1
+        WHERE id = $1
+        RETURNING row_version
+        "#,
+    )
+    .bind(member_row_id)
+    .bind(&new_role)
+    .bind(&new_rights)
+    .bind(new_ends_at)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    bump_project(tx, project_id, ctx.now).await?;
+    let view = member_view(load_member_view(tx, member_row_id).await?);
+    write_audit_redacted(
+        tx,
+        ctx,
+        "pm_project.member.update",
+        "pm_member",
+        Some(member_row_id),
+        Some(json!({"role": row.role, "rights": row.rights, "ends_at": row.ends_at, "row_version": row.row_version})),
+        Some(json!({"role": new_role, "rights": new_rights, "ends_at": new_ends_at, "row_version": rv})),
+        project.entity_id,
+        Some(project.customer_id),
+    )
+    .await?;
+    write_pm_event(
+        tx,
+        ctx,
+        project_id,
+        "member_updated",
+        "更新项目成员/披露范围",
+        Some(json!({"member_row_id": member_row_id, "role": new_role, "rights": new_rights, "ends_at": new_ends_at})),
+        false,
+    )
+    .await?;
+    Ok(view)
+}
+
+pub async fn remove_member(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    project_id: Uuid,
+    member_row_id: Uuid,
+    if_match: Option<&str>,
+) -> AppResult<Value> {
+    let _employee = staff_employee(ctx).await?;
+    let project = load_project_for_update(tx, project_id).await?;
+    require_member_maintainer(tx, ctx, &project).await?;
+    let row = sqlx::query_as::<_, MemberRow>(
+        r#"
+        SELECT employee_id, member_id, role,
+               COALESCE(rights, '{}'::jsonb) AS rights, starts_at, ends_at, row_version
+        FROM pm_member WHERE id = $1 AND project_id = $2 FOR UPDATE
+        "#,
+    )
+    .bind(member_row_id)
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    check_if_match(true, if_match, row.row_version)?;
+    sqlx::query("DELETE FROM pm_member WHERE id = $1")
+        .bind(member_row_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    bump_project(tx, project_id, ctx.now).await?;
+    write_audit_redacted(
+        tx,
+        ctx,
+        "pm_project.member.remove",
+        "pm_member",
+        Some(member_row_id),
+        Some(json!({"project_id": project_id, "employee_id": row.employee_id, "member_id": row.member_id, "role": row.role, "rights": row.rights, "starts_at": row.starts_at, "ends_at": row.ends_at, "row_version": row.row_version})),
+        None,
+        project.entity_id,
+        Some(project.customer_id),
+    )
+    .await?;
+    write_pm_event(
+        tx,
+        ctx,
+        project_id,
+        "member_removed",
+        "移除项目成员/撤回客户披露",
+        Some(json!({"member_row_id": member_row_id, "employee_id": row.employee_id, "member_id": row.member_id, "role": row.role})),
+        false,
+    )
+    .await?;
+    Ok(json!({"id": member_row_id, "deleted": true, "project_id": project_id}))
 }

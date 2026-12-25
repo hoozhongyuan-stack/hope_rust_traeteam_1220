@@ -3302,6 +3302,10 @@ async fn it_04_04_portal_acceptance_review_offline_dual_review_and_change() {
     assert_eq!(ch_view.status, 200, "{}", ch_view.body);
     assert_eq!(ch_view.data()["delta"], "12000.00");
     assert_eq!(ch_view.data()["summary"], "向外可见的新范围");
+    assert_eq!(ch_view.data()["ends_on"], "2026-05-31");
+    assert_eq!(ch_view.data()["original_ends_on"], "2026-03-31");
+    assert_eq!(ch_view.data()["plan_end"], "2026-03-31");
+    assert!(ch_view.data()["milestones"].as_array().unwrap().is_empty());
     // 无 pm_member 的成员查看变更 → 409
     let other_ch_view = Req::new(Method::GET, format!("/api/v1/portal/project-changes/{ch}"))
         .cookie(Some(&outsider_member_token))
@@ -3335,6 +3339,10 @@ async fn it_04_04_portal_acceptance_review_offline_dual_review_and_change() {
     .await;
     assert_eq!(returned.status, 200, "{}", returned.body);
     assert_eq!(returned.data()["status"], "draft");
+    assert_eq!(returned.data()["ends_on"], "2026-05-31");
+    assert_eq!(returned.data()["previous_plan_end"], "2026-03-31");
+    assert_eq!(returned.data()["plan_end"], "2026-03-31");
+    assert_eq!(returned.data()["plan_end_replaced"], false);
     // 再次送审并发客户确认，客户确认 → running，项目 plan_end 更新
     let _ = call(
         &env,
@@ -3377,6 +3385,10 @@ async fn it_04_04_portal_acceptance_review_offline_dual_review_and_change() {
     .await;
     assert_eq!(confirm.status, 200, "{}", confirm.body);
     assert_eq!(confirm.data()["status"], "running");
+    assert_eq!(confirm.data()["ends_on"], "2026-05-31");
+    assert_eq!(confirm.data()["previous_plan_end"], "2026-03-31");
+    assert_eq!(confirm.data()["plan_end"], "2026-05-31");
+    assert_eq!(confirm.data()["plan_end_replaced"], true);
     let plan_end: chrono::NaiveDate =
         sqlx::query_scalar("SELECT plan_end FROM pm_project WHERE id = $1")
             .bind(p)
@@ -3543,7 +3555,46 @@ async fn it_04_06_migration_rollback_preserves_b1_b2_b3() {
             .fetch_one(&migrator)
             .await
             .unwrap();
-    assert_eq!(pm_rules, 170);
+    assert_eq!(pm_rules, 178, "0012 170 条 + 0015 增补 8 条 pm_* 规则");
+    let patch_cols: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='pm_risk' AND column_name IN ('closed_by','resolution_note')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(patch_cols, 2, "0015 应存在风险解除留痕列");
+    // 0015 回退演练：仅移除新增规则与列，再迁移恢复
+    sqlx::raw_sql(include_str!(
+        "../../../scripts/db/b3_project_patch_rollback.sql"
+    ))
+    .execute(&migrator)
+    .await
+    .expect("b3 project patch rollback");
+    let patch_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        patch_rules_after, 170,
+        "0015 回退后应保留 0012 的 170 条规则"
+    );
+    let patch_cols_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='pm_risk' AND column_name IN ('closed_by','resolution_note')",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(patch_cols_after, 0, "0015 回退后风险留痕列应移除");
+    hope_db::migrate::run_migrations(&migrate_url)
+        .await
+        .expect("re-migrate 0015");
+    let pm_rules: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(pm_rules, 178, "重新迁移应恢复 0015 的 8 条规则");
     let ct_rules_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'ct\\_%'")
             .fetch_one(&migrator)
@@ -3606,7 +3657,7 @@ async fn it_04_06_migration_rollback_preserves_b1_b2_b3() {
             .fetch_one(&migrator)
             .await
             .unwrap();
-    assert_eq!(pm_rules_restored, 170);
+    assert_eq!(pm_rules_restored, 178);
     migrator.close().await;
     env.cleanup().await;
 }
@@ -4433,6 +4484,692 @@ async fn it_04_08_contract_change_stable_key_ct06_and_job_done() {
     .await
     .unwrap();
     assert_eq!(job_state, "done", "合同变更后项目通过须仍能收口履约待办");
+
+    env.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// IT-04-09：S2 最小补丁批次（风险误录解除与留痕/受控严重度、ended 项目拒客户确认、
+// 变更 018/016 交期 ends_on、响应字段与受限分页补齐、成员与披露 scope 维护接口）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn it_04_09_s2_patch_risk_member_change_fields_pagination() {
+    let env = TestEnv::setup().await;
+    let pm = create_staff(&env, "pm", "project_service", None).await;
+    let pm2 = create_staff(&env, "pm2", "project_service", None).await;
+    let pm3 = create_staff(&env, "pm3", "project_service", None).await;
+    let observer = create_staff(&env, "obs", "project_service", None).await;
+    let customer_id = Uuid::new_v4();
+    let (_, buyer_member, buyer_token) = create_customer_member(
+        &env,
+        &format!("patch-buyer-{}", env.suffix),
+        customer_id,
+        &[env.site_id],
+    )
+    .await;
+    let bcsrf = hope_iam::csrf_token_for(&buyer_token);
+    let (contract_id, _version_id, line_id) = seed_active_contract(
+        &env,
+        customer_id,
+        pm.employee_id,
+        "补丁合同",
+        "50000.00",
+        "1",
+        "50000.00",
+        standard_terms(),
+    )
+    .await;
+    let (p1, _pno) = create_project_api(
+        &env,
+        &pm.token,
+        contract_id,
+        pm.employee_id,
+        line_id,
+        "1",
+        "补丁项目",
+    )
+    .await;
+    let m1 = add_milestone(
+        &env,
+        &pm.token,
+        p1,
+        "M1",
+        "验收节点",
+        pm.employee_id,
+        "2026-02-01",
+        "1",
+    )
+    .await;
+    let a01 = act_project(
+        &env,
+        &pm.token,
+        p1,
+        "sm0401-1-a01",
+        action_body("编制计划", None),
+    )
+    .await;
+    assert_eq!(a01.status, 200, "{}", a01.body);
+    let a02 = act_project(
+        &env,
+        &pm.token,
+        p1,
+        "sm0401-1-a02",
+        action_body("开工", None),
+    )
+    .await;
+    assert_eq!(a02.status, 200, "{}", a02.body);
+
+    // 1) 风险误录可解除：受控 severity 校验 + 阻断盘点 + 最小解除动作/留痕/权限
+    let bad_sev = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/risks"),
+        Some(json!({"owner_id":pm2.employee_id,"severity":"自定义高危","description":"误录","mitigation":"无","due_on":"2026-01-20"})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(bad_sev.status, 422, "{}", bad_sev.body);
+    assert_eq!(bad_sev.body["code"], "04_006_SEVERITY");
+    let risk = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/risks"),
+        Some(json!({"owner_id":pm2.employee_id,"severity":"阻断","description":"误录阻断风险","mitigation":"待解除","due_on":"2026-01-20"})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(risk.status, 200, "{}", risk.body);
+    let risk_id = Uuid::parse_str(risk.data()["risk_id"].as_str().unwrap()).unwrap();
+    let delivery_file = seed_file(&env, "patch-delivery").await;
+    let del = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/deliveries"),
+        Some(json!({"code":"FINAL","file_id":delivery_file})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(del.status, 200, "{}", del.body);
+    let delivery_id = Uuid::parse_str(del.data()["delivery_id"].as_str().unwrap()).unwrap();
+    let blocked = act_project(
+        &env,
+        &pm.token,
+        p1,
+        "sm0401-1-a03",
+        action_body("提验", None),
+    )
+    .await;
+    assert_eq!(blocked.status, 409, "{}", blocked.body);
+    assert_eq!(blocked.body["code"], "04_024_GUARD");
+    // 非责任人/非项目经理/非交付主管不得解除
+    let forbidden_close = call(
+        &env,
+        &pm3.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-risk/{risk_id}/sm0410-1-a02"),
+        Some(json!({"reason":"越权解除"})),
+        Some(row_version(&env, "pm_risk", risk_id).await),
+    )
+    .await;
+    assert_eq!(forbidden_close.status, 403, "{}", forbidden_close.body);
+    // 风险责任人解除并留痕
+    let closed = call(
+        &env,
+        &pm2.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-risk/{risk_id}/sm0410-1-a02"),
+        Some(json!({"reason":"误录，解除风险并作废该条"})),
+        Some(row_version(&env, "pm_risk", risk_id).await),
+    )
+    .await;
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    assert_eq!(closed.data()["status"], "closed");
+    assert_eq!(closed.data()["resolution_note"], "误录，解除风险并作废该条");
+    let repeat_close = call(
+        &env,
+        &pm2.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-risk/{risk_id}/sm0410-1-a02"),
+        Some(json!({"reason":"重复解除"})),
+        Some(row_version(&env, "pm_risk", risk_id).await),
+    )
+    .await;
+    assert_eq!(repeat_close.status, 422, "{}", repeat_close.body);
+    assert_eq!(repeat_close.body["code"], "04_006_STATE");
+    // 061/086 响应补齐字段 + 留痕
+    let risk_detail = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-risk/{risk_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(risk_detail.status, 200, "{}", risk_detail.body);
+    assert_eq!(risk_detail.data()["description"], "误录阻断风险");
+    assert_eq!(risk_detail.data()["mitigation"], "待解除");
+    assert_eq!(
+        risk_detail.data()["resolution_note"],
+        "误录，解除风险并作废该条"
+    );
+    assert_eq!(risk_detail.data()["closed_by"], pm2.employee_id.to_string());
+    let risk_event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pm_event WHERE project_id = $1 AND kind = 'risk_closed'",
+    )
+    .bind(p1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(risk_event_count, 1, "风险解除须写项目动态留痕");
+    let risk_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE object_type = 'pm_risk' AND object_id = $1 AND action = 'pm_risk.sm0410-1-a02'",
+    )
+    .bind(risk_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(risk_audit, 1, "风险解除须写审计留痕");
+    // 解除后可继续提验
+    let review = act_project(
+        &env,
+        &pm.token,
+        p1,
+        "sm0401-1-a03",
+        action_body("提验", None),
+    )
+    .await;
+    assert_eq!(review.status, 200, "{}", review.body);
+    assert_eq!(review.data()["status"], "review");
+    // 项目列表/详情缺失字段补齐
+    let proj_list = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        "/api/v1/staff/records/pm-project?limit=50",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(proj_list.status, 200, "{}", proj_list.body);
+    let proj_item = proj_list.data()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == p1.to_string())
+        .cloned()
+        .expect("project in list");
+    assert!(proj_item.get("manager_id").is_some());
+    assert_eq!(proj_item["plan_start"], "2026-01-05");
+    assert_eq!(proj_item["plan_end"], "2026-03-31");
+    let proj_detail = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-project/{p1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(proj_detail.status, 200, "{}", proj_detail.body);
+    assert_eq!(proj_detail.data()["target"], "补丁项目 交付目标");
+
+    // 2) 成员与披露 scope 维护接口（增/改/删、鉴权与 ScopeSpec 一致）
+    let forbidden_member = call(
+        &env,
+        &pm3.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/members"),
+        Some(json!({"member_id": buyer_member, "role": "client", "progress": true})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(forbidden_member.status, 403, "{}", forbidden_member.body);
+    let add_client = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/members"),
+        Some(json!({"member_id": buyer_member, "role": "client", "progress": true, "deliveries": true, "acceptance": true, "change": true})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(add_client.status, 200, "{}", add_client.body);
+    let client_row_id = Uuid::parse_str(add_client.data()["id"].as_str().unwrap()).unwrap();
+    assert_eq!(add_client.data()["scopes"]["acceptance"], true);
+    assert_eq!(add_client.data()["member_id"], buyer_member.to_string());
+    let dup_client = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/members"),
+        Some(json!({"member_id": buyer_member, "role": "client", "scopes": ["progress"]})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(dup_client.status, 409, "{}", dup_client.body);
+    assert_eq!(dup_client.body["code"], "04_061_DUPLICATE");
+    let add_emp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/members"),
+        Some(json!({"employee_id": pm2.employee_id, "role": "member"})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(add_emp.status, 200, "{}", add_emp.body);
+    let emp_row_id = Uuid::parse_str(add_emp.data()["id"].as_str().unwrap()).unwrap();
+    assert_eq!(add_emp.data()["rights"]["scopes"][0], "all");
+    assert_eq!(add_emp.data()["employee_name"], "员工-pm2");
+    // 客户披露不允许 all/*；员工成员不允许手传 rights
+    let bad_scopes = call(
+        &env,
+        &pm.token,
+        Method::PATCH,
+        &format!("/api/v1/staff/projects/{p1}/members/{client_row_id}"),
+        Some(json!({"scopes": ["all"]})),
+        Some(row_version(&env, "pm_member", client_row_id).await),
+    )
+    .await;
+    assert_eq!(bad_scopes.status, 422, "{}", bad_scopes.body);
+    assert_eq!(bad_scopes.body["code"], "INVALID_FIELD");
+    let patch_client = call(
+        &env,
+        &pm.token,
+        Method::PATCH,
+        &format!("/api/v1/staff/projects/{p1}/members/{client_row_id}"),
+        Some(json!({"scopes": ["progress", "change"]})),
+        Some(row_version(&env, "pm_member", client_row_id).await),
+    )
+    .await;
+    assert_eq!(patch_client.status, 200, "{}", patch_client.body);
+    assert_eq!(patch_client.data()["scopes"]["progress"], true);
+    assert_eq!(patch_client.data()["scopes"]["deliveries"], false);
+    assert_eq!(patch_client.data()["scopes"]["acceptance"], false);
+    assert_eq!(patch_client.data()["scopes"]["change"], true);
+    // 恢复四个披露 scope 供后续门户验收/变更确认测试
+    let restore_client = call(
+        &env,
+        &pm.token,
+        Method::PATCH,
+        &format!("/api/v1/staff/projects/{p1}/members/{client_row_id}"),
+        Some(json!({"scopes": ["progress", "deliveries", "acceptance", "change"]})),
+        Some(row_version(&env, "pm_member", client_row_id).await),
+    )
+    .await;
+    assert_eq!(restore_client.status, 200, "{}", restore_client.body);
+    let bad_emp_scopes = call(
+        &env,
+        &pm.token,
+        Method::PATCH,
+        &format!("/api/v1/staff/projects/{p1}/members/{emp_row_id}"),
+        Some(json!({"scopes": ["progress"]})),
+        Some(row_version(&env, "pm_member", emp_row_id).await),
+    )
+    .await;
+    assert_eq!(bad_emp_scopes.status, 422, "{}", bad_emp_scopes.body);
+    let member_list = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-member?project_id={p1}&limit=10"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(member_list.status, 200, "{}", member_list.body);
+    let member_items = member_list.data()["items"].as_array().unwrap();
+    assert_eq!(
+        member_items.len(),
+        3,
+        "含开工自动写入的项目经理行 + 客户成员 + 员工成员"
+    );
+    let client_item = member_items
+        .iter()
+        .find(|v| v["member_id"] == buyer_member.to_string())
+        .cloned()
+        .expect("client member in list");
+    assert!(client_item.get("rights").is_some());
+    assert_eq!(client_item["scopes"]["acceptance"], true);
+    assert_eq!(client_item["role"], "client");
+    let del_emp = call(
+        &env,
+        &pm.token,
+        Method::DELETE,
+        &format!("/api/v1/staff/projects/{p1}/members/{emp_row_id}"),
+        None,
+        Some(row_version(&env, "pm_member", emp_row_id).await),
+    )
+    .await;
+    assert_eq!(del_emp.status, 200, "{}", del_emp.body);
+    assert_eq!(del_emp.data()["deleted"], true);
+    let emp_row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_member WHERE id = $1")
+        .bind(emp_row_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(emp_row_count, 0, "移除成员后记录应删除，审计保留");
+
+    // 3) 验收轮次与变更确认：变更 ends_on 回传项目替换旧交期
+    let acc = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/acceptances"),
+        Some(json!({"milestone_id":null,"delivery_ids":[delivery_id],"due_on":"2026-01-20"})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(acc.status, 200, "{}", acc.body);
+    let acc_id = Uuid::parse_str(acc.data()["acceptance_id"].as_str().unwrap()).unwrap();
+    let ch_resp = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p1}/changes"),
+        Some(json!({"after_spec":{"scope":"新增交付范围","ends_on":"2026-04-15","milestones":[m1]},"delta":"1000.00"})),
+        Some(row_version(&env, "pm_project", p1).await),
+    )
+    .await;
+    assert_eq!(ch_resp.status, 200, "{}", ch_resp.body);
+    let ch = Uuid::parse_str(ch_resp.data()["change_id"].as_str().unwrap()).unwrap();
+    let ch_detail = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-change/{ch}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ch_detail.status, 200, "{}", ch_detail.body);
+    assert_eq!(ch_detail.data()["before_spec"]["ends_on"], "2026-03-31");
+    assert_eq!(ch_detail.data()["after_spec"]["ends_on"], "2026-04-15");
+    let appr01 = insert_approval(
+        &env,
+        "pm_change",
+        ch,
+        "sm0411-1-a01",
+        row_version(&env, "pm_change", ch).await,
+        pm.account_id,
+        env.admin_account_id,
+    )
+    .await;
+    let ch_a01 = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-change/{ch}/sm0411-1-a01"),
+        Some(action_body("送审", Some(appr01))),
+        Some(row_version(&env, "pm_change", ch).await),
+    )
+    .await;
+    assert_eq!(ch_a01.status, 200, "{}", ch_a01.body);
+    let ch_a03 = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/pm-change/{ch}/sm0411-1-a03"),
+        Some(action_body("请客户确认", None)),
+        Some(row_version(&env, "pm_change", ch).await),
+    )
+    .await;
+    assert_eq!(ch_a03.status, 200, "{}", ch_a03.body);
+    let cust_view = Req::new(Method::GET, format!("/api/v1/portal/project-changes/{ch}"))
+        .cookie(Some(&buyer_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(cust_view.status, 200, "{}", cust_view.body);
+    assert_eq!(cust_view.data()["ends_on"], "2026-04-15");
+    assert_eq!(cust_view.data()["original_ends_on"], "2026-03-31");
+    assert_eq!(cust_view.data()["plan_end"], "2026-03-31");
+    assert_eq!(cust_view.data()["milestones"][0]["id"], m1.to_string());
+    assert_eq!(cust_view.data()["milestones"][0]["title"], "验收节点");
+    let confirmed = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/project-changes/{ch}/decision"),
+    )
+    .cookie(Some(&buyer_token))
+    .csrf(Some(&bcsrf))
+    .body(json!({"decision":"confirm","reason":null,"evidence_id":null}))
+    .idem(&key())
+    .if_match_opt(Some(row_version(&env, "pm_change", ch).await))
+    .send(&env.app)
+    .await;
+    assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+    assert_eq!(confirmed.data()["ends_on"], "2026-04-15");
+    assert_eq!(confirmed.data()["previous_plan_end"], "2026-03-31");
+    assert_eq!(confirmed.data()["plan_end"], "2026-04-15");
+    assert_eq!(confirmed.data()["plan_end_replaced"], true);
+    let plan_end: chrono::NaiveDate =
+        sqlx::query_scalar("SELECT plan_end FROM pm_project WHERE id = $1")
+            .bind(p1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        plan_end.to_string(),
+        "2026-04-15",
+        "项目旧交期应被新 ends_on 替换"
+    );
+
+    // 4) 项目 ended 后 pending 轮次不得被客户在线查看/确认；终止事实提示未决轮次
+    let customer_acc_view = Req::new(Method::GET, format!("/api/v1/portal/acceptances/{acc_id}"))
+        .cookie(Some(&buyer_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(customer_acc_view.status, 200, "{}", customer_acc_view.body);
+    let ended = act_project(
+        &env,
+        &pm.token,
+        p1,
+        "sm0401-1-a13",
+        action_body("项目终止", None),
+    )
+    .await;
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    assert_eq!(ended.data()["status"], "ended");
+    let terminate_facts: Value = sqlx::query_scalar(
+        "SELECT changes FROM pm_event WHERE project_id = $1 AND kind = 'project_status_changed' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(p1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(terminate_facts["facts"]["pending_acceptances"], 1);
+    assert!(
+        terminate_facts["facts"]["pending_acceptance_warning"]
+            .as_str()
+            .unwrap()
+            .contains("未决验收轮次")
+    );
+    let ended_view = Req::new(Method::GET, format!("/api/v1/portal/acceptances/{acc_id}"))
+        .cookie(Some(&buyer_token))
+        .send(&env.app)
+        .await;
+    assert_eq!(ended_view.status, 422, "{}", ended_view.body);
+    assert_eq!(ended_view.body["code"], "04_017_ROUND");
+    assert!(
+        ended_view.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("项目已终止")
+    );
+    let ended_decide = portal_decide(
+        &env,
+        &buyer_token,
+        acc_id,
+        json!({"round_no":1,"items":[{"delivery_id":delivery_id,"passed":true,"comment":null}],"comment":"终止后确认"}),
+        Some(row_version(&env, "pm_acceptance", acc_id).await),
+    )
+    .await;
+    assert_eq!(ended_decide.status, 422, "{}", ended_decide.body);
+    assert_eq!(ended_decide.body["code"], "04_014_ROUND");
+    assert!(
+        ended_decide.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("项目已终止")
+    );
+    let conclusion: String =
+        sqlx::query_scalar("SELECT conclusion FROM pm_acceptance WHERE id = $1")
+            .bind(acc_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        conclusion, "pending",
+        "已终止项目的 pending 轮次结论不得被改变"
+    );
+
+    // 5) 事件详情脱敏补齐（body/changes）
+    let event_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO pm_event (project_id, actor_id, kind, body, changes, published, happened_at, created_at, updated_at) VALUES ($1, $2, 'test_sensitive', '联系人 13800138000 / test@example.com', '{\"phone\":\"13800138000\",\"email\":\"test@example.com\"}'::jsonb, false, $3, $3, $3) RETURNING id",
+    )
+    .bind(p1)
+    .bind(env.admin_account_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let ev_detail = call(
+        &env,
+        &pm.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-event/{event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ev_detail.status, 200, "{}", ev_detail.body);
+    let ev_text = ev_detail.body.to_string();
+    assert!(
+        !ev_text.contains("13800138000"),
+        "事件 body/changes 须脱敏手机号"
+    );
+    assert!(
+        !ev_text.contains("test@example.com"),
+        "事件 changes 须脱敏邮箱"
+    );
+
+    // 6) 受限账号列表分页：前置不可见记录须循环补齐至 limit，游标不丢不重
+    let customer2 = Uuid::new_v4();
+    seed_customer(&env, customer2, "分页客户").await;
+    let (c_vis, _, l_vis) = seed_active_contract(
+        &env,
+        customer2,
+        pm.employee_id,
+        "分页可见合同",
+        "100.00",
+        "1",
+        "100.00",
+        standard_terms(),
+    )
+    .await;
+    let (c_hid, _, l_hid) = seed_active_contract(
+        &env,
+        customer2,
+        pm.employee_id,
+        "分页不可见合同",
+        "100.00",
+        "1",
+        "100.00",
+        standard_terms(),
+    )
+    .await;
+    let (p_vis, _) = create_project_api(
+        &env,
+        &pm.token,
+        c_vis,
+        pm.employee_id,
+        l_vis,
+        "1",
+        "分页可见项目",
+    )
+    .await;
+    let (p_hid, _) = create_project_api(
+        &env,
+        &pm.token,
+        c_hid,
+        pm.employee_id,
+        l_hid,
+        "1",
+        "分页不可见项目",
+    )
+    .await;
+    let add_observer = call(
+        &env,
+        &pm.token,
+        Method::POST,
+        &format!("/api/v1/staff/projects/{p_vis}/members"),
+        Some(json!({"employee_id": observer.employee_id, "role": "member"})),
+        Some(row_version(&env, "pm_project", p_vis).await),
+    )
+    .await;
+    assert_eq!(add_observer.status, 200, "{}", add_observer.body);
+    for i in 1..=3 {
+        for (pid, prefix) in [(p_vis, "可见任务"), (p_hid, "隐藏任务")] {
+            let r = call(
+                &env,
+                &pm.token,
+                Method::POST,
+                &format!("/api/v1/staff/projects/{pid}/tasks"),
+                Some(json!({"title":format!("{prefix}{i}"),"owner_id":pm.employee_id,"planned_hours":"8","start_on":"2026-01-05","due_on":"2026-01-10"})),
+                Some(row_version(&env, "pm_project", pid).await),
+            )
+            .await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+    }
+    sqlx::query("UPDATE pm_task SET updated_at = $2 + interval '2 hours' WHERE project_id = $1")
+        .bind(p_hid)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let page1 = call(
+        &env,
+        &observer.token,
+        Method::GET,
+        "/api/v1/staff/records/pm-task?limit=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page1.status, 200, "{}", page1.body);
+    let items1 = page1.data()["items"].as_array().unwrap();
+    assert_eq!(
+        items1.len(),
+        2,
+        "受限账号首批须补齐可见记录：{}",
+        page1.body
+    );
+    assert!(items1.iter().all(|v| v["project_id"] == p_vis.to_string()));
+    assert_eq!(page1.body["page"]["has_more"], true);
+    let cursor = page1.body["page"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let page2 = call(
+        &env,
+        &observer.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/pm-task?limit=2&cursor={cursor}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page2.status, 200, "{}", page2.body);
+    let items2 = page2.data()["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1, "第二页应返回剩余可见记录：{}", page2.body);
+    assert!(items2.iter().all(|v| v["project_id"] == p_vis.to_string()));
+    assert_eq!(page2.body["page"]["has_more"], false);
+    assert!(page2.body["page"]["next_cursor"].is_null());
 
     env.cleanup().await;
 }

@@ -4837,7 +4837,7 @@ async fn it_15_04_migration_separation_audit_rollback() {
     );
 
     // B3 S2 项目交付回退（须先于 B3 S1 ct_* 回退：pm_project/pm_scope 等引用 ct_contract/ct_line；
-    // 仅移除 0012 新增的 18 张 pm_* 表与 170 条 pm_* 规则，不得误删 B1/B2/B3 规则）
+    // 仅移除 0012 新增的 18 张 pm_* 表与 pm_* 规则（含 0015 增补 8 条，共 178 条），不得误删 B1/B2/B3 规则）
     let b3_pm_tables_before: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'pm\\_%'",
     )
@@ -4850,7 +4850,10 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .fetch_one(&migrator)
             .await
             .unwrap();
-    assert_eq!(b3_pm_rules_before, 170, "B3 S2 回退前应有 170 条 pm_* 规则");
+    assert_eq!(
+        b3_pm_rules_before, 178,
+        "B3 S2 回退前应有 178 条 pm_* 规则（0012 170 + 0015 8）"
+    );
     let other_rules_before_pm: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource NOT LIKE 'pm\\_%'")
             .fetch_one(&migrator)

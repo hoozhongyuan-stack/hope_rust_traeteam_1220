@@ -66,17 +66,29 @@ pub fn redacted_value(value: &serde_json::Value) -> serde_json::Value {
     hope_contract::redacted_value(value)
 }
 
+/// 阻断类严重度受控枚举（P0-3 A）：显式映射哪些值阻断，不再按任意子串猜测。
+pub const BLOCKING_SEVERITIES: &[&str] = &[
+    "blocker", "block", "critical", "fatal", "stop", "p0", "阻断", "致命", "严重",
+];
+
+/// 非阻断类严重度受控枚举；保留既有测试与前端中文标签映射，禁止自由输入未知值。
+pub const NON_BLOCKING_SEVERITIES: &[&str] = &[
+    "high", "major", "medium", "normal", "low", "minor", "info", "高", "中", "低", "一般", "提示",
+];
+
+/// 严重度是否属于受控枚举（创建风险/缺陷时校验，未知值拒绝）。
+pub fn severity_allowed(severity: &str) -> bool {
+    let s = severity.trim().to_ascii_lowercase();
+    BLOCKING_SEVERITIES
+        .iter()
+        .chain(NON_BLOCKING_SEVERITIES.iter())
+        .any(|v| s == *v)
+}
+
 /// 阻断类严重度判定（缺陷等级/风险等级）：未关闭阻断项禁止上线或通过对应验收（02 正式需求 §2.2–2.4）。
 pub fn is_blocking(severity: &str) -> bool {
     let s = severity.trim().to_ascii_lowercase();
-    s.contains("block")
-        || s.contains("critical")
-        || s.contains("fatal")
-        || s.contains("stop")
-        || s.contains("阻断")
-        || s.contains("致命")
-        || s.contains("严重")
-        || s.contains("p0")
+    BLOCKING_SEVERITIES.iter().any(|v| s == *v)
 }
 
 #[cfg(test)]
@@ -99,5 +111,14 @@ mod tests {
         assert!(is_blocking("P0"));
         assert!(!is_blocking("minor"));
         assert!(!is_blocking("一般"));
+        // `high`/`高` 沿用既有非阻断口径，受控枚举显式列出以免任意子串误伤
+        assert!(!is_blocking("high"));
+        assert!(!is_blocking("高"));
+        assert!(severity_allowed("high"));
+        assert!(severity_allowed("中"));
+        assert!(severity_allowed("阻断"));
+        assert!(severity_allowed("critical"));
+        assert!(!severity_allowed("random-level"));
+        assert!(!severity_allowed("test-critical-ish"));
     }
 }

@@ -355,9 +355,9 @@ pub async fn portal_acceptance_view(
     if !member_site_ok(pool, member_id, principal.site_id, now).await? {
         return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
     }
-    let row = sqlx::query_as::<_, (Uuid, Uuid, i32, NaiveDate, String, Option<Uuid>, i64, Uuid)>(
+    let row = sqlx::query_as::<_, (Uuid, Uuid, i32, NaiveDate, String, Option<Uuid>, i64, Uuid, String)>(
         r#"
-        SELECT a.id, a.project_id, a.round_no, a.due_on, a.conclusion, a.reviewer_id, a.row_version, p.customer_id
+        SELECT a.id, a.project_id, a.round_no, a.due_on, a.conclusion, a.reviewer_id, a.row_version, p.customer_id, p.status
         FROM pm_acceptance a JOIN pm_project p ON p.id = a.project_id
         WHERE a.id = $1
         "#,
@@ -366,12 +366,31 @@ pub async fn portal_acceptance_view(
     .fetch_optional(pool)
     .await
     .map_err(ApiError::internal)?;
-    let Some((id, project_id, round_no, due_on, conclusion, reviewer_id, row_version, p_customer)) =
-        row
+    let Some((
+        id,
+        project_id,
+        round_no,
+        due_on,
+        conclusion,
+        reviewer_id,
+        row_version,
+        p_customer,
+        project_status,
+    )) = row
     else {
         return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
     };
     if p_customer != customer_id {
+        return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
+    }
+    if project_status == "ended" {
+        return Err(ApiError::new(
+            422,
+            "04_017_ROUND",
+            "项目已终止，验收轮次不可见",
+        ));
+    }
+    if project_status == "draft" {
         return Err(ApiError::new(422, "04_017_ROUND", "轮次不可见"));
     }
     let rights: Option<Value> = sqlx::query_scalar(
@@ -432,9 +451,23 @@ pub async fn portal_change_view(
     if !member_site_ok(pool, member_id, principal.site_id, now).await? {
         return Err(ApiError::new(409, "04_018_DISCLOSURE", "未开放"));
     }
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, Value, Uuid, i64)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            String,
+            String,
+            Value,
+            Value,
+            Uuid,
+            i64,
+            NaiveDate,
+        ),
+    >(
         r#"
-        SELECT c.id, c.project_id, c.status, c.delta::text, c.after_spec, p.customer_id, c.row_version
+        SELECT c.id, c.project_id, c.status, c.delta::text, c.after_spec, c.before_spec,
+               p.customer_id, c.row_version, p.plan_end
         FROM pm_change c JOIN pm_project p ON p.id = c.project_id WHERE c.id = $1
         "#,
     )
@@ -442,7 +475,17 @@ pub async fn portal_change_view(
     .fetch_optional(pool)
     .await
     .map_err(ApiError::internal)?;
-    let Some((id, project_id, status, delta_text, after_spec, p_customer, row_version)) = row
+    let Some((
+        id,
+        project_id,
+        status,
+        delta_text,
+        after_spec,
+        before_spec,
+        p_customer,
+        row_version,
+        plan_end,
+    )) = row
     else {
         return Err(ApiError::new(409, "04_018_DISCLOSURE", "未开放"));
     };
@@ -479,11 +522,63 @@ pub async fn portal_change_view(
         .chars()
         .take(2000)
         .collect::<String>();
+    let ends_on = after_spec
+        .get("ends_on")
+        .and_then(Value::as_str)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let original_ends_on = before_spec
+        .get("ends_on")
+        .and_then(Value::as_str)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .unwrap_or(plan_end);
+    // 公开里程碑调整摘要：仅返回变更后挂载的里程碑名称/调整后日期/结果，不含内部评估或成本字段
+    let milestone_ids: Vec<Uuid> = after_spec
+        .get("milestones")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let milestones: Vec<(Uuid, String, String, NaiveDate, String)> = if milestone_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT id, code, title, due_on, result
+            FROM pm_milestone
+            WHERE project_id = $1 AND id = ANY($2)
+            ORDER BY due_on, id
+            "#,
+        )
+        .bind(project_id)
+        .bind(&milestone_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::internal)?
+    };
+    let milestone_summary: Vec<Value> = milestones
+        .into_iter()
+        .map(|(mid, code, title, due, result)| {
+            json!({
+                "id": mid,
+                "code": code,
+                "title": title,
+                "due_on": due.to_string(),
+                "result": result
+            })
+        })
+        .collect();
     Ok(json!({
         "id": id,
         "delta": crate::money(&delta),
         "status": status,
         "summary": summary,
+        "ends_on": ends_on.map(|d| d.to_string()),
+        "original_ends_on": original_ends_on.to_string(),
+        "plan_end": plan_end.to_string(),
+        "milestones": milestone_summary,
         "row_version": row_version
     }))
 }
@@ -546,6 +641,16 @@ pub async fn portal_decide(
         Err(_) => return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效")),
     };
     if project.customer_id != customer_id {
+        return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效"));
+    }
+    if project.status == "ended" {
+        return Err(ApiError::new(
+            422,
+            "04_014_ROUND",
+            "项目已终止，验收轮次不可确认",
+        ));
+    }
+    if project.status == "draft" {
         return Err(ApiError::new(422, "04_014_ROUND", "验收轮次失效"));
     }
     let rights: Option<Value> = sqlx::query_scalar(
@@ -901,6 +1006,12 @@ pub async fn portal_change_decide(
     let delta = delta_text
         .parse::<BigDecimal>()
         .map_err(ApiError::internal)?;
+    let new_ends_on = after_spec
+        .get("ends_on")
+        .and_then(Value::as_str)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let previous_plan_end = project.plan_end;
+    let mut replaced_plan_end = false;
     let new_status = if confirmed {
         let mut proof_id: Option<Uuid> = None;
         if let Some(evidence) = input.evidence_id {
@@ -918,11 +1029,8 @@ pub async fn portal_change_decide(
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-        // 更新基线（仅排期；金额以生效合同变更为准，不直接改合同）
-        if let Some(ends_on) = after_spec
-            .get("ends_on")
-            .and_then(Value::as_str)
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        // 更新基线：变更确认后把新交期 ends_on 回传项目并替换旧计划完成日（金额以生效合同变更为准）
+        if let Some(ends_on) = new_ends_on
             && ends_on != project.plan_end
         {
             sqlx::query(
@@ -934,6 +1042,7 @@ pub async fn portal_change_decide(
             .execute(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
+            replaced_plan_end = true;
         }
         "running"
     } else {
@@ -954,20 +1063,33 @@ pub async fn portal_change_decide(
         .map_err(ApiError::internal)?;
         "draft"
     };
+    let final_plan_end = if replaced_plan_end {
+        new_ends_on.unwrap_or(previous_plan_end)
+    } else {
+        previous_plan_end
+    };
+    let ends_on_text = new_ends_on.map(|d| d.to_string());
+    let baseline_facts = json!({
+        "ends_on": ends_on_text.clone(),
+        "plan_end_from": previous_plan_end.to_string(),
+        "plan_end_to": final_plan_end.to_string(),
+        "plan_end_replaced": replaced_plan_end
+    });
     let audit_id = write_audit_redacted(
         tx,
         ctx,
         "pm_change.portal_decision",
         "pm_change",
         Some(change_id),
-        Some(json!({"status": status})),
+        Some(json!({"status": status, "plan_end": previous_plan_end.to_string()})),
         Some(json!({
             "status": new_status,
             "decision": input.decision.trim(),
             "reason": input.reason,
             "delta": crate::money(&delta),
             "contract_change_pending": delta != 0 && contract_change_id.is_none(),
-            "member_id": member_id
+            "member_id": member_id,
+            "baseline": baseline_facts.clone()
         })),
         project.entity_id,
         Some(project.customer_id),
@@ -999,10 +1121,17 @@ pub async fn portal_change_decide(
             "action_code": if confirmed { "SM0411-1-A05" } else { "SM0411-1-A06" },
             "history_id": audit_id,
             "delta": crate::money(&delta),
-            "contract_change_pending": delta != 0 && contract_change_id.is_none()
+            "contract_change_pending": delta != 0 && contract_change_id.is_none(),
+            "baseline": baseline_facts
         })),
         true,
     )
     .await?;
-    Ok(json!({"status": new_status}))
+    Ok(json!({
+        "status": new_status,
+        "ends_on": ends_on_text,
+        "previous_plan_end": previous_plan_end.to_string(),
+        "plan_end": final_plan_end.to_string(),
+        "plan_end_replaced": replaced_plan_end
+    }))
 }
