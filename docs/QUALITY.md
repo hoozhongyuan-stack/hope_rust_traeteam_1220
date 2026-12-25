@@ -1471,3 +1471,42 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **B3-S3-OBS-03（未决跨批边界，非本轮阻断）**：`ct_disclosure` 授予/收回接口仍未建（TBD-49），本轮披露 scope 的准入/撤销由 SQL 夹具置数后用真实门户接口验证生效；`asset_id/env_id/release_id` 仅提示性 UUID、跨批权益表 07.17/07.18 属 B4、CT-13 知识链路属 B5、外部投递属 B6，均照 PROGRESS 边界不判通过。
 - **未测项**：性能压测未做（按指令）；未做生产部署/高可用/备份恢复演练；未对 79 个接口逐一做负向穷举（主流程与任务指定风险点均已真实探针/E2E 覆盖）；附件仅验证门户可见性白名单与元数据，未接真实 OSS 下载链路。
 - **状态与后续**：`docs/PROGRESS.md` 未改，S3 两行仍为「待验收」；本轮未改实现代码、未合并 main、未打 tag、未部署。建议修复 19.3 三项后由 05 复跑本目录探针（重点 4 条失败断言）及迁移/E2E 回归，再评估转「已验收」。
+
+## 20 B3 S3 模块 05 工单管理 SLA 阻断独立复验（通过：3 项阻断全部关闭，可转「已验收」）
+
+> 复验日期：2026-12-25（北京时间）
+> 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md`，并按指令将 `docs/PROGRESS.md` S3 前后端两行由「待验收」转「已验收」）
+> 复验对象：`origin/b3/ticket-frontend` HEAD `3c68231f812364d729c7d43515d777387453b7b6`（合并 `b3/ticket-sla-fix` `edbe60d`，含修复提交 `0a9f890`；`gitDirty=false`）
+> 对照基线：`b3/ticket-sla-fix`=`edbe60dd4b9aab0156ea4b47003117b1e400d57a`；`main`=`d8f85aa325d5994daf82c9f2ca3b8ab6e5251560`（未合并 main、未打 tag、未部署）
+> 验收依据：同 §19（02 正式需求 §3.4.3/§3.4.4/§3.5、SRS §19、TECH §17.12、PRODUCT §10.6、QUALITY §19）
+> 独立证据归档：`/home/trae/b3-qa-evidence/s3-reverify/`（`probe_sla_reverify.py`、`probes/probe.py`/`probe2.py`/`probe3.py`、`logs/*.log`、`probes/sla-reverify.json`、`probes/part2-sla.json`、`probes/part3.json`）；04 证据：`/home/trae/b3-ticket-sla-frontend-evidence/`
+
+### 20.1 结论
+
+**通过。目标版本 `3c68231` 的 3 项高等级阻断 `B3-S3-QA-01`～`03` 全部关闭，`B3-S3-OBS-01` 测试覆盖缺口已补齐并有独立实测；无残余阻断，S3 前后端可转「已验收」。** 本轮以全新隔离 PG18.7 + HEAD 真实编译 `hope-api`/`hope-worker` 按 §19 原始探针逐条复测（未只看新增测试），并覆盖暂停/等待客户各跨 2 个服务小时后的 `spent_seconds`、`due_at`、`svc_pause.excluded_seconds` 及 Worker 对 `paused`/`verifying` 不写 `breach_at`、不生成升级/预警待办；后端相对 `b3/ticket-sla-fix` 零差异，`PROGRESS.md` 复验前 S3 两行仍为「待验收」。压测按指令未做。
+
+| 阻断编号 | 等级 | 本轮结论 | 独立探针实测摘要 |
+|---|---|---|---|
+| `B3-S3-QA-01` | 高 | **关闭** | A03 暂停后夹具跨 2 服务小时（起点北京时间 16:00，区间服务秒恰 7200），门户补充恢复：`status=running`、`spent_seconds=0`、`due_at=2026-12-28 17:00+08`（恢复时刻 + 完整 P2 8 服务小时，误差 0.0s）；`svc_pause.ends_at` 已闭合且 `excluded_seconds=7200`；补充保留前段场景（暂停前已耗 3600s）恢复后 `spent_seconds=3600`、`due_at=恢复+剩余 7 服务小时`（误差 0.0s）、`excluded_seconds=7200` |
+| `B3-S3-QA-02` | 高 | **关闭** | `input` 暂停状态将解决钟 `due_at` 与 `warn_at` 均置为 `now()-1s` 后等待 Worker（2s 周期）多 tick：`breach_at` 为空、`desk_todo(svc_resolve_breach)` **0** 条、`svc_resolve_warn` **0** 条、`sys_audit(svc_clock.breach)` **0** 条；工单仍 `input`、解决钟仍 `paused` |
+| `B3-S3-QA-03` | 高 | **关闭** | ① 提交方案进入 `verifying` 后 `due_at`/`warn_at` 过期并多 tick：`breach_at` 为空、升级/预警待办与超时审计均 **0** 条、等待客户区段单列 `svc_pause(kind='verify')` 且未闭合；② 等待客户跨 2 服务小时后客户退回：`status=running`、`spent_seconds=0`、`due_at=退回+完整 P2 8 服务小时`（误差 0.0s）、`svc_pause.excluded_seconds=7200` 且 `ends_at` 闭合；补充保留前段场景（等待前已耗 3600s）退回后 `spent_seconds=3600`、`due_at=退回+剩余 7 服务小时`（误差 0.0s）、`excluded_seconds=7200` |
+| `B3-S3-OBS-01` | 非阻断（测试覆盖缺口） | **关闭** | 独立探针覆盖上述暂停/等待各跨 2 服务小时的 `spent_seconds`/`due_at`/`svc_pause.excluded_seconds` 与 Worker 负向；Rust 新增 `it_05_10`/`it_05_11` 与 6 项 `sla` 单测实跑通过；04 E2E 新增 15 项 OBS-01 断言全过（见 20.2） |
+
+### 20.2 独立环境、静态核对与门禁实测
+
+- **环境**：全新隔离 PG18.7 集群 `/tmp/qa-s3-reverify/pgdata`（`127.0.0.1:55477`，`initdb` 新建，`hope_migrator` 迁移/DDL、`hope_runtime` 运行账号；`check-separation`：`migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`）；Rust `1.100.1`（`RUSTUP_TOOLCHAIN=stable`，`CARGO_TARGET_DIR=/tmp/qa-s3-reverify/target`）；真实编译 `hope-migrate`、`hope-api`（`127.0.0.1:18477`）、独立 `hope-worker`（2s 周期）；被测树 HEAD `3c68231` 干净（`git symbolic-ref -q HEAD`=`refs/heads/b3/ticket-frontend`）。
+- **静态与基线核对**：
+  - `git diff --stat b3/ticket-sla-fix..HEAD -- crates apps/api apps/worker apps/migrate migrations scripts` 输出为空（后端 crate、API/Worker/Migrate、迁移与脚本相对 `b3/ticket-sla-fix` **0 行差异**）；全量差异仅 6 个文件：`apps/admin-web/src/lib/ticketLogic.ts`、`TicketSlaMonitorView.vue`、`ticketLogic.spec.ts`、`apps/admin-web/scripts/e2e-b3-ticket-staff-b.mjs`、`docs/PRODUCT.md`、`docs/PROGRESS.md`（未改后端）。
+  - 复验前 `git show HEAD:docs/PROGRESS.md` 第 28/29 行 S3 后端与前端状态均为「待验收」；`main` 仍为 `d8f85aa`，无新增 tag。
+  - 迁移 15 个文件连续执行两次均幂等；`tables=143`、`svc_sla_rule=4`、`iam_rule(svc_*)=148`、`svc_*` 通配规则 `0`、`_sqlx_migrations=15`。
+- **Rust 门禁**（`/home/trae/b3-qa-evidence/s3-reverify/logs/rust-test.log`）：`cargo build --offline -p hope-migrate -p hope-api -p hope-worker` 通过；`cargo test --offline --workspace --jobs 3` **97 passed / 0 failed / 0 ignored**（集成 52：b1 8、b2 19、b3 6、b3_project 8、b3_ticket 11，含 `it_05_10_sla_time_account_pause_verifying_and_worker`、`it_05_11_sla_regression_thresholds_warn_calendar_auto_close_boundary`；单元 45，含 6 项 `sla::tests`）。
+- **§19 原始探针逐条复测**（适配仅替换端口/库路径与输出目录，未削弱任何断言）：
+  - `probe.py`（状态机/初始化）**15/15** 通过；`probe2.py`（SLA/暂停/自动关闭）**12/12** 通过（§19 时为 10/12，失败 2 项为 QA-01/QA-02）；`probe3.py`（权益/门户/隔离/评价/重开）**29/29** 通过（§19 时为 27/29，失败 2 项为 QA-03 两个子项）。合计 **56/56**（§19 时 56/60，4 项失败全部关闭），日志 `logs/probe1.log`、`logs/probe2.log`、`logs/probe3.log`。
+  - 独立专项探针 `probe_sla_reverify.py` **16/16** 通过（`logs/probe-sla-reverify.log`、`probes/sla-reverify.json`），覆盖 20.1 全部数值断言，并回归 `running` 80% 预警、超时升级幂等（主办+主管各 1、审计 1）与 Worker 自动关闭（`close_type=automatic`、单条关闭轨迹）。
+- **前端展示修正与 04 证据核对**：`ticketLogic.ts` 新增 `isClockAccruing` 仅 `running` 计时/判超时/预警，`paused`/`verifying`/`stopped` 停表冻结已耗与 `due_at`、历史 `breach_at` 如实保留，摘要「计时中」与底部超时提示收口，与后端 `sla.rs::is_accruing` 一致；`TicketSlaMonitorView.vue` 增加冻结剩余提示与策略说明。04 门禁证据 `gates/typecheck-all.log`、`vitest-all.log`（admin 30 文件 243 项、web 20 文件 188 项全过）、`build-all.log`、`check_docs.log`、`sha256sums.log` 均通过；`e2e-results.json` 记录 `gitCommit=3c68231f812364d729c7d43515d777387453b7b6`、`gitDirty=false`，**21/21 场景、274/274 断言、12/12 页**，其中 B3-S3-OBS-01 **15/15** 断言全过；`ci/run-51802365154.json` 记录 head 与 HEAD 一致、`completed/success` 四任务全过。说明：本轮独立实测为服务端黑盒探针 + Rust 全量测试 + 静态差异/前端代码核对，浏览器 E2E 为复核 04 证据（gitCommit 与 HEAD 一致），未重复驱动 Chrome。
+
+### 20.3 残余边界与状态
+
+- **B3-S3-OBS-01 已关闭**：03 补充 `it_05_10`/`it_05_11` 与 `sla` 单测，04 补充 15 项真实 E2E 断言；本轮独立探针再次覆盖暂停/等待客户跨 2 服务小时及 Worker 负向，不再列为测试覆盖缺口。
+- **仍保留的非阻断/未测项**：`B3-S3-OBS-02`（隐藏策略 404）与 `B3-S3-OBS-03`（`ct_disclosure` 接口 TBD-49、跨批权益/知识/外部投递）维持 §19 登记；性能压测、生产部署/高可用/备份恢复演练未做（按指令）；未对 79 个接口逐一负向穷举。
+- **状态**：按指令将 `docs/PROGRESS.md` S3 后端与前端两行由「待验收」转「已验收」（验收人 05，验收日期 2026-12-25，依据本节 §20）；批次行「签约与履约」仍为「进行中」（§19 剩余财务/资产/跨模块端到端待 B4/B6）；未合并 main、未打 tag、未部署。
