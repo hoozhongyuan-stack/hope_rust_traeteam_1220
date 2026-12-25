@@ -243,8 +243,10 @@ export async function ensureBaseFixtures(browser) {
   ]
   for (const [gid, eid] of shiftsToMake) {
     sql(`INSERT INTO svc_shift (id, group_id, employee_id, starts_at, ends_at, skills, capacity, backup, created_at, updated_at, row_version)
-VALUES (gen_random_uuid(), '${gid}', '${eid}', '${shiftStart}', '${shiftEnd}', '{"skills":["联调技能"],"product_ids":[]}'::jsonb, 50, false, now(), now(), 1)`)
+VALUES (gen_random_uuid(), '${gid}', '${eid}', '${shiftStart}', '${shiftEnd}', '{"skills":["联调技能"],"product_ids":[]}'::jsonb, 1000, false, now(), now(), 1)`)
   }
+  // 共享隔离库多轮连跑时，历史轮次未结在途工单仍计入 05_007_WORKLOAD_FULL 班次负荷；抬升本批测试工程师全部历史班次容量上限避免跨轮容量耗尽（不改状态机与派单流程）
+  sql(`UPDATE svc_shift SET capacity = 1000 WHERE employee_id IN ('${F.emp.svc}', '${F.emp.wk1}', '${F.emp.wk2}')`)
 
   const mkCat = async (prefix, name, groupId, complaint, template) => {
     const r = await apiOrThrow(F.ctx.svc, 'POST', '/api/v1/staff/definitions/svc-category', {

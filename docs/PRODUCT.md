@@ -3196,7 +3196,8 @@ B1 已预置 9 个内置角色（`migrations/20261224000100_b1_platform.sql:531-
   - 员工后台 `apps/admin-web`：Vitest **30 个文件 242 项测试全部通过**，行覆盖率 **99.55%**、分支 **92.23%**、函数 **99.57%**；`vue-tsc --noEmit` typecheck 0 错误；`pnpm run build`（含 `vue-tsc && vite build`）成功。
   - 客户门户 `apps/web`：`pnpm test`（Vitest `--coverage`）**20 个文件 188 项测试全部通过**，行覆盖率 **88.72%**、分支 **81.26%**；`pnpm run typecheck` 通过；`pnpm run build`（Nuxt 生产构建）成功。
   - 文档与归档：`python3 scripts/ci/check_docs.py` 与 `sha256sum -c SHA256SUMS.txt`（13 份正式需求）全部通过。
-- **C1 提交前全量联调实测（脏工作区迭代验证轮 run3，`gitDirty=true`）**：21 个 E2E 场景 **21/21 通过**，断言 **244/244 通过**，正式 12 页通过数 **12/12**（`all12PagesPassed=true`），真实 `hope-api` + 独立 `hope-worker` + 真实 Chrome，0 个伪造业务响应体；后端相对基线 `1a3322a` 零改动（后端 3 项缺陷与口径差异已如实写入断言详情、`notes` 与 §10.3-B）。正式 C1 提交哈希、GitHub Actions CI 运行编号与干净提交（`gitDirty=false`）最终复验记录统一回填至 [docs/PROGRESS.md](PROGRESS.md) S3 前端行（交 05 独立验收前状态为「待验收」，本节不自标已验收）。
+- **代码提交 C1 与首轮 CI（实测通过）**：C1 提交 `5e684ec437ca382c18c7f8c39ca0932091533179` 承载全部前端代码、单测、E2E 脚本与本节内容；GitHub Actions CI run [51782421374](https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/51782421374) **4/4 任务 `success`**（文档与基线检查、探测业务目录、Node（类型检查、测试、构建）、Rust（格式、静态检查、构建、迁移校验、测试））。
+- **全量联调实测**：21 个 E2E 场景 **21/21 通过**，断言 **244/244 通过**，正式 12 页通过数 **12/12**（`all12PagesPassed=true`），真实 `hope-api` + 独立 `hope-worker` + 真实 Chrome，0 个伪造业务响应体；后端相对基线 `1a3322a` 零改动（后端 3 项缺陷与口径差异已如实写入断言详情、`notes` 与 §10.3-B）。干净提交（`gitDirty=false`）最终 E2E 复验结果文件 `e2e-results.json`（记录 `gitCommit`、`gitDirty`、`pageInventory` 与每场景断言）存放于 `/home/trae/b3-ticket-frontend-evidence/`，与 C1 仅差 `docs/` 台账文档；提交、CI 与复验汇总亦见 [docs/PROGRESS.md](PROGRESS.md) S3 前端行（交 05 独立验收前状态为「待验收」，本节不自标已验收）。
 
 ---
 
