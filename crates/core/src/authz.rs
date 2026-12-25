@@ -276,8 +276,9 @@ fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
             // B2：CRM 业务对象不按客户租户键隔离，由业务规则与数据范围逐对象鉴权。
             // B3：合同业务对象（ct_*）与 CRM 一致，按主体硬隔离 + 数据范围逐对象鉴权；
             // 客户侧合同访问由门户接口按当前企业与逐单披露复核。
-            let crm_object =
-                target.resource.starts_with("crm_") || target.resource.starts_with("ct_");
+            let crm_object = target.resource.starts_with("crm_")
+                || target.resource.starts_with("ct_")
+                || target.resource.starts_with("pm_");
             if let Some(target_customer) = target.customer_id
                 && !crm_object
                 && !contains(&principal.allowed_customer_ids, &target_customer)

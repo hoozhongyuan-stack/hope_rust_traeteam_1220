@@ -309,6 +309,55 @@ async fn fill_ct_contract_target(
     Ok(())
 }
 
+/// B3 S2 项目交付对象范围属性：主体/客户取主合同与项目，归属项目经理，部门取经理主岗，
+/// 协作人含合同经办、合同协作人与项目成员（员工）。
+async fn fill_pm_project_target(
+    pool: &PgPool,
+    t: &mut TargetObject,
+    project_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Option<Uuid>, Uuid)>(
+        "SELECT p.contract_id, p.customer_id, p.manager_id, c.entity_id, c.owner_id FROM pm_project p JOIN ct_contract c ON c.id = p.contract_id WHERE p.id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(ApiError::not_found)?;
+    t.entity_id = row.3;
+    t.customer_id = Some(row.1);
+    t.owner_employee_id = Some(row.2);
+    let ctx = employee_context(pool, row.2, now).await?;
+    t.dept_id = ctx.dept_id;
+    t.dept_ancestors = ctx.ancestors;
+    if !t.collaborator_employee_ids.contains(&row.4) {
+        t.collaborator_employee_ids.push(row.4);
+    }
+    let contract_members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT employee_id FROM ct_member WHERE contract_id = $1 AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)",
+    )
+    .bind(row.0)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let project_members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT employee_id FROM pm_member WHERE project_id = $1 AND employee_id IS NOT NULL AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)",
+    )
+    .bind(project_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    for e in contract_members.into_iter().chain(project_members) {
+        if !t.collaborator_employee_ids.contains(&e) {
+            t.collaborator_employee_ids.push(e);
+        }
+    }
+    Ok(())
+}
+
 /// 按资源与对象编号构造逐对象鉴权目标；目标不存在返回 404。
 pub async fn load_target(
     pool: &PgPool,
@@ -411,6 +460,24 @@ pub async fn load_target(
         "ct_disclosure" => "ct_disclosure",
         "ct_delivery_job" => "ct_delivery_job",
         "ct_effect_basis" => "ct_effect_basis",
+        "pm_project" => "pm_project",
+        "pm_scope" => "pm_scope",
+        "pm_member" => "pm_member",
+        "pm_template" => "pm_template",
+        "pm_milestone" => "pm_milestone",
+        "pm_requirement" => "pm_requirement",
+        "pm_task" => "pm_task",
+        "pm_dependency" => "pm_dependency",
+        "pm_worklog" => "pm_worklog",
+        "pm_risk" => "pm_risk",
+        "pm_change" => "pm_change",
+        "pm_defect" => "pm_defect",
+        "pm_deployment" => "pm_deployment",
+        "pm_delivery" => "pm_delivery",
+        "pm_acceptance" => "pm_acceptance",
+        "pm_handover" => "pm_handover",
+        "pm_event" => "pm_event",
+        "pm_accept_item" => "pm_accept_item",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -1500,6 +1567,205 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             fill_ct_contract_target(pool, &mut t, cid, now).await?;
         }
+        // B3 S2 模块 04 项目交付：逐对象鉴权范围（主体、客户、项目经理/责任人、项目成员与合同协作人）
+        "pm_template" => {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pm_template WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+            t.shared = true;
+        }
+        "pm_project" => {
+            fill_pm_project_target(pool, &mut t, id, now).await?;
+        }
+        "pm_scope" => {
+            let pid: Uuid = sqlx::query_scalar("SELECT project_id FROM pm_scope WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_member" => {
+            let pid: Uuid = sqlx::query_scalar("SELECT project_id FROM pm_member WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_milestone" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, owner_id FROM pm_milestone WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            if !t.collaborator_employee_ids.contains(&row.1) {
+                t.collaborator_employee_ids.push(row.1);
+            }
+        }
+        "pm_requirement" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, author_id FROM pm_requirement WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            if !t.collaborator_account_ids.contains(&row.1) {
+                t.collaborator_account_ids.push(row.1);
+            }
+        }
+        "pm_task" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, owner_id FROM pm_task WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            t.owner_employee_id = Some(row.1);
+        }
+        "pm_dependency" => {
+            let pid: Uuid = sqlx::query_scalar(
+                "SELECT t.project_id FROM pm_dependency d JOIN pm_task t ON t.id = d.task_id WHERE d.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_worklog" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT t.project_id, w.employee_id FROM pm_worklog w JOIN pm_task t ON t.id = w.task_id WHERE w.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            t.owner_employee_id = Some(row.1);
+        }
+        "pm_risk" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, owner_id FROM pm_risk WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            if !t.collaborator_employee_ids.contains(&row.1) {
+                t.collaborator_employee_ids.push(row.1);
+            }
+        }
+        "pm_change" => {
+            let pid: Uuid = sqlx::query_scalar("SELECT project_id FROM pm_change WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_defect" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, owner_id FROM pm_defect WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            t.owner_employee_id = Some(row.1);
+        }
+        "pm_deployment" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, operator_id FROM pm_deployment WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            if !t.collaborator_employee_ids.contains(&row.1) {
+                t.collaborator_employee_ids.push(row.1);
+            }
+        }
+        "pm_delivery" => {
+            let pid: Uuid = sqlx::query_scalar("SELECT project_id FROM pm_delivery WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_acceptance" => {
+            let pid: Uuid =
+                sqlx::query_scalar("SELECT project_id FROM pm_acceptance WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_handover" => {
+            let pid: Uuid = sqlx::query_scalar("SELECT project_id FROM pm_handover WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
+        "pm_event" => {
+            let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT project_id, actor_id FROM pm_event WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, row.0, now).await?;
+            if !t.collaborator_account_ids.contains(&row.1) {
+                t.collaborator_account_ids.push(row.1);
+            }
+        }
+        "pm_accept_item" => {
+            let pid: Uuid = sqlx::query_scalar(
+                "SELECT a.project_id FROM pm_accept_item i JOIN pm_acceptance a ON a.id = i.acceptance_id WHERE i.id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(ApiError::not_found)?;
+            fill_pm_project_target(pool, &mut t, pid, now).await?;
+        }
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
@@ -1703,6 +1969,24 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "ct_disclosure" => "ct_disclosure",
         "ct_delivery_job" => "ct_delivery_job",
         "ct_effect_basis" => "ct_effect_basis",
+        "pm_project" => "pm_project",
+        "pm_scope" => "pm_scope",
+        "pm_member" => "pm_member",
+        "pm_template" => "pm_template",
+        "pm_milestone" => "pm_milestone",
+        "pm_requirement" => "pm_requirement",
+        "pm_task" => "pm_task",
+        "pm_dependency" => "pm_dependency",
+        "pm_worklog" => "pm_worklog",
+        "pm_risk" => "pm_risk",
+        "pm_change" => "pm_change",
+        "pm_defect" => "pm_defect",
+        "pm_deployment" => "pm_deployment",
+        "pm_delivery" => "pm_delivery",
+        "pm_acceptance" => "pm_acceptance",
+        "pm_handover" => "pm_handover",
+        "pm_event" => "pm_event",
+        "pm_accept_item" => "pm_accept_item",
         _ => return None,
     })
 }
@@ -2851,6 +3135,14 @@ pub async fn reviewer_can_review(
     ] {
         if hope_core::evaluate(&reviewer, &rules, target, resource, action, now).allowed {
             return Ok(true);
+        }
+    }
+    // B3 S2 项目交付：项目类资源以该资源的只读范围（list/read）作为复核资格兜底
+    if resource.starts_with("pm_") {
+        for action in ["read", "list"] {
+            if hope_core::evaluate(&reviewer, &rules, target, resource, action, now).allowed {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

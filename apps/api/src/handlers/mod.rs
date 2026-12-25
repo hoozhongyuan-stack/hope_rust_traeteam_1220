@@ -3,6 +3,7 @@ pub mod b2;
 pub mod b2_ops;
 pub mod b3;
 pub mod iam;
+pub mod project;
 pub mod public;
 pub mod records;
 pub mod settings;
@@ -220,6 +221,24 @@ fn row_version_sql(table: &str) -> Option<&'static str> {
         "ct_disclosure" => "SELECT row_version FROM ct_disclosure WHERE id = $1",
         "ct_delivery_job" => "SELECT row_version FROM ct_delivery_job WHERE id = $1",
         "ct_effect_basis" => "SELECT row_version FROM ct_effect_basis WHERE id = $1",
+        "pm_project" => "SELECT row_version FROM pm_project WHERE id = $1",
+        "pm_scope" => "SELECT row_version FROM pm_scope WHERE id = $1",
+        "pm_member" => "SELECT row_version FROM pm_member WHERE id = $1",
+        "pm_template" => "SELECT row_version FROM pm_template WHERE id = $1",
+        "pm_milestone" => "SELECT row_version FROM pm_milestone WHERE id = $1",
+        "pm_requirement" => "SELECT row_version FROM pm_requirement WHERE id = $1",
+        "pm_task" => "SELECT row_version FROM pm_task WHERE id = $1",
+        "pm_dependency" => "SELECT row_version FROM pm_dependency WHERE id = $1",
+        "pm_worklog" => "SELECT row_version FROM pm_worklog WHERE id = $1",
+        "pm_risk" => "SELECT row_version FROM pm_risk WHERE id = $1",
+        "pm_change" => "SELECT row_version FROM pm_change WHERE id = $1",
+        "pm_defect" => "SELECT row_version FROM pm_defect WHERE id = $1",
+        "pm_deployment" => "SELECT row_version FROM pm_deployment WHERE id = $1",
+        "pm_delivery" => "SELECT row_version FROM pm_delivery WHERE id = $1",
+        "pm_acceptance" => "SELECT row_version FROM pm_acceptance WHERE id = $1",
+        "pm_handover" => "SELECT row_version FROM pm_handover WHERE id = $1",
+        "pm_event" => "SELECT row_version FROM pm_event WHERE id = $1",
+        "pm_accept_item" => "SELECT row_version FROM pm_accept_item WHERE id = $1",
         _ => return None,
     })
 }

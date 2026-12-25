@@ -16,6 +16,7 @@ hope-iam.workspace = true
 hope-settings.workspace = true
 hope-crm.workspace = true
 hope-contract.workspace = true
+hope-delivery.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

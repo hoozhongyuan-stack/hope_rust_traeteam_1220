@@ -4836,6 +4836,54 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .is_err()
     );
 
+    // B3 S2 项目交付回退（须先于 B3 S1 ct_* 回退：pm_project/pm_scope 等引用 ct_contract/ct_line；
+    // 仅移除 0012 新增的 18 张 pm_* 表与 170 条 pm_* 规则，不得误删 B1/B2/B3 规则）
+    let b3_pm_tables_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'pm\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_pm_tables_before, 18, "B3 S2 回退前应有 18 张 pm_* 表");
+    let b3_pm_rules_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_pm_rules_before, 170, "B3 S2 回退前应有 170 条 pm_* 规则");
+    let other_rules_before_pm: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource NOT LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    let rollback_b3_pm = include_str!("../../../scripts/db/b3_project_rollback.sql");
+    sqlx::raw_sql(rollback_b3_pm)
+        .execute(&migrator)
+        .await
+        .expect("b3 project rollback script");
+    let b3_pm_tables_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'pm\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b3_pm_tables_after, 0, "B3 S2 回退后 pm_* 表应移除");
+    let b3_pm_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b3_pm_rules_after, 0, "B3 S2 回退后 pm_* 规则应移除");
+    let other_rules_after_pm: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource NOT LIKE 'pm\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(
+        other_rules_after_pm, other_rules_before_pm,
+        "B3 S2 回退不得误删 B1/B2/B3 既有规则"
+    );
+
     // B3 S1 合同管理回退（须先于 B2/B1 回退：ct_* 引用 wf_instance/sys_file/crm_*/pr_*；
     // 仅移除 0011 新增的表、列与 ct_* 规则，不得误删 B1/B2 规则）
     let b3_ct_tables_before: i64 = sqlx::query_scalar(

@@ -566,6 +566,7 @@ dependencies = [
  "hope-core",
  "hope-crm",
  "hope-db",
+ "hope-delivery",
  "hope-iam",
  "hope-settings",
  "http",
@@ -640,6 +641,22 @@ dependencies = [
  "sha2",
  "sqlx",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "hope-delivery"
+version = "0.1.0"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "hope-contract",
+ "hope-core",
+ "hope-db",
+ "hope-iam",
+ "serde",
+ "serde_json",
+ "sqlx",
  "uuid",
 ]
 

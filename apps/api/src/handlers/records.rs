@@ -118,6 +118,25 @@ fn map_resource(path: &str) -> Option<(&'static str, &'static str, &'static str)
         "ct-disclosure" => ("ct_disclosure", "list", "read"),
         "ct-delivery-job" => ("ct_delivery_job", "list", "read"),
         "ct-effect-basis" => ("ct_effect_basis", "list", "read"),
+        // 模块 04 项目交付（B3 S2）：列表/详情走项目交付专用查询（筛选、游标分页与 04_0xx 错误码）
+        "pm-project" => ("pm_project", "list", "read"),
+        "pm-scope" => ("pm_scope", "list", "read"),
+        "pm-member" => ("pm_member", "list", "read"),
+        "pm-template" => ("pm_template", "list", "read"),
+        "pm-milestone" => ("pm_milestone", "list", "read"),
+        "pm-requirement" => ("pm_requirement", "list", "read"),
+        "pm-task" => ("pm_task", "list", "read"),
+        "pm-dependency" => ("pm_dependency", "list", "read"),
+        "pm-worklog" => ("pm_worklog", "list", "read"),
+        "pm-risk" => ("pm_risk", "list", "read"),
+        "pm-change" => ("pm_change", "list", "read"),
+        "pm-defect" => ("pm_defect", "list", "read"),
+        "pm-deployment" => ("pm_deployment", "list", "read"),
+        "pm-delivery" => ("pm_delivery", "list", "read"),
+        "pm-acceptance" => ("pm_acceptance", "list", "read"),
+        "pm-handover" => ("pm_handover", "list", "read"),
+        "pm-event" => ("pm_event", "list", "read"),
+        "pm-accept-item" => ("pm_accept_item", "list", "read"),
         _ => return None,
     })
 }
@@ -178,6 +197,17 @@ pub async fn list_records(
         let envelope = ok_page(&req_id, json!({"items": items}), page);
         return Ok(axum::Json(envelope).into_response());
     }
+    // 模块 04 项目交付：服务端筛选、游标分页与 04_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_delivery::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, page) =
+            hope_delivery::query::list_records(&state.pool, &principal, internal, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     if resource == "sys-audit" {
         let target = TargetObject {
             resource: "sys_audit",
@@ -232,6 +262,13 @@ async fn get_record_impl(
     if let Some(internal) = hope_contract::query::internal_of(resource) {
         let data =
             hope_contract::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
+    if let Some(internal) = hope_delivery::query::internal_of(resource) {
+        let data =
+            hope_delivery::query::get_record(&state.pool, &req_id, principal, internal, id, now)
                 .await
                 .map_err(|e| map_err(&req_id, e))?;
         return Ok(ApiOk::new(&req_id, data));
@@ -303,3 +340,5 @@ record_get_wrapper!(get_crm_customer, "crm-customer");
 record_get_wrapper!(get_crm_opportunity, "crm-opportunity");
 record_get_wrapper!(get_crm_contact, "crm-contact");
 record_get_wrapper!(get_ct_contract, "ct-contract");
+record_get_wrapper!(get_pm_project, "pm-project");
+record_get_wrapper!(get_pm_task, "pm-task");

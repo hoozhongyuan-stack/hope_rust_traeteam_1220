@@ -2,7 +2,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
-use crate::handlers::{auth, b2, b2_ops, b3, iam, public, records, settings, sites};
+use crate::handlers::{auth, b2, b2_ops, b3, iam, project, public, records, settings, sites};
 use crate::middleware::request_context;
 use crate::state::AppState;
 
@@ -548,6 +548,118 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/portal/contracts/{id}/documents",
             get(b3::portal_documents),
+        )
+        // 模块 04 项目交付（B3 S2）：立项、里程碑、需求、任务、工时、风险、变更、缺陷、上线、交付、验收、移交
+        .route("/api/v1/staff/projects", post(project::create_project))
+        .route(
+            "/api/v1/staff/projects/{id}/milestones",
+            post(project::create_milestone),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/requirements",
+            post(project::create_requirement),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/tasks",
+            post(project::create_task),
+        )
+        .route(
+            "/api/v1/staff/tasks/{id}/worklogs",
+            post(project::create_worklog),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/risks",
+            post(project::create_risk),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/changes",
+            post(project::create_change),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/defects",
+            post(project::create_defect),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/deployments",
+            post(project::create_deployment),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/deliveries",
+            post(project::create_delivery),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/acceptances",
+            post(project::create_acceptance),
+        )
+        .route(
+            "/api/v1/staff/projects/{id}/handovers",
+            post(project::create_handover),
+        )
+        .route(
+            "/api/v1/staff/definitions/pm-template",
+            post(project::create_template),
+        )
+        .route(
+            "/api/v1/staff/records/pm-project/{id}",
+            get(records::get_pm_project).patch(project::patch_project),
+        )
+        .route(
+            "/api/v1/staff/records/pm-task/{id}",
+            get(records::get_pm_task).patch(project::patch_task),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-project/{id}/{action}",
+            post(project::transition_project),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-template/{id}/{action}",
+            post(project::transition_template),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-milestone/{id}/{action}",
+            post(project::transition_milestone),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-requirement/{id}/{action}",
+            post(project::transition_requirement),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-task/{id}/{action}",
+            post(project::transition_task),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-change/{id}/{action}",
+            post(project::transition_change),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-defect/{id}/{action}",
+            post(project::transition_defect),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-deployment/{id}/{action}",
+            post(project::transition_deployment),
+        )
+        .route(
+            "/api/v1/staff/actions/pm-acceptance/{id}/{action}",
+            post(project::transition_acceptance),
+        )
+        .route("/api/v1/portal/projects", get(project::portal_projects))
+        .route("/api/v1/portal/projects/{id}", get(project::portal_project))
+        .route(
+            "/api/v1/portal/acceptances/{id}",
+            get(project::portal_acceptance_view),
+        )
+        .route(
+            "/api/v1/portal/acceptances/{id}/decide",
+            post(project::portal_acceptance_decide),
+        )
+        .route(
+            "/api/v1/portal/project-changes/{id}",
+            get(project::portal_change_view),
+        )
+        .route(
+            "/api/v1/portal/project-changes/{id}/decision",
+            post(project::portal_change_decide),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(
