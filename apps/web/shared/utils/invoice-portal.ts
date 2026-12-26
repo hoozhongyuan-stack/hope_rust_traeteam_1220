@@ -176,6 +176,7 @@ export function invoicePortalErrorView(
   code: string,
   rawMessage: string,
   rawIssues?: unknown,
+  context: 'query' | 'apply' = 'query',
 ): PortalInvoiceErrorView {
   const message = rawMessage.trim()
   const baseIssues = parseInvoiceLimitIssues(rawIssues)
@@ -214,7 +215,31 @@ export function invoicePortalErrorView(
       fieldErrors,
     }
   }
+  if (code === '03_008_PORTAL_CONTRACT' && context === 'apply') {
+    return {
+      kind: 'forbidden',
+      title: '当前账号无门户合同查询权限',
+      message: message && !/sql|stack|select /i.test(message) ? message : '服务端未开放该成员的门户合同查询权限',
+      hint: `合同读取准入被服务端拒绝（HTTP ${status || 409}，${code}）。请联系企业管理员确认合同查询与成员站点授权，本页不以“未披露主体”伪装降级。`,
+      showLogin: false,
+      retryable: false,
+      limitIssues: [],
+      fieldErrors,
+    }
+  }
   if (status === 403 || code === 'PORTAL_FORBIDDEN' || code === 'PORTAL_SITE_DENIED') {
+    if (context === 'apply') {
+      return {
+        kind: 'forbidden',
+        title: '当前账号无开票申请权限',
+        message: message && !/sql|stack|select /i.test(message) ? message : '未授予该客户财务权限',
+        hint: '按客户财务四层准入（TBD-88 A），普通成员（member_role=member）须由企业管理员授予 fin_bill_request:portal_create 权限后方可申请开票；企业管理员（admin）默认具备申请资格。本次未占用任何额度，也不会伪装成合同主体或明细降级。',
+        showLogin: false,
+        retryable: false,
+        limitIssues: [],
+        fieldErrors,
+      }
+    }
     return {
       kind: 'forbidden',
       title: '当前账号无发票查看权限',
@@ -289,22 +314,33 @@ export function invoicePortalErrorView(
   }
 }
 
-export function invoiceErrorFromUnknown(err: unknown): PortalInvoiceErrorView {
+/** 申请开票上下文错误视图：403 明确提示无开票申请权限，而非“无查看权限”或伪装降级。 */
+export function applyInvoiceErrorView(
+  status: number,
+  code: string,
+  rawMessage: string,
+  rawIssues?: unknown,
+): PortalInvoiceErrorView {
+  return invoicePortalErrorView(status, code, rawMessage, rawIssues, 'apply')
+}
+
+export function invoiceErrorFromUnknown(err: unknown, context: 'query' | 'apply' = 'query'): PortalInvoiceErrorView {
   if (err && typeof err === 'object') {
     const e = err as { status?: unknown; code?: unknown; message?: unknown; issues?: unknown; body?: Record<string, unknown> }
     const body = e.body && typeof e.body === 'object' ? e.body : null
     const status = typeof e.status === 'number' ? e.status : 0
     const code = String(body?.code || e.code || '')
     const message = String(body?.message || e.message || '')
-    return invoicePortalErrorView(status, code, message, body?.errors || e.issues)
+    return invoicePortalErrorView(status, code, message, body?.errors || e.issues, context)
   }
-  return invoicePortalErrorView(0, 'UNKNOWN', '操作未完成，请稍后重试')
+  return invoicePortalErrorView(0, 'UNKNOWN', '操作未完成，请稍后重试', undefined, context)
 }
 
 export interface EntityOption {
   entityId: string
   label: string
   contractId?: string
+  contractIds?: string[]
 }
 
 /** 仅从客户门户合同列表中提取真实出现的 entity_id（绝不写死或手输主体 UUID；B3 不含该字段时返回空数组）。 */
@@ -315,19 +351,26 @@ export function extractEntityOptionsFromContracts(payload: unknown): EntityOptio
       ? ((payload as Record<string, unknown>).items as unknown[])
       : []
   const out: EntityOption[] = []
-  const seen = new Set<string>()
+  const indexByEntity = new Map<string, number>()
   for (const raw of list) {
     if (!raw || typeof raw !== 'object') continue
     const r = raw as Record<string, unknown>
     const entityId = typeof r.entity_id === 'string' && isPortalUuid(r.entity_id) ? r.entity_id : null
-    if (!entityId || seen.has(entityId)) continue
-    seen.add(entityId)
+    if (!entityId) continue
+    const cid = typeof r.id === 'string' && isPortalUuid(r.id) ? r.id : ''
+    const existingIdx = indexByEntity.get(entityId)
+    if (existingIdx !== undefined) {
+      const item = out[existingIdx]
+      if (cid && item.contractIds && !item.contractIds.includes(cid)) item.contractIds.push(cid)
+      continue
+    }
     const entityName = typeof r.entity_name === 'string' && r.entity_name.trim() ? r.entity_name.trim() : ''
     const title = typeof r.title === 'string' ? r.title : typeof r.contract_no === 'string' ? r.contract_no : ''
+    indexByEntity.set(entityId, out.length)
     out.push({
       entityId,
       label: entityName ? `${entityName}（关联合同：${title}）` : `签约主体 ${entityId.slice(0, 8)}…（关联合同：${title || '—'}）`,
-      ...(typeof r.id === 'string' ? { contractId: r.id } : {}),
+      ...(cid ? { contractId: cid, contractIds: [cid] } : {}),
     })
   }
   return out
@@ -337,9 +380,13 @@ export interface PortalLineOption {
   lineId: string
   label: string
   defaultTaxRate: string
+  gift: boolean
+  amount: string | null
+  lineNo: number | null
+  unit: string
 }
 
-/** 仅从客户门户合同详情可见标的字段提取 line_id（无可见标的明细时返回空数组，不伪造）。 */
+/** 仅从客户门户合同列表/详情可见 lines[] 提取 line_id（赠送行标记 gift=true 供表单禁用；无可见明细返回空数组）。 */
 export function extractLineOptionsFromContractDetail(payload: unknown): PortalLineOption[] {
   if (!payload || typeof payload !== 'object') return []
   const p = payload as Record<string, unknown>
@@ -352,12 +399,79 @@ export function extractLineOptionsFromContractDetail(payload: unknown): PortalLi
     const id = str(r.line_id) || str(r.id)
     if (!isPortalUuid(id) || seen.has(id)) continue
     seen.add(id)
-    const name = str(r.name) || str(r.title) || str(r.item_name) || str(r.description)
+    const name = str(r.title) || str(r.name) || str(r.item_name) || str(r.description)
     const taxRate = str(r.tax_rate)
+    const gift = r.gift === true || r.gift === 'true'
+    const amountRaw = str(r.amount)
+    const amount = /^\d+(\.\d{1,2})?$/.test(amountRaw) ? amountRaw : null
+    const lineNo = typeof r.line_no === 'number' && Number.isInteger(r.line_no) ? r.line_no : null
+    const prefix = lineNo !== null ? `第 ${lineNo} 项 · ` : ''
+    const base = name ? `${prefix}${name}（${id.slice(0, 8)}…）` : `合同标的 ${id.slice(0, 8)}…`
+    const suffix = gift
+      ? ' · 赠送标的（不可开票）'
+      : amount && parseFloatSafePositive(amount)
+        ? ` · 含税 ${formatPortalMoneyText(amount)} 元`
+        : ''
     out.push({
       lineId: id,
-      label: name ? `${name}（${id.slice(0, 8)}…）` : `合同标的 ${id.slice(0, 8)}…`,
-      defaultTaxRate: /^\d+(\.\d+)?$/.test(taxRate) && Number(taxRate) <= 1 ? taxRate : '0.13',
+      label: `${base}${suffix}`,
+      defaultTaxRate: /^\d+(\.\d+)?$/.test(taxRate) && compareDecimalToOne(taxRate) <= 0 ? taxRate : '0.13',
+      gift,
+      amount,
+      lineNo,
+      unit: str(r.unit),
+    })
+  }
+  return out
+}
+
+/** 不用浮点判断字符串金额是否 > 0（避免 f64 参与金额判定）。 */
+function parseFloatSafePositive(amount: string): boolean {
+  return !/^0+(?:\.0+)?$/.test(amount)
+}
+
+export interface PortalContractApplyOption {
+  contractId: string
+  entityId: string
+  label: string
+  lines: PortalLineOption[]
+}
+
+/** 合并合同详情与列表披露的标的：详情 lines 非空优先；详情仅 title/revision 时回退列表 lines；皆无则空数组（降级禁用）。 */
+export function resolveContractLines(detailPayload: unknown, listLines: PortalLineOption[]): PortalLineOption[] {
+  if (detailPayload && typeof detailPayload === 'object') {
+    const linesRaw = (detailPayload as Record<string, unknown>).lines
+    if (Array.isArray(linesRaw) && linesRaw.length > 0) {
+      return extractLineOptionsFromContractDetail(detailPayload)
+    }
+  }
+  return Array.isArray(listLines) ? listLines : []
+}
+
+/** 从客户门户合同列表提取某签约主体下的全部可见合同（含各自列表披露的 lines，供按行辅助选择所属合同）。 */
+export function extractContractOptionsForEntity(payload: unknown, entityId: string): PortalContractApplyOption[] {
+  if (!isPortalUuid(entityId)) return []
+  const list = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).items)
+      ? ((payload as Record<string, unknown>).items as unknown[])
+      : []
+  const out: PortalContractApplyOption[] = []
+  const seen = new Set<string>()
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue
+    const r = raw as Record<string, unknown>
+    const contractId = str(r.id)
+    if (!isPortalUuid(contractId) || str(r.entity_id) !== entityId || seen.has(contractId)) continue
+    seen.add(contractId)
+    const no = str(r.contract_no)
+    const title = str(r.title)
+    const base = [no, title].filter(Boolean).join(' · ') || `合同 ${contractId.slice(0, 8)}…`
+    out.push({
+      contractId,
+      entityId,
+      label: `${base}（${contractId.slice(0, 8)}…）`,
+      lines: extractLineOptionsFromContractDetail(r),
     })
   }
   return out
@@ -416,8 +530,48 @@ export interface PortalApplyBody {
   items: Array<{ line_id: string; amount: string; tax_rate: string }>
 }
 
+/**
+ * 校验申请明细行来源：合同须属于所选签约主体、该合同已披露标的明细、line_id 来自其 lines[] 且非赠送行。
+ * 纯函数，返回错误文案列表（空数组表示通过）。
+ */
+export function validateApplyLineSources(
+  rows: Array<{ contract_id: string; line_id: string }>,
+  linesByContract: Record<string, PortalLineOption[]>,
+  expectedEntityId: string,
+  contractEntityById: Record<string, string>,
+): string[] {
+  const errors: string[] = []
+  const distinctContracts = new Set(rows.map((r) => String(r.contract_id || '').trim()).filter(Boolean))
+  if (distinctContracts.size > 1) {
+    errors.push('同一笔开票申请只能基于同一合同标的填写（不同合同请拆分为多笔申请提交，后端 012 亦校验同合同同币种）')
+    return errors
+  }
+  rows.forEach((row, idx) => {
+    const cid = String(row.contract_id || '').trim()
+    const lineId = String(row.line_id || '').trim()
+    if (!isPortalUuid(cid) || contractEntityById[cid] !== expectedEntityId) {
+      errors.push(`第 ${idx + 1} 行所属合同与所选签约主体不一致，同一申请不能跨主体混开`)
+      return
+    }
+    const lines = linesByContract[cid]
+    if (!Array.isArray(lines) || lines.length === 0) {
+      errors.push(`第 ${idx + 1} 行所属合同未披露标的明细，不能提交开票申请`)
+      return
+    }
+    const opt = isPortalUuid(lineId) ? lines.find((o) => o.lineId === lineId) : undefined
+    if (!opt) {
+      errors.push(`第 ${idx + 1} 行标的 line_id 不在该合同已披露标的列表中`)
+      return
+    }
+    if (opt.gift) {
+      errors.push(`第 ${idx + 1} 行选择了赠送标的（${opt.label}），赠送行不可开票`)
+    }
+  })
+  return errors
+}
+
 /** 与 crates/finance/src/models.rs BillApplyReq 严格对齐（不多发字段，金额/税率十进制字符串）。 */
-export function buildPortalApplyBody(input: PortalApplyInput): {
+export function buildPortalApplyBody(input: PortalApplyInput, guard?: { disallowedLineIds?: ReadonlySet<string> }): {
   ok: boolean
   errors: string[]
   fieldErrors: Record<string, string>
@@ -465,6 +619,11 @@ export function buildPortalApplyBody(input: PortalApplyInput): {
     if (!isPortalUuid(lineId)) {
       errors.push(`第 ${idx + 1} 行 line_id 须为可见合同标的 UUID`)
       fieldErrors[`items[${idx}].line_id`] = '标的 line_id 不合法'
+      return
+    }
+    if (guard?.disallowedLineIds?.has(lineId)) {
+      errors.push(`第 ${idx + 1} 行标的为赠送标的或已禁用标的，赠送行不可开票`)
+      fieldErrors[`items[${idx}].line_id`] = '赠送标的不可开票，请改选非赠送标的'
       return
     }
     if (seen.has(lineId)) {
@@ -526,5 +685,62 @@ export function pickBillApplyBodyFields(raw: unknown): PortalApplyBody | null {
           typeof row.tax_rate === 'string' ? row.tax_rate.trim() : row.tax_rate !== undefined && row.tax_rate !== null ? String(row.tax_rate) : '',
       }
     }),
+  }
+}
+
+function moneyTextToCents(text: string): bigint | null {
+  const s = text.trim()
+  if (!/^\d+(?:\.\d{1,2})?$/.test(s)) return null
+  const [intPart, fracPart = ''] = s.split('.')
+  const cents = BigInt(intPart) * 100n + BigInt(fracPart.padEnd(2, '0'))
+  return cents > 0n ? cents : null
+}
+
+function rateRatioToScaled(text: string): bigint | null {
+  const s = text.trim()
+  if (!/^(?:\d+|\d+\.\d{1,8})$/.test(s) || compareDecimalToOne(s) > 0) return null
+  const [intPart, fracPart = ''] = s.split('.')
+  return BigInt(intPart) * 100000000n + BigInt(fracPart.padEnd(8, '0'))
+}
+
+function centsToMoneyText(cents: bigint): string {
+  const neg = cents < 0n
+  const abs = neg ? -cents : cents
+  const whole = abs / 100n
+  const frac = String(abs % 100n).padStart(2, '0')
+  return `${neg ? '-' : ''}${whole}.${frac}`
+}
+
+/**
+ * 申请明细底部预估汇总（PRODUCT §11.3.3）：
+ * - 含税合计 Σ amount（与 012 reserved 占用口径一致）；
+ * - 每行预估税额 = round_half_up(amount × tax_rate / (1 + tax_rate), 2)，预估不含税 = 含税 − 预估税额。
+ * 全程使用 BigInt 分/10^8 定点整数运算，禁止浮点参与金额与税率计算。
+ */
+export function portalApplyPreviewTotals(items: Array<{ amount: string; tax_rate: string }>): {
+  gross: string
+  tax: string
+  untaxed: string
+  validRowCount: number
+} {
+  const scale = 100000000n
+  let grossCents = 0n
+  let taxCents = 0n
+  let validRowCount = 0
+  for (const row of items || []) {
+    const cents = moneyTextToCents(String(row?.amount ?? ''))
+    const rate = rateRatioToScaled(String(row?.tax_rate ?? ''))
+    if (cents === null || rate === null) continue
+    validRowCount += 1
+    grossCents += cents
+    const denom = scale + rate
+    // 正整数四舍五入：floor((2*a + b) / (2*b))
+    taxCents += (2n * cents * rate + denom) / (2n * denom)
+  }
+  return {
+    gross: centsToMoneyText(grossCents),
+    tax: centsToMoneyText(taxCents),
+    untaxed: centsToMoneyText(grossCents - taxCents),
+    validRowCount,
   }
 }

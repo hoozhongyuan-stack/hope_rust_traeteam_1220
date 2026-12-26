@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   PORTAL_INVOICE_FIELDS,
+  applyInvoiceErrorView,
   buildPortalApplyBody,
   extractContractFilterOptions,
+  extractContractOptionsForEntity,
   extractEntityOptionsFromContracts,
   extractLineOptionsFromContractDetail,
   formatPortalMoneyText,
@@ -14,11 +16,14 @@ import {
   parseInvoiceLimitIssues,
   pickBillApplyBodyFields,
   pickPortalInvoiceFields,
+  portalApplyPreviewTotals,
+  resolveContractLines,
   portalInvoicePageMeta,
   portalInvoiceStatusClass,
   portalInvoiceStatusLabel,
   shouldRetryWithoutCursor,
   sumPortalInvoiceGross,
+  validateApplyLineSources,
 } from '../../shared/utils/invoice-portal'
 
 const ID1 = '11111111-1111-4111-8111-111111111111'
@@ -406,5 +411,161 @@ describe('UI-06-11 门户展示辅助（合同筛选、负票标识、BigInt 分
     ])
     expect(sum).toBe('99999999995000.31')
     expect(sumPortalInvoiceGross([])).toBe('0.00')
+  })
+})
+
+describe('UI-06-11 申请开票对接 750819c 门户合同披露与 TBD-88 A（普通成员 403 明确提示，不伪装降级）', () => {
+  const CONTRACT_C = '66666666-6666-4666-8666-666666666666'
+  const ENTITY_OTHER = '77777777-7777-4777-8777-777777777777'
+  const GIFT_LINE = '88888888-8888-4888-8888-888888888888'
+
+  it('同一主体多份合同均保留 contractIds，extractContractOptionsForEntity 按主体返回全部关联合同', () => {
+    const list = {
+      items: [
+        { id: ID1, contract_no: 'HT-A1', title: '合同一', entity_id: ID3, lines: [{ line_id: LINE1, title: '软件', tax_rate: '0.13000000', amount: '20000.00', gift: false }] },
+        { id: ID2, contract_no: 'HT-A2', title: '合同二', entity_id: ID3, lines: [{ line_id: LINE2, title: '实施', tax_rate: '0.13000000', amount: '5000.00', gift: false }] },
+        { id: CONTRACT_C, contract_no: 'HT-B', title: '他主体合同', entity_id: ENTITY_OTHER, lines: [] },
+      ],
+    }
+    const entities = extractEntityOptionsFromContracts(list)
+    expect(entities).toHaveLength(2)
+    expect(entities.find((e) => e.entityId === ID3)?.contractIds).toEqual([ID1, ID2])
+
+    const forEntity = extractContractOptionsForEntity(list, ID3)
+    expect(forEntity).toHaveLength(2)
+    expect(forEntity.map((c) => c.contractId)).toEqual([ID1, ID2])
+    expect(forEntity[0].label).toContain('HT-A1')
+    expect(forEntity[0].lines[0]).toMatchObject({ lineId: LINE1, gift: false, amount: '20000.00' })
+    expect(extractContractOptionsForEntity(list, ENTITY_OTHER)).toHaveLength(1)
+    expect(extractContractOptionsForEntity(list, '***')).toEqual([])
+  })
+
+  it('lines[].line_id 优先于 id；gift=true 行标记赠送并禁用（不可作为可选默认行）且税率/金额原样保留', () => {
+    const opts = extractLineOptionsFromContractDetail({
+      lines: [
+        { line_id: LINE1, id: '99999999-9999-4999-8999-999999999999', line_no: 1, title: 'AI 平台软件', unit: '套', qty: '1.000000', tax_rate: '0.13000000', amount: '20000.00', gift: false },
+        { line_id: GIFT_LINE, line_no: 2, title: '赠送实施培训', unit: '次', tax_rate: '0.13000000', amount: '0.00', gift: true },
+      ],
+    })
+    expect(opts).toHaveLength(2)
+    expect(opts[0]).toMatchObject({ lineId: LINE1, gift: false, defaultTaxRate: '0.13000000', amount: '20000.00', lineNo: 1 })
+    expect(opts[1]).toMatchObject({ lineId: GIFT_LINE, gift: true, lineNo: 2 })
+    expect(opts[1].label).toContain('赠送')
+    // field_modes 将 entity_id/lines 隐藏或 masked 时不伪造 line_id
+    expect(extractLineOptionsFromContractDetail({ lines: [{ line_id: '***', title: '掩码' }] })).toEqual([])
+  })
+
+  it('validateApplyLineSources 拦截赠送行、跨主体合同、未披露明细合同与不存在的 line_id', () => {
+    const linesByContract = {
+      [ID1]: [
+        { lineId: LINE1, label: '软件', defaultTaxRate: '0.13000000', gift: false, amount: '20000.00', lineNo: 1, unit: '套' },
+        { lineId: GIFT_LINE, label: '赠送', defaultTaxRate: '0.13000000', gift: true, amount: '0.00', lineNo: 2, unit: '次' },
+      ],
+      [ID2]: [] as ReturnType<typeof extractLineOptionsFromContractDetail>,
+    }
+    const contractEntityById = { [ID1]: ID3, [ID2]: ID3, [CONTRACT_C]: ENTITY_OTHER }
+
+    expect(validateApplyLineSources([{ contract_id: ID1, line_id: LINE1 }], linesByContract, ID3, contractEntityById)).toEqual([])
+    expect(validateApplyLineSources([{ contract_id: ID1, line_id: GIFT_LINE }], linesByContract, ID3, contractEntityById).join(' ')).toContain('赠送')
+    expect(validateApplyLineSources([{ contract_id: ID2, line_id: LINE2 }], linesByContract, ID3, contractEntityById).join(' ')).toContain('未披露')
+    expect(validateApplyLineSources([{ contract_id: CONTRACT_C, line_id: LINE1 }], linesByContract, ID3, contractEntityById).join(' ')).toContain('主体')
+    expect(validateApplyLineSources([{ contract_id: ID1, line_id: LINE2 }], linesByContract, ID3, contractEntityById).join(' ')).toContain('标的')
+
+    const twoContracts = {
+      ...linesByContract,
+      [ID2]: [
+        { lineId: LINE2, label: '实施', defaultTaxRate: '0.13', gift: false, amount: '5000.00', lineNo: 1, unit: '次' },
+      ],
+    }
+    expect(
+      validateApplyLineSources(
+        [
+          { contract_id: ID1, line_id: LINE1 },
+          { contract_id: ID2, line_id: LINE2 },
+        ],
+        twoContracts,
+        ID3,
+        contractEntityById,
+      ).join(' '),
+    ).toContain('同一合同')
+  })
+
+  it('buildPortalApplyBody 支持 disallowedLineIds 兜底拒绝赠送行且不携带合同辅助筛选字段', () => {
+    const input = {
+      entity_id: ID3,
+      buyer_name: '华东云智科技有限公司',
+      tax_no: '91310000TEST0001XX',
+      invoice_kind: 'vat_special',
+      destination: 'finance@example.com',
+      items: [
+        { line_id: GIFT_LINE, amount: '100.00', tax_rate: '0.13', contract_id: ID1 } as { line_id: string; amount: string; tax_rate: string },
+      ],
+    }
+    const blocked = buildPortalApplyBody(input, { disallowedLineIds: new Set([GIFT_LINE]) })
+    expect(blocked.ok).toBe(false)
+    expect(blocked.body).toBeNull()
+    expect(blocked.errors.join(' ')).toContain('赠送')
+
+    const clean = buildPortalApplyBody(
+      { ...input, items: [{ line_id: LINE1, amount: '100.00', tax_rate: '0.13', contract_id: ID1 } as { line_id: string; amount: string; tax_rate: string }] },
+      { disallowedLineIds: new Set([GIFT_LINE]) },
+    )
+    expect(clean.ok).toBe(true)
+    expect(clean.body?.items[0]).toEqual({ line_id: LINE1, amount: '100.00', tax_rate: '0.13' })
+  })
+
+  it('applyInvoiceErrorView：普通成员无 portal_create 规则 403 给「无开票申请权限」明确提示，不伪装无主体降级；查询 403 标题不变', () => {
+    const v = applyInvoiceErrorView(403, 'FORBIDDEN', '未授予该客户财务权限')
+    expect(v.kind).toBe('forbidden')
+    expect(v.title).toContain('无开票申请权限')
+    expect(v.title).not.toContain('查看权限')
+    expect(v.message).toBe('未授予该客户财务权限')
+    expect(v.hint).toContain('fin_bill_request:portal_create')
+    expect(v.hint).toContain('普通成员')
+    expect(v.showLogin).toBe(false)
+
+    const csrfLike = applyInvoiceErrorView(403, 'PORTAL_FORBIDDEN', '仅客户成员会话可访问')
+    expect(csrfLike.kind).toBe('forbidden')
+    expect(csrfLike.title).toContain('无开票申请权限')
+
+    const siteDenied = applyInvoiceErrorView(409, '03_008_PORTAL_CONTRACT', '未开通合同查询')
+    expect(siteDenied.kind).toBe('forbidden')
+    expect(siteDenied.title).toContain('权限')
+    expect(siteDenied.message).not.toContain('未披露')
+
+    // 查询上下文旧行为保持不变
+    expect(invoicePortalErrorView(403, 'FORBIDDEN', 'x').title).toBe('当前账号无发票查看权限')
+  })
+
+  it('portalApplyPreviewTotals 使用 BigInt 精确计算含税合计、预估税额（四舍五入到分）与预估不含税，禁浮点', () => {
+    const t1 = portalApplyPreviewTotals([
+      { amount: '20000.00', tax_rate: '0.13000000' },
+      { amount: '1000.00', tax_rate: '0.06' },
+    ])
+    expect(t1).toEqual({ gross: '21000.00', tax: '2357.48', untaxed: '18642.52', validRowCount: 2 })
+
+    // 0.03 * 0.2 / 1.2 = 0.005 元（恰为 0.5 分），四舍五入为 0.01 元，不含税 0.02 元
+    const half = portalApplyPreviewTotals([{ amount: '0.03', tax_rate: '0.2' }])
+    expect(half).toEqual({ gross: '0.03', tax: '0.01', untaxed: '0.02', validRowCount: 1 })
+
+    const partial = portalApplyPreviewTotals([{ amount: '', tax_rate: '0.13' }, { amount: '10.00', tax_rate: '' }])
+    expect(partial).toEqual({ gross: '0.00', tax: '0.00', untaxed: '0.00', validRowCount: 0 })
+  })
+
+  it('resolveContractLines：详情 lines 优先，详情仅标题/版本时回退列表已披露 lines，皆无则空数组（降级禁用）', () => {
+    const listLines = extractLineOptionsFromContractDetail({
+      lines: [{ line_id: LINE1, title: '列表软件', tax_rate: '0.13', amount: '100.00', gift: false }],
+    })
+    const fromDetail = resolveContractLines(
+      { entity_id: ID3, lines: [{ line_id: LINE2, title: '详情实施', tax_rate: '0.06', amount: '200.00', gift: false }] },
+      listLines,
+    )
+    expect(fromDetail.map((l) => l.lineId)).toEqual([LINE2])
+
+    const fallbackList = resolveContractLines({ title: '合同A', revision: 2 }, listLines)
+    expect(fallbackList.map((l) => l.lineId)).toEqual([LINE1])
+
+    expect(resolveContractLines({ title: '合同A', revision: 2 }, [])).toEqual([])
+    expect(resolveContractLines(null, [])).toEqual([])
   })
 })
