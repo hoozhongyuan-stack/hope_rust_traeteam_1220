@@ -4808,16 +4808,35 @@ async fn it_03_06_first_payment_gate_and_b4_fixture() {
             .unwrap();
     assert_eq!(opp2.0, "open");
 
-    // 3) B4 夹具正向（仅测试隔离库临时建 fin_claim 表，不属于 S1 迁移；B4 真实链路仍标跨批未验）
-    let owner_pool = hope_db::connect(&replace_db(&env.admin_url, &env.db_name))
-        .await
-        .expect("owner connect");
-    sqlx::raw_sql(
-        "CREATE TABLE fin_claim (id uuid PRIMARY KEY, receipt_id uuid NOT NULL, customer_id uuid NOT NULL, contract_id uuid, amount numeric(20,2) NOT NULL, status varchar(20) NOT NULL); GRANT SELECT, INSERT, UPDATE ON fin_claim TO hope_runtime;",
+    // 3) B4 夹具正向（使用迁移 0015 正式 fin_claim 表；B4 真实链路由 b4_s1_integration 覆盖）
+    let account_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO fin_bank_account (id, entity_id, code, institution, owner_name, account_ref, currency, active) VALUES ($1,$2,'B3FX','测试银行','测试主体','6222000000000001','CNY',true)",
     )
-    .execute(&owner_pool)
+    .bind(account_id)
+    .bind(env.entity_id)
+    .execute(&env.pool)
     .await
-    .expect("fin_claim fixture");
+    .expect("b3 fin account");
+    let period_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO fin_period (id, entity_id, starts_on, ends_on, status) VALUES ($1,$2,'2026-01-01','2026-01-31','open')",
+    )
+    .bind(period_id)
+    .bind(env.entity_id)
+    .execute(&env.pool)
+    .await
+    .expect("b3 fin period");
+    let other_cust = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO crm_customer (id, code, name, kind, first_source, lifecycle, ownership, created_at, updated_at) VALUES ($1,$2,'他客户','enterprise','测试','prospect','private',$3,$3)",
+    )
+    .bind(other_cust)
+    .bind(format!("CU-{}", &other_cust.simple().to_string()[..12]))
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .expect("b3 other customer");
     let claim_ok = Uuid::new_v4();
     let claim_small = Uuid::new_v4();
     let claim_pending = Uuid::new_v4();
@@ -4846,20 +4865,35 @@ async fn it_03_06_first_payment_gate_and_b4_fixture() {
         ),
         (
             claim_other,
-            Uuid::new_v4(),
+            other_cust,
             Some(contract_id),
             "60000.00",
             "approved",
         ),
     ] {
+        let receipt_id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO fin_claim (id, receipt_id, customer_id, contract_id, amount, status) VALUES ($1, $2, $3, $4, $5::numeric, $6)",
+            "INSERT INTO fin_receipt (id, receipt_no, account_id, payer, received_at, amount, currency, period_id, operator_id, status) VALUES ($1,$2,$3,'测试付款方',$4,$5::numeric,'CNY',$6,$7,'unclaimed')",
+        )
+        .bind(receipt_id)
+        .bind(format!("RC-{}", &receipt_id.simple().to_string()[..12]))
+        .bind(account_id)
+        .bind(env.now)
+        .bind(amt)
+        .bind(period_id)
+        .bind(fx.finance.employee_id)
+        .execute(&env.pool)
+        .await
+        .expect("b3 fin receipt");
+        sqlx::query(
+            "INSERT INTO fin_claim (id, receipt_id, customer_id, contract_id, amount, applicant_id, status) VALUES ($1, $2, $3, $4, $5::numeric, $6, $7)",
         )
         .bind(id)
-        .bind(Uuid::new_v4())
+        .bind(receipt_id)
         .bind(cust)
         .bind(cid)
         .bind(amt)
+        .bind(fx.finance.employee_id)
         .bind(st)
         .execute(&env.pool)
         .await
@@ -4968,10 +5002,5 @@ async fn it_03_06_first_payment_gate_and_b4_fixture() {
     assert_eq!(opp4.0, "won");
     assert_eq!(opp4.1.as_deref(), Some("100000.00"));
 
-    sqlx::raw_sql("DROP TABLE fin_claim")
-        .execute(&owner_pool)
-        .await
-        .expect("drop fin_claim fixture");
-    owner_pool.close().await;
     env.cleanup().await;
 }

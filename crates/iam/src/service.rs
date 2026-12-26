@@ -546,6 +546,31 @@ pub async fn load_target(
         "svc_charge" => "svc_charge",
         "svc_solution" => "svc_solution",
         "svc_rating" => "svc_rating",
+        "fin_period" => "fin_period",
+        "fin_plan" => "fin_plan",
+        "fin_trigger" => "fin_trigger",
+        "fin_usage" => "fin_usage",
+        "fin_receivable" => "fin_receivable",
+        "fin_ar_line" => "fin_ar_line",
+        "fin_adjustment" => "fin_adjustment",
+        "fin_dunning" => "fin_dunning",
+        "fin_bank_account" => "fin_bank_account",
+        "fin_import" => "fin_import",
+        "fin_receipt" => "fin_receipt",
+        "fin_claim" => "fin_claim",
+        "fin_allocation" => "fin_allocation",
+        "fin_allocation_line" => "fin_allocation_line",
+        "fin_refund" => "fin_refund",
+        "fin_refund_payment" => "fin_refund_payment",
+        "fin_bill_request" => "fin_bill_request",
+        "fin_bill_item" => "fin_bill_item",
+        "fin_invoice" => "fin_invoice",
+        "fin_invoice_line" => "fin_invoice_line",
+        "fin_statement" => "fin_statement",
+        "fin_statement_line" => "fin_statement_line",
+        "fin_dispute" => "fin_dispute",
+        "fin_statement_action" => "fin_statement_action",
+        "fin_account_profile" => "fin_account_profile",
         _ => "unknown",
     };
     let mut t = TargetObject {
@@ -1979,9 +2004,263 @@ pub async fn load_target(
             .ok_or_else(ApiError::not_found)?;
             fill_svc_ticket_target(pool, &mut t, tid, now).await?;
         }
+        r if r.starts_with("fin_") => fill_fin_target(pool, &mut t, r, id, now).await?,
         _ => return Err(ApiError::not_found()),
     }
     Ok(t)
+}
+
+/// B4 财务：按表归属链路填充主体/客户/负责人/协办范围（§11.5.5）。
+async fn fill_fin_target(
+    pool: &PgPool,
+    t: &mut TargetObject,
+    resource: &str,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    // 返回 (entity_id, customer_id, owner_employee_id)；对象不存在时返回 NotFound。
+    let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = match resource {
+        "fin_period" => {
+            sqlx::query_as("SELECT entity_id, NULL::uuid, NULL::uuid FROM fin_period WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|(e, c, o): (Uuid, Option<Uuid>, Option<Uuid>)| (Some(e), c, o))
+        }
+        "fin_plan" => sqlx::query_as(
+            "SELECT entity_id, customer_id, owner_id FROM fin_plan WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_trigger" => sqlx::query_as(
+            "SELECT p.entity_id, p.customer_id, p.owner_id FROM fin_trigger t JOIN fin_plan p ON p.id = t.plan_id WHERE t.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_usage" => sqlx::query_as(
+            "SELECT c.entity_id, c.customer_id, c.owner_id FROM fin_usage u JOIN ct_line l ON l.id = u.line_id JOIN ct_version v ON v.id = l.version_id JOIN ct_contract c ON c.id = v.contract_id WHERE u.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_receivable" => sqlx::query_as(
+            "SELECT p.entity_id, p.customer_id, p.owner_id FROM fin_receivable r JOIN fin_plan p ON p.id = r.plan_id WHERE r.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_ar_line" => sqlx::query_as(
+            "SELECT p.entity_id, p.customer_id, p.owner_id FROM fin_ar_line l JOIN fin_receivable r ON r.id = l.ar_id JOIN fin_plan p ON p.id = r.plan_id WHERE l.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_adjustment" => sqlx::query_as(
+            "SELECT p.entity_id, p.customer_id, p.owner_id FROM fin_adjustment a JOIN fin_ar_line l ON l.id = a.ar_line_id JOIN fin_receivable r ON r.id = l.ar_id JOIN fin_plan p ON p.id = r.plan_id WHERE a.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_dunning" => sqlx::query_as(
+            "SELECT p.entity_id, p.customer_id, p.owner_id FROM fin_dunning d JOIN fin_receivable r ON r.id = d.ar_id JOIN fin_plan p ON p.id = r.plan_id WHERE d.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Uuid)| (Some(e), Some(c), Some(o))),
+        "fin_bank_account" => {
+            sqlx::query_as("SELECT entity_id, NULL::uuid, NULL::uuid FROM fin_bank_account WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|(e, c, o): (Uuid, Option<Uuid>, Option<Uuid>)| (Some(e), c, o))
+        }
+        "fin_import" => sqlx::query_as(
+            "SELECT a.entity_id, NULL::uuid, i.operator_id FROM fin_import i JOIN fin_bank_account a ON a.id = i.account_id WHERE i.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Option<Uuid>, Uuid)| (Some(e), c, Some(o))),
+        "fin_receipt" => sqlx::query_as(
+            r#"
+            SELECT a.entity_id,
+                   lc.customer_id,
+                   COALESCE(cu.owner_id, r.operator_id)
+            FROM fin_receipt r
+            JOIN fin_bank_account a ON a.id = r.account_id
+            LEFT JOIN LATERAL (
+                SELECT c.customer_id
+                FROM fin_claim c
+                WHERE c.receipt_id = r.id
+                ORDER BY (c.status = 'approved') DESC, c.created_at DESC, c.id DESC
+                LIMIT 1
+            ) lc ON TRUE
+            LEFT JOIN crm_customer cu ON cu.id = lc.customer_id
+            WHERE r.id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Option<Uuid>, Option<Uuid>)| (Some(e), c, o)),
+        "fin_claim" => sqlx::query_as(
+            "SELECT a.entity_id, c.customer_id, COALESCE(cu.owner_id, c.applicant_id) FROM fin_claim c JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id WHERE c.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_allocation" => sqlx::query_as(
+            "SELECT a.entity_id, c.customer_id, COALESCE(cu.owner_id, c.applicant_id) FROM fin_allocation al JOIN fin_claim c ON c.id = al.claim_id JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id WHERE al.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_allocation_line" => sqlx::query_as(
+            "SELECT a.entity_id, c.customer_id, COALESCE(cu.owner_id, c.applicant_id) FROM fin_allocation_line l JOIN fin_allocation al ON al.id = l.allocation_id JOIN fin_claim c ON c.id = al.claim_id JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id WHERE l.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_account_profile" => sqlx::query_as(
+            "SELECT a.entity_id, NULL::uuid, NULL::uuid FROM fin_account_profile p JOIN fin_bank_account a ON a.id = p.account_id WHERE p.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Option<Uuid>, Option<Uuid>)| (Some(e), c, o)),
+        // S2/S3 表（本轮仅建表，不挂载接口）：仍提供归属加载供跨批引用与后续接入。
+        "fin_refund" => sqlx::query_as(
+            "SELECT a.entity_id, c.customer_id, COALESCE(cu.owner_id, rf.applicant_id) FROM fin_refund rf JOIN fin_claim c ON c.id = rf.claim_id JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id WHERE rf.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_refund_payment" => sqlx::query_as(
+            "SELECT a.entity_id, c.customer_id, COALESCE(cu.owner_id, rf.applicant_id) FROM fin_refund_payment rp JOIN fin_refund rf ON rf.id = rp.refund_id JOIN fin_claim c ON c.id = rf.claim_id JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id WHERE rp.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_bill_request" => sqlx::query_as(
+            "SELECT b.entity_id, b.customer_id, cu.owner_id FROM fin_bill_request b LEFT JOIN crm_customer cu ON cu.id = b.customer_id WHERE b.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_bill_item" => sqlx::query_as(
+            "SELECT b.entity_id, b.customer_id, cu.owner_id FROM fin_bill_item i JOIN fin_bill_request b ON b.id = i.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id WHERE i.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_invoice" => sqlx::query_as(
+            "SELECT i.entity_id, b.customer_id, cu.owner_id FROM fin_invoice i JOIN fin_bill_request b ON b.id = i.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id WHERE i.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_invoice_line" => sqlx::query_as(
+            "SELECT i.entity_id, b.customer_id, cu.owner_id FROM fin_invoice_line l JOIN fin_invoice i ON i.id = l.invoice_id JOIN fin_bill_request b ON b.id = i.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id WHERE l.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_statement" => sqlx::query_as(
+            "SELECT s.entity_id, s.customer_id, cu.owner_id FROM fin_statement s LEFT JOIN crm_customer cu ON cu.id = s.customer_id WHERE s.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_statement_line" => sqlx::query_as(
+            "SELECT s.entity_id, s.customer_id, cu.owner_id FROM fin_statement_line l JOIN fin_statement s ON s.id = l.statement_id LEFT JOIN crm_customer cu ON cu.id = s.customer_id WHERE l.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_dispute" => sqlx::query_as(
+            "SELECT s.entity_id, s.customer_id, cu.owner_id FROM fin_dispute d JOIN fin_statement_line l ON l.id = d.line_id JOIN fin_statement s ON s.id = l.statement_id LEFT JOIN crm_customer cu ON cu.id = s.customer_id WHERE d.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        "fin_statement_action" => sqlx::query_as(
+            "SELECT s.entity_id, s.customer_id, cu.owner_id FROM fin_statement_action a JOIN fin_statement s ON s.id = a.statement_id LEFT JOIN crm_customer cu ON cu.id = s.customer_id WHERE a.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(e, c, o): (Uuid, Uuid, Option<Uuid>)| (Some(e), Some(c), o)),
+        _ => None,
+    };
+    let Some((entity_id, customer_id, owner_employee_id)) = row else {
+        return Err(ApiError::not_found());
+    };
+    t.entity_id = entity_id;
+    t.customer_id = customer_id;
+    t.owner_employee_id = owner_employee_id;
+    if let Some(cid) = customer_id {
+        t.collaborator_employee_ids = sqlx::query_scalar(
+            "SELECT employee_id FROM crm_collaborator WHERE customer_id = $1 AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2) AND revoked_at IS NULL",
+        )
+        .bind(cid)
+        .bind(now)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::internal)?;
+        t.dept_id = sqlx::query_scalar("SELECT dept_id FROM crm_customer WHERE id = $1")
+            .bind(cid)
+            .fetch_optional(pool)
+            .await
+            .map_err(ApiError::internal)?
+            .flatten();
+    }
+    Ok(())
 }
 
 /// B3 S3：按工单归属填充对象范围（客户/站点/主办/组/协办/主体）。
@@ -2294,6 +2573,31 @@ fn table_for_resource(resource: &str) -> Option<&'static str> {
         "svc_charge" => "svc_charge",
         "svc_solution" => "svc_solution",
         "svc_rating" => "svc_rating",
+        "fin_period" => "fin_period",
+        "fin_plan" => "fin_plan",
+        "fin_trigger" => "fin_trigger",
+        "fin_usage" => "fin_usage",
+        "fin_receivable" => "fin_receivable",
+        "fin_ar_line" => "fin_ar_line",
+        "fin_adjustment" => "fin_adjustment",
+        "fin_dunning" => "fin_dunning",
+        "fin_bank_account" => "fin_bank_account",
+        "fin_import" => "fin_import",
+        "fin_receipt" => "fin_receipt",
+        "fin_claim" => "fin_claim",
+        "fin_allocation" => "fin_allocation",
+        "fin_allocation_line" => "fin_allocation_line",
+        "fin_refund" => "fin_refund",
+        "fin_refund_payment" => "fin_refund_payment",
+        "fin_bill_request" => "fin_bill_request",
+        "fin_bill_item" => "fin_bill_item",
+        "fin_invoice" => "fin_invoice",
+        "fin_invoice_line" => "fin_invoice_line",
+        "fin_statement" => "fin_statement",
+        "fin_statement_line" => "fin_statement_line",
+        "fin_dispute" => "fin_dispute",
+        "fin_statement_action" => "fin_statement_action",
+        "fin_account_profile" => "fin_account_profile",
         _ => return None,
     })
 }

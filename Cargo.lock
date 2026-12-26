@@ -567,6 +567,7 @@ dependencies = [
  "hope-crm",
  "hope-db",
  "hope-delivery",
+ "hope-finance",
  "hope-iam",
  "hope-settings",
  "hope-ticket",
@@ -662,6 +663,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hope-finance"
+version = "0.1.0"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "hex",
+ "hope-contract",
+ "hope-core",
+ "hope-db",
+ "hope-iam",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hope-iam"
 version = "0.1.0"
 dependencies = [
@@ -731,6 +751,7 @@ dependencies = [
  "hope-core",
  "hope-crm",
  "hope-db",
+ "hope-finance",
  "hope-settings",
  "hope-ticket",
  "tokio",

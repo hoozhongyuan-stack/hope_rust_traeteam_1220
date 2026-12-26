@@ -2,6 +2,7 @@ pub mod auth;
 pub mod b2;
 pub mod b2_ops;
 pub mod b3;
+pub mod finance;
 pub mod iam;
 pub mod project;
 pub mod public;
@@ -259,6 +260,21 @@ fn row_version_sql(table: &str) -> Option<&'static str> {
         "svc_charge" => "SELECT row_version FROM svc_charge WHERE id = $1",
         "svc_solution" => "SELECT row_version FROM svc_solution WHERE id = $1",
         "svc_rating" => "SELECT row_version FROM svc_rating WHERE id = $1",
+        "fin_period" => "SELECT row_version FROM fin_period WHERE id = $1",
+        "fin_plan" => "SELECT row_version FROM fin_plan WHERE id = $1",
+        "fin_trigger" => "SELECT row_version FROM fin_trigger WHERE id = $1",
+        "fin_usage" => "SELECT row_version FROM fin_usage WHERE id = $1",
+        "fin_receivable" => "SELECT row_version FROM fin_receivable WHERE id = $1",
+        "fin_ar_line" => "SELECT row_version FROM fin_ar_line WHERE id = $1",
+        "fin_adjustment" => "SELECT row_version FROM fin_adjustment WHERE id = $1",
+        "fin_dunning" => "SELECT row_version FROM fin_dunning WHERE id = $1",
+        "fin_bank_account" => "SELECT row_version FROM fin_bank_account WHERE id = $1",
+        "fin_import" => "SELECT row_version FROM fin_import WHERE id = $1",
+        "fin_receipt" => "SELECT row_version FROM fin_receipt WHERE id = $1",
+        "fin_claim" => "SELECT row_version FROM fin_claim WHERE id = $1",
+        "fin_allocation" => "SELECT row_version FROM fin_allocation WHERE id = $1",
+        "fin_allocation_line" => "SELECT row_version FROM fin_allocation_line WHERE id = $1",
+        "fin_account_profile" => "SELECT row_version FROM fin_account_profile WHERE id = $1",
         _ => return None,
     })
 }

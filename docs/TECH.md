@@ -1083,3 +1083,102 @@ python3 scripts/ci/check_docs.py
 - 迁移：**无需新增迁移（未建 0015）**；`svc_clock` 现有 `status/spent_seconds/warn_at/due_at/started_at/breach_at` 与 `svc_pause.kind/starts_at/ends_at/excluded_seconds` 已满足，0014 迁移与回退脚本、B1/B2/B3 既有规则不变。
 - 新增测试：`crates/ticket/src/sla.rs` 单测 3 项（暂停排除/等待客户冻结退回/停止与零耗时探针）覆盖统一账户；`apps/api/tests/b3_ticket_integration.rs` 新增 `it_05_10_sla_time_account_pause_verifying_and_worker`（暂停跨 2 服务小时恢复 `spent_seconds=0` 且 `due_at` 顺延无错位、保留暂停前段耗时、`verifying` 等待约 2 服务小时后退回 `spent/due_at` 不偏移、`paused`/`verifying` 且 `due_at` 已过 Worker 不写 `breach_at` 不生成升级待办）与 `it_05_11_sla_regression_thresholds_warn_calendar_auto_close_boundary`（P1–P4 阈值与 80% 预警、80% 待办幂等且未误升级、合同日历/时限优先重基、3 工作日自动关闭期限、到期前 1 秒不触发/到期即触发、自动关闭幂等）。
 - 本地门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets`、`cargo test --offline --workspace --jobs 3`（真实 PostgreSQL 18 隔离库；Rust **97** 项 = 单元 45 + 集成 52：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11）、`python3 scripts/ci/check_docs.py`、`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)`；迁移 15 文件两次幂等、`hope-migrate check-separation`（`violations=0`）与 `it_05_06` 回退/重迁移通过。实现提交 `0a9f890`，CI run `51796935951` 四任务 success（文档与基线、探测业务目录、Rust、Node）。分支 `b3/ticket-sla-fix`；`docs/PROGRESS.md` S3 后端行保持「待验收」，待 05 按 §19 探针复验后评估转段。
+
+## 18 B4 财务批次 S1：应收与收款核销（后端与契约，分支 `b4/backend`）
+
+> 依据：`docs/PRODUCT.md` §11（B4 范围、B4M6-01～60、TBD-77～92、B4-P0-1～4）、正式需求 02 §4、数据库详细设计 06.01～06.25、API 接口详细设计 API-06、专项操作权限与状态机矩阵、`AGENTS.md`。分支 `b4/backend` 自 `b4/scope`（`efe0005`）新建；不合并 main、不打 tag、不部署。S1 范围仅 UI-06-01～06；S2 退款与开票、S3 对账与账单中心未实施、不伪造接口。
+
+### 18.1 工程结构与挂载
+
+- 新增 crate `crates/finance`（`hope-finance`）：`lib.rs`（金额/时间/文件校验工具）、`models.rs`（请求体）、`state.rs`（SM0601-1、SM0602-1、SM0605-1、SM0609-1、SM0610-1、SM0611-1、SM0612-1、SM0613-1 与派生）、`service.rs`（计划/用量/期间/账户/调整/催收）、`ops.rs`（流水预检与导入、到账、认领审批、核销分配、反核销）、`query.rs`（15 个 S1 资源列表/详情与 SQL 数据范围、账户号掩码）、`worker.rs`（`FIN_AUTO_BOOK` 定时与事件消费）、`files.rs`（TBD-90 A 下载守卫）。
+- `apps/api/src/handlers/finance.rs`：S1 业务写接口与流转动作；`routes.rs` 挂载 `/api/v1/staff/receivable-plans`、`/usages`、`/receivable-lines/{id}/adjustments`、`/receivables/{id}/contacts`、`/receipt-imports`、`/receipts`、`/receipts/{id}/claims`、`/claims/{id}/allocations`、`/allocations/{id}/reversals`、`/definitions/fin-period`、`/actions/fin-period/{id}/{action}`、`/actions/fin-plan/{id}/{action}`、`/actions/fin-bank-account/{id}/{action}`、`/actions/fin-import/{id}/{action}`、`/actions/fin-claim/{id}/{action}`。
+- 通用记录路由 `/api/v1/staff/records/{resource}[/{id}]` 在 `handlers/records.rs` 接入 `hope_finance::query::internal_of`，支持 S1 15 个资源：`fin-receivable`（040/069）、`fin-ar-line`（041/070）、`fin-plan`（042/066）、`fin-trigger`（043/067）、`fin-usage`（045/068）、`fin-adjustment`（046/071）、`fin-dunning`（047/077）、`fin-bank-account`（048/073）、`fin-import`（049/074）、`fin-receipt`（050/075）、`fin-claim`（051/076）、`fin-allocation`（052/078）、`fin-allocation-line`（053）、`fin-period`（065/072）、`fin-account-profile`（064/089）。
+- IAM：`crates/iam/src/service.rs` 注册 25 个 `fin_*` 静态资源并新增 `fill_fin_target`（按表链路推导主体/客户/负责人；无对应行返回 None→404，不泄漏他方对象存在性）；`crates/core/src/authz.rs` 将 `fin_*` 纳入对象隔离检查；`crates/core/src/permissions.rs` 追加 API-06 89 个权限点与 11 个参数化尾码；`apps/worker/src/main.rs` 周期调用 `hope_finance::worker::run_finance_worker`。
+
+### 18.2 迁移与回退（0015，只追加）
+
+- `migrations/20261226000100_b4_finance.sql`（序号 0015）：建 06.01～06.25 共 25 张 `fin_*` 表（含主键/唯一/CHECK/索引与跨表外键；`fin_account_profile.profile_id` 无物理外键，按 TBD-79 A 顺延模块 15）；新增内置角色 `finance_lead`（`01900000-0000-7000-8000-000000000010`）；为 finance(0007)、finance_lead(0010)、sales(0003)、sales_manager(0004)、auditor(0008) 写入显式最小规则（无 `*` 通配），并为 finance/finance_lead/auditor 写入 `self` 范围的 `sys_file`/`sys_upload` 最小规则（§11.5.4）。
+- `scripts/db/b4_finance_rollback.sql`：仅删除本迁移新增内容——`fin_*` 规则、0015 新增的三角色 `sys_file`/`sys_upload` 规则、`finance_lead` 角色（仅无绑定/规则时）、逆序 DROP 25 张表、删除 `_sqlx_migrations` 0015 记录；不触碰 B1/B2/B3 既有规则与表。已纳入 `apps/api/tests/b1_integration.rs::it_15_04_migration_separation_audit_rollback` 演练（先回退 B4 再回退 B1，回退后 `fin_*` 表与规则为 0，重新迁移恢复）。
+- `scripts/db/b4_bank_account_init.sql`：TBD-79 A 受控建档脚本（非 HTTP），以 psql 变量写入 `fin_bank_account`、可选关联 `fin_account_profile` 并写 `sys_audit`；撞唯一约束时不建第二行，写拒绝审计并以非零码退出。
+
+### 18.3 S1 接口与错误码要点
+
+| 接口 | 路径/动作 | 关键口径 |
+|---|---|---|
+| API-06-001 | `POST /api/v1/staff/receivable-plans` | 仅 `locked/active` 版本；`installment` 必须 JSON 整数、`conditions` 非空、`trigger_type` 合法、`required_keys` 非空、`split_ratio` 合计=1；非浮动 `ct_line.amount` 合计≠计划合计 → 409 `06_001_PLAN_SUM`；同期次重复/库内冲突 → 409 `06_001_PLAN_CONFLICT` 且整批回滚 |
+| API-06-002 | `POST /api/v1/staff/usages` | 仅浮动项；同 `line_id+batch_no` → 409 `06_002_USAGE_DUP`；未来时间 422；自动建/复用 `trigger_type='usage'` 计划并写 `fin_trigger`；开放期+`FIN_AUTO_BOOK` 开则入账，否则保留 `fin_usage`、计划 waiting 并生成财务待办 |
+| API-06-003 | `POST /api/v1/staff/receivable-lines/{id}/adjustments` | 必带 `If-Match`（428/412）；审批绑定 `fin_adjustment/create/object_id=ar_line.id/source_version=ar_line.row_version`，复核人须具 `fin_adjustment:update` 且非申请人；期间关闭 → 422 `06_003_PERIOD_LOCKED`；调减低于已核销 → 422 `06_003_REVERSE_FIRST`；`defer` 须 `delta=0` 且 `new_due` 严格晚于原到期；`bad_debt` 仅标记不改应收 `status`；批准减免/调价使应收为 0 且未核销时内部走 SM0605-A07 置 `reversed` |
+| API-06-004 | `POST /api/v1/staff/receivables/{id}/contacts` | `settled` → 409 `06_004_AR_SETTLED`；登记不推进应收状态；销售/主管按客户范围可登记 |
+| API-06-005 | `POST /api/v1/staff/receipt-imports` | 文件须 `ready` 且上传人本人（否则 422）；同账户同摘要重复预检幂等返回原 `import_id`（200）；列缺/表头错 → 422 `06_005_BANK_FORMAT`；中文表头（交易日期/交易号/付款方/金额/币种/用途）；重复行/失败行写误差 CSV（`sys_file`+`sys_file_blob`）并返回 `errors_id` |
+| API-06-006 | `POST /api/v1/staff/receipts` | 停用账户 → 422 `06_006_ACCOUNT`；到账北京日须落在同主体开放期间 → 422 `06_006_PERIOD_LOCKED`；同账户 `trade_no` 重复 → 409 `06_006_TRADE_DUP`（空 `trade_no` 允许多条）；币种须与账户一致 |
+| API-06-007 | `POST /api/v1/staff/receipts/{id}/claims` | `If-Match` 针对到账 `row_version`；代付（付款方≠客户名称）缺 `proof_id` → 422 `06_007_PAYER_PROOF`；占用=待审+已批合计（锁到账 `FOR UPDATE`），超额 → 422 `06_007_CLAIM_EXCESS`；待审认领不改变到账状态 |
+| API-06-008 | `POST /api/v1/staff/claims/{id}/allocations` | 认领须 `approved`；显式 `items` 合计=amount 且 `ar_id` 不重复；未指定按 `due_on, ar_no, id` 跨 AR 分配，每 AR 一张 `fin_allocation` 主单；与认领合同不同须一次性消费 `fin_allocation/cross_contract` 审批（缺失/不符/复用 → 422 `06_008_APPROVAL`）；跨主体 403，客户/主体/币种混杂 → 409 `06_008_SCOPE_MIXED`；超额/已结清 → 422 `06_008_AR_EXCESS`；按 AR 行余额比例 HALF_UP 分摊、尾差归可容纳最大行；更新应收（SM0605）与认领净额，结清清除开放逾期待办 |
+| API-06-009 | `POST /api/v1/staff/allocations/{id}/reversals` | 仅正向原单可冲；一次性消费 `fin_allocation/reverse` 审批；累计冲回超原额 → 422 `06_009_REVERSAL_EXCESS`；写负向 `fin_allocation` 与负向 `fin_allocation_line`（`original_id` 指原行），按净额回算应收/认领，不记退款 |
+| API-06-021/022 | `POST /definitions/fin-period`、`POST /actions/fin-period/{id}/{action}` | 仅 finance_lead；同主体开始日重复 → 409 `06_021_DUPLICATE`，重叠/结束早于开始 → 422 `06_021_CONSTRAINT`；关账（`sm0601-1-a01`）`reason` 必填，有未清异常须已批结转审批否则 409 `06_022_GUARD`；成功写 `closed_by/closed_at/approval_id/exceptions` 快照；已关再调/非法尾码 → 422 `06_022_STATE`（非 200） |
+| API-06-023/024 | `POST /actions/fin-plan/{id}/{action}` | `sm0602-1-a01` 财务入账（waiting→booked，生成应收）；`sm0602-1-a02` 仅财务主管取消（waiting→cancelled）；前置不满足 409 `06_023_GUARD`/`06_024_GUARD`，状态不符 422 |
+| API-06-025/026 | `POST /actions/fin-bank-account/{id}/{action}` | 仅 finance_lead；`reason` 必填；`If-Match` 必需 428；停用/启用 SM0609-1 |
+| API-06-027 | `POST /actions/fin-import/{id}/{action}` | pending 仅 `a01`，failed 仅 `a02`（重试只补未成功行并按实际生成到账数统计），其余 → 422 `06_027_STATE`；无开放期的行失败不建到账；终态 `done/failed`，内部动作码记审计 |
+| API-06-028/029/030 | `POST /actions/fin-claim/{id}/{action}` | 028 通过须 `conclusion` 1..1000；028/029 强制复核人 `employee_id`≠申请人否则 409 `06_028_GUARD`/`06_029_GUARD`；通过/驳回后按已批合计重算到账 SM0611 状态；030 撤销须 `allocated/frozen/refunded=0` 且无生效退款否则 409 `06_030_GUARD` |
+| API-06-040～053、064、065～078、089 | `GET /api/v1/staff/records/{resource}[/{id}]` | 服务端逐对象鉴权 + SQL 数据范围过滤（主体硬隔离；销售/主管按负责或协作客户范围，不混入他客户）；字段与筛选按 API 文档，未知筛选 422 `06_0xx_FILTER`、非法游标 400 `06_0xx_CURSOR`、不可见详情 404 `06_0xx_HIDDEN`；`fin-bank-account` 详情与列表 `account_ref` 默认掩码（仅 `field_modes=full` 明文） |
+
+- 统一错误 HTTP 口径：业务规则/审批不符/状态不允许为 422（`ApiError::state_conflict`）；前置守卫、重复与唯一冲突为 409（`ApiError::guard`）；缺 `If-Match` 428、旧版本 412；无规则/范围外 403；不可见对象统一 404。所有写操作经 `start_write`/`finish_write_snapshot` 实现 `Idempotency-Key` 首响应快照重放，同事务写脱敏 `sys_audit`（不建 `sys_state_history`，TBD-78 A）。
+
+### 18.4 状态机与派生口径
+
+- SM0601-1 财务期间（open→closed）；SM0602-1 收款计划（waiting→booked/cancelled）；SM0605-1 应收（A01–A07，含减免/调价清零 `unpaid→reversed`）；SM0609-1 资金账户（active⇄disabled）；SM0610-1 流水导入（pending→running、failed→running 重试、running→failed/done）；SM0611-1 到账（unclaimed→pending_claim→approved/partially_claimed/claimed 等按已批认领合计派生）；SM0612-1 认领（pending→approved/rejected/cancelled）；SM0613-1 核销（allocated/reversed 派生）。状态变更仅通过归属操作与受约束状态机，条件更新/行锁保证并发安全（到账与认领占用、核销与反核销、公海式抢占不适用本项目）。
+
+### 18.5 权限与数据范围（§11.5.2）
+
+- `finance`：S1 财务经办（建计划、用量、调整、催收、预检/导入、到账、认领审批/撤销、核销/反核销、列表/详情），无 021/022/024/025/026。
+- `finance_lead`（增量）：S1 全部只读、001 建计划、024 取消、021 建期间、022 关账、025/026 账户启停、028/029/030 认领复核；`fin_period/fin_adjustment/fin_allocation:update` 作为审批复核资格。默认与 finance 同时绑定使用。
+- `sales`/`sales_manager`：`self_and_collab` / `self_and_subordinates`，可建催收与认领，并授 S1 只读到账/认领/应收等列表用于 B4M6-57 的数据范围验证（详见 §18.9 差异登记）；无导入/账户/期间/审批/核销权限。
+- `auditor`：25 张 `fin_*` 表 `all_authorized` 只读；`org_admin` 无 `fin_*` 规则。
+- 列表筛选与详情均先做对象隔离再按规则范围生成 SQL 谓词；`fill_fin_target` 对 `fin_receipt/fin_claim/fin_allocation` 推导客户与负责人（认领未审批前按入参客户及其负责人判定提交范围），不可见或不存在返回 404，不泄露是否存在。
+
+### 18.6 Worker 与事件消费（TBD-84/85/86 A）
+
+- `FIN_AUTO_BOOK` 默认 true（`0/false/off/no` 关闭）；Worker 入口 `hope_finance::worker::run_finance_worker(pool, now)`，应用 API 在用量登记时读取同一开关。
+- 事件消费：扫描 `ct_event` 的 `installment_trigger`/`installment_pending`/`installment_adjust`/`change_effect`，以 `sys_audit(object_type='ct_event')` 为已消费游标实现幂等；计划条件按事件事实投影（撤销后旧事件不复活、新事件可复活）；`refs.required_keys` 不含当前触发键时不入账。
+- 时间触发：`fixed_date` 到期日到达、`recurring_service` 周期结束日+1、`warranty` 需 `warranty_confirmed=true`、`usage` 期间开放后入账；`change_effect` 对 waiting 计划作废旧并建 `replaces` 新计划，对 booked 仅写 `change_diff` 财务待办（不二次审批、不重复建应收，TBD-86 A），新增期次建 waiting 计划。
+- 逾期提醒：按逾 1/7/30 天写幂等 `desk_todo`（对象应收）；应收结清/反核销后对应清理；Worker 不依赖微服务/Redis/消息队列，沿用 PostgreSQL 事务与固定时钟。
+
+### 18.7 私密文件下载守卫（TBD-90 A / B4-A-18）
+
+- 迁移为 finance/finance_lead/auditor 仅授 `self` 范围 `sys_file/sys_upload` 最小规则；`apps/api/src/handlers/b2.rs::download_file` 在原有判定前调用 `hope_finance::files::guard_fin_file_download`：
+  - 文件未被任何 `fin_*` 凭据列引用 → 继续按原 `sys_file:content` 规则判定；
+  - 被引用且调用者为上传人本人 → 允许；
+  - 被引用且调用者对至少一个引用业务行具 `read` 权限（并通过主体隔离）→ 允许并写 `sys_file.download` 审计；
+  - 其余 → 统一 404 `FILE_HIDDEN`，不暴露对象是否存在。
+
+### 18.8 金额、幂等、并发与审计
+
+- 金额 `BigDecimal`/`NUMERIC(20,2)`，接口十进制字符串，HALF_UP 舍入到分；`quantity` 最多 6 位小数、`unit_price` 最多 2 位否则 422 `INVALID_FIELD`；禁止浮点参与金额/比例运算。
+- 所有写操作校验 `Idempotency-Key`，首响应快照重放（同键返回原结果、参数矛盾拒绝覆盖）；`If-Match` 缺失 428、过期 412；对账到账认领占用、核销分配按行锁/条件更新；`trade_no` 空值允许并存（唯一索引允许 NULL）。
+- 审计与业务同事务，敏感操作（调整、催收、导入、到账、认领审批、核销/冲销、期间关账、账户启停、权限种子）写 `sys_audit`，日志与审计不含敏感原文/完整账号。
+
+### 18.9 契约差异与 S1 未决口径登记（不阻塞）
+
+1. **TBD-77～92 与 B4-P0-1～4**：全部按 `docs/PRODUCT.md` §11 建议的 A 默认口径执行；S2（退款、开票、减免/坏账部分动作尾码）、S3（对账、账单中心、导出）未在 S1 实施，未注册对应路由。
+2. **销售对到账列表只读**：§11.5.2 角色矩阵句末提示「050/075 流水列表不授销售」，但 B4M6-57 ① 断言 `S_a` 调 044/051/050 均只返回本人负责/协作客户数据；S1 按验收场景以 `self_and_collab` 只读授 `fin_receipt` 列表/详情（SQL 范围只返回与本人客户认领关联的到账），不授导入/账户/期间/审批；建议 02 在正式矩阵中明确二者口径并二选一。
+3. **048 列表字段**：API-06-048 列表字段未列 `account_ref`，B4M6 场景要求 048/073 默认掩码；S1 在 048 列表补充 `account_ref` 掩码字段（仅 `field_modes=full` 明文），不改变 073 详情字段集合，待 02 确认是否纳入正式列表字段。
+4. **审批来源缺失（TBD-81/83）**：S1 沿用既有 `wf_instance` 消费式模型，不新建审批创建接口；联调/验收以固定夹具写入已通过审批单（`resource/action/object_id/source_version/applicant_id/decided_by` 匹配）验证一次性消费；`B5` 模块 10 接入后替换造数方式。
+5. **状态历史（TBD-78）**：不建 `sys_state_history`，状态动作历史统一落 `sys_audit`；后续若模块 15 建表再按迁移追加回填。
+6. **`split_ratio` 语义**：S1 将 `split_ratio` 解释为同一期次 `conditions` 内多条拆分条件的份额（合计须为 1）；跨期次计划以各期 `amount` 合计校验合同固定金额；如 02 定义为计划级份额需在 S2 前确认。
+7. **`fin_import` 重试与 `failed` 终态**：重试（`a02`）只补未成功行，统计按实际生成到账数；重试后仍无开放期的行保持失败且不建到账；终态与错误明细落 `fin_import.status/errors_id` 与误差 CSV。
+8. **账户档案与初始账户**：`fin_account_profile`/`fin_bank_account` 不提供新建 HTTP 接口；账户建档仅通过 `scripts/db/b4_bank_account_init.sql` 受控执行；profile 关联只读查询 064/089。
+9. **R5 角色增量**：`finance_lead` 授予 `fin_claim:sm0612-1-a01/a02/a03` 与 `fin_period/fin_adjustment/fin_allocation:update` 以满足复核资格与 030 可读核；如正式矩阵希望主管仅能复核而不能撤销，可在 S2 前收紧种子（不影响 S1 数据正确性）。
+
+### 18.10 已知边界与后续批次
+
+- 未实施：S2 退款/开票/发票台账、S3 对账单与账单中心、客户财务门户、对账单 PDF/Excel 导出、线下回签登记、资金账户建档 HTTP、附件上传下载专用接口、模块 07 资产、08 提成、10 审批中心、12 智能体；以上均未注册路由或伪造接口。
+- 提成重算登记、业绩归属、权益扣次等跨批衔接在 S2/B5 后按正式契约逐步接入，本轮仅保留字段与事实，不越权写他模块表。
+
+### 18.11 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增集成测试 `apps/api/tests/b4_s1_integration.rs`（2 项）：
+  1. `b4_s1_plan_usage_adjust_period_and_scope`：期间建/重复/重叠与权限 403、001 校验（字符串期次/空条件/非法触发/空 required_keys/合计不符 409/重复 409）、幂等首响应重放、Worker 自动入账不重复、002 用量与重复 409/固定项 422、004 催收与销售越权、003 调整（428/审批复用 422/延期约束/正常调增与延期）、列表/详情数据范围（销售 A 仅见 C_a、销售 B 404）、022 关账与非法尾码/重复关账 422。
+  2. `b4_s1_bank_import_claim_allocate_reverse_and_file_guard`：两合同计划自动入账、025/026 账户启停与权限隔离、停用账户到账 422、048/073 账户号掩码、005 预检（中文表头 3 有效+2 异常、errors_id、同摘要幂等、他角色 403）、027 导入（If-Match 428、done、重复 422、生成 3 笔到账）、006 交易号重复 409、007 认领（代付凭证 422、超额 422、他销售越权、待审不改到账状态）、028 同人复核 409/销售越权 403/主管通过后到账 claimed、008 自动核销与结清、009 部分反核销回退 partial、跨合同核销缺审批 422 与补审批通过、050/051 销售范围过滤、058 文件下载守卫（主管/本人 200、他销售 403/404）。
+- 迁移与回退：`scripts/db/b4_finance_rollback.sql` 纳入 `it_15_04_migration_separation_audit_rollback`；本地实测全新库 0015 升级、回退、重放幂等与二次执行无副作用；`scripts/db/b4_bank_account_init.sql` 受控建档正向与重复拒绝分支。
+- 本地门禁实测（2026-12-26，真实 PostgreSQL 18 隔离库）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **99** 项 = 单元 **45** + 集成 **54**（b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11 / **b4_s1 2**）；`python3 scripts/ci/check_docs.py` 通过；`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)` 13 份全部 OK。
+- 迁移自测：全新库 0015 升级成功；重复执行 `hope-migrate migrate` 无副作用；执行 `scripts/db/b4_finance_rollback.sql` 后 25 张 `fin_*` 表与 B4 规则清空，再次升级恢复；`scripts/db/b4_bank_account_init.sql` 首建成功（写 allow 审计）且重复执行被唯一约束拒绝（不建第二行、写 deny 审计、退出码非 0）。
+- 兼容性适配：`b3_integration::it_03_06_first_payment_gate_and_b4_fixture` 改用 0015 正式 `fin_claim/fin_receipt/fin_period/fin_bank_account` 夹具（不再临时建表）；`b3_project_integration` 三处「无 fin_* 表」断言改为「0015 已建 25 张表且 B3 不落任何 fin_* 应收记录」；`b1_integration::it_15_04` 纳入 B4 回退演练。

@@ -3,7 +3,7 @@ use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
-    auth, b2, b2_ops, b3, iam, project, public, records, settings, sites, ticket,
+    auth, b2, b2_ops, b3, finance, iam, project, public, records, settings, sites, ticket,
 };
 use crate::middleware::request_context;
 use crate::state::AppState;
@@ -772,6 +772,58 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/ratings/{id}/callback",
             post(ticket::rating_callback),
+        )
+        // 模块 06 财务批次 S1（B4）：计划/用量/调整/催收、期间与账户、流水导入/到账/认领/核销/反核销
+        .route("/api/v1/staff/receivable-plans", post(finance::create_plan))
+        .route("/api/v1/staff/usages", post(finance::create_usage))
+        .route(
+            "/api/v1/staff/receivable-lines/{id}/adjustments",
+            post(finance::adjust_receivable),
+        )
+        .route(
+            "/api/v1/staff/receivables/{id}/contacts",
+            post(finance::create_dunning),
+        )
+        .route(
+            "/api/v1/staff/receipt-imports",
+            post(finance::precheck_import),
+        )
+        .route("/api/v1/staff/receipts", post(finance::create_receipt))
+        .route(
+            "/api/v1/staff/receipts/{id}/claims",
+            post(finance::create_claim),
+        )
+        .route(
+            "/api/v1/staff/claims/{id}/allocations",
+            post(finance::allocate_claim),
+        )
+        .route(
+            "/api/v1/staff/allocations/{id}/reversals",
+            post(finance::reverse_allocation),
+        )
+        .route(
+            "/api/v1/staff/definitions/fin-period",
+            post(finance::create_period),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-period/{id}/{action}",
+            post(finance::transition_period),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-plan/{id}/{action}",
+            post(finance::transition_plan_book),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-bank-account/{id}/{action}",
+            post(finance::transition_bank_account),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-import/{id}/{action}",
+            post(finance::transition_import),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-claim/{id}/{action}",
+            post(finance::transition_claim),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(

@@ -9,6 +9,7 @@ members = [
     "crates/contract",
     "crates/delivery",
     "crates/ticket",
+    "crates/finance",
     "apps/api",
     "apps/worker",
     "apps/migrate",
@@ -49,6 +50,7 @@ hope-crm = { path = "crates/crm" }
 hope-contract = { path = "crates/contract" }
 hope-delivery = { path = "crates/delivery" }
 hope-ticket = { path = "crates/ticket" }
+hope-finance = { path = "crates/finance" }
 
 [profile.dev]
 debug = 0

@@ -229,7 +229,7 @@ fn rule_applies_to_principal(principal: &Principal, rule: &EffectiveRule) -> boo
     true
 }
 
-fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
+pub fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
     match principal.realm {
         Realm::Customer => {
             if let Some(cid) = target.customer_id {
@@ -279,7 +279,8 @@ fn isolation_ok(principal: &Principal, target: &TargetObject) -> bool {
             let crm_object = target.resource.starts_with("crm_")
                 || target.resource.starts_with("ct_")
                 || target.resource.starts_with("pm_")
-                || target.resource.starts_with("svc_");
+                || target.resource.starts_with("svc_")
+                || target.resource.starts_with("fin_");
             if let Some(target_customer) = target.customer_id
                 && !crm_object
                 && !contains(&principal.allowed_customer_ids, &target_customer)

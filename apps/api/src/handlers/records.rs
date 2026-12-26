@@ -239,6 +239,17 @@ pub async fn list_records(
         let envelope = ok_page(&req_id, json!({"items": items}), page);
         return Ok(axum::Json(envelope).into_response());
     }
+    // 模块 06 财务（B4 S1）：服务端筛选、游标分页与 06_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_finance::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, page) =
+            hope_finance::query::list_records(&state.pool, &principal, internal, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     if resource == "sys-audit" {
         let target = TargetObject {
             resource: "sys_audit",
@@ -307,6 +318,13 @@ async fn get_record_impl(
     if let Some(internal) = hope_ticket::query::internal_of(resource) {
         let data =
             hope_ticket::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
+    if let Some(internal) = hope_finance::query::internal_of(resource) {
+        let data =
+            hope_finance::query::get_record(&state.pool, &req_id, principal, internal, id, now)
                 .await
                 .map_err(|e| map_err(&req_id, e))?;
         return Ok(ApiOk::new(&req_id, data));

@@ -4964,6 +4964,7 @@ async fn it_15_04_migration_separation_audit_rollback() {
             .await
             .unwrap();
     assert_eq!(b3_ct_rules_after, 0, "B3 回退后 ct_* 规则应移除");
+    // B4 回退演练（须先于 B1 0002 回退，因 fin_* 引用 wf_instance/sys_file）
     let b1_cms_site_after_b3: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource = 'cms_site'")
             .fetch_one(&migrator)
@@ -5176,6 +5177,30 @@ async fn it_15_04_migration_separation_audit_rollback() {
     .unwrap();
     assert_eq!(auditor_restored, 2, "回退应恢复 auditor 的 iam_member 规则");
 
+    let b4_fin_rules_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'fin\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert!(b4_fin_rules_before > 0, "B4 回退前应有 fin_* 规则");
+    let rollback_b4 = include_str!("../../../scripts/db/b4_finance_rollback.sql");
+    sqlx::raw_sql(rollback_b4)
+        .execute(&migrator)
+        .await
+        .expect("b4 finance rollback script");
+    let b4_tables_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'fin\\_%'",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    assert_eq!(b4_tables_after, 0, "B4 回退后 fin_* 表应移除");
+    let b4_rules_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM iam_rule WHERE resource LIKE 'fin\\_%'")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+    assert_eq!(b4_rules_after, 0, "B4 回退后 fin_* 规则应移除");
     // 回退脚本演练：迁移账号执行补偿脚本 → 新增结构移除、org_admin 规则恢复 → 重新迁移成功
     let rollback = include_str!("../../../scripts/db/b1_remediation_rollback.sql");
     sqlx::raw_sql(rollback)
