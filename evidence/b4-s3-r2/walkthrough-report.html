@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B4-S3 R2 契约收紧真实复走报告（UI-06-09 / UI-06-10 · D-025）</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;margin:0;background:#f5f7fa;color:#1f2937;line-height:1.6}
+.wrap{max-width:1200px;margin:0 auto;padding:24px}h1{font-size:24px}h2{font-size:19px;margin-top:28px;border-left:4px solid #2563eb;padding-left:10px}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:16px 20px;margin-bottom:16px}
+table{width:100%;border-collapse:collapse;font-size:13px;background:#fff}th,td{border:1px solid #e5e7eb;padding:8px;text-align:left;vertical-align:top}th{background:#f1f5f9}
+.badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:12px;font-weight:600}.ok{background:#dcfce7;color:#166534}.info{background:#dbeafe;color:#1e40af}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;overflow:auto;font-size:12px}
+img{max-width:100%;border:1px solid #d1d5db;border-radius:6px;margin:8px 0}
+</style></head><body><div class="wrap">
+<h1>B4-S3 R2 对账与账单中心契约收紧 · 真实 API + 浏览器复走报告</h1>
+<p><span class="badge ok">99/99 断言全部通过</span> <span class="badge info">零 page.route Mock</span> <span class="badge info">PostgreSQL 18.7 + hope-api 9a7630d</span> <span class="badge info">Nuxt 生产构建 SSR + Vite admin-web</span></p>
+<p>需求与追踪编号：UI-06-09、UI-06-10；API-06-015 / 016 / 017 / 018 / 035 / 038 / 039 / 060 / 062 / 063 / 085 / 087；D-025；docs/TECH.md §20；分支 b4/frontend-s3（合入 origin/b4/backend-s3 9a7630d）。</p>
+<div class="card"><strong>执行性质声明</strong>：本报告为 04 前端工程师自测复走证据，不替代 05 独立验收。</div>
+<div class="card">
+<h3>关键契约与边界说明（实测事实）</h3>
+<ul>
+<li><strong>多链切换（第 1 项收紧）</strong>：015/016 均返回 <code>statement_no</code> 与 <code>chain_key</code>。「切换到新版」与旧版 409 切换候选均只按 <code>chain_key</code> 精确匹配；旧版 409 优先使用服务端 <code>details</code> 的 <code>latest_statement_id</code> + <code>chain_key</code> + <code>statement_no</code> + <code>latest_revision</code> 与当前列表逐项交叉校验。自指当前版本、目标不在当前列表、跨链、单号/版本号不一致或无同链更高版时一律展示安全提示且不出现跳转按钮、不离开当前账单。</li>
+<li><strong>旧版确认固定 409（第 3 项收紧）</strong>：实测浏览器纯 UI 触发 <code>06_018_OLD_REVISION</code> 返回 HTTP 409；<code>06_018_DISPUTE_OPEN</code> 同为 HTTP 409 且无 details。BFF 仅对 <code>06_018_OLD_REVISION</code> 白名单透传 details（6 键，剥离任何内部多余字段），其他错误码一律剥离 details。客户端按 code 优先识别（兼容历史 422 网关映射），409 KEY_CONFLICT / 412 STALE_VERSION / 428 VERSION_REQUIRED / 422 06_016_STATEMENT_HIDDEN / 403 FORBIDDEN 各归其位。</li>
+<li><strong>087 reason/decision（第 2 项收紧）</strong>：087 响应对象本身<strong>不返回 <code>field_modes</code> 元数据键</strong>，而是按账号合并后的 <code>field_modes</code> 直接裁剪字段值：<code>full</code> 返回原文字符串；<code>hidden</code> 删除该 JSON 键；<code>masked</code>（或无 full 规则时的默认）转为「首字符+***」（单字符为 <code>***</code>）。前端据此判定并显式标注 <code>data-field-mode</code> 与 <code>data-is-original</code>：只有 full 标 true；掩码明示「非完整原文」，省略明示「权限省略/已省略此键」，绝不把 *** 当原文，也不再为补文案调用 <code>sys-audit</code>（审计仅在「操作凭据与审计」tab 对有权限用户展示）。<code>decision</code> 为 NULL 时如实显示「尚未形成处理结论」。</li>
+<li><strong>自指 details 覆盖边界</strong>：页面确认按钮固定发送服务端 016 的权威 <code>revision</code>，正常 UI 不会自发 <code>{revision:99}</code>。自指 <code>details</code>（<code>latest_statement_id === current.id</code>）已用真实 BFF 请求实测触发 HTTP 409（见下方第二段 JSON）；前端对该响应的「安全提示不跳转」UI 分支由组件与纯函数单测（P-05b、resolveOldRevisionTarget）覆盖。</li>
+<li><strong>SQL 夹具边界与运行记录</strong>：SQL 仅写客户/员工/合同/应收源单与测试账号 <code>iam_rule</code>（共 117 条原句，口令哈希通过子查询复制、SQL 文本不含哈希）；财务期间经真实 API 创建；014/035/017/018/038/039 全走真实 API 或浏览器 UI。场景 00–02 于首轮完整脚本执行通过；场景 03 首轮因脚本漏点击「提交对账异议」展开按钮超时中断，修正脚本按钮点击后于同一数据库与同一前端构建上以断点续跑执行场景 03–04 通过；说明文案 6/10→8/12 修正后重跑 web typecheck/单测/build 并重启生产 Nuxt 补拍核验。所有场景均针对同一 9a7630d 后端与收紧后的前端实现，无任何 page.route Mock。</li>
+</ul>
+</div>
+<div class="card"><h3>门禁汇总</h3><pre>{
+  &quot;recordedAt&quot;: &quot;2026-12-26T12:45:14.517Z&quot;,
+  &quot;adminWeb&quot;: {
+    &quot;typecheck&quot;: &quot;vue-tsc --build --force 退出码 0&quot;,
+    &quot;unitTests&quot;: &quot;42 个测试文件、363 项测试全部通过（含 S3-12/15/16 与 dispute087FieldView 新增用例）&quot;,
+    &quot;coverage&quot;: &quot;all files 99.62% stmts / 91.95% branch；financeS3Rules.ts 100% stmts / 96.66% branch；FinanceStatementsView.vue 96.95% stmts / 84.39% branch（均远高于核心 ≥80% 门槛）&quot;,
+    &quot;build&quot;: &quot;vite build 退出码 0（✓ built in 7.27s）&quot;
+  },
+  &quot;web&quot;: {
+    &quot;typecheck&quot;: &quot;nuxt typecheck 退出码 0&quot;,
+    &quot;unitTests&quot;: &quot;25 个测试文件、270 项测试全部通过（含 P-05a 409/422 参数化、P-05b 三种无精确匹配安全分支、P-05c 多链切换、D-025 details 解析与 409 口径测试）&quot;,
+    &quot;coverage&quot;: &quot;bill-portal.ts 99.25% stmts / 95.48% branch&quot;,
+    &quot;build&quot;: &quot;nuxt build 退出码 0（Nitro 构建产物 .output/server/index.mjs 已验证存在，且包含 8/12 新文案）&quot;
+  },
+  &quot;docs&quot;: &quot;python3 scripts/ci/check_docs.py 通过；(cd docs/requirements &amp;&amp; sha256sum -c SHA256SUMS.txt) 全部 OK&quot;
+}</pre></div>
+<div class="card"><h3>纯 UI 旧版确认触发的 HTTP 409 响应（含 details）</h3><pre>{
+  &quot;httpStatus&quot;: 409,
+  &quot;body&quot;: {
+    &quot;code&quot;: &quot;06_018_OLD_REVISION&quot;,
+    &quot;message&quot;: &quot;对账单已更新版本，请查看新版本后重新确认&quot;,
+    &quot;data&quot;: null,
+    &quot;status&quot;: &quot;failed&quot;,
+    &quot;request_id&quot;: &quot;defe9739-75f8-4af0-b99b-165a12581688&quot;,
+    &quot;details&quot;: {
+      &quot;chain_key&quot;: &quot;575cf9ae-1a82-49a6-ab4a-4cebb9646213&quot;,
+      &quot;statement_no&quot;: &quot;ST-20261226-3BC0CB3E&quot;,
+      &quot;latest_revision&quot;: 2,
+      &quot;latest_statement_id&quot;: &quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;,
+      &quot;revision&quot;: 2,
+      &quot;statement_id&quot;: &quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;
+    }
+  }
+}</pre></div>
+<div class="card"><h3>真实 BFF 触发的 details 自指当前版本 409 响应</h3><pre>{
+  &quot;status&quot;: 409,
+  &quot;body&quot;: {
+    &quot;code&quot;: &quot;06_018_OLD_REVISION&quot;,
+    &quot;message&quot;: &quot;对账单已更新版本，请查看新版本后重新确认&quot;,
+    &quot;data&quot;: null,
+    &quot;status&quot;: &quot;failed&quot;,
+    &quot;request_id&quot;: &quot;1da1cd6f-6f1f-4591-9f81-a8a4e743c607&quot;,
+    &quot;details&quot;: {
+      &quot;chain_key&quot;: &quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;,
+      &quot;statement_no&quot;: &quot;ST-20261226-EC2AECC3&quot;,
+      &quot;latest_revision&quot;: 1,
+      &quot;latest_statement_id&quot;: &quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;,
+      &quot;revision&quot;: 1,
+      &quot;statement_id&quot;: &quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;
+    }
+  },
+  &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+  &quot;xRobotsTag&quot;: &quot;noindex, nofollow, noarchive&quot;
+}</pre></div>
+<h2>分场景结果</h2>
+<table><thead><tr><th>场景</th><th>通过</th><th>说明</th></tr></thead><tbody>
+<tr><td>00-prep</td><td>26/26</td><td>00-prep</td></tr>
+<tr><td>01-multichain</td><td>12/12</td><td>01-multichain</td></tr>
+<tr><td>02-old-rev-409</td><td>21/21</td><td>02-old-rev-409</td></tr>
+<tr><td>03-087-dispute</td><td>26/26</td><td>03-087-dispute</td></tr>
+<tr><td>04-ssr-security</td><td>14/14</td><td>04-ssr-security</td></tr>
+</tbody></table>
+<h2>全部截图证据（15 张）</h2>
+<div class="card"><h4>r2-01-portal-multichain-a1v1-higher-targets-a1v2.png</h4><p>PC 门户：链 A1 V1 提示的「切换到新版」精确指向同 chain_key 的链 A1 V2（即使同主体链 A2 存在更高 revision=3）</p><img src="r2-01-portal-multichain-a1v1-higher-targets-a1v2.png" alt="r2-01-portal-multichain-a1v1-higher-targets-a1v2.png" loading="lazy"></div>
+<div class="card"><h4>r2-02-portal-multichain-a2v1-switched-to-a2v3.png</h4><p>PC 门户：切到链 A2 V1 后按钮精确指向本链 V3，切换后展示链 A2 的单号与金额</p><img src="r2-02-portal-multichain-a2v1-switched-to-a2v3.png" alt="r2-02-portal-multichain-a2v1-switched-to-a2v3.png" loading="lazy"></div>
+<div class="card"><h4>r2-03-portal-h5-multichain-exact-higher-btn.png</h4><p>H5 390px：链 A1 V1 的切换按钮 data-target-id=A1V2</p><img src="r2-03-portal-h5-multichain-exact-higher-btn.png" alt="r2-03-portal-h5-multichain-exact-higher-btn.png" loading="lazy"></div>
+<div class="card"><h4>r2-04-portal-h5-multichain-switched-a1v2.png</h4><p>H5 390px：切换后展示链 A1 V2 且无横向溢出</p><img src="r2-04-portal-h5-multichain-switched-a1v2.png" alt="r2-04-portal-h5-multichain-switched-a1v2.png" loading="lazy"></div>
+<div class="card"><h4>r2-05-portal-old-rev-409-stays-current-exact-target-btn.png</h4><p>纯 UI 触发 06_018_OLD_REVISION（HTTP 409）：页面停留在当前 V1（确认按钮仍为确认 V1、勾选重置），提供手动精确切换按钮</p><img src="r2-05-portal-old-rev-409-stays-current-exact-target-btn.png" alt="r2-05-portal-old-rev-409-stays-current-exact-target-btn.png" loading="lazy"></div>
+<div class="card"><h4>r2-06-portal-old-rev-manual-switch-to-a1v2.png</h4><p>客户显式点击「切换到同链最新版本 V2」后切到 A1 V2，且未自动确认</p><img src="r2-06-portal-old-rev-manual-switch-to-a1v2.png" alt="r2-06-portal-old-rev-manual-switch-to-a1v2.png" loading="lazy"></div>
+<div class="card"><h4>r2-07-portal-cross-customer-hidden-422.png</h4><p>跨客户 pb_admin 深链客户甲账单：统一 422 06_016_STATEMENT_HIDDEN 提示，列表仅见本客户 B1</p><img src="r2-07-portal-cross-customer-hidden-422.png" alt="r2-07-portal-cross-customer-hidden-422.png" loading="lazy"></div>
+<div class="card"><h4>r2-08-portal-dispute-017-submitted.png</h4><p>客户通过真实门户 UI（017 BFF）提交文字异议成功</p><img src="r2-08-portal-dispute-017-submitted.png" alt="r2-08-portal-dispute-017-submitted.png" loading="lazy"></div>
+<div class="card"><h4>r2-09-admin-finops-087-reason-full-without-audit.png</h4><p>后台 fin_ops（无 sys_audit 权限）异议卡直接展示 087 reason 全文（data-field-mode=full），未答复 decision 如实显示暂无结论</p><img src="r2-09-admin-finops-087-reason-full-without-audit.png" alt="r2-09-admin-finops-087-reason-full-without-audit.png" loading="lazy"></div>
+<div class="card"><h4>r2-10-admin-finops-087-reason-and-decision-full-after-039.png</h4><p>038/039 接办与答复后，异议卡直接从 087 展示完整 reason 与 decision 全文</p><img src="r2-10-admin-finops-087-reason-and-decision-full-after-039.png" alt="r2-10-admin-finops-087-reason-and-decision-full-after-039.png" loading="lazy"></div>
+<div class="card"><h4>r2-11-admin-auditor-087-full.png</h4><p>aud_viewer（auditor）异议卡同样从 087 展示全文 reason/decision</p><img src="r2-11-admin-auditor-087-full.png" alt="r2-11-admin-auditor-087-full.png" loading="lazy"></div>
+<div class="card"><h4>r2-12-admin-auditor-audit-tab-available.png</h4><p>aud_viewer 有审计权限时「操作凭据与审计」tab 正常展示 sys-audit 审计留痕</p><img src="r2-12-admin-auditor-audit-tab-available.png" alt="r2-12-admin-auditor-audit-tab-available.png" loading="lazy"></div>
+<div class="card"><h4>r2-13-admin-087-masked-marked-not-original.png</h4><p>fin_masked（field_modes=masked）：明确标「已掩码」「非完整原文」，显示掩码值 0***，不展示完整原文</p><img src="r2-13-admin-087-masked-marked-not-original.png" alt="r2-13-admin-087-masked-marked-not-original.png" loading="lazy"></div>
+<div class="card"><h4>r2-14-admin-087-hidden-key-omitted.png</h4><p>fin_hidden（field_modes=hidden）：087 省略 reason/decision 键，卡片如实标「权限省略」而非 *** 冒充</p><img src="r2-14-admin-087-hidden-key-omitted.png" alt="r2-14-admin-087-hidden-key-omitted.png" loading="lazy"></div>
+<div class="card"><h4>r2-15-portal-8-12-field-contract-note.png</h4><p>说明文案同步更新为 8 字段 / 12 字段契约，详情头部展示单号 statement_no</p><img src="r2-15-portal-8-12-field-contract-note.png" alt="r2-15-portal-8-12-field-contract-note.png" loading="lazy"></div>
+<h2>全部断言明细（99 条）</h2>
+<table><thead><tr><th>#</th><th>场景</th><th>断言</th><th>结果</th><th>证据摘要</th></tr></thead><tbody>
+<tr><td>1</td><td>00-prep</td><td>真实 API-06-014 生成 A1 V1 草稿 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>2</td><td>00-prep</td><td>085 读取账单 575cf9ae 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>3</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A1 V1 -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>4</td><td>00-prep</td><td>真实 API-06-014 生成 A2 V1 草稿 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>5</td><td>00-prep</td><td>085 读取账单 cf81e4ca 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>6</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A2 V1 -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>7</td><td>00-prep</td><td>真实 API-06-014 生成 A1（previous_id 替代草稿） 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>8</td><td>00-prep</td><td>085 读取账单 e4603aa2 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>9</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A1 V2（previous_id=A1V1） -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>10</td><td>00-prep</td><td>真实 API-06-014 生成 A2（previous_id 替代草稿） 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>11</td><td>00-prep</td><td>085 读取账单 bcaa964f 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>12</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A2 V2 -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>13</td><td>00-prep</td><td>真实 API-06-014 生成 A2（previous_id 替代草稿） 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>14</td><td>00-prep</td><td>085 读取账单 16c8388d 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>15</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A2 V3（同主体另一链 revision=3，最新发布） -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>16</td><td>00-prep</td><td>真实 API-06-014 生成 A3 V1 草稿 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>17</td><td>00-prep</td><td>085 读取账单 4c185435 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>18</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A3 V1（异议与 087 测试） -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>19</td><td>00-prep</td><td>真实 API-06-014 生成 A4 V1 草稿 成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>20</td><td>00-prep</td><td>085 读取账单 aeeca1b8 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>21</td><td>00-prep</td><td>真实 API-06-035 定版发布 链 A4 V1（无更高版本的 409 details 自指探针） -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>22</td><td>00-prep</td><td>客户乙 B1 V1 014 生成成功</td><td><span class="badge ok">PASS</span></td><td>HTTP 200</td></tr>
+<tr><td>23</td><td>00-prep</td><td>085 读取账单 2ee1d181 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK</td></tr>
+<tr><td>24</td><td>00-prep</td><td>真实 API-06-035 定版发布 客户乙 B1 V1 -&gt; published</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 code=OK msg=成功</td></tr>
+<tr><td>25</td><td>00-prep</td><td>015 真实返回 200 且所有项严格 8 字段（含 statement_no 与 chain_key）</td><td><span class="badge ok">PASS</span></td><td>items=7</td></tr>
+<tr><td>26</td><td>00-prep</td><td>同链 V1/V2 chain_key 与 statement_no 一致；跨链 chain_key 不同；链 A2 最新版 revision=3 高于链 A1 V2 的 revision=2</td><td><span class="badge ok">PASS</span></td><td>A1 chain=575cf9ae-1a82-49a6-ab4a-4cebb9646213 no=ST-20261226-3BC0CB3E; A2 chain=cf81e4ca-8fe2-4b79-909d-18e0bce93259 rev3=3</td></tr>
+<tr><td>27</td><td>01-multichain</td><td>BFF 015 返回 200、Cache-Control: no-store 且每项严格 8 字段（含 chain_key/statement_no，无 customer_id）</td><td><span class="badge ok">PASS</span></td><td>status=200 cc=no-store, private, max-age=0</td></tr>
+<tr><td>28</td><td>01-multichain</td><td>构造更强误判诱饵：同主体另一链 A2 存在 revision=3 的公开版（高于链 A1 V2 的 revision=2），记录列表相对位置供核验</td><td><span class="badge ok">PASS</span></td><td>idx A2V3=2, A1V2=4（revision 3 &gt; 2，同 entity_id）</td></tr>
+<tr><td>29</td><td>01-multichain</td><td>选中链 A1 V1 时「更高版本」提示显示本链单号（A1 statement_no）</td><td><span class="badge ok">PASS</span></td><td>单号 ST-20261226-3BC0CB3E | 同版本链（chain_key 精确匹配）已存在更高版本 V2（单号 ST-20261226-3BC0CB3E · 待确认）。如准备确认，请先切换核对最新版本。 切换到 V2</td></tr>
+<tr><td>30</td><td>01-multichain</td><td>「切换到新版」按钮精确指向同 chain_key 的链 A1 V2（data-target-id=A1V2，而非同主体更高 revision=3 的链 A2 V3）</td><td><span class="badge ok">PASS</span></td><td>target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29 chain=575cf9ae-1a82-49a6-ab4a-4cebb9646213</td></tr>
+<tr><td>31</td><td>01-multichain</td><td>点击「切换到新版」后切到链 A1 V2（URL id=A1V2、确认按钮为确认 V2 版本账单）</td><td><span class="badge ok">PASS</span></td><td>closing=¥50,000.00</td></tr>
+<tr><td>32</td><td>01-multichain</td><td>切到 A1 V2 后本链无更高公开版，不再显示切换提示（链 A2 V3 不会被当作 A1 的更高版）</td><td><span class="badge ok">PASS</span></td><td>higher-notice count=0</td></tr>
+<tr><td>33</td><td>01-multichain</td><td>切到链 A2 V1 时切换按钮指向本链最高公开版 V3（data-target-id=A2V3、chain_key=链A2）</td><td><span class="badge ok">PASS</span></td><td>target=16c8388d-dd4f-4b2f-8817-6315fc15272e</td></tr>
+<tr><td>34</td><td>01-multichain</td><td>切到链 A2 V3 后金额与单号均属于链 A2</td><td><span class="badge ok">PASS</span></td><td>单号 ST-20261226-D893786A ¥60,000.00</td></tr>
+<tr><td>35</td><td>01-multichain</td><td>H5 390px 下链 A1 V1 的更高版本按钮同样指向 A1 V2（chain_key 精确）</td><td><span class="badge ok">PASS</span></td><td>target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29</td></tr>
+<tr><td>36</td><td>01-multichain</td><td>H5 390px 切换后无横向溢出且选中 A1 V2</td><td><span class="badge ok">PASS</span></td><td>overflow=false</td></tr>
+<tr><td>37</td><td>01-multichain</td><td>场景 1：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>38</td><td>01-multichain</td><td>场景 1：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>39</td><td>02-old-rev-409</td><td>纯 UI 确认前停留在链 A1 V1（URL id=A1V1、确认按钮文案含 V1）</td><td><span class="badge ok">PASS</span></td><td>http://127.0.0.1:3000/portal/bills?id=575cf9ae-1a82-49a6-ab4a-4cebb9646213</td></tr>
+<tr><td>40</td><td>02-old-rev-409</td><td>真实浏览器确认旧版收到 HTTP 409 + code=06_018_OLD_REVISION + data=null（固定 409 口径）</td><td><span class="badge ok">PASS</span></td><td>HTTP 409 body={&quot;code&quot;:&quot;06_018_OLD_REVISION&quot;,&quot;message&quot;:&quot;对账单已更新版本，请查看新版本后重新确认&quot;,&quot;data&quot;:null,&quot;status&quot;:&quot;failed&quot;,&quot;request_id&quot;:&quot;defe9739-75f8-4af0-b99b-165a12581688&quot;,&quot;details&quot;:{&quot;chain_key&quot;:&quot;575cf9ae-1a82-49a6-ab4a-4cebb9646213&quot;,&quot;statement_no&quot;:&quot;ST-20261226-3BC0CB3E&quot;,&quot;latest_revision&quot;:2,&quot;latest_statement_id&quot;:&quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;,&quot;revision&quot;:2,&quot;statement_id&quot;:&quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;}}</td></tr>
+<tr><td>41</td><td>02-old-rev-409</td><td>409 响应顶层 details 含本链最新 chain_key/statement_no/latest_revision/latest_statement_id 及别名，且由 BFF 白名单裁剪（无多余内部键）</td><td><span class="badge ok">PASS</span></td><td>details={&quot;chain_key&quot;:&quot;575cf9ae-1a82-49a6-ab4a-4cebb9646213&quot;,&quot;statement_no&quot;:&quot;ST-20261226-3BC0CB3E&quot;,&quot;latest_revision&quot;:2,&quot;latest_statement_id&quot;:&quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;,&quot;revision&quot;:2,&quot;statement_id&quot;:&quot;e4603aa2-4fd0-4db3-a75e-60b2429b4a29&quot;}</td></tr>
+<tr><td>42</td><td>02-old-rev-409</td><td>UI 显示旧版确认拒绝横幅且标注 HTTP 409 与 06_018_OLD_REVISION</td><td><span class="badge ok">PASS</span></td><td>attrs=409</td></tr>
+<tr><td>43</td><td>02-old-rev-409</td><td>409 后页面不自动跳走：仍选中链 A1 V1、确认按钮仍为确认 V1、勾选被重置为 false</td><td><span class="badge ok">PASS</span></td><td>urlId=575cf9ae-1a82-49a6-ab4a-4cebb9646213 btn=确认 V1 版本账单 ack=false</td></tr>
+<tr><td>44</td><td>02-old-rev-409</td><td>details/chain_key 精确匹配提供手动切换按钮：data-target-id=链 A1 V2（不是同主体 revision=3 的链 A2 V3）</td><td><span class="badge ok">PASS</span></td><td>target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29</td></tr>
+<tr><td>45</td><td>02-old-rev-409</td><td>页面无任何自动确认：仅此一次 POST confirm，且 URL 未变前未发生第二次确认请求</td><td><span class="badge ok">PASS</span></td><td>confirm posts on V1=1, V2=0</td></tr>
+<tr><td>46</td><td>02-old-rev-409</td><td>手动点击精确切换按钮后切到链 A1 V2（URL id=A1V2、按钮确认 V2），仍不自动确认</td><td><span class="badge ok">PASS</span></td><td>closing=¥50,000.00</td></tr>
+<tr><td>47</td><td>02-old-rev-409</td><td>SQL 只读核验：A1 V1 与 V2 的 confirm 凭据数均为 0（旧版确认未生效、未代客确认）</td><td><span class="badge ok">PASS</span></td><td>count=0</td></tr>
+<tr><td>48</td><td>02-old-rev-409</td><td>016 详情真实返回 12 字段（含 statement_no/chain_key，仍不含 status/customer_id）</td><td><span class="badge ok">PASS</span></td><td>keys=accrued,adjusted,advance,allocated,chain_key,closing,lines,opening,overdue,revision,row_version,statement_no</td></tr>
+<tr><td>49</td><td>02-old-rev-409</td><td>真实 BFF 触发 409 OLD_REVISION 且 details 自指当前版本自身（无更高版本可跳时后端回退当前 ID）</td><td><span class="badge ok">PASS</span></td><td>HTTP 409 details={&quot;chain_key&quot;:&quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;,&quot;statement_no&quot;:&quot;ST-20261226-EC2AECC3&quot;,&quot;latest_revision&quot;:1,&quot;latest_statement_id&quot;:&quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;,&quot;revision&quot;:1,&quot;statement_id&quot;:&quot;aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2&quot;}</td></tr>
+<tr><td>50</td><td>02-old-rev-409</td><td>真实 BFF：过期 If-Match 返回 HTTP 412 STALE_VERSION（不落入 409 旧版提示）</td><td><span class="badge ok">PASS</span></td><td>HTTP 412 code=STALE_VERSION</td></tr>
+<tr><td>51</td><td>02-old-rev-409</td><td>真实 BFF：缺失 If-Match 被 BFF 以 HTTP 428 VERSION_REQUIRED 拒绝</td><td><span class="badge ok">PASS</span></td><td>HTTP 428</td></tr>
+<tr><td>52</td><td>02-old-rev-409</td><td>真实 API：仅查账客户成员 pa_plain 确认返回 HTTP 403 FORBIDDEN（与 409 完全分离）</td><td><span class="badge ok">PASS</span></td><td>HTTP 403 code=FORBIDDEN</td></tr>
+<tr><td>53</td><td>02-old-rev-409</td><td>跨客户 pb_admin 对 016/018 均返回 422 06_016_STATEMENT_HIDDEN 且 data=null（不泄露 statement_no/chain_key/details）</td><td><span class="badge ok">PASS</span></td><td>016=422/06_016_STATEMENT_HIDDEN 018=422/06_016_STATEMENT_HIDDEN</td></tr>
+<tr><td>54</td><td>02-old-rev-409</td><td>pb_admin 深链客户甲账单 UI 显示统一隐藏提示，页面不含客户甲单号与 A1 V2 金额</td><td><span class="badge ok">PASS</span></td><td>该账单当前不可查看（06_016_STATEMENT_HIDDEN）
+
+该对账单不存在、尚未发布（草稿），或不在当前登录企业的授权范围内。为保护数据安全，跨客户</td></tr>
+<tr><td>55</td><td>02-old-rev-409</td><td>pb_admin 自身列表仅见客户乙 B1，不见客户甲任何账单</td><td><span class="badge ok">PASS</span></td><td>B 客户卡片数=1（仅 B1）</td></tr>
+<tr><td>56</td><td>02-old-rev-409</td><td>场景 2：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>57</td><td>02-old-rev-409</td><td>场景 2：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>58</td><td>02-old-rev-409</td><td>场景 2：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>59</td><td>02-old-rev-409</td><td>场景 2：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>60</td><td>03-087-dispute</td><td>客户通过真实 UI（017 BFF）提交文字异议成功，父账单转异议处理中</td><td><span class="badge ok">PASS</span></td><td>dispute success banner visible</td></tr>
+<tr><td>61</td><td>03-087-dispute</td><td>062 按 line_id 筛选返回该笔新异议（status=open、amount=1200）</td><td><span class="badge ok">PASS</span></td><td>items=1</td></tr>
+<tr><td>62</td><td>03-087-dispute</td><td>062 列表行本身不含 reason/decision（异议文案仅由 087 详情提供）</td><td><span class="badge ok">PASS</span></td><td>062 keys=amount,applicant_id,id,line_id,row_version,status,updated_at</td></tr>
+<tr><td>63</td><td>03-087-dispute</td><td>真实 API：存在未处理异议时确认返回固定 HTTP 409 06_018_DISPUTE_OPEN，且不携带 details</td><td><span class="badge ok">PASS</span></td><td>HTTP 409 code=06_018_DISPUTE_OPEN hasDetails=false</td></tr>
+<tr><td>64</td><td>03-087-dispute</td><td>fin_ops（无审计权限）异议卡直接展示 087 reason 全文：data-field-mode=full、data-is-original=true、文本逐字相等</td><td><span class="badge ok">PASS</span></td><td>异议原因 reason：
+全文
+087原文R2-客户要求核对十一月服务里程碑交付范围与报价差异</td></tr>
+<tr><td>65</td><td>03-087-dispute</td><td>未答复前 decision 为 NULL：如实显示「暂无结论」（mode=empty），不编造结论</td><td><span class="badge ok">PASS</span></td><td>处理结论 decision：
+暂无结论
+尚未形成处理结论（087 decision 为空；异议尚未答复或结论字段为空）。</td></tr>
+<tr><td>66</td><td>03-087-dispute</td><td>浏览器真实网络证据：向 087 GET /api/v1/staff/records/fin-dispute/{id} 发起请求且 200，且无任何针对 fin_dispute 的 sys-audit 请求</td><td><span class="badge ok">PASS</span></td><td>087 calls=1 sys-audit(fin_dispute)=0</td></tr>
+<tr><td>67</td><td>03-087-dispute</td><td>直接 API 087 返回 data.reason 原文一致，且响应不附 field_modes 元数据字段（前端据键省略/掩码形态/全文判定并显式标注）</td><td><span class="badge ok">PASS</span></td><td>087 keys=amount,applicant_id,created_at,decision,id,line_id,owner_id,proof_id,reason,resolved_at,row_version,status,updated_at</td></tr>
+<tr><td>68</td><td>03-087-dispute</td><td>038 异议接办通过真实 UI 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200</td></tr>
+<tr><td>69</td><td>03-087-dispute</td><td>039 异议答复通过真实 UI 成功（200）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200</td></tr>
+<tr><td>70</td><td>03-087-dispute</td><td>039 答复完成后异议卡 decision 直接展示 087 全文（data-field-mode=full、data-is-original=true、逐字包含 DECISION_TEXT）</td><td><span class="badge ok">PASS</span></td><td>处理结论 decision：
+全文
+087结论R2-经核对合同版本与里程碑确认单，原对账计价口径无误，差异系预收列示理解偏差</td></tr>
+<tr><td>71</td><td>03-087-dispute</td><td>已答复异议卡 reason 仍为 087 完整原文（未变成掩码）</td><td><span class="badge ok">PASS</span></td><td>reason full ok</td></tr>
+<tr><td>72</td><td>03-087-dispute</td><td>aud_viewer 异议卡 reason/decision 同样直接来自 087 全文</td><td><span class="badge ok">PASS</span></td><td>auditor 087 full ok</td></tr>
+<tr><td>73</td><td>03-087-dispute</td><td>aud_viewer 有权限时审计区仍可正常展示（审计 tab 显示 sys-audit 审计表格或空态，且无 403 拒绝提示）</td><td><span class="badge ok">PASS</span></td><td>审计与操作留痕（sys-audit）
+刷新留痕
+单据内嵌留痕字段（接口契约列）
+issued_at（发布时间）	2026-12-26 20:36:07
+confirm_by（确认截止）	2027-01-02
+reviewer_id（最后确认账号）	2ca9ad7b-a36f-4d</td></tr>
+<tr><td>74</td><td>03-087-dispute</td><td>直接 API 087（masked 账号）：服务端将 reason/decision 转为首字+***（&quot;0***&quot;）</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 reason=0*** decision=0*** msg=成功</td></tr>
+<tr><td>75</td><td>03-087-dispute</td><td>masked 账号异议卡 reason/decision 均标 data-field-mode=masked、data-is-original=false 并明示「非完整原文」</td><td><span class="badge ok">PASS</span></td><td>reason=异议原因 reason：
+已掩码
+已按字段权限掩码（masked，以下仅为掩码值而非完整原文）：0***</td></tr>
+<tr><td>76</td><td>03-087-dispute</td><td>masked 账号整张异议卡文本不包含 reason 或 decision 完整原文（掩码绝不被当成原文展示）</td><td><span class="badge ok">PASS</span></td><td>card has no full original text</td></tr>
+<tr><td>77</td><td>03-087-dispute</td><td>直接 API 087（hidden 账号）：服务端在响应 JSON 中直接省略 reason 与 decision 键</td><td><span class="badge ok">PASS</span></td><td>HTTP 200 keys=amount,applicant_id,created_at,id,line_id,owner_id,proof_id,resolved_at,row_version,status,updated_at</td></tr>
+<tr><td>78</td><td>03-087-dispute</td><td>hidden 账号异议卡 reason/decision 均标 data-field-mode=hidden、data-is-original=false 并说明权限省略（非空原文、非 ***）</td><td><span class="badge ok">PASS</span></td><td>reason=异议原因 reason：
+权限省略
+当前账号按服务端字段权限（field_modes=hidden）未获返回该字段，087 响应已省略此键，非空文本原文。</td></tr>
+<tr><td>79</td><td>03-087-dispute</td><td>无权限员工 sales_user 访问 /finance/statements 被路由守卫拒绝（403 页或权限拒绝提示），且页面不含异议原文</td><td><span class="badge ok">PASS</span></td><td>url=http://127.0.0.1:15184/403?from=/finance/statements</td></tr>
+<tr><td>80</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>81</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>82</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>83</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>84</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>85</td><td>03-087-dispute</td><td>场景 3：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>86</td><td>04-ssr-security</td><td>无 Cookie 请求 /portal/bills：302 跳登录且带 Cache-Control: no-store 与 X-Robots-Tag: noindex</td><td><span class="badge ok">PASS</span></td><td>status=302 cc=no-store, private, max-age=0 robots=noindex, nofollow, noarchive</td></tr>
+<tr><td>87</td><td>04-ssr-security</td><td>带客户 Cookie 请求 /portal/bills SSR：200、no-store、noindex，HTML 含 UI-06-10 壳且不含任何账单金额、statement_no 或异议原文</td><td><span class="badge ok">PASS</span></td><td>status=200 cc=no-store, private, max-age=0 htmlLen=13029</td></tr>
+<tr><td>88</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>89</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>90</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>91</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>92</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>93</td><td>04-ssr-security</td><td>收尾：全程零 page.route Mock（监听数=0）</td><td><span class="badge ok">PASS</span></td><td>listeners(route)=0</td></tr>
+<tr><td>94</td><td>04-ssr-security</td><td>证据脱敏扫描通过：无口令、会话 token、CSRF、bcrypt 哈希或 64 位十六进制密钥材料</td><td><span class="badge ok">PASS</span></td><td>[]</td></tr>
+<tr><td>95</td><td>04-ssr-security</td><td>SQL 只读复核：A1 V1/V2/A4 V1 的 confirm 凭据数均为 0（旧版 409 与切换全程零代客确认）</td><td><span class="badge ok">PASS</span></td><td>counts=0,0,resolved|true</td></tr>
+<tr><td>96</td><td>04-ssr-security</td><td>SQL 只读复核：087 异议记录在后端真实落库为 resolved 且 decision 非空</td><td><span class="badge ok">PASS</span></td><td>resolved|true</td></tr>
+<tr><td>97</td><td>04-ssr-security</td><td>门户顶部说明文案已同步 8 字段 / 12 字段契约（不再残留旧 6/10 字段表述）</td><td><span class="badge ok">PASS</span></td><td>8/12 文案核验通过</td></tr>
+<tr><td>98</td><td>04-ssr-security</td><td>链 A1 V2 详情头部展示单号 statement_no 且与 015 列表一致</td><td><span class="badge ok">PASS</span></td><td>单号 ST-20261226-3BC0CB3E</td></tr>
+<tr><td>99</td><td>04-ssr-security</td><td>补拍页面全程零 page.route 监听</td><td><span class="badge ok">PASS</span></td><td>route listeners=0</td></tr>
+</tbody></table>
+</div></body></html>

@@ -1,0 +1,18 @@
+{
+  "httpStatus": 409,
+  "body": {
+    "code": "06_018_OLD_REVISION",
+    "message": "对账单已更新版本，请查看新版本后重新确认",
+    "data": null,
+    "status": "failed",
+    "request_id": "defe9739-75f8-4af0-b99b-165a12581688",
+    "details": {
+      "chain_key": "575cf9ae-1a82-49a6-ab4a-4cebb9646213",
+      "statement_no": "ST-20261226-3BC0CB3E",
+      "latest_revision": 2,
+      "latest_statement_id": "e4603aa2-4fd0-4db3-a75e-60b2429b4a29",
+      "revision": 2,
+      "statement_id": "e4603aa2-4fd0-4db3-a75e-60b2429b4a29"
+    }
+  }
+}

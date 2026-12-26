@@ -1,0 +1,16 @@
+{
+  "recordedAt": "2026-12-26T12:45:14.517Z",
+  "adminWeb": {
+    "typecheck": "vue-tsc --build --force 退出码 0",
+    "unitTests": "42 个测试文件、363 项测试全部通过（含 S3-12/15/16 与 dispute087FieldView 新增用例）",
+    "coverage": "all files 99.62% stmts / 91.95% branch；financeS3Rules.ts 100% stmts / 96.66% branch；FinanceStatementsView.vue 96.95% stmts / 84.39% branch（均远高于核心 ≥80% 门槛）",
+    "build": "vite build 退出码 0（✓ built in 7.27s）"
+  },
+  "web": {
+    "typecheck": "nuxt typecheck 退出码 0",
+    "unitTests": "25 个测试文件、270 项测试全部通过（含 P-05a 409/422 参数化、P-05b 三种无精确匹配安全分支、P-05c 多链切换、D-025 details 解析与 409 口径测试）",
+    "coverage": "bill-portal.ts 99.25% stmts / 95.48% branch",
+    "build": "nuxt build 退出码 0（Nitro 构建产物 .output/server/index.mjs 已验证存在，且包含 8/12 新文案）"
+  },
+  "docs": "python3 scripts/ci/check_docs.py 通过；(cd docs/requirements && sha256sum -c SHA256SUMS.txt) 全部 OK"
+}
