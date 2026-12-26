@@ -1616,6 +1616,112 @@ async fn b4_s1_bank_import_claim_allocate_reverse_and_file_guard() {
         .unwrap();
     assert_eq!(remaining, "0.00");
 
+    // 客户预收（claim.contract_id=NULL）核销到任意合同均属跨合同抵扣，强制消费 cross_contract 审批（D-019）
+    let pre_rec = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        "/api/v1/staff/receipts",
+        Some(json!({"account_id": account, "trade_no": "TX-300", "payer": "客户A", "received_at": "2026-01-05T02:00:00Z", "amount": "300.00", "currency": "CNY", "period_id": _period_id})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(
+        pre_rec.status, 200,
+        "create prepay receipt: {}",
+        pre_rec.body
+    );
+    let receipt_pre = Uuid::parse_str(pre_rec.data()["receipt_id"].as_str().unwrap()).unwrap();
+    let rv_rp = row_version(&env, "fin_receipt", receipt_pre).await;
+    let pre_claim_resp = call(
+        &env,
+        &sales_a.token,
+        Method::POST,
+        &format!("/api/v1/staff/receipts/{receipt_pre}/claims"),
+        Some(json!({"customer_id": cust_a, "amount": "300.00"})),
+        Some(rv_rp),
+    )
+    .await;
+    assert_eq!(
+        pre_claim_resp.status, 200,
+        "create prepay claim: {}",
+        pre_claim_resp.body
+    );
+    let pre_claim = Uuid::parse_str(pre_claim_resp.data()["claim_id"].as_str().unwrap()).unwrap();
+    let pre_contract_null: Option<Uuid> =
+        sqlx::query_scalar("SELECT contract_id FROM fin_claim WHERE id = $1")
+            .bind(pre_claim)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(
+        pre_contract_null.is_none(),
+        "预收认领 contract_id 应为 NULL"
+    );
+    let rv_pre_claim = row_version(&env, "fin_claim", pre_claim).await;
+    let pre_approved = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-claim/{pre_claim}/sm0612-1-a01"),
+        Some(json!({"reason": "预收核对", "conclusion": "材料齐全，同意认领"})),
+        Some(rv_pre_claim),
+    )
+    .await;
+    assert_eq!(
+        pre_approved.status, 200,
+        "approve prepay claim: {}",
+        pre_approved.body
+    );
+    let rv_pre_claim = row_version(&env, "fin_claim", pre_claim).await;
+    // 预收核销到任意合同（此处为 AR_A 所在合同）缺审批 → 422 06_008_APPROVAL
+    let pre_alloc_no = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        &format!("/api/v1/staff/claims/{pre_claim}/allocations"),
+        Some(json!({"period_id": _period_id, "amount": "100.00", "items": [{"ar_id": ar_a, "amount": "100.00"}]})),
+        Some(rv_pre_claim),
+    )
+    .await;
+    assert_eq!(
+        pre_alloc_no.status, 422,
+        "prepay allocate no approval: {}",
+        pre_alloc_no.body
+    );
+    assert_eq!(pre_alloc_no.code(), "06_008_APPROVAL");
+    let pre_alloc_appr = seed_approval(
+        &env,
+        "fin_allocation",
+        pre_claim,
+        "cross_contract",
+        rv_pre_claim,
+        fin.account_id,
+        lead.account_id,
+    )
+    .await;
+    let pre_alloc_ok = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        &format!("/api/v1/staff/claims/{pre_claim}/allocations"),
+        Some(json!({"period_id": _period_id, "amount": "300.00", "items": [{"ar_id": ar_a, "amount": "300.00"}], "approval_id": pre_alloc_appr})),
+        Some(rv_pre_claim),
+    )
+    .await;
+    assert_eq!(
+        pre_alloc_ok.status, 200,
+        "prepay allocate with approval: {}",
+        pre_alloc_ok.body
+    );
+    let outstanding_a2: String =
+        sqlx::query_scalar("SELECT outstanding::text FROM fin_receivable WHERE id=$1")
+            .bind(ar_a)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(outstanding_a2, "100.00", "预收核销后 AR_A 未收应为 100.00");
+
     // 050/051 sales 范围：sales_a 可见自己客户认领/到账，sales_b 看不到
     let claims_a = call(
         &env,
@@ -1679,5 +1785,285 @@ async fn b4_s1_bank_import_claim_allocate_reverse_and_file_guard() {
         fin_dl.body
     );
 
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b4_s1_plan_cancel_dispatch_preconditions_and_illegal_action() {
+    let env = TestEnv::setup().await;
+    let fin = create_staff(&env, "fin", "finance").await;
+    let lead = create_staff(&env, "lead", "finance_lead").await;
+    let cust = Uuid::new_v4();
+    seed_customer(&env, cust, "客户C", fin.employee_id).await;
+    let (contract, version_v1, _, _) = seed_contract(&env, cust, fin.employee_id, "1000.00").await;
+    let period_id = seed_period(&env, &lead, "2026-01-01", "2026-01-31").await;
+    let _ = period_id;
+
+    // 待触发计划（固定日期在未来，保持 waiting）
+    let planned = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        "/api/v1/staff/receivable-plans",
+        Some(json!({
+            "version_id": version_v1,
+            "owner_id": fin.employee_id,
+            "installments": [{
+                "installment": 1, "trigger_type": "fixed_date", "term_days": 10,
+                "amount": "1000.00", "conditions": [{"fixed_on": "2026-02-05"}]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(planned.status, 200, "plan: {}", planned.body);
+    let plan_id = Uuid::parse_str(planned.data()["plan_ids"][0].as_str().unwrap()).unwrap();
+
+    // 未发生已生效变更：财务主管取消 → 409 06_024_GUARD，计划仍 waiting
+    let rv = row_version(&env, "fin_plan", plan_id).await;
+    let no_change = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a02"),
+        Some(json!({"reason": "尝试取消"})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(
+        no_change.status, 409,
+        "cancel without effective change: {}",
+        no_change.body
+    );
+    assert_eq!(no_change.code(), "06_024_GUARD");
+    let st: String = sqlx::query_scalar("SELECT status FROM fin_plan WHERE id=$1")
+        .bind(plan_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(st, "waiting");
+
+    // 普通财务无 024 权限 → 403（a02 不再被误当作 a01）
+    let fin_cancel = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a02"),
+        Some(json!({"reason": "越权取消"})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(
+        fin_cancel.status, 403,
+        "finance cancel: {}",
+        fin_cancel.body
+    );
+
+    // 仅锁定未生效的新版本（locked）不算已生效变更 → 仍 409 06_024_GUARD
+    let version_v2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO ct_version (id, contract_id, revision, prior_id, author_id, parties, effective_rule, requirements, payment_terms, service_terms, fixed_amount, estimated_amount, net_amount, tax, discount, state, effective_at, created_at, updated_at) VALUES ($1,$2,2,$3,$4,$5,$6,'{}'::jsonb,$7,$8,1000.00,0,1000.00,0,0,'locked',$9,$9,$9)",
+    )
+    .bind(version_v2)
+    .bind(contract)
+    .bind(version_v1)
+    .bind(fin.employee_id)
+    .bind(json!({"seller": "本方", "buyer": "客户C", "signers": []}))
+    .bind(json!({"mode": "all", "events": ["signed"], "first_amount": null, "effective_on": null}))
+    .bind(json!([{"installment": 1, "amount": "1000.00", "trigger": "生效", "term_days": 0}]))
+    .bind(json!({"warranty_days": 30}))
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .expect("v2 locked");
+    let locked_only = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a02"),
+        Some(json!({"reason": "仅锁定未生效"})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(
+        locked_only.status, 409,
+        "locked version not effective: {}",
+        locked_only.body
+    );
+    assert_eq!(locked_only.code(), "06_024_GUARD");
+
+    // 变更生效：旧版 replaced、新版 active（revision 2 > 计划所属 revision 1）
+    sqlx::query("UPDATE ct_version SET state='replaced' WHERE id=$1")
+        .bind(version_v1)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE ct_version SET state='active', effective_at=$2 WHERE id=$1")
+        .bind(version_v2)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE ct_contract SET active_revision=2 WHERE id=$1")
+        .bind(contract)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // 取消 200 闭环：status=cancelled、action_code=sm0602-1-a02、row_version+1、审计落库
+    let cancelled = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a02"),
+        Some(json!({"reason": "合同变更已生效，撤预测"})),
+        Some(rv),
+    )
+    .await;
+    assert_eq!(cancelled.status, 200, "cancel ok: {}", cancelled.body);
+    assert_eq!(cancelled.data()["status"], "cancelled");
+    assert_eq!(cancelled.data()["action_code"], "sm0602-1-a02");
+    let rv_after = row_version(&env, "fin_plan", plan_id).await;
+    assert_eq!(rv_after, rv + 1, "取消应递增 row_version");
+    assert_eq!(cancelled.data()["row_version"], rv + 1);
+    let detail = call(
+        &env,
+        &lead.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/fin-plan/{plan_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, 200, "plan detail: {}", detail.body);
+    assert_eq!(detail.data()["status"], "cancelled");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE object_type='fin_plan' AND object_id=$1 AND action='fin_plan.action' AND result='allow'",
+    )
+    .bind(plan_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "取消应写同事务审计");
+
+    // 已取消后再入账 → 422 06_023_STATE（不再被误派发）
+    let book_cancelled = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a01"),
+        Some(json!({"reason": "尝试恢复入账", "evidence_ids": []})),
+        Some(rv_after),
+    )
+    .await;
+    assert_eq!(
+        book_cancelled.status, 422,
+        "book cancelled: {}",
+        book_cancelled.body
+    );
+    assert_eq!(book_cancelled.code(), "06_023_STATE");
+
+    // 非法动作码：默认由 IAM 第一层拒绝（403），不命中任何计划状态
+    let illegal = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a99"),
+        Some(json!({"reason": "非法动作码"})),
+        Some(rv_after),
+    )
+    .await;
+    assert_eq!(
+        illegal.status, 403,
+        "illegal action by IAM: {}",
+        illegal.body
+    );
+    // 若临时规则穿过 IAM，处理器白名单仍 422 06_023_STATE 拒绝，计划保持 cancelled
+    let lead_role: Uuid = sqlx::query_scalar("SELECT id FROM iam_role WHERE code='finance_lead'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_rule (role_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1,'fin_plan','sm0602-1-a99','allow','all_authorized','{}'::jsonb,'{}'::jsonb,'2020-01-01T00:00:00Z')",
+    )
+    .bind(lead_role)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let illegal_inner = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan_id}/sm0602-1-a99"),
+        Some(json!({"reason": "穿过 IAM 的非法动作码"})),
+        Some(rv_after),
+    )
+    .await;
+    assert_eq!(
+        illegal_inner.status, 422,
+        "illegal action inner whitelist: {}",
+        illegal_inner.body
+    );
+    assert_eq!(illegal_inner.code(), "06_023_STATE");
+    sqlx::query(
+        "DELETE FROM iam_rule WHERE role_id=$1 AND resource='fin_plan' AND action='sm0602-1-a99'",
+    )
+    .bind(lead_role)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let st_after: String = sqlx::query_scalar("SELECT status FROM fin_plan WHERE id=$1")
+        .bind(plan_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(st_after, "cancelled");
+
+    // 已入账（booked）计划调 024 → 422 06_024_STATE（B4M6-06 ④）
+    let (contract2, version_b, _, _) = seed_contract(&env, cust, fin.employee_id, "500.00").await;
+    let planned2 = call(
+        &env,
+        &fin.token,
+        Method::POST,
+        "/api/v1/staff/receivable-plans",
+        Some(json!({
+            "version_id": version_b,
+            "owner_id": fin.employee_id,
+            "installments": [{
+                "installment": 1, "trigger_type": "fixed_date", "term_days": 10,
+                "amount": "500.00", "conditions": [{"fixed_on": "2026-01-05"}]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(planned2.status, 200, "plan2: {}", planned2.body);
+    let plan2 = Uuid::parse_str(planned2.data()["plan_ids"][0].as_str().unwrap()).unwrap();
+    hope_finance::worker::run_finance_worker_with(&env.pool, env.now, true)
+        .await
+        .expect("worker");
+    let st2: String = sqlx::query_scalar("SELECT status FROM fin_plan WHERE id=$1")
+        .bind(plan2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(st2, "booked");
+    let rv2 = row_version(&env, "fin_plan", plan2).await;
+    let cancel_booked = call(
+        &env,
+        &lead.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-plan/{plan2}/sm0602-1-a02"),
+        Some(json!({"reason": "booked 状态尝试取消"})),
+        Some(rv2),
+    )
+    .await;
+    assert_eq!(
+        cancel_booked.status, 422,
+        "cancel booked: {}",
+        cancel_booked.body
+    );
+    assert_eq!(cancel_booked.code(), "06_024_STATE");
+    let _ = contract2;
     env.cleanup().await;
 }
