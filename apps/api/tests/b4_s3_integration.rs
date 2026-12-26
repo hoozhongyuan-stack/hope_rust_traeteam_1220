@@ -560,16 +560,29 @@ async fn create_customer_user(
 }
 
 async fn grant_portal_rule(env: &TestEnv, account_id: Uuid, resource: &str, action: &str) -> Uuid {
+    grant_account_rule(env, account_id, resource, action, json!({}), json!({})).await
+}
+
+async fn grant_account_rule(
+    env: &TestEnv,
+    account_id: Uuid,
+    resource: &str,
+    action: &str,
+    scope_spec: Value,
+    field_modes: Value,
+) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1,$2,$3,'allow','all_authorized','{}'::jsonb,'{}'::jsonb,$4) RETURNING id",
+        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1,$2,$3,'allow','all_authorized',$4,$5,$6) RETURNING id",
     )
     .bind(account_id)
     .bind(resource)
     .bind(action)
+    .bind(scope_spec)
+    .bind(field_modes)
     .bind(env.now)
     .fetch_one(&env.pool)
     .await
-    .expect("account portal rule")
+    .expect("account rule")
 }
 
 async fn grant_staff_action_rule(
@@ -1266,6 +1279,8 @@ async fn it_b4_s3_generate_publish_portal_read_permissions_and_019_404() {
         &items[0],
         &[
             "id",
+            "statement_no",
+            "chain_key",
             "revision",
             "entity_id",
             "currency",
@@ -1275,6 +1290,14 @@ async fn it_b4_s3_generate_publish_portal_read_permissions_and_019_404() {
     );
     assert_eq!(items[0]["closing"], "38000.00");
     assert_eq!(items[0]["status"], "published");
+    let statement_no = items[0]["statement_no"].as_str().unwrap().to_string();
+    let chain_key = items[0]["chain_key"].as_str().unwrap().to_string();
+    assert!(!statement_no.is_empty());
+    assert_eq!(
+        chain_key,
+        sid.to_string(),
+        "新链 chain_key 取链根版本 id，且稳定下发"
+    );
     let detail = portal_get(
         &env,
         &fx.admin_a.cookie,
@@ -1285,6 +1308,8 @@ async fn it_b4_s3_generate_publish_portal_read_permissions_and_019_404() {
     expect_keys(
         detail.data(),
         &[
+            "statement_no",
+            "chain_key",
             "revision",
             "opening",
             "accrued",
@@ -1297,6 +1322,8 @@ async fn it_b4_s3_generate_publish_portal_read_permissions_and_019_404() {
             "row_version",
         ],
     );
+    assert_eq!(detail.data()["statement_no"], statement_no.as_str());
+    assert_eq!(detail.data()["chain_key"], chain_key.as_str());
     assert_eq!(detail.data()["opening"], "20000.00");
     assert_eq!(detail.data()["accrued"], "50000.00");
     assert_eq!(detail.data()["adjusted"], "-2000.00");
@@ -1985,6 +2012,11 @@ async fn it_b4_s3_replace_requires_published_new_version_confirm_and_old_revisio
     .await;
     assert_eq!(old_confirm.status, 409, "{}", old_confirm.body);
     assert_eq!(old_confirm.code(), "06_018_OLD_REVISION");
+    let old_details = &old_confirm.body["details"];
+    assert_eq!(old_details["latest_revision"], 2);
+    assert_eq!(old_details["latest_statement_id"], json!(new));
+    assert_eq!(old_details["revision"], 2);
+    assert_eq!(old_details["statement_id"], json!(new));
     let confirm_rows_old: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fin_statement_action WHERE statement_id = $1 AND action = 'confirm'",
     )
@@ -2337,6 +2369,7 @@ async fn seed_finance_data_b(
     period_id: Uuid,
     _finance: &StaffFixture,
 ) -> BData {
+    let ar_no = format!("AR-S3-B-{}", &key()[..8]);
     let ar = seed_ar(
         env,
         contract_b,
@@ -2345,7 +2378,7 @@ async fn seed_finance_data_b(
         customer_b,
         period_id,
         "first",
-        "AR-S3-B01",
+        &ar_no,
         Utc.with_ymd_and_hms(2026, 1, 5, 2, 0, 0).unwrap(),
         "2026-01-25",
         "10000.00",
@@ -2355,4 +2388,424 @@ async fn seed_finance_data_b(
     )
     .await;
     BData { ar_no: ar.ar_no }
+}
+
+#[tokio::test]
+async fn it_b4_s3_multi_chain_old_revision_location_and_087_field_modes() {
+    let env = TestEnv::setup().await;
+    let fx = setup_base(&env).await;
+    // 同主体同客户第二条合同链
+    let (contract_a2, version_a2, line_a2) =
+        seed_contract(&env, fx.customer_a, env.admin_employee_id).await;
+    seed_disclosure(
+        &env,
+        version_a2,
+        fx.admin_a.member_id,
+        json!(["amount", "payment_nodes"]),
+    )
+    .await;
+    let _data_a2 = seed_finance_data_b(
+        &env,
+        contract_a2,
+        version_a2,
+        line_a2,
+        fx.customer_a,
+        fx.period_id,
+        &fx.finance,
+    )
+    .await;
+    let body1 = statement_body(env.entity_id, fx.customer_a, Some(fx.contract_a));
+    let body2 = statement_body(env.entity_id, fx.customer_a, Some(contract_a2));
+
+    // 链 1：old1(replaced) -> new1(V2 published)
+    let (old1, c) = create_statement_via_api(&env, &fx.finance, body1.clone()).await;
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(
+        publish_via_api(&env, &fx.finance, old1, 1).await.status,
+        200
+    );
+    let mut repl1 = body1.clone();
+    repl1["previous_id"] = json!(old1);
+    let (new1, c) = create_statement_via_api(&env, &fx.finance, repl1).await;
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(
+        publish_via_api(&env, &fx.finance, new1, 1).await.status,
+        200
+    );
+    let replaced1 = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-statement/{old1}/sm0621-1-a05"),
+        Some(json!({"reason": "替代旧版链1"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(replaced1.status, 200, "{}", replaced1.body);
+
+    // 链 2：old2(replaced) -> new2(V2 published)，与链 1 同主体同客户
+    let (old2, c) = create_statement_via_api(&env, &fx.finance, body2.clone()).await;
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(
+        publish_via_api(&env, &fx.finance, old2, 1).await.status,
+        200
+    );
+    let mut repl2 = body2.clone();
+    repl2["previous_id"] = json!(old2);
+    let (new2, c) = create_statement_via_api(&env, &fx.finance, repl2).await;
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(
+        publish_via_api(&env, &fx.finance, new2, 1).await.status,
+        200
+    );
+    let replaced2 = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-statement/{old2}/sm0621-1-a05"),
+        Some(json!({"reason": "替代旧版链2"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(replaced2.status, 200, "{}", replaced2.body);
+
+    // 015 同时存在两条链的 V2：chain_key/statement_no 可精确区分
+    let list = portal_get(
+        &env,
+        &fx.admin_a.cookie,
+        "/api/v1/portal/statements?limit=50",
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.body);
+    let items = list.data()["items"].as_array().unwrap();
+    let find = |id: Uuid| {
+        items
+            .iter()
+            .find(|it| it["id"] == json!(id))
+            .cloned()
+            .expect("statement in portal list")
+    };
+    let it_old1 = find(old1);
+    let it_new1 = find(new1);
+    let it_old2 = find(old2);
+    let it_new2 = find(new2);
+    assert_eq!(it_old1["entity_id"], it_new2["entity_id"]);
+    assert_eq!(it_old1["chain_key"], it_new1["chain_key"]);
+    assert_eq!(it_old2["chain_key"], it_new2["chain_key"]);
+    assert_ne!(
+        it_old1["chain_key"], it_old2["chain_key"],
+        "同主体多链必须有不同 chain_key"
+    );
+    assert_eq!(it_old1["statement_no"], it_new1["statement_no"]);
+    assert_eq!(it_old2["statement_no"], it_new2["statement_no"]);
+    assert_ne!(it_old1["statement_no"], it_old2["statement_no"]);
+    assert_eq!(it_new1["revision"], 2);
+    assert_eq!(it_new2["revision"], 2);
+    for it in [&it_old1, &it_new1, &it_old2, &it_new2] {
+        expect_keys(
+            it,
+            &[
+                "id",
+                "statement_no",
+                "chain_key",
+                "revision",
+                "entity_id",
+                "currency",
+                "closing",
+                "status",
+            ],
+        );
+    }
+    let detail_new1 = portal_get(
+        &env,
+        &fx.admin_a.cookie,
+        &format!("/api/v1/portal/statements/{new1}"),
+    )
+    .await;
+    assert_eq!(detail_new1.status, 200, "{}", detail_new1.body);
+    assert_eq!(detail_new1.data()["chain_key"], it_new1["chain_key"]);
+    assert_eq!(detail_new1.data()["statement_no"], it_new1["statement_no"]);
+    expect_keys(
+        detail_new1.data(),
+        &[
+            "statement_no",
+            "chain_key",
+            "revision",
+            "opening",
+            "accrued",
+            "adjusted",
+            "allocated",
+            "closing",
+            "advance",
+            "overdue",
+            "lines",
+            "row_version",
+        ],
+    );
+
+    // OLD_REVISION 携带本链最新可见版本，精确指向同链 new1/new2 而非另一条链
+    let old1_rv = row_version(&env, "fin_statement", old1).await;
+    let oc1 = portal_post(
+        &env,
+        &fx.admin_a.cookie,
+        &format!("/api/v1/portal/statements/{old1}/confirm"),
+        json!({"revision": 1}),
+        Some(old1_rv),
+        &key(),
+    )
+    .await;
+    assert_eq!(oc1.status, 409, "{}", oc1.body);
+    assert_eq!(oc1.code(), "06_018_OLD_REVISION");
+    let d1 = &oc1.body["details"];
+    assert_eq!(d1["latest_statement_id"], json!(new1));
+    assert_eq!(d1["latest_revision"], 2);
+    assert_eq!(d1["statement_id"], json!(new1));
+    assert_eq!(d1["revision"], 2);
+    assert_eq!(d1["chain_key"], it_new1["chain_key"]);
+    assert_ne!(d1["latest_statement_id"], json!(new2));
+
+    let old2_rv = row_version(&env, "fin_statement", old2).await;
+    let oc2 = portal_post(
+        &env,
+        &fx.admin_a.cookie,
+        &format!("/api/v1/portal/statements/{old2}/confirm"),
+        json!({"revision": 1}),
+        Some(old2_rv),
+        &key(),
+    )
+    .await;
+    assert_eq!(oc2.status, 409, "{}", oc2.body);
+    assert_eq!(oc2.code(), "06_018_OLD_REVISION");
+    let d2 = &oc2.body["details"];
+    assert_eq!(d2["latest_statement_id"], json!(new2));
+    assert_eq!(d2["latest_revision"], 2);
+    assert_eq!(d2["chain_key"], it_new2["chain_key"]);
+    assert_ne!(d2["latest_statement_id"], json!(new1));
+
+    // 跨客户：清单为空；016/018 隐藏且不泄露 statement_no/chain_key/金额/定位详情
+    let list_b = portal_get(&env, &fx.admin_b.cookie, "/api/v1/portal/statements").await;
+    assert_eq!(list_b.status, 200);
+    assert_eq!(list_b.data()["items"].as_array().unwrap().len(), 0);
+    let detail_b = portal_get(
+        &env,
+        &fx.admin_b.cookie,
+        &format!("/api/v1/portal/statements/{new1}"),
+    )
+    .await;
+    assert_eq!(detail_b.status, 422);
+    assert_eq!(detail_b.code(), "06_016_STATEMENT_HIDDEN");
+    let detail_b_text = detail_b.body.to_string();
+    assert!(!detail_b_text.contains(it_new1["statement_no"].as_str().unwrap()));
+    assert!(!detail_b_text.contains(it_new1["chain_key"].as_str().unwrap()));
+    assert!(!detail_b_text.contains("38000"));
+    let confirm_b = portal_post(
+        &env,
+        &fx.admin_b.cookie,
+        &format!("/api/v1/portal/statements/{old1}/confirm"),
+        json!({"revision": 1}),
+        Some(old1_rv),
+        &key(),
+    )
+    .await;
+    assert_eq!(confirm_b.status, 422, "{}", confirm_b.body);
+    assert_eq!(confirm_b.code(), "06_016_STATEMENT_HIDDEN");
+    assert!(confirm_b.body["details"].is_null());
+    assert!(
+        !confirm_b
+            .body
+            .to_string()
+            .contains(it_new1["chain_key"].as_str().unwrap())
+    );
+
+    // 087 受控字段 reason/decision：造一笔已解决异议（客户甲链 1 新版）
+    let line_new1: Uuid = sqlx::query_scalar(
+        "SELECT id FROM fin_statement_line WHERE statement_id = $1 AND kind = 'ar' ORDER BY seq LIMIT 1",
+    )
+    .bind(new1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let full_reason = "原始异议理由全文ABC";
+    let full_decision = "核实结论全文XYZ";
+    let dispute_resp = portal_post(
+        &env,
+        &fx.admin_a.cookie,
+        &format!("/api/v1/portal/statements/{new1}/disputes"),
+        json!({"line_id": line_new1, "amount": "100.00", "reason": full_reason}),
+        Some(2),
+        &key(),
+    )
+    .await;
+    assert_eq!(dispute_resp.status, 200, "{}", dispute_resp.body);
+    let dispute_id = Uuid::parse_str(dispute_resp.data()["dispute_id"].as_str().unwrap()).unwrap();
+    let claim = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-dispute/{dispute_id}/sm0623-1-a01"),
+        Some(json!({"reason": "接办"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(claim.status, 200, "{}", claim.body);
+    let resolve = call(
+        &env,
+        &fx.finance.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/fin-dispute/{dispute_id}/sm0623-1-a02"),
+        Some(json!({"reason": "答复", "conclusion": full_decision})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(resolve.status, 200, "{}", resolve.body);
+
+    // 财务经办 / 财务主管 / 审计：迁移 00500 种子 full，087 返回全文
+    for token in [
+        fx.finance.token.as_str(),
+        fx.lead.token.as_str(),
+        fx.auditor.token.as_str(),
+    ] {
+        let r = portal_get(
+            &env,
+            token,
+            &format!("/api/v1/staff/records/fin-dispute/{dispute_id}"),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.data()["reason"], full_reason);
+        assert_eq!(r.data()["decision"], full_decision);
+    }
+
+    // 仅授 read + masked 字段模式：返回掩码而非全文
+    let masked_user = create_staff(&env, "field-mask", "sales").await;
+    grant_account_rule(
+        &env,
+        masked_user.account_id,
+        "fin_dispute",
+        "read",
+        json!({}),
+        json!({"fields": ["reason", "decision"], "modes": ["masked", "masked"]}),
+    )
+    .await;
+    let masked = portal_get(
+        &env,
+        &masked_user.token,
+        &format!("/api/v1/staff/records/fin-dispute/{dispute_id}"),
+    )
+    .await;
+    assert_eq!(masked.status, 200, "{}", masked.body);
+    assert_eq!(masked.data()["reason"], "原***");
+    assert_eq!(masked.data()["decision"], "核***");
+    assert_ne!(masked.data()["reason"], full_reason);
+    assert_ne!(masked.data()["decision"], full_decision);
+
+    // read 规则无字段模式（默认受控）：按掩码处理
+    let default_user = create_staff(&env, "field-default", "sales").await;
+    grant_account_rule(
+        &env,
+        default_user.account_id,
+        "fin_dispute",
+        "read",
+        json!({}),
+        json!({}),
+    )
+    .await;
+    let default_r = portal_get(
+        &env,
+        &default_user.token,
+        &format!("/api/v1/staff/records/fin-dispute/{dispute_id}"),
+    )
+    .await;
+    assert_eq!(default_r.status, 200, "{}", default_r.body);
+    assert_eq!(default_r.data()["reason"], "原***");
+    assert_eq!(default_r.data()["decision"], "核***");
+
+    // 显式 hidden：省略字段
+    let hidden_user = create_staff(&env, "field-hidden", "sales").await;
+    grant_account_rule(
+        &env,
+        hidden_user.account_id,
+        "fin_dispute",
+        "read",
+        json!({}),
+        json!({"fields": ["reason", "decision"], "modes": ["hidden", "hidden"]}),
+    )
+    .await;
+    let hidden = portal_get(
+        &env,
+        &hidden_user.token,
+        &format!("/api/v1/staff/records/fin-dispute/{dispute_id}"),
+    )
+    .await;
+    assert_eq!(hidden.status, 200, "{}", hidden.body);
+    assert!(hidden.data().get("reason").is_none());
+    assert!(hidden.data().get("decision").is_none());
+
+    // 跨客户字段权限隔离：客户乙异议对仅授客户甲范围的读取者不可见
+    let _ = seed_finance_data_b(
+        &env,
+        fx.contract_b,
+        fx.version_b,
+        fx.line_b,
+        fx.customer_b,
+        fx.period_id,
+        &fx.finance,
+    )
+    .await;
+    let body_b = statement_body(env.entity_id, fx.customer_b, Some(fx.contract_b));
+    let (stmt_b, c_b) = create_statement_via_api(&env, &fx.finance, body_b).await;
+    assert_eq!(c_b.status, 200, "{}", c_b.body);
+    assert_eq!(
+        publish_via_api(&env, &fx.finance, stmt_b, 1).await.status,
+        200
+    );
+    let line_b: Uuid = sqlx::query_scalar(
+        "SELECT id FROM fin_statement_line WHERE statement_id = $1 AND kind = 'ar' ORDER BY seq LIMIT 1",
+    )
+    .bind(stmt_b)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let secret_reason_b = "客户乙机密理由ZZZ";
+    let dispute_b_resp = portal_post(
+        &env,
+        &fx.admin_b.cookie,
+        &format!("/api/v1/portal/statements/{stmt_b}/disputes"),
+        json!({"line_id": line_b, "amount": "10.00", "reason": secret_reason_b}),
+        Some(2),
+        &key(),
+    )
+    .await;
+    assert_eq!(dispute_b_resp.status, 200, "{}", dispute_b_resp.body);
+    let dispute_b = Uuid::parse_str(dispute_b_resp.data()["dispute_id"].as_str().unwrap()).unwrap();
+    let scoped_user = create_staff(&env, "field-scope", "sales").await;
+    grant_account_rule(
+        &env,
+        scoped_user.account_id,
+        "fin_dispute",
+        "read",
+        json!({"customer_ids": [fx.customer_a]}),
+        json!({"fields": ["reason", "decision"], "modes": ["full", "full"]}),
+    )
+    .await;
+    let cross_r = portal_get(
+        &env,
+        &scoped_user.token,
+        &format!("/api/v1/staff/records/fin-dispute/{dispute_b}"),
+    )
+    .await;
+    assert_eq!(cross_r.status, 404, "{}", cross_r.body);
+    assert_eq!(cross_r.code(), "06_087_HIDDEN");
+    assert!(!cross_r.body.to_string().contains(secret_reason_b));
+    let own_r = portal_get(
+        &env,
+        &scoped_user.token,
+        &format!("/api/v1/staff/records/fin-dispute/{dispute_id}"),
+    )
+    .await;
+    assert_eq!(own_r.status, 200, "{}", own_r.body);
+    assert_eq!(own_r.data()["reason"], full_reason);
+    assert_eq!(own_r.data()["decision"], full_decision);
+
+    env.cleanup().await;
 }

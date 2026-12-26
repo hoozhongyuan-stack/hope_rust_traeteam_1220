@@ -530,10 +530,11 @@ pub async fn create_statement(
         }
     }
 
-    let (statement_no, revision, previous_id) = match req.previous_id {
+    let statement_id = Uuid::new_v4();
+    let (statement_no, revision, previous_id, chain_key) = match req.previous_id {
         Some(pid) => {
             let row = sqlx::query(
-                "SELECT statement_no, revision, status, entity_id, customer_id, currency, starts_on, ends_on, contract_id FROM fin_statement WHERE id = $1 FOR UPDATE",
+                "SELECT statement_no, revision, status, entity_id, customer_id, currency, starts_on, ends_on, contract_id, chain_key FROM fin_statement WHERE id = $1 FOR UPDATE",
             )
             .bind(pid)
             .fetch_optional(&mut **tx)
@@ -549,6 +550,7 @@ pub async fn create_statement(
             let old_starts: NaiveDate = row.get("starts_on");
             let old_ends: NaiveDate = row.get("ends_on");
             let old_contract: Option<Uuid> = row.get("contract_id");
+            let old_chain_key: Uuid = row.get("chain_key");
             if !matches!(old_status.as_str(), "published" | "disputed" | "confirmed") {
                 return Err(ApiError::invalid_field(
                     "previous_id",
@@ -580,7 +582,7 @@ pub async fn create_statement(
                     "该版本已存在替代新版",
                 ));
             }
-            (old_no, old_rev + 1, Some(pid))
+            (old_no, old_rev + 1, Some(pid), old_chain_key)
         }
         None => {
             let conflict: bool = sqlx::query_scalar(
@@ -609,7 +611,7 @@ pub async fn create_statement(
                     "区间与现有未替代对账单冲突，请通过替代新版生成",
                 ));
             }
-            (new_no("ST", ctx.now), 1, None)
+            (new_no("ST", ctx.now), 1, None, statement_id)
         }
     };
 
@@ -744,19 +746,21 @@ pub async fn create_statement(
         "overdue": money(&overdue),
         "generated_at": ctx.now
     });
-    let statement_id: Uuid = sqlx::query_scalar(
+    let inserted_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO fin_statement
-            (statement_no, revision, previous_id, entity_id, customer_id, contract_id, currency,
+            (id, statement_no, revision, previous_id, chain_key, entity_id, customer_id, contract_id, currency,
              starts_on, ends_on, opening, accrued, adjusted, allocated, closing, advance, overdue,
              summary, status, created_at, updated_at, row_version)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'draft',$18,$18,1)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'draft',$20,$20,1)
         RETURNING id
         "#,
     )
+    .bind(statement_id)
     .bind(&statement_no)
     .bind(revision)
     .bind(previous_id)
+    .bind(chain_key)
     .bind(req.entity_id)
     .bind(req.customer_id)
     .bind(req.contract_id)
@@ -775,6 +779,7 @@ pub async fn create_statement(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    debug_assert_eq!(inserted_id, statement_id);
 
     for (idx, line) in lines.iter().enumerate() {
         let seq = i32::try_from(idx + 1).unwrap_or(i32::MAX);
@@ -1375,7 +1380,7 @@ pub async fn portal_statements(
     .map_err(ApiError::internal)?;
     let rows = sqlx::query(
         r#"
-        SELECT s.id, s.revision, s.entity_id, s.currency, s.closing::text AS closing, s.status
+        SELECT s.id, s.statement_no, s.chain_key, s.revision, s.entity_id, s.currency, s.closing::text AS closing, s.status
         FROM fin_statement s
         WHERE s.customer_id = $1
           AND s.status IN ('published', 'disputed', 'confirmed', 'replaced')
@@ -1414,6 +1419,8 @@ pub async fn portal_statements(
         .map(|row| {
             json!({
                 "id": row.get::<Uuid, _>("id"),
+                "statement_no": row.get::<String, _>("statement_no"),
+                "chain_key": row.get::<Uuid, _>("chain_key"),
                 "revision": row.get::<i32, _>("revision"),
                 "entity_id": row.get::<Uuid, _>("entity_id"),
                 "currency": row.get::<String, _>("currency"),
@@ -1446,7 +1453,7 @@ pub async fn portal_statement_detail(
     }
     let row = sqlx::query(
         r#"
-        SELECT revision, customer_id, contract_id, status, row_version,
+        SELECT statement_no, chain_key, revision, customer_id, contract_id, status, row_version,
                opening::text AS opening, accrued::text AS accrued, adjusted::text AS adjusted,
                allocated::text AS allocated, closing::text AS closing,
                advance::text AS advance, overdue::text AS overdue
@@ -1488,6 +1495,8 @@ pub async fn portal_statement_detail(
         })
         .collect();
     Ok(json!({
+        "statement_no": row.get::<String, _>("statement_no"),
+        "chain_key": row.get::<Uuid, _>("chain_key"),
         "revision": row.get::<i32, _>("revision"),
         "opening": row.get::<String, _>("opening"),
         "accrued": row.get::<String, _>("accrued"),
@@ -1670,7 +1679,7 @@ pub async fn portal_confirm_statement(
     req: &ConfirmReq,
 ) -> AppResult<Value> {
     let row = sqlx::query(
-        "SELECT customer_id, contract_id, status, revision, row_version, statement_no FROM fin_statement WHERE id = $1 FOR UPDATE",
+        "SELECT customer_id, contract_id, status, revision, row_version, statement_no, chain_key FROM fin_statement WHERE id = $1 FOR UPDATE",
     )
     .bind(statement_id)
     .fetch_optional(&mut **tx)
@@ -1683,6 +1692,7 @@ pub async fn portal_confirm_statement(
     let revision: i32 = row.get("revision");
     let rv: i64 = row.get("row_version");
     let statement_no: String = row.get("statement_no");
+    let chain_key: Uuid = row.get("chain_key");
     if customer_id != member.customer_id || status == "draft" {
         return Err(hidden());
     }
@@ -1694,21 +1704,68 @@ pub async fn portal_confirm_statement(
         r#"
         SELECT EXISTS (
             SELECT 1 FROM fin_statement n
-            WHERE n.statement_no = $1 AND n.revision > $2
+            WHERE n.statement_no = $1 AND n.customer_id = $2 AND n.revision > $3
               AND n.status IN ('published', 'disputed', 'confirmed')
         )
         "#,
     )
     .bind(&statement_no)
+    .bind(customer_id)
     .bind(revision)
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     if status == "replaced" || higher_published || req.revision != revision {
+        // 仅在当前客户可见范围内定位本链最新版本，便于客户端精确切换到同链新版
+        let allow_cross = member.is_admin
+            || has_customer_level_portal_rule(
+                pool,
+                member.account_id,
+                member.member_id,
+                "fin_statement",
+                "portal_read",
+                member.customer_id,
+                ctx.now,
+            )
+            .await?;
+        let latest: Option<(Uuid, i32)> = sqlx::query_as(
+            r#"
+            SELECT n.id, n.revision FROM fin_statement n
+            WHERE n.statement_no = $1 AND n.customer_id = $2
+              AND n.status IN ('published', 'disputed', 'confirmed')
+              AND (
+                  (n.contract_id IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM ct_disclosure d JOIN ct_version dv ON dv.id = d.version_id
+                      WHERE dv.contract_id = n.contract_id
+                        AND d.member_id = $3 AND d.revoked_at IS NULL AND d.granted_at <= $4
+                        AND (d.scope ? 'amount' OR d.scope ? 'payment_nodes')
+                  ))
+                  OR (n.contract_id IS NULL AND $5)
+              )
+            ORDER BY n.revision DESC LIMIT 1
+            "#,
+        )
+        .bind(&statement_no)
+        .bind(member.customer_id)
+        .bind(member.member_id)
+        .bind(ctx.now)
+        .bind(allow_cross)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        let (latest_id, latest_revision) = latest.unwrap_or((statement_id, revision));
         return Err(ApiError::guard(
             "06_018_OLD_REVISION",
             "对账单已更新版本，请查看新版本后重新确认",
-        ));
+        )
+        .with_details(json!({
+            "chain_key": chain_key,
+            "statement_no": statement_no,
+            "latest_revision": latest_revision,
+            "latest_statement_id": latest_id,
+            "revision": latest_revision,
+            "statement_id": latest_id
+        })));
     }
     check_if_match(true, if_match_header, rv)?;
     let pending: bool = sqlx::query_scalar(
