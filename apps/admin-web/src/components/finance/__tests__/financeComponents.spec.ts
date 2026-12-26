@@ -239,7 +239,7 @@ describe('UI-06 公共组件：If-Match 对照卡、错误码提示与状态标�
     expect(w.find('[data-testid="if-match-conflict-card"]').exists()).toBe(false)
   })
 
-  it('FinErrorAlert 区分 404、412、route_gap、网络与 KEY_CONFLICT，不泄露堆栈', async () => {
+  it('FinErrorAlert 区分 404、412、业务错误（无 route_gap 路由缺陷说明）、网络与 KEY_CONFLICT，不泄露堆栈', async () => {
     const w = mount(FinErrorAlert, {
       props: { error: new ApiClientError(404, 'NOT_FOUND', 'raw sql not found'), title: '详情' },
       global: { plugins: [ElementPlus], stubs: { teleport: true } },
@@ -253,7 +253,29 @@ describe('UI-06 公共组件：If-Match 对照卡、错误码提示与状态标�
     expect(w.emitted('refresh')).toHaveLength(1)
 
     await w.setProps({ error: new ApiClientError(422, '06_023_STATE', 'action not supported'), title: '计划取消' })
-    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-kind')).toBe('route_gap')
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-kind')).toBe('business')
+    expect(w.text()).not.toContain('路由缺陷')
+    expect(w.text()).not.toContain('03 路由')
+
+    await w.setProps({ error: new ApiClientError(422, '06_024_STATE', 'only waiting can be cancelled'), title: '计划取消' })
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-code')).toBe('06_024_STATE')
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-kind')).toBe('business')
+    expect(w.text()).toContain('booked')
+    expect(w.text()).not.toContain('路由缺陷')
+
+    await w.setProps({ error: new ApiClientError(409, '06_024_GUARD', 'guard failed'), title: '计划取消' })
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-code')).toBe('06_024_GUARD')
+    expect(w.text()).toContain('active/replaced')
+    expect(w.text()).toContain('草稿已保留')
+
+    await w.setProps({ error: new ApiClientError(403, 'FORBIDDEN', 'forbidden'), title: '计划取消' })
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-kind')).toBe('forbidden')
+
+    await w.setProps({ error: new ApiClientError(422, '06_008_APPROVAL', 'approval invalid'), title: '核销分配' })
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-code')).toBe('06_008_APPROVAL')
+    expect(w.text()).toContain('客户预收')
+    expect(w.text()).toContain('cross_contract')
+    expect(w.text()).toContain('source_version')
 
     await w.setProps({ error: new ApiClientError(0, 'NETWORK_ERROR', '网络异常') })
     await w.find('[data-testid="error-retry"]').trigger('click')
@@ -264,6 +286,57 @@ describe('UI-06 公共组件：If-Match 对照卡、错误码提示与状态标�
 
     await w.setProps({ error: null })
     expect(w.find('[data-testid="fin-error-alert"]').exists()).toBe(false)
+  })
+
+  it('API-06-024 plan-cancel 弹窗：200 取消后发出 done(succeeded=1) 并关闭，提示无后端路由缺陷说明', async () => {
+    const cancelMock = vi.mocked(finApi.cancelPlan)
+    cancelMock.mockReset()
+    cancelMock.mockResolvedValue({ data: { id: U_CLAIM_1, status: 'cancelled', action_code: 'sm0602-1-a02', row_version: 5 }, requestId: 'req-cancel-200' } as never)
+    const w = await mountDialog({
+      kind: 'plan-cancel',
+      resource: 'fin_plan',
+      items: [{ id: U_CLAIM_1, label: '第 1 期 · 50000', rowVersion: 4 }],
+    })
+    expect(w.text()).toContain('active/replaced')
+    expect(w.text()).toContain('06_024_STATE')
+    expect(w.text()).not.toContain('路由缺陷')
+
+    await setFieldValue(w, 0, '合同已签订补充变更 V2 生效，取消原未触发预测')
+    await w.find('[data-testid="action-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(cancelMock).toHaveBeenCalledTimes(1)
+    expect(cancelMock.mock.calls[0]).toEqual([U_CLAIM_1, { reason: '合同已签订补充变更 V2 生效，取消原未触发预测' }, 4, expect.any(String)])
+    expect(w.emitted('done')?.[0]?.[0]).toMatchObject({ succeeded: 1, failed: 0 })
+    expect(w.emitted('update:modelValue')?.at(-1)).toEqual([false])
+    w.unmount()
+  })
+
+  it('API-06-024 plan-cancel 弹窗：409 06_024_GUARD 与 422 06_024_STATE 保留原因草稿且不关闭弹窗', async () => {
+    const cancelMock = vi.mocked(finApi.cancelPlan)
+    cancelMock.mockReset()
+    cancelMock.mockRejectedValueOnce(new ApiClientError(409, '06_024_GUARD', '取消前置未满足', 'req-cancel-409'))
+    const w = await mountDialog({
+      kind: 'plan-cancel',
+      resource: 'fin_plan',
+      items: [{ id: U_CLAIM_1, label: '第 1 期 · 50000', rowVersion: 4 }],
+    })
+    await setFieldValue(w, 0, '尝试取消未生效变更计划')
+    await w.find('[data-testid="action-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(w.emitted('done')?.[0]?.[0]).toMatchObject({ succeeded: 0, failed: 1 })
+    expect(w.emitted('update:modelValue')?.at(-1)).not.toEqual([false])
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-code')).toBe('06_024_GUARD')
+    expect(w.findAll('textarea')[0].element.value).toBe('尝试取消未生效变更计划')
+
+    cancelMock.mockRejectedValueOnce(new ApiClientError(422, '06_024_STATE', 'booked 不可取消', 'req-cancel-422'))
+    await w.find('[data-testid="action-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="fin-error-alert"]').attributes('data-code')).toBe('06_024_STATE')
+    expect(w.find('[data-testid="fin-error-alert"]').text()).not.toContain('路由缺陷')
+    expect(w.findAll('textarea')[0].element.value).toBe('尝试取消未生效变更计划')
+    w.unmount()
   })
 
   it('FinStatusPill 按枚举展示中文状态标签', () => {

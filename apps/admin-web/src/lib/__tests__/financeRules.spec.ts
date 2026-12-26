@@ -497,23 +497,28 @@ describe('UI-06-05 / API-06-007 款项认领规则与幂等口径', () => {
 })
 
 describe('UI-06-06 / API-06-008 分配核销与 API-06-009 反核销规则', () => {
-  it('computeCrossContract 与 uiCrossContract 区分服务端跨合同与客户预收跨合同提示', () => {
+  it('computeCrossContract 与 uiCrossContract 按 D-019 判定跨合同（客户预收抵任意合同均 cross=true）', () => {
     const c1 = computeCrossContract(U1, 3, U2, [U3])
     expect(c1.cross).toBe(true)
     expect(c1.customerAdvance).toBe(false)
     expect(c1.binding).toEqual({ resource: 'fin_allocation', action: 'cross_contract', object_id: U1, source_version: 3 })
 
     const adv = computeCrossContract(U1, 1, null, [U3])
-    expect(adv.cross).toBe(false)
+    expect(adv.cross).toBe(true)
     expect(adv.customerAdvance).toBe(true)
-    expect(adv.binding).toBeNull()
+    expect(adv.binding).toEqual({ resource: 'fin_allocation', action: 'cross_contract', object_id: U1, source_version: 1 })
+
+    const advAuto = computeCrossContract(U1, 2, null, [])
+    expect(advAuto.cross).toBe(true)
+    expect(advAuto.binding).toEqual({ resource: 'fin_allocation', action: 'cross_contract', object_id: U1, source_version: 2 })
 
     const same = computeCrossContract(U1, 2, U2, [U2])
     expect(same.cross).toBe(false)
     expect(same.binding).toBeNull()
 
     expect(uiCrossContract(null, [U3])).toBe(true)
-    expect(uiCrossContract(null, [null])).toBe(false)
+    expect(uiCrossContract(null, [null])).toBe(true)
+    expect(uiCrossContract(null, [])).toBe(true)
     expect(uiCrossContract(U2, [U2])).toBe(false)
     expect(uiCrossContract(U2, [U3])).toBe(true)
   })
@@ -591,6 +596,44 @@ describe('UI-06-06 / API-06-008 分配核销与 API-06-009 反核销规则', () 
       approval_id: '',
     })
     expect(crossMissing.errors.approval_id).toContain('跨合同')
+  })
+
+  it('validateAllocationDraft（D-019）：客户预收 contract_id=NULL 在 auto/manual 下均强制 approval_id 并写入 body', () => {
+    const advAutoBase = {
+      mode: 'auto' as const,
+      claimId: U1,
+      claimRowVersion: 7,
+      claimContractId: null,
+      claimCurrency: 'CNY',
+      claimAvailable: '9000.00',
+      amount: '500',
+      period_id: U3,
+      items: [],
+    }
+    const missingAuto = validateAllocationDraft(advAutoBase)
+    expect(missingAuto.ok).toBe(false)
+    expect(missingAuto.errors.approval_id).toContain('客户预收')
+    expect(missingAuto.body).toBeNull()
+
+    const okAuto = validateAllocationDraft({ ...advAutoBase, approval_id: U2 })
+    expect(okAuto.ok).toBe(true)
+    expect(okAuto.body).toEqual({ period_id: U3, amount: '500.00', approval_id: U2 })
+
+    const advManual = {
+      ...advAutoBase,
+      mode: 'manual' as const,
+      items: [{ ar_id: U4, amount: '500', contract_id: U3, outstanding: '50000.00', currency: 'CNY' }],
+    }
+    expect(validateAllocationDraft({ ...advManual, approval_id: 'not-uuid' }).errors.approval_id).toBeTruthy()
+    expect(validateAllocationDraft({ ...advManual, approval_id: '' }).errors.approval_id).toContain('跨合同')
+    const okManualAdv = validateAllocationDraft({ ...advManual, approval_id: U2 })
+    expect(okManualAdv.ok).toBe(true)
+    expect(okManualAdv.body).toEqual({
+      period_id: U3,
+      amount: '500.00',
+      items: [{ ar_id: U4, amount: '500.00' }],
+      approval_id: U2,
+    })
   })
 
   it('validateReverseDraft 最大可冲额 = 原正向 − 累计已冲；validateEvidenceIds 辅助', () => {

@@ -811,7 +811,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/staff/actions/fin-plan/{id}/{action}",
-            post(finance::transition_plan_book),
+            post(finance::transition_plan),
         )
         .route(
             "/api/v1/staff/actions/fin-bank-account/{id}/{action}",

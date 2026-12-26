@@ -65,7 +65,6 @@ const totalAmount = ref('')
 const manualAmounts = ref<Record<string, string>>({})
 const manualEnabled = ref<Record<string, boolean>>({})
 const approvalId = ref('')
-const ackCustomerAdvanceCross = ref(false)
 const lastSuccessIds = ref<string[]>([])
 const submittedTotal = ref('')
 const remainingAfterAlloc = ref('')
@@ -95,6 +94,10 @@ watch(
     if (props.claimId) void loadContext()
   },
 )
+
+watch(approvalId, () => {
+  if (formError.value) formError.value = ''
+})
 
 async function getPlanCached(planId: string, cache: Map<string, FinRow>): Promise<FinRow | null> {
   if (cache.has(planId)) return cache.get(planId) || null
@@ -335,17 +338,15 @@ const effectiveTotal = computed(() => {
 const remainingUnallocated = computed(() => subDecimal(claimAvailable.value || '0', effectiveTotal.value || '0'))
 const arOutstandingAfterAll = computed(() => subDecimal(sumMatchedOutstanding.value || '0', effectiveTotal.value || '0'))
 
-const uiCross = computed(() => uiCrossContract(claim.value?.contract_id ? strOrEmpty(claim.value.contract_id) : null, involvedArs.value.map((x) => x.contract_id)))
 const serverCrossInfo = computed(() =>
   computeCrossContract(
     props.claimId,
     Number(claim.value?.row_version) || 1,
     claim.value?.contract_id ? strOrEmpty(claim.value.contract_id) : null,
-    mode.value === 'manual'
-      ? manualItems.value.map((i) => i.contract_id)
-      : [claim.value?.contract_id ? strOrEmpty(claim.value.contract_id) : null].filter(Boolean),
+    involvedArs.value.map((x) => x.contract_id),
   ),
 )
+const uiCross = computed(() => serverCrossInfo.value.cross)
 
 const binding = computed(
   () =>
@@ -399,11 +400,7 @@ function openConfirm() {
     return
   }
   if (serverCrossInfo.value.cross && !isUuid(approvalId.value.trim())) {
-    formError.value = '跨合同抵扣须填写合法 UUID 格式的授权审批单号（approval_id）'
-    return
-  }
-  if (!serverCrossInfo.value.cross && uiCross.value && !isUuid(approvalId.value.trim()) && !ackCustomerAdvanceCross.value) {
-    formError.value = '本次属于客户预收跨合同抵扣：请填写授权审批单号，或勾选“已核对授权依据并确认办理”后再确认'
+    formError.value = '跨合同抵扣（含客户预收抵任意合同）须填写已批准的 cross_contract 审批单号（approval_id，合法 UUID）'
     return
   }
   confirmVisible.value = true
@@ -414,22 +411,7 @@ async function submitAllocation() {
   formError.value = ''
   errObj.value = null
   if (!claim.value) return
-  // 组装 Body：服务端仅对 cross=true 消费 approval_id；cross=false 留空不传
-  const bodyItems =
-    mode.value === 'manual'
-      ? involvedArs.value.map((x) => ({ ar_id: x.id, amount: x.amount }))
-      : undefined
   const wantApproval = approvalId.value.trim()
-  const body: { period_id: string; amount: string; items?: Array<{ ar_id: string; amount: string }>; approval_id?: string } = {
-    period_id: periodId.value,
-    amount: normalizeMoney(totalAmount.value),
-    ...(bodyItems && bodyItems.length ? { items: bodyItems } : {}),
-    ...(wantApproval && isUuid(wantApproval) ? { approval_id: wantApproval } : {}),
-  }
-  if (!serverCrossInfo.value.cross && !wantApproval) {
-    // cross=false 且未填审批：不传 approval_id
-  }
-
   const validation = validateAllocationDraft({
     mode: mode.value,
     claimId: props.claimId,
@@ -440,13 +422,22 @@ async function submitAllocation() {
     amount: totalAmount.value,
     period_id: periodId.value,
     items: mode.value === 'manual' ? manualItems.value : [],
-    approval_id: serverCrossInfo.value.cross ? wantApproval : '',
+    approval_id: wantApproval,
   })
-  if (serverCrossInfo.value.cross && (!validation.ok || !validation.body)) {
-    formError.value = validation.errors.approval_id || Object.values(validation.errors)[0] || '分摊参数校验未通过'
+  if (!validation.ok || !validation.body) {
+    const itemIssue = validation.itemErrors.flatMap((e) => Object.values(e))[0]
+    formError.value =
+      validation.errors.approval_id ||
+      validation.errors.amount ||
+      validation.errors.items ||
+      validation.errors.period_id ||
+      itemIssue ||
+      '分摊参数校验未通过'
     confirmVisible.value = false
     return
   }
+  // Body 由 validateAllocationDraft 统一产出：跨合同（含客户预收）必带 approval_id，同合同留空不传
+  const body = validation.body
 
   submitting.value = true
   try {
@@ -462,6 +453,9 @@ async function submitAllocation() {
     await loadContext({ preserveSuccess: true })
   } catch (err) {
     errObj.value = err
+    if (!(err instanceof ApiClientError && err.status === 412)) {
+      confirmVisible.value = false
+    }
     idem.noteOutcome(err)
     if (err instanceof ApiClientError && err.status === 412) {
       await showConflict()
@@ -625,18 +619,15 @@ defineExpose({ reload: loadContext })
           </div>
         </el-card>
 
-        <el-alert v-if="uiCross" type="warning" :closable="false" show-icon title="本次属于跨合同抵扣，须填写授权审批单号" class="mb10" description="客户预收抵合同或认领合同与目标应收合同不同均属跨合同提示范围。服务端对 claim.contract_id 非空且跨合同的分配强制校验 action=cross_contract 审批。" />
+        <el-alert v-if="serverCrossInfo.cross" type="warning" :closable="false" show-icon title="本次属于跨合同抵扣，必须填写已批准的 cross_contract 审批单" class="mb10" data-testid="alloc-cross-approval-alert" description="客户预收（claim.contract_id 为空）核销到任意合同，或认领合同与目标应收合同不同，均属跨合同抵扣。服务端强制校验并一次性消费绑定 resource=fin_allocation、action=cross_contract、object_id=认领ID、source_version=认领当前 row_version 的审批（缺失或不符返回 422 06_008_APPROVAL）。" />
 
         <FinApprovalField
-          v-if="uiCross || serverCrossInfo.cross || approvalId"
+          v-if="serverCrossInfo.cross || approvalId"
           v-model="approvalId"
           :required="serverCrossInfo.cross"
           :binding="binding"
-          extra-tip="同合同正常核销 approval_id 选填（留空不传）；跨合同抵扣按上方提示填写。"
+          extra-tip="跨合同抵扣（含客户预收抵任意合同）approval_id 必填并由服务端一次性消费；同合同正常核销留空不传。"
         />
-        <el-form-item v-if="uiCross && !serverCrossInfo.cross">
-          <el-checkbox v-model="ackCustomerAdvanceCross">客户预收跨合同场景：已核对线下/受控授权依据，确认办理（服务端当前未强制消费该审批字段）</el-checkbox>
-        </el-form-item>
 
         <ul v-if="previewBlockers.length" class="block-list">
           <li v-for="(b, i) in previewBlockers" :key="i">{{ b }}</li>

@@ -332,9 +332,9 @@ export function previewAdjustment(
   }
 }
 
-/** PRODUCT §11.3 UI-06-06 跨合同 UI 提示判据：客户预收（claim.contract_id 为空）抵到任意合同也算跨合同。 */
+/** D-019 / API-06-008 跨合同判据：客户预收（claim.contract_id 为空）核销到任意合同均属跨合同。 */
 export function uiCrossContract(claimContractId: string | null | undefined, targetContractIds: Array<string | null | undefined>): boolean {
-  if (!claimContractId) return targetContractIds.some((c) => Boolean(c))
+  if (!claimContractId) return true
   return targetContractIds.some((c) => c !== claimContractId)
 }
 
@@ -1026,7 +1026,8 @@ export function computeCrossContract(
   customerAdvance: boolean
   binding: { resource: string; action: string; object_id: string; source_version: number } | null
 } {
-  const cross = Boolean(claimContractId) && targetContractIds.some((c) => c !== claimContractId)
+  // D-019：客户预收（claim.contract_id 为空）核销到任意合同均属跨合同，强制 cross_contract 审批。
+  const cross = !claimContractId || targetContractIds.some((c) => c !== claimContractId)
   return {
     cross,
     customerAdvance: !claimContractId,
@@ -1104,7 +1105,7 @@ export function validateAllocationDraft(input: {
   const approval = (input.approval_id || '').trim()
   if (crossInfo.cross) {
     if (!isUuid(approval)) {
-      errors.approval_id = '跨合同抵扣须填写已通过审批单 ID（绑定 action=cross_contract）'
+      errors.approval_id = '跨合同抵扣（含客户预收）须填写已通过审批单 ID（approval_id，绑定 action=cross_contract）'
     }
   } else if (approval && !isUuid(approval)) {
     errors.approval_id = '审批单 ID 格式非法'

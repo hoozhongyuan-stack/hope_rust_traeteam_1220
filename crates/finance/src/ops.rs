@@ -1591,10 +1591,16 @@ pub async fn allocate_claim(
         });
     }
 
-    // 跨合同审批
-    let cross = claim
-        .3
-        .is_some_and(|cid| ar_ctxs.iter().any(|a| a.contract_id != cid));
+    if ar_ctxs.is_empty() {
+        return Err(ApiError::new(422, "06_008_AR_EXCESS", "无可核销应收"));
+    }
+    // 跨合同审批（PRODUCT §11.2.1 核销分配/§11.2 UI）：
+    // claim.contract_id 为空（客户预收）核销到任意合同，或非空核销到不同合同应收，均属跨合同抵扣，
+    // 服务端强制消费 fin_allocation/cross_contract 审批。
+    let cross = match claim.3 {
+        None => true,
+        Some(cid) => ar_ctxs.iter().any(|a| a.contract_id != cid),
+    };
     let (approval_id, reviewer_employee) = if cross {
         let target = TargetObject {
             resource: "fin_allocation",

@@ -308,6 +308,19 @@ function handleBatchCancel() {
   openPlanAction('plan-cancel', selectedPlans.value)
 }
 
+async function onPlanActionDone(summary?: { succeeded?: number; failed?: number }) {
+  selectedPlans.value = []
+  if (!summary || summary.succeeded === undefined || summary.succeeded > 0) {
+    await Promise.all([loadPlans(false), loadTriggers(false)])
+    if (selectedContractId.value.trim() || selectedVersionId.value.trim()) {
+      await loadContractContext()
+    }
+  }
+  if (detailDrawer.value && detailRow.value) {
+    await openDetail(detailResource.value, detailRow.value)
+  }
+}
+
 function buildPlanFilters(): Record<string, string> {
   const f: Record<string, string> = {}
   if (planFilters.version_id.trim()) f.version_id = planFilters.version_id.trim()
@@ -763,7 +776,7 @@ onMounted(async () => {
       :title="actionDialog.title"
       :items="actionDialog.items"
       resource="fin_plan"
-      @done="() => { void loadPlans(false); if (detailDrawer && detailRow) void openDetail('fin_plan', detailRow) }"
+      @done="onPlanActionDone"
     />
   </div>
 </template>

@@ -437,8 +437,8 @@ const failedCount = computed(() => results.value.filter((r) => r.status === 'fai
       type="warning"
       :closable="false"
       show-icon
-      title="取消前提：仅变更/终止已生效时可取消预测，取消后不再触发应收"
-      description="仅 waiting（待触发）计划存在合法取消边 SM0602-1-A02；服务端将独立校验前置条件。"
+      title="取消前提：合同变更已生效或合同已终止，且计划未生成应收"
+      description="仅待触发（waiting）计划可取消（SM0602-1-A02，API-06-024 仅财务主管有权限；已入账 booked 取消返回 422 06_024_STATE）。须存在更高修订号且状态为 active/replaced 的已生效版本（locked/draft 不算已生效），或合同已终止/作废（terminated/void）；已生成应收的计划不可取消（409 06_024_GUARD）。"
       class="mb10"
     />
     <el-alert

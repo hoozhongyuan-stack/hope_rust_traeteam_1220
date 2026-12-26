@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>B4-S1 契约对齐复走报告（API-06-024 / API-06-008，D-019）— 待 05 独立验收</title>
+<style>
+  :root { --ink:#1f2937; --muted:#64748b; --line:#e2e8f0; --bg:#f8fafc; --blue:#1d4ed8; }
+  * { box-sizing:border-box; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color:var(--ink); margin:0; background:var(--bg); line-height:1.6; }
+  header { background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; padding:26px 36px; }
+  header h1 { margin:0 0 8px; font-size:23px; }
+  header p { margin:4px 0; opacity:.9; font-size:14px; }
+  main { max-width:1460px; margin:0 auto; padding:22px 28px 60px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:20px 24px; margin-bottom:20px; box-shadow:0 1px 2px rgba(0,0,0,.03); }
+  h2 { margin:0 0 12px; font-size:18px; color:#0f172a; border-left:4px solid var(--blue); padding-left:10px; }
+  h3 { margin:16px 0 8px; font-size:15px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { border:1px solid var(--line); padding:8px 10px; text-align:left; vertical-align:top; }
+  th { background:#f1f5f9; font-weight:600; }
+  table.kv th { width:220px; }
+  code, .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; word-break:break-all; }
+  pre { margin:0; white-space:pre-wrap; word-break:break-all; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11.5px; }
+  .small { font-size:12px; }
+  .num { font-variant-numeric:tabular-nums; font-weight:600; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:700; margin-right:4px; }
+  .badge.ok { background:#dcfce7; color:#166534; }
+  .badge.warn { background:#fef3c7; color:#92400e; }
+  .badge.err { background:#fee2e2; color:#991b1b; }
+  .note { background:#eff6ff; border:1px solid #bfdbfe; color:#1e3a8a; padding:10px 14px; border-radius:8px; font-size:13px; margin:10px 0; }
+  .warnbox { background:#fffbeb; border:1px solid #fde68a; color:#92400e; padding:10px 14px; border-radius:8px; font-size:13px; margin:10px 0; }
+  .okbox { background:#f0fdf4; border:1px solid #bbf7d0; color:#166534; padding:12px 16px; border-radius:8px; font-size:14px; }
+  .shots { display:grid; grid-template-columns:repeat(auto-fill,minmax(520px,1fr)); gap:16px; }
+  .shot { margin:0; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#fff; }
+  .shot img { width:100%; height:auto; display:block; border-bottom:1px solid var(--line); }
+  .shot figcaption { padding:8px 10px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>B4-S1 契约对齐复走报告：计划取消（API-06-024）与客户预收跨合同审批（API-06-008 / D-019）</h1>
+  <p>分支 <code>b4/frontend</code> · 合并后端 <code>origin/b4/backend</code> <code>e1e667891eb022389b3baf1563f799163ede93b2</code> · 生成时间：2026-12-26 12:05:41 +0800（北京时间）</p>
+  <p>执行：04 多端前端工程师 · 依据：REQ-06、UI-06-01、UI-06-06、SM0602-1-A02、API-06-024、API-06-008、PROJECT D-019 / TECH §18.3、§18.9</p>
+</header>
+<main>
+<section>
+  <h2>1. 结论与验收边界</h2>
+  <div class="okbox">
+    <strong>两条对齐路径在合并 <code>e1e6678</code> 后的真实 hope-api 与浏览器 UI 上全部复走通过（9/9 步骤 pass）。</strong><br/>
+    计划取消 <code>sm0602-1-a02</code> 已正常 200 并刷新列表与详情/触发依据，<code>booked</code> 取消真实返回 422 <code>06_024_STATE</code>，无已生效变更（含 locked 版本）真实返回 409 <code>06_024_GUARD</code>，普通财务真实返回 403 <code>FORBIDDEN</code>；页面“后端路由缺陷”专项说明与 <code>route_gap</code> 分支已全部移除。<br/>
+    客户预收（<code>contract_id=NULL</code>）核销任意合同已强制 <code>approval_id</code>（绑定 <code>fin_allocation</code> / <code>cross_contract</code> / <code>claim_id</code> / 当前 <code>row_version</code>），缺失真实返回 422 <code>06_008_APPROVAL</code>，原仅前端勾选授权的降级路径与复选框已彻底删除。
+  </div>
+  <div class="warnbox"><strong>验收状态声明：</strong>本报告为 <strong>04 实现与自测联调证据</strong>；05 独立验收<strong>尚未执行</strong>，台账状态保持「待验收」（待 05 独立验收），不冒充 05 验收通过。</div>
+</section>
+
+<section>
+  <h2>2. 合并基线、运行环境与本地门禁</h2>
+  <table class="kv"><tr><th style="width:210px">分支与基线</th><td>在 <code>b4/frontend</code>（原前端 <code>3a2c675</code> / 工作区存档 <code>73afbff</code>）上执行 <code>git merge --no-ff origin/b4/backend</code>，仅 <code>docs/PROGRESS.md</code> 文首更新时间冲突并已合并双方内容；未合并 main、未打 tag、未部署。</td></tr><tr><th style="width:210px">后端一致性核验</th><td><code>git diff origin/b4/backend -- apps/api crates migrations</code> 输出为 <strong>0 行</strong>：后端 Rust 源码、测试与迁移文件与 <code>e1e6678</code> 完全一致，04 未改动任何后端业务逻辑，无新增迁移（无需重跑 DDL）。</td></tr><tr><th style="width:210px">后端进程与数据库</th><td>真实 <code>hope-api</code> 以合并后源码重新编译（<code>cargo build -p hope-api</code>，Rust 1.100.1）并按原环境变量重启于 <code>http://127.0.0.1:18184</code>（pid 79791）；PostgreSQL <strong>18.7 (Debian 18.7-1.pgdg13+5)</strong>，隔离库 <code>hope_b4_fe</code>（25 张 <code>fin_*</code> 表）。</td></tr><tr><th style="width:210px">前端访问链路</th><td>浏览器 Chromium 访问 <code>http://localhost:15184</code>（Vite dev，<code>VITE_API_PROXY_TARGET=http://127.0.0.1:18184</code> 同源代理）。全程 <strong>0 次 <code>page.route</code> 拦截、0 个模拟响应</strong>；捕获真实网络请求/响应日志 <strong>436</strong> 条（<code>network-calls.jsonl</code>，口令字段已脱敏为 <code>&lt;redacted&gt;</code>）。</td></tr><tr><th style="width:210px"><code>pnpm -r typecheck</code></th><td>通过（<code>apps/admin-web</code> 与 <code>apps/web</code> 双端 Done）。</td></tr><tr><th style="width:210px"><code>pnpm -r test</code></th><td><code>apps/admin-web</code> <strong>38 文件 / 292 项全部通过</strong>（原 37 文件 / 283 项，净增 1 个视图测试文件与用例）；v8 覆盖率 Lines <strong>99.62%</strong>、Branch <strong>92.59%</strong>、Stmts 99.62%、Funcs 99.64%（均 ≥80% 门槛），其中 <code>financeRules.ts</code> Lines <strong>100%</strong> / Branch 94.36%；<code>apps/web</code> 20 文件 / 188 项全部通过。</td></tr><tr><th style="width:210px"><code>pnpm -r build</code></th><td>通过（<code>apps/admin-web</code> 与 <code>apps/web</code> 均构建成功，含 <code>vue-tsc</code>）。</td></tr><tr><th style="width:210px">文档与基线检查</th><td><code>python3 scripts/ci/check_docs.py</code> 通过；<code>(cd docs/requirements &amp;&amp; sha256sum -c SHA256SUMS.txt)</code> 13/13 OK。</td></tr><tr><th style="width:210px">前端契约对齐改动</th><td>① <code>FinErrorAlert.vue</code>：删除 <code>route_gap</code> 类型、“03 路由缺陷/transition_plan_book”专项分支与 warning 映射；新增 <code>06_024_STATE</code>（仅 waiting 可取消、booked 不可取消）、<code>06_024_GUARD</code>（active/replaced 更高修订或 terminated/void 且无应收，草稿保留）业务提示，补全 <code>06_008_APPROVAL</code> 客户预收强制审批说明。<br/>② <code>FinancePlansView.vue</code>：新增 <code>onPlanActionDone</code>，<code>succeeded&gt;0</code> 时并发刷新 <code>loadPlans(false)</code>（计划）、<code>loadTriggers(false)</code>（触发依据/预测相关列表），已加载合同上下文时刷新 <code>loadContractContext()</code>，清空勾选并刷新已打开详情抽屉（API-06-066）。<br/>③ <code>FinActionDialog.vue</code>：取消提示卡更新为 D-019 口径（active/replaced 或 terminated/void，locked/draft 不算，booked 422 <code>06_024_STATE</code>，已生成应收 409 <code>06_024_GUARD</code>）。<br/>④ <code>financeRules.ts</code>：<code>uiCrossContract</code> 与 <code>computeCrossContract</code> 统一为 <code>!claimContractId || targetContractIds.some(c =&gt; c !== claimContractId)</code>，客户预收恒为跨合同并生成完整 binding。<br/>⑤ <code>ClaimAllocatePanel.vue</code>：删除 <code>ackCustomerAdvanceCross</code> 及“客户预收跨合同场景…确认办理”复选框；<code>uiCross</code> 与 <code>serverCrossInfo</code> 同源；<code>openConfirm</code> 对跨合同（含预收）强制 UUID <code>approval_id</code>；<code>submitAllocation</code> 统一走 <code>validateAllocationDraft</code> 并直接以其产出的 <code>body</code>（跨合同必含 <code>approval_id</code>）提交；非 412 错误关闭确认卡使上方 <code>FinErrorAlert</code> 清晰可见且保留表单草稿；<code>watch(approvalId)</code> 在修改审批号后清理旧的表单校验错误。</td></tr></table>
+</section>
+
+<section>
+  <h2>3. 路径 A：计划取消 API-06-024（sm0602-1-a02）真实 API 结果</h2>
+  <div class="note">测试对象计划 A：<code>01a2b07f-d138-739c-ae7d-4663b41f0739</code>（合同 <code>HT-2026-CXLA-451321</code> / <code>4e559982-12df-42c4-8ede-8d06f65d947f</code>，V1 <code>c952fd44-4277-443c-a4de-db2dc293509f</code>，金额 50000.00，固定日期 2027-03-31）与计划 B：<code>01a2b07f-d862-766b-a86e-b4e94738384a</code>（合同 <code>HT-2026-CXLB-451321</code>，金额 30000.00）均由 <code>fin_lead</code> 在 UI 通过 <code>CreatePlanDialog</code> 调真实 <code>POST /api/v1/staff/receivable-plans</code> 创建为 <code>waiting</code>（HTTP 200 / 200）。合成合同的 <code>ct_contract/ct_version/ct_line</code> 为 SQL 夹具（见第 6 节）。</div>
+  <table>
+    <thead><tr><th>场景</th><th>操作与身份</th><th>真实 HTTP / code</th><th>request_id</th><th>服务端 message 与结果要点</th><th>DB 前后核对</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>A1 无已生效变更</td>
+        <td><code>fin_lead</code> UI 点击「取消」填原因提交</td>
+        <td><span class="badge warn">HTTP 409</span> <code>06_024_GUARD</code></td>
+        <td class="mono">ab6f9c94-bcc3-480f-bdde-b3a691fcbea3</td>
+        <td>仅合同变更已生效或合同终止后可取消待触发计划。弹窗保持打开（<code>True</code>）、原因草稿保留、<code>FinErrorAlert</code> <code>data-code=06_024_GUARD</code>，页面无「路由缺陷」字样。</td>
+        <td>rv 1→1，状态保持 <code>waiting</code></td>
+      </tr>
+      <tr>
+        <td>A2 仅有 locked 高版本</td>
+        <td>SQL 插入 <code>revision=2, state='locked'</code> 版本 <code>858a5a1b-102a-499b-af2c-a42b0e7d0da5</code> 后，<code>fin_lead</code> UI 再次取消</td>
+        <td><span class="badge warn">HTTP 409</span> <code>06_024_GUARD</code></td>
+        <td class="mono">1fe955b4-43f2-45e8-b355-a9bea692ecdd</td>
+        <td>仅合同变更已生效或合同终止后可取消待触发计划。证明 <code>locked/draft</code> 不被当作「已生效变更」。</td>
+        <td>rv 1→1，状态 <code>waiting</code></td>
+      </tr>
+      <tr>
+        <td>A3 V2 生效后取消成功并刷新</td>
+        <td>同一事务将 V1 <code>active→replaced</code>、V2 <code>locked→active</code>（满足部分唯一索引 <code>uq_ct_version_03</code> 每合同单 active 约束）；<code>fin_lead</code> UI 提交取消</td>
+        <td><span class="badge ok">HTTP 200</span> <code>status=cancelled</code></td>
+        <td class="mono">ff1356b3-881c-4d9a-8ae1-39c7ff6e2888</td>
+        <td>返回 <code>data.status="cancelled"</code>、<code>action_code="sm0602-1-a02"</code>、<code>row_version=2</code>；弹窗自动关闭、绿色提示「计划已取消」，列表行状态刷新为<strong>已取消</strong>且该行取消按钮消失（<code>cancelButtonGone=True</code>）；详情抽屉（API-06-066）回读 <code>cancelled</code>。</td>
+        <td><code>waiting</code>(rv 1) → <code>cancelled</code>(rv 2)；<code>fin_receivable</code> 新增数 = <strong>0</strong>；审计 <code>sys_audit.id=01a2b080-ca6e-7016-9cfa-5c790439ff8b</code>（<code>fin_plan.action</code>，result=allow，before <code>waiting</code> → after <code>cancelled</code>，<code>history_id</code> 与之一致）</td>
+      </tr>
+      <tr>
+        <td>A4 booked 计划取消</td>
+        <td><code>fin_lead</code> UI 筛选「已入账（booked）」无取消按钮；对已登录会话内发真实 <code>fetch</code>（CSRF + <code>If-Match: &quot;2&quot;</code> + 幂等键 <code>41349673-269e-4222-8a8e-1b0df8cd55c6</code>）打 <code>POST …/01a2b039-3f9d-7c58-8ed6-40adc721eb1f/sm0602-1-a02</code></td>
+        <td><span class="badge warn">HTTP 422</span> <code>06_024_STATE</code></td>
+        <td class="mono">01a2b082-193b-739c-a31a-ea9419a26277</td>
+        <td>当前状态无适用边。UI 筛选列表取消按钮数 = <strong>0</strong>（行内与批量入口对非 waiting 均不提供）；服务端独立拒绝已入账计划。<code>06_024_STATE</code> 前端 <code>FinErrorAlert</code> 提示由单测断言覆盖。</td>
+        <td>状态保持 <code>booked</code>，rv 2 不变</td>
+      </tr>
+      <tr>
+        <td>A5 普通财务取消</td>
+        <td><code>fin_cashier</code>（仅 <code>finance</code> 角色：有 <code>fin_plan:sm0602-1-a01</code>、无 <code>sm0602-1-a02</code>）UI 无取消按钮；会话内真实 <code>fetch</code>（CSRF + <code>If-Match: &quot;1&quot;</code> + 幂等键 <code>c9fd2807-fcee-4abd-a178-307ff3d93efb</code>）对 waiting 计划 B 调取消</td>
+        <td><span class="badge err">HTTP 403</span> <code>FORBIDDEN</code></td>
+        <td class="mono">01a2b080-8106-7706-8ac6-0d0a4fd2dbf2</td>
+        <td>无权限访问该对象。UI 取消按钮数 = <strong>0</strong>；即使绕过前端直接请求 API，也在 <strong>IAM 权限层 403</strong> 拒绝（未进入状态机/守卫，因计划仍为 waiting）。</td>
+        <td>状态保持 <code>waiting</code>，rv 1 不变</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="small">当前库内复核：计划 A（<code>01a2b07f-d138-739c-ae7d-4663b41f0739</code>）= <code>cancelled rv=2</code>；计划 B（<code>01a2b07f-d862-766b-a86e-b4e94738384a</code>，保留 waiting 供 05 复核）= <code>waiting rv=1</code>。</p>
+</section>
+
+<section>
+  <h2>4. 路径 B：客户预收 approval_id 强制（API-06-008 / D-019）真实 API 结果</h2>
+  <div class="note">测试认领：<code>01a2b045-5eac-7ebf-8cb8-531eca9cc383</code>（客户预收 <code>contract_id=NULL</code>、<code>status=approved</code>、<code>amount=25000.00</code>）；初始已核 <code>allocated=16000.00</code>、可用 <code>9000.00</code>、<code>row_version=5</code>（与截图 <code>advance-01</code> 显示的「已核销 16000 / 可用 9000」一致）。手工目标应收：<code>AR-20261226-125746D7</code>（<code>01a2b039-5655-7449-a5fd-eae795a59c49</code>，合同 C2 <code>32000000-0000-4000-8000-000000000002</code>）——客户预收抵任意合同均属跨合同。</div>
+
+  <h3>4.1 缺审批拦截与服务端强制 422</h3>
+  <table class="kv"><tr><th style="width:210px">UI 警示与必填项</th><td>警示卡 <code>本次属于跨合同抵扣，必须填写已批准的 cross_contract 审批单</code> 可见；<code>approval_id</code> 表单项带必填标识（<code>is-required=True</code>）；绑定 JSON 展示 <code>resource=fin_allocation</code>、<code>action=cross_contract</code>、<code>object_id</code>=认领 ID、<code>source_version</code>=认领当前 <code>row_version</code>。</td></tr><tr><th style="width:210px">降级勾选路径已删除</th><td>页面文本不含「客户预收跨合同场景」「线下/受控授权依据」，降级复选框数 = <strong>0</strong>（<code>fallbackCheckboxPresent=False</code>）。</td></tr><tr><th style="width:210px">UI 缺省拦截不发请求</th><td>未填审批点击「分配核销资金」：<code>formError</code> = 「跨合同抵扣（含客户预收抵任意合同）须填写已批准的 cross_contract 审批单号（approval_id，合法 UUID）」；确认卡未打开（<code>False</code>），捕获到的真实 <code>POST /allocations</code> 请求数 = <strong>0</strong>。</td></tr><tr><th style="width:210px">服务端缺省 approval_id 422</th><td><span class="badge warn">HTTP 422</span> <code>06_008_APPROVAL</code> — message「缺少复核审批单」，<code>request_id=<span class="mono">01a2b082-250e-774a-b482-da270fd35f20</span></code>（<code>If-Match: &quot;5&quot;</code>，请求体仅 <code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;500.00&quot;}</code> 不含 approval_id）。拒绝后认领 <code>allocated</code> 与 <code>row_version</code> 均未变化（<code>claimAllocatedUnchanged=True</code>）。</td></tr></table>
+
+  <h3>4.2 UI 无效审批 422 提示与草稿保留</h3>
+  <table class="kv"><tr><th style="width:210px">真实请求与响应</th><td><code>fin_cashier</code> UI 手工指定目标应收 <code>500.00</code>，填随机不存在审批号 <code>0c260ead-4675-486c-b164-82e9611106b1</code>，经确认卡提交 -> 真实返回 <span class="badge warn">HTTP 422</span> <code>06_008_APPROVAL</code>（「复核审批单不存在」），<code>request_id</code> = <code>000f5e4f-48f2-4a2f-9da6-81b32659b402</code>。</td></tr><tr><th style="width:210px">页面 FinErrorAlert 提示</th><td><pre>核销分配：06_008_APPROVAL（HTTP 422） — 复核审批单不存在
+
+跨合同抵扣（含客户预收 contract_id 为空核销到任意合同）必须提供有效 cross_contract 审批单。审批单校验未通过（缺失、绑定不符、版本变化或已消费均拒绝）：须为当前操作人申请、已批准未消费、非本人复核，且绑定 resource=fin_allocation、action=cross_contract、object_id=认领ID、source_version=认领当前 row_version。
+</pre></td></tr><tr><th style="width:210px">草稿与状态</th><td>金额草稿保留值 = <code>500.00</code>；确认卡关闭以展示错误（<code>True</code>）；认领 <code>allocated</code> 不变，无伪造成功框。</td></tr></table>
+
+  <h3>4.3 有效 cross_contract 审批 200 与一次性消费、精确账务勾稽</h3>
+  <div class="warnbox"><strong>透明披露（审批实例来源）：</strong>B5 自定义审批中心属顺延批次，页面 <code>FinApprovalField</code> 已明示「可通过已有审批接口或受控夹具生成审批实例 ID」。本次有效 <code>approval_id</code> 由受控 SQL 插入 <code>wf_instance</code>（申请人 <code>fin_cashier</code> account <code>20000000-0000-4000-8000-000000000003</code>、复核人 <code>fin_lead</code> account <code>20000000-0000-4000-8000-000000000002</code> 非本人复核、<code>state='approved'</code>），其全部绑定要素与消费校验均由后端 <code>validate_approval</code> 在真实 API 事务内强校验，前端未伪造任何审批通过逻辑。</div>
+  <table class="kv"><tr><th style="width:210px">最终留证轮审批绑定</th><td><code>approval_id=01a2b083-8718-7455-aeb6-37ed5781ace7</code>，<code>resource=fin_allocation</code>、<code>action=cross_contract</code>、<code>object_id=01a2b045-5eac-7ebf-8cb8-531eca9cc383</code>、<code>source_version=6</code>（与提交时认领 <code>row_version</code> 一致）。</td></tr><tr><th style="width:210px">UI 确认卡与提交 200</th><td>确认卡显示「跨合同抵扣」及金额 <code>500.00</code>，提交 <code>If-Match=6</code> 后真实返回 <span class="badge ok">HTTP 200</span> <code>allocation_ids 已返回</code>，<code>request_id=<code>fa42b3e1-5fb2-43c0-960d-aa0aafd4f001</code></code>；<code>allocation_ids=[&quot;01a2b083-889c-7195-a6a4-ba3df8889ee0&quot;]</code>、<code>remaining="8000.00"</code>；<code>allocation-success-box</code> 展示核销单 ID 与剩余额（见截图 <code>advance-04</code>，无遮罩清晰原图）。</td></tr><tr><th style="width:210px">本轮勾稽（b2 留证轮前后）</th><td>认领 <code>allocated</code>：16500 → <strong>17000</strong>（+500.00），可用 8500.00 → <strong>8000.00</strong>，<code>row_version</code> 6 → 7；目标应收 <code>AR-20261226-125746D7</code> 未收 49500 → <strong>49000</strong>（-500.00）。落账 <code>fin_allocation</code> 编号 <code>AL-20261226-161BDAC9</code>、金额 <code>500.00</code>、<code>approval_id</code> 与 <code>reviewer_id</code>（主管员工 <code>10000000-0000-4000-8000-000000000002</code>）均正确写入。</td></tr><tr><th style="width:210px">审批一次性消费与防重放</th><td>审批实例 <code>consumed_at=2026-12-26T12:02:19.925654+08:00</code>（与核销落账时间 <code>booked_at</code> 同事务精确一致）、<code>consumed_by=20000000-0000-4000-8000-000000000003</code>。再次不带审批提交 -> 422 <code>06_008_APPROVAL</code>（request_id <code>01a2b083-8bd1-70e4-a93e-99786082185e</code>）；带原已消费审批单再次提交 -> 422 <code>06_008_APPROVAL</code>（request_id <code>01a2b083-8be6-7048-8251-5a26c8c7e703</code>，服务端 message「审批期间原单已变更，需重新送审」——因本次核销已推进认领 row_version，版本绑定校验先行拦截；且 <code>consumed_at</code> 已非空，原单不可再用）。</td></tr></table>
+  <h3>4.4 全程认领账务链（初始 → 两笔真实核销 → 当前，含首轮重拍说明）</h3>
+  <p class="small">首轮 b2 截图因 v-loading 遮罩未散重拍一次；两轮有效核销各 500.00 均真实落库、各自绑定当时 row_version 的独立审批并一次性消费。初始 allocated=16000.00（可用 9000.00，rv=5）→ 第1笔后 16500.00（可用 8500.00，rv=6，对应首轮 request_id=1be0324b-4134-4249-99b5-4a925e4a3d9a）→ 第2笔后 17000.00（可用 8000.00，rv=7，对应留证轮 request_id=fa42b3e1-5fb2-43c0-960d-aa0aafd4f001）；目标 AR 未收 50000.00→49500.00→49000.00，精确勾稽。首轮无效审批 422 request_id=66c8a07d-a39c-4f74-a2cf-32059a30159e 亦保留在 network-calls.jsonl。</p>
+  <table>
+    <thead><tr><th>笔序</th><th>核销单 allocation_no / id</th><th>金额</th><th>消费的 approval_id / 绑定 source_version</th><th>落账 booked_at / 审批消费 consumed_at</th></tr></thead>
+    <tbody><tr><td>1</td><td><code>AL-20261226-59F74D0A</code><br/><span class="mono small">01a2b082-d5ea-75fc-b5a9-68bfd2d4a782</span></td><td class="num">500.00</td><td class="mono small">01a2b082-d49b-7e0d-ab6a-0f0ba7b8b5f8<br/>source_version=5</td><td class="small">2026-12-26T12:01:34.17934+08:00<br/>consumed_at=<strong>2026-12-26T12:01:34.17934+08:00</strong></td></tr><tr><td>2</td><td><code>AL-20261226-161BDAC9</code><br/><span class="mono small">01a2b083-889c-7195-a6a4-ba3df8889ee0</span></td><td class="num">500.00</td><td class="mono small">01a2b083-8718-7455-aeb6-37ed5781ace7<br/>source_version=6</td><td class="small">2026-12-26T12:02:19.925654+08:00<br/>consumed_at=<strong>2026-12-26T12:02:19.925654+08:00</strong></td></tr></tbody>
+  </table>
+  <p class="small">勾稽汇总：认领初始 <code>allocated=16000.00</code>（可用 9000.00）+ 第 1 笔 500.00 + 第 2 笔 500.00 = <strong>17000.00</strong>，可用 <code>25000 − 17000 = 8000.00</code>；目标应收 <code>AR-20261226-125746D7</code> 未收从 <code>50000.00</code> 经 49500.00 降至 <strong>49000.00</strong>，与当前 DB 实时值一致。</p>
+</section>
+
+<section>
+  <h2>5. 单元测试覆盖（本轮新增/更新）</h2>
+  <table>
+    <thead><tr><th>测试文件</th><th>覆盖要点</th></tr></thead>
+    <tbody>
+      <tr><td><code>src/lib/__tests__/financeRules.spec.ts</code></td><td><code>computeCrossContract</code>/<code>uiCrossContract</code> 客户预收（含空目标列表）均 cross=true 且产出完整 binding；<code>validateAllocationDraft</code> 在客户预收 auto/manual 下缺 <code>approval_id</code> 报错、补合法 UUID 后 <code>body.approval_id</code> 正确携带（financeRules.ts 行覆盖 100%）。</td></tr>
+      <tr><td><code>src/components/finance/__tests__/claimAllocatePanel.spec.ts</code></td><td>①客户预收缺审批拦截且无降级复选框、0 次 allocateClaim 调用；②填合法审批号后提交 body 含 <code>approval_id</code> 且 If-Match=row_version、成功框保留；③后端 422 <code>06_008_APPROVAL</code> 时 <code>FinErrorAlert</code> 显示真实 code/request_id/审批提示、确认卡关闭、金额草稿保留，更换审批号重试可成功且幂等键已轮换；④同合同非预收核销不传 <code>approval_id</code>。</td></tr>
+      <tr><td><code>src/components/finance/__tests__/financeComponents.spec.ts</code></td><td><code>FinErrorAlert</code> 不再产生 <code>route_gap</code> 或「路由缺陷」文案，覆盖 <code>06_024_STATE</code>、<code>06_024_GUARD</code>、403 forbidden、<code>06_008_APPROVAL</code> hint；<code>FinActionDialog</code> plan-cancel 200 发出 <code>done(succeeded=1)</code> 并关闭，409/422 保留原因草稿且不关闭。</td></tr>
+      <tr><td><code>src/views/finance/__tests__/financePlansView.spec.ts</code>（新增）</td><td>挂载 <code>FinancePlansView</code> 验证 <code>sm0602-1-a02</code> 取消 200 后刷新计划列表、触发依据列表、合同上下文与详情抽屉且已取消行取消按钮消失；409 <code>06_024_GUARD</code> 保留草稿且不伪造刷新；无 <code>API-06-024</code> 权限的普通角色无行内取消按钮且批量取消禁用。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>6. SQL 夹具透明披露清单（共 10 条写入记录）</h2>
+  <p class="small">以下 SQL 仅用于准备后端契约前置数据，<strong>不替代被测业务写操作</strong>：合同/版本/标的来自 B3 模块（本批不重建合同签约生效链），故克隆客户 C1 合同元数据构造独立合成合同 <code>HT-2026-CXLA-451321</code>、<code>HT-2026-CXLB-451321</code> 并用 SQL 推进 V2 版本 <code>locked → active</code> 状态以精确触发 409/409/200 三种前置；<code>wf_instance</code> 审批实例为 B5 顺延批次的受控凭据夹具（全部绑定/版本/消费由真实后端强校验）。计划创建、取消、分配核销均走真实 API/UI。完整未截断 SQL 与执行结果见 <code>sql-fixtures.jsonl</code>。</p>
+  <table>
+    <thead><tr><th style="width:170px">时间(UTC)</th><th style="width:280px">用途说明</th><th>SQL（长文本截断展示，全文见 sql-fixtures.jsonl）</th><th style="width:110px">返回</th></tr></thead>
+    <tbody><tr><td class="mono small">2026-12-26T03:57:31.409Z</td><td>创建合成合同A（克隆 C1 主体/客户/部门/负责人等元数据）</td><td class="mono small"><pre>INSERT INTO ct_contract (id,contract_no,entity_id,customer_id,contact_id,opportunity_id,owner_id,dept_id,parent_id,relation,title,kind,source,currency,active_revision,sign_state,legal_state,delivery_state,signed_on,effective_at,ended_at,archived_at,created_at,updated_at,row_version) SELECT &#x27;4e559982-12df-42c4-8ede-8d06f65d947f&#x27; AS id, &#x27;HT-2026-CXLA-451321&#x27; AS contract_no, entity_id, customer_id, contact_id, opportunity_id, owner_id, dept_id, parent_id, relation, &#x27;B4-S1契约对齐走查合成合同A&#x27; AS title, kind, source, &#x27;CNY&#x27; AS currency, 1 AS active_revision, &#x27;signed&#x27; AS sign_state, &#x27;active&#x27; AS legal_state, delivery_state, signed_on, effective_at, ended_at, archived_at, now() AS created_at, now() AS updated_at, 1 AS row_version FROM ct_contract WHERE id=&#x27;32000000-0000-4000-8000-000000000001&#x27; RETURNING id</pre></td><td class="mono small">4e559982-12df-42c4-8ede-8d06f65d947f</td></tr><tr><td class="mono small">2026-12-26T03:57:31.498Z</td><td>创建合同A的 V1 active 版本（含单期 payment_terms）</td><td class="mono small"><pre>INSERT INTO ct_version (id,contract_id,revision,prior_id,template_id,author_id,parties,valid_from,valid_until,effective_rule,requirements,payment_terms,service_terms,fixed_amount,estimated_amount,net_amount,tax,discount,approval_id,signed_file_id,state,effective_at,created_at,updated_at,row_version) SELECT &#x27;c952fd44-4277-443c-a4de-db2dc293509f&#x27; AS id, &#x27;4e559982-12df-42c4-8ede-8d06f65d947f&#x27; AS contract_id, 1 AS revision, NULL AS prior_id, template_id, &#x27;10000000-0000-4000-8000-000000000002&#x27; AS author_id, parties, valid_from, valid_until, effective_rule, requirements, &#x27;{&quot;items&quot;:[{&quot;installment&quot;:1,&quot;amount&quot;:&quot;50000.00&quot;,&quot;trigger&quot;:&quot;fixed_date&quot;,&quot;fixed_on&quot;:&quot;2027-03-31&quot;,&quot;term_days&quot;:30}]}&#x27;::jsonb AS payment_terms, service_terms, 50000.00 AS fixed_amount, 50000.00 AS estimated_amount, 50000.00 AS net_amount, 0 AS tax, 0 AS discount, approval_id, signed_file_id, &#x27;active&#x27; AS state, now() AS effective_at …（截断展示，完整 SQL 见 sql-fixtures.jsonl）</pre></td><td class="mono small">c952fd44-4277-443c-a4de-db2dc293509f</td></tr><tr><td class="mono small">2026-12-26T03:57:31.583Z</td><td>创建合同A V1 的非浮动 ct_line 使基数=50000.00</td><td class="mono small"><pre>INSERT INTO ct_line (id,version_id,line_no,stable_key,quote_line_id,product_id,edition_id,title,pricing,unit,qty,unit_price,max_qty,discount,tax_rate,tax,amount,gift,work_scope,due_on,created_at,updated_at,row_version) SELECT &#x27;dfb592b4-be19-401e-a101-f2595e92465d&#x27; AS id, &#x27;c952fd44-4277-443c-a4de-db2dc293509f&#x27; AS version_id, 1 AS line_no, &#x27;d695fc6e-dbf6-4ca7-b7d1-3026d476a93c&#x27; AS stable_key, quote_line_id, product_id, edition_id, &#x27;软件许可固定费用（对齐走查合成）&#x27; AS title, &#x27;fixed&#x27; AS pricing, unit, 1 AS qty, 50000.00 AS unit_price, max_qty, 0 AS discount, 0 AS tax_rate, 0 AS tax, 50000.00 AS amount, false AS gift, work_scope, due_on, now() AS created_at, now() AS updated_at, 1 AS row_version FROM ct_line WHERE id=&#x27;35000000-0000-4000-8000-000000000101&#x27; RETURNING id</pre></td><td class="mono small">dfb592b4-be19-401e-a101-f2595e92465d</td></tr><tr><td class="mono small">2026-12-26T03:57:31.673Z</td><td>创建合成合同B（克隆 C1 主体/客户/部门/负责人等元数据）</td><td class="mono small"><pre>INSERT INTO ct_contract (id,contract_no,entity_id,customer_id,contact_id,opportunity_id,owner_id,dept_id,parent_id,relation,title,kind,source,currency,active_revision,sign_state,legal_state,delivery_state,signed_on,effective_at,ended_at,archived_at,created_at,updated_at,row_version) SELECT &#x27;2947b23d-5b29-4a7d-9f06-2a6879c9bf0d&#x27; AS id, &#x27;HT-2026-CXLB-451321&#x27; AS contract_no, entity_id, customer_id, contact_id, opportunity_id, owner_id, dept_id, parent_id, relation, &#x27;B4-S1契约对齐走查合成合同B&#x27; AS title, kind, source, &#x27;CNY&#x27; AS currency, 1 AS active_revision, &#x27;signed&#x27; AS sign_state, &#x27;active&#x27; AS legal_state, delivery_state, signed_on, effective_at, ended_at, archived_at, now() AS created_at, now() AS updated_at, 1 AS row_version FROM ct_contract WHERE id=&#x27;32000000-0000-4000-8000-000000000001&#x27; RETURNING id</pre></td><td class="mono small">2947b23d-5b29-4a7d-9f06-2a6879c9bf0d</td></tr><tr><td class="mono small">2026-12-26T03:57:31.757Z</td><td>创建合同B的 V1 active 版本（含单期 payment_terms）</td><td class="mono small"><pre>INSERT INTO ct_version (id,contract_id,revision,prior_id,template_id,author_id,parties,valid_from,valid_until,effective_rule,requirements,payment_terms,service_terms,fixed_amount,estimated_amount,net_amount,tax,discount,approval_id,signed_file_id,state,effective_at,created_at,updated_at,row_version) SELECT &#x27;2334aad9-70b3-48be-912c-306a913e9e2f&#x27; AS id, &#x27;2947b23d-5b29-4a7d-9f06-2a6879c9bf0d&#x27; AS contract_id, 1 AS revision, NULL AS prior_id, template_id, &#x27;10000000-0000-4000-8000-000000000002&#x27; AS author_id, parties, valid_from, valid_until, effective_rule, requirements, &#x27;{&quot;items&quot;:[{&quot;installment&quot;:1,&quot;amount&quot;:&quot;30000.00&quot;,&quot;trigger&quot;:&quot;fixed_date&quot;,&quot;fixed_on&quot;:&quot;2027-04-30&quot;,&quot;term_days&quot;:30}]}&#x27;::jsonb AS payment_terms, service_terms, 30000.00 AS fixed_amount, 30000.00 AS estimated_amount, 30000.00 AS net_amount, 0 AS tax, 0 AS discount, approval_id, signed_file_id, &#x27;active&#x27; AS state, now() AS effective_at …（截断展示，完整 SQL 见 sql-fixtures.jsonl）</pre></td><td class="mono small">2334aad9-70b3-48be-912c-306a913e9e2f</td></tr><tr><td class="mono small">2026-12-26T03:57:31.841Z</td><td>创建合同B V1 的非浮动 ct_line 使基数=30000.00</td><td class="mono small"><pre>INSERT INTO ct_line (id,version_id,line_no,stable_key,quote_line_id,product_id,edition_id,title,pricing,unit,qty,unit_price,max_qty,discount,tax_rate,tax,amount,gift,work_scope,due_on,created_at,updated_at,row_version) SELECT &#x27;ff9e5432-6bcf-455e-b183-84b2d7cf4201&#x27; AS id, &#x27;2334aad9-70b3-48be-912c-306a913e9e2f&#x27; AS version_id, 1 AS line_no, &#x27;4dd5f97f-32cd-49c6-b230-7ec8c0da1a00&#x27; AS stable_key, quote_line_id, product_id, edition_id, &#x27;软件许可固定费用（对齐走查合成）&#x27; AS title, &#x27;fixed&#x27; AS pricing, unit, 1 AS qty, 30000.00 AS unit_price, max_qty, 0 AS discount, 0 AS tax_rate, 0 AS tax, 30000.00 AS amount, false AS gift, work_scope, due_on, now() AS created_at, now() AS updated_at, 1 AS row_version FROM ct_line WHERE id=&#x27;35000000-0000-4000-8000-000000000101&#x27; RETURNING id</pre></td><td class="mono small">ff9e5432-6bcf-455e-b183-84b2d7cf4201</td></tr><tr><td class="mono small">2026-12-26T03:58:26.321Z</td><td>插入 revision=2 但 state=locked 的版本（验证 locked 不算已生效变更）</td><td class="mono small"><pre>INSERT INTO ct_version (id,contract_id,revision,prior_id,template_id,author_id,parties,valid_from,valid_until,effective_rule,requirements,payment_terms,service_terms,fixed_amount,estimated_amount,net_amount,tax,discount,approval_id,signed_file_id,state,effective_at,created_at,updated_at,row_version) SELECT &#x27;858a5a1b-102a-499b-af2c-a42b0e7d0da5&#x27; AS id, &#x27;4e559982-12df-42c4-8ede-8d06f65d947f&#x27; AS contract_id, 2 AS revision, &#x27;c952fd44-4277-443c-a4de-db2dc293509f&#x27; AS prior_id, template_id, &#x27;10000000-0000-4000-8000-000000000002&#x27; AS author_id, parties, valid_from, valid_until, effective_rule, requirements, payment_terms, service_terms, fixed_amount, estimated_amount, net_amount, tax, discount, approval_id, signed_file_id, &#x27;locked&#x27; AS state, NULL AS effective_at, now() AS created_at, now() AS updated_at, 1 AS row_version FROM ct_version WHERE id=&#x27;c952fd44-4277-443c-a4de-db2dc293509f&#x27; RETURNING id</pre></td><td class="mono small">858a5a1b-102a-499b-af2c-a42b0e7d0da5</td></tr><tr><td class="mono small">2026-12-26T03:59:17.174Z</td><td>同一事务将原 V1 active-&gt;replaced、V2 locked-&gt;active（满足单 active 版本唯一约束）并同步合同 active_revision=2 后执行真实 UI 取消</td><td class="mono small"><pre>
+    BEGIN;
+    UPDATE ct_version SET state=&#x27;replaced&#x27;, updated_at=now(), row_version=row_version+1 WHERE id=&#x27;c952fd44-4277-443c-a4de-db2dc293509f&#x27;;
+    UPDATE ct_version SET state=&#x27;active&#x27;, effective_at=now(), updated_at=now(), row_version=row_version+1 WHERE id=&#x27;858a5a1b-102a-499b-af2c-a42b0e7d0da5&#x27;;
+    UPDATE ct_contract SET active_revision=2, updated_at=now(), row_version=row_version+1 WHERE id=&#x27;4e559982-12df-42c4-8ede-8d06f65d947f&#x27;;
+    COMMIT;
+  </pre></td><td class="mono small"></td></tr><tr><td class="mono small">2026-12-26T04:01:33.855Z</td><td>生成已批准 cross_contract 审批实例（审批中心 B5 顺延，按既有受控 SQL 夹具提供 wf_instance）</td><td class="mono small"><pre>
+      INSERT INTO wf_instance (number, resource, object_id, action, source_version, applicant_id, decided_by, decided_at, state, submitted_at)
+      VALUES (&#x27;WF-ADV-D19-&#x27; || upper(substr(md5(random()::text), 1, 8)), &#x27;fin_allocation&#x27;, &#x27;01a2b045-5eac-7ebf-8cb8-531eca9cc383&#x27;, &#x27;cross_contract&#x27;, 5, &#x27;20000000-0000-4000-8000-000000000003&#x27;, &#x27;20000000-0000-4000-8000-000000000002&#x27;, now(), &#x27;approved&#x27;, now())
+      RETURNING id
+    </pre></td><td class="mono small">01a2b082-d49b-7e0d-ab6a-0f0ba7b8b5f8</td></tr><tr><td class="mono small">2026-12-26T04:02:19.547Z</td><td>生成已批准 cross_contract 审批实例（审批中心 B5 顺延，按既有受控 SQL 夹具提供 wf_instance）</td><td class="mono small"><pre>
+      INSERT INTO wf_instance (number, resource, object_id, action, source_version, applicant_id, decided_by, decided_at, state, submitted_at)
+      VALUES (&#x27;WF-ADV-D19-&#x27; || upper(substr(md5(random()::text), 1, 8)), &#x27;fin_allocation&#x27;, &#x27;01a2b045-5eac-7ebf-8cb8-531eca9cc383&#x27;, &#x27;cross_contract&#x27;, 6, &#x27;20000000-0000-4000-8000-000000000003&#x27;, &#x27;20000000-0000-4000-8000-000000000002&#x27;, now(), &#x27;approved&#x27;, now())
+      RETURNING id
+    </pre></td><td class="mono small">01a2b083-8718-7455-aeb6-37ed5781ace7</td></tr></tbody>
+  </table>
+</section>
+
+<section>
+  <h2>7. 截图证据画廊（15 张，点击看原图）</h2>
+  <div class="shots">
+    <figure class="shot"><a href="advance-01-missing-approval-ui-block-no-checkbox.png" target="_blank"><img src="advance-01-missing-approval-ui-block-no-checkbox.png" alt="B1：客户预收缺 approval_id 前端拦截（formError 指明 cross_contract），* 必填审批框、页面无任何勾选降级复选框、0 次 POST" loading="lazy"/></a><figcaption><code>advance-01-missing-approval-ui-block-no-checkbox.png</code><br/>B1：客户预收缺 approval_id 前端拦截（formError 指明 cross_contract），* 必填审批框、页面无任何勾选降级复选框、0 次 POST</figcaption></figure><figure class="shot"><a href="advance-01b-approval-field-and-alert.png" target="_blank"><img src="advance-01b-approval-field-and-alert.png" alt="B1（视口局部）：跨合同强制审批警示卡与 approval_id 必填项（无降级勾选框）" loading="lazy"/></a><figcaption><code>advance-01b-approval-field-and-alert.png</code><br/>B1（视口局部）：跨合同强制审批警示卡与 approval_id 必填项（无降级勾选框）</figcaption></figure><figure class="shot"><a href="advance-02-ui-422-approval-error.png" target="_blank"><img src="advance-02-ui-422-approval-error.png" alt="B2：UI 填不存在的审批号提交，服务端真实返回 422 06_008_APPROVAL，FinErrorAlert 显示提示与 request_id，草稿保留" loading="lazy"/></a><figcaption><code>advance-02-ui-422-approval-error.png</code><br/>B2：UI 填不存在的审批号提交，服务端真实返回 422 06_008_APPROVAL，FinErrorAlert 显示提示与 request_id，草稿保留</figcaption></figure><figure class="shot"><a href="advance-03-confirm-card-with-approval.png" target="_blank"><img src="advance-03-confirm-card-with-approval.png" alt="B2：填入绑定当前 row_version 的有效审批后确认卡（跨合同抵扣 500.00，绑定要素 resource/action/object_id/source_version）" loading="lazy"/></a><figcaption><code>advance-03-confirm-card-with-approval.png</code><br/>B2：填入绑定当前 row_version 的有效审批后确认卡（跨合同抵扣 500.00，绑定要素 resource/action/object_id/source_version）</figcaption></figure><figure class="shot"><a href="advance-04-advance-200-success.png" target="_blank"><img src="advance-04-advance-200-success.png" alt="B2（最终留证轮）：有效审批真实返回 200，allocation-success-box 展示核销单 ID 与剩余 8000.00，认领可用实时刷新" loading="lazy"/></a><figcaption><code>advance-04-advance-200-success.png</code><br/>B2（最终留证轮）：有效审批真实返回 200，allocation-success-box 展示核销单 ID 与剩余 8000.00，认领可用实时刷新</figcaption></figure><figure class="shot"><a href="advance-05-ledger-row-with-allocation.png" target="_blank"><img src="advance-05-ledger-row-with-allocation.png" alt="B2：下方资金核销单台账刷新出新正向核销记录" loading="lazy"/></a><figcaption><code>advance-05-ledger-row-with-allocation.png</code><br/>B2：下方资金核销单台账刷新出新正向核销记录</figcaption></figure><figure class="shot"><a href="cancel-00a-create-plan-A-form.png" target="_blank"><img src="cancel-00a-create-plan-A-form.png" alt="UI 建立合成合同 A 分期收款计划表单（50000.00，基数差额 0）" loading="lazy"/></a><figcaption><code>cancel-00a-create-plan-A-form.png</code><br/>UI 建立合成合同 A 分期收款计划表单（50000.00，基数差额 0）</figcaption></figure><figure class="shot"><a href="cancel-00b-create-plan-B-form.png" target="_blank"><img src="cancel-00b-create-plan-B-form.png" alt="UI 建立合成合同 B 分期收款计划表单（30000.00，供普通财务 403 测试）" loading="lazy"/></a><figcaption><code>cancel-00b-create-plan-B-form.png</code><br/>UI 建立合成合同 B 分期收款计划表单（30000.00，供普通财务 403 测试）</figcaption></figure><figure class="shot"><a href="cancel-01-guard-409-no-change.png" target="_blank"><img src="cancel-01-guard-409-no-change.png" alt="A1：无已生效变更真实 UI 取消返回 409 06_024_GUARD，原因草稿保留、弹窗未关、无“路由缺陷”说明" loading="lazy"/></a><figcaption><code>cancel-01-guard-409-no-change.png</code><br/>A1：无已生效变更真实 UI 取消返回 409 06_024_GUARD，原因草稿保留、弹窗未关、无“路由缺陷”说明</figcaption></figure><figure class="shot"><a href="cancel-02-locked-v2-409.png" target="_blank"><img src="cancel-02-locked-v2-409.png" alt="A2：V2 为 locked（未生效）仍返回 409 06_024_GUARD" loading="lazy"/></a><figcaption><code>cancel-02-locked-v2-409.png</code><br/>A2：V2 为 locked（未生效）仍返回 409 06_024_GUARD</figcaption></figure><figure class="shot"><a href="cancel-03-200-cancelled-list-refreshed.png" target="_blank"><img src="cancel-03-200-cancelled-list-refreshed.png" alt="A3：取消 200 后弹窗自动关闭、ElMessage“计划已取消”、列表刷新为“已取消”、取消按钮消失" loading="lazy"/></a><figcaption><code>cancel-03-200-cancelled-list-refreshed.png</code><br/>A3：取消 200 后弹窗自动关闭、ElMessage“计划已取消”、列表刷新为“已取消”、取消按钮消失</figcaption></figure><figure class="shot"><a href="cancel-03a-detail-before-cancel-waiting.png" target="_blank"><img src="cancel-03a-detail-before-cancel-waiting.png" alt="A3 前：取消前详情抽屉（API-06-066）显示 waiting" loading="lazy"/></a><figcaption><code>cancel-03a-detail-before-cancel-waiting.png</code><br/>A3 前：取消前详情抽屉（API-06-066）显示 waiting</figcaption></figure><figure class="shot"><a href="cancel-04-detail-drawer-cancelled.png" target="_blank"><img src="cancel-04-detail-drawer-cancelled.png" alt="A3 后：详情抽屉（API-06-066）回读最新状态 cancelled、row_version=2" loading="lazy"/></a><figcaption><code>cancel-04-detail-drawer-cancelled.png</code><br/>A3 后：详情抽屉（API-06-066）回读最新状态 cancelled、row_version=2</figcaption></figure><figure class="shot"><a href="cancel-05-booked-rows-no-cancel-btn.png" target="_blank"><img src="cancel-05-booked-rows-no-cancel-btn.png" alt="A4：筛选 booked（已入账）列表无任何取消按钮（服务端另经真实 fetch 验证 422 06_024_STATE）" loading="lazy"/></a><figcaption><code>cancel-05-booked-rows-no-cancel-btn.png</code><br/>A4：筛选 booked（已入账）列表无任何取消按钮（服务端另经真实 fetch 验证 422 06_024_STATE）</figcaption></figure><figure class="shot"><a href="cancel-06-cashier-no-cancel-permission.png" target="_blank"><img src="cancel-06-cashier-no-cancel-permission.png" alt="A5：普通财务 fin_cashier 在 waiting 计划上无取消按钮、批量取消禁用（API 另验证 403）" loading="lazy"/></a><figcaption><code>cancel-06-cashier-no-cancel-permission.png</code><br/>A5：普通财务 fin_cashier 在 waiting 计划上无取消按钮、批量取消禁用（API 另验证 403）</figcaption></figure>
+  </div>
+</section>
+
+<section>
+  <h2>8. 可核验文件索引</h2>
+  <ul>
+    <li><code>alignment-summary.json</code>：结构化结果与勾稽摘要</li>
+    <li><code>walkthrough-results.json</code>：9 个步骤的原始断言结果（全部 status=pass）</li>
+    <li><code>network-calls.jsonl</code>：浏览器真实网络请求/响应记录（436 条，含 method/url/status/code/request_id/If-Match/Idempotency-Key，无 page.route）</li>
+    <li><code>sql-fixtures.jsonl</code>：全部 SQL 夹具语句、用途与时间戳（10 条）</li>
+    <li><code>e2e-b4-s1-align.mjs</code>：可复跑走查脚本副本（仓库内路径 <code>apps/admin-web/scripts/e2e-b4-s1-align.mjs</code>）</li>
+    <li>跨沙箱共享证据目录（供 05 直接读取）：<code>/home/trae/b4-s1-align-evidence/</code></li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

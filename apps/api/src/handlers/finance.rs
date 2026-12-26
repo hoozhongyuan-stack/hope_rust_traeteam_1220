@@ -700,8 +700,8 @@ pub async fn transition_period(
     Ok(ApiOk::new(&req_id, data))
 }
 
-/// API-06-023 分期收款计划 · 入账（SM0602-1-A01）。
-pub async fn transition_plan_book(
+/// API-06-023/024 分期收款计划 · 入账（SM0602-1-A01）/ 取消（SM0602-1-A02）。
+pub async fn transition_plan(
     State(state): State<AppState>,
     ctx: RequestCtx,
     headers: HeaderMap,
@@ -712,10 +712,10 @@ pub async fn transition_plan_book(
     let req_id = ctx.request_id;
     let act = action_code.to_ascii_lowercase();
     authorize_existing(&state, &req_id, &principal, "fin_plan", id, &act).await?;
-    if act != "sm0602-1-a01" {
+    if !matches!(act.as_str(), "sm0602-1-a01" | "sm0602-1-a02") {
         return Err(api_err(
             &req_id,
-            ApiError::state_conflict("06_023_STATE", "当前状态无适用边"),
+            ApiError::state_conflict("06_023_STATE", "未知动作编码"),
         ));
     }
     let action = format!("fin_plan.transition:{act}");
@@ -727,69 +727,36 @@ pub async fn transition_plan_book(
         WriteStart::Tx(tx) => tx,
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
-    let data = svc_try!(
-        state,
-        tx,
-        req_id,
-        principal,
-        &action,
-        "fin_plan",
-        Some(id),
-        hope_finance::service::action_plan_book(&mut tx, &wctx, id, if_match(&headers), &body)
+    let data = match act.as_str() {
+        "sm0602-1-a01" => svc_try!(
+            state,
+            tx,
+            req_id,
+            principal,
+            &action,
+            "fin_plan",
+            Some(id),
+            hope_finance::service::action_plan_book(&mut tx, &wctx, id, if_match(&headers), &body)
+                .await
+        ),
+        _ => svc_try!(
+            state,
+            tx,
+            req_id,
+            principal,
+            &action,
+            "fin_plan",
+            Some(id),
+            hope_finance::service::action_plan_cancel(
+                &mut tx,
+                &wctx,
+                id,
+                if_match(&headers),
+                &body
+            )
             .await
-    );
-    finish_write_snapshot(
-        &state,
-        tx,
-        &principal,
-        &action,
-        &headers,
-        ("fin_plan", id),
-        Some(&data),
-    )
-    .await
-    .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
-}
-
-/// API-06-024 分期收款计划 · 取消（SM0602-1-A02）。
-pub async fn transition_plan_cancel(
-    State(state): State<AppState>,
-    ctx: RequestCtx,
-    headers: HeaderMap,
-    Auth(principal): Auth,
-    Path((id, action_code)): Path<(Uuid, String)>,
-    ApiJson(body): ApiJson<ActionReq>,
-) -> ApiResult {
-    let req_id = ctx.request_id;
-    let act = action_code.to_ascii_lowercase();
-    authorize_existing(&state, &req_id, &principal, "fin_plan", id, &act).await?;
-    if act != "sm0602-1-a02" {
-        return Err(api_err(
-            &req_id,
-            ApiError::state_conflict("06_024_STATE", "当前状态无适用边"),
-        ));
-    }
-    let action = format!("fin_plan.transition:{act}");
-    let mut tx = match start_write(&state, &principal, &action, &headers, &body)
-        .await
-        .map_err(|e| api_err(&req_id, e))?
-    {
-        WriteStart::Replay(v) => return Ok(ApiOk::new(&req_id, v)),
-        WriteStart::Tx(tx) => tx,
+        ),
     };
-    let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
-    let data = svc_try!(
-        state,
-        tx,
-        req_id,
-        principal,
-        &action,
-        "fin_plan",
-        Some(id),
-        hope_finance::service::action_plan_cancel(&mut tx, &wctx, id, if_match(&headers), &body)
-            .await
-    );
     finish_write_snapshot(
         &state,
         tx,

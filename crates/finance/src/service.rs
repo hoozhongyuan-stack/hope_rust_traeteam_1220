@@ -1001,26 +1001,46 @@ pub async fn action_plan_cancel(
         validate_evidence_ids(tx, ids, ctx.principal.account_id, "06_024_EVIDENCE").await?;
     }
     let t = require_transition(SM0602_1, "SM0602-1-A02", &plan.0, "06_024_STATE")?;
-    // 变更已生效前置：合同存在已生效或已锁定后续版本
+    // 变更已生效/终止前置（PRODUCT §11 SM0602-1-A02、§11.6.3）：
+    // 仅当本计划所属版本存在修订号更高的已生效版本（active/replaced），
+    // 或合同已终止/作废（terminated/void）时才允许人工取消；草稿/审核/锁定中版本不算已生效变更。
     let changed: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (
-            SELECT 1 FROM ct_version v
-            WHERE v.contract_id = $1 AND v.id <> (SELECT version_id FROM fin_plan WHERE id = $2)
-              AND v.state IN ('locked', 'active')
+            SELECT 1
+            FROM fin_plan p
+            JOIN ct_version pv ON pv.id = p.version_id AND pv.contract_id = p.contract_id
+            JOIN ct_version v ON v.contract_id = pv.contract_id
+            WHERE p.id = $1
+              AND pv.contract_id = $2
+              AND v.id <> pv.id
+              AND v.revision > pv.revision
+              AND v.state IN ('active', 'replaced')
+        ) OR EXISTS (
+            SELECT 1 FROM ct_contract c
+            WHERE c.id = $2 AND c.legal_state IN ('terminated', 'void')
         )
         "#,
     )
-    .bind(plan.2)
     .bind(plan_id)
+    .bind(plan.2)
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     if !changed {
         return Err(ApiError::guard(
             "06_024_GUARD",
-            "仅合同变更已生效后可取消待触发计划",
+            "仅合同变更已生效或合同终止后可取消待触发计划",
         ));
+    }
+    let has_receivable: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM fin_receivable WHERE plan_id = $1)")
+            .bind(plan_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    if has_receivable {
+        return Err(ApiError::guard("06_024_GUARD", "计划已生成应收，不可取消"));
     }
     sqlx::query(
         "UPDATE fin_plan SET status = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1",

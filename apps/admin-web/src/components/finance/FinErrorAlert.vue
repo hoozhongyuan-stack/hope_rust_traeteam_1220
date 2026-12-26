@@ -19,7 +19,7 @@ interface ViewInfo {
   status?: number
   requestId?: string
   issues: Array<{ field?: string; message: string }>
-  kind: 'stale' | 'version_required' | 'key_conflict' | 'forbidden' | 'not_found' | 'route_gap' | 'business' | 'network'
+  kind: 'stale' | 'version_required' | 'key_conflict' | 'forbidden' | 'not_found' | 'business' | 'network'
   hint: string
   displayMessage: string
 }
@@ -48,9 +48,12 @@ const info = computed<ViewInfo | null>(() => {
     } else if (err.status === 0) {
       kind = 'network'
       hint = '网络异常或响应超时：无法确认请求是否已在服务端落库。请点击“重试”沿用原幂等键确认结果，切勿更换幂等键重复建单。'
-    } else if (err.code === '06_023_STATE' && props.title?.includes('取消')) {
-      kind = 'route_gap'
-      hint = '计划取消尾码 sm0602-1-a02 已按正式路径与 If-Match 提交，但当前后端路由将 /actions/fin-plan/{id}/{action} 仅挂载到 transition_plan_book（03 路由缺陷）。本次未发生状态变更，表单草稿已保留，已登记 PROGRESS 阻断项上报。'
+    } else if (err.code === '06_024_STATE') {
+      hint = '计划当前状态不可取消：仅待触发（waiting）计划支持取消（SM0602-1-A02 / API-06-024）；已入账（booked）或已取消计划不可取消，请刷新计划列表核对最新状态。'
+    } else if (err.code === '06_024_GUARD') {
+      hint = '计划取消前置条件未满足：须已存在更高修订号且状态为 active/replaced 的已生效版本（locked/draft 不算已生效）或合同已终止/作废（terminated/void），且该计划尚未生成应收。未发生状态变更，原因草稿已保留。'
+    } else if (err.code === '06_023_STATE') {
+      hint = '当前业务动作码与目标状态不匹配（计划入账仅支持 waiting → booked 的 sm0602-1-a01，计划取消仅支持 sm0602-1-a02），请刷新列表核对最新状态后重试。'
     } else if (err.code === '06_001_PLAN_SUM') {
       hint = '分期计划合计与合同非浮动标的合计不一致。请调整各行金额使差额为 0.00，当前表单内容已为您保留。'
     } else if (err.code === '06_001_PLAN_CONFLICT') {
@@ -64,7 +67,7 @@ const info = computed<ViewInfo | null>(() => {
     } else if (err.code === '06_008_AR_EXCESS' || err.code === '06_008_SCOPE_MIXED' || err.code === '06_008_OVER') {
       hint = '核销金额超过认领可用余额或应收未收余额，或含跨客户/跨主体应收。请重载最新余额后调整分配，草稿已保留。'
     } else if (err.code === '06_008_APPROVAL') {
-      hint = '跨合同抵扣审批单校验未通过：须为当前操作人申请、已批准未消费、非本人复核，且绑定 resource=fin_allocation、action=cross_contract、object_id=认领ID、source_version=认领当前 row_version。'
+      hint = '跨合同抵扣（含客户预收 contract_id 为空核销到任意合同）必须提供有效 cross_contract 审批单。审批单校验未通过（缺失、绑定不符、版本变化或已消费均拒绝）：须为当前操作人申请、已批准未消费、非本人复核，且绑定 resource=fin_allocation、action=cross_contract、object_id=认领ID、source_version=认领当前 row_version。'
     } else if (err.code === '06_028_GUARD' || err.code === '06_029_GUARD') {
       hint = '核实/驳回前置不满足（如申请人自审、凭证或余额无效），请确认由非申请人的复核人操作。'
     } else if (err.code === '06_030_GUARD') {
@@ -122,7 +125,7 @@ const info = computed<ViewInfo | null>(() => {
 <template>
   <div v-if="info" class="fin-error" data-testid="fin-error-alert" :data-code="info.code" :data-kind="info.kind">
     <el-alert
-      :type="info.kind === 'stale' || info.kind === 'route_gap' ? 'warning' : 'error'"
+      :type="info.kind === 'stale' ? 'warning' : 'error'"
       :closable="true"
       show-icon
       @close="emit('clear')"
