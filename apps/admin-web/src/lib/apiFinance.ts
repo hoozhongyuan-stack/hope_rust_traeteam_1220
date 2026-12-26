@@ -13,13 +13,15 @@ import {
   type FinResourceKey,
 } from './financeRules'
 import { FIN_S2_RESOURCE_SPECS, type FinS2ResourceKey, type FinS2Spec } from './financeS2Rules'
+import { FIN_S3_RESOURCE_SPECS, type FinS3ResourceKey } from './financeS3Rules'
 
-export type AnyFinResourceKey = FinResourceKey | FinS2ResourceKey
+export type AnyFinResourceKey = FinResourceKey | FinS2ResourceKey | FinS3ResourceKey
 
 function finSpecOf(resource: AnyFinResourceKey): FinS2Spec | undefined {
   return (
     (FIN_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource] ||
-    (FIN_S2_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource]
+    (FIN_S2_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource] ||
+    (FIN_S3_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource]
   )
 }
 

@@ -90,6 +90,36 @@ const info = computed<ViewInfo | null>(() => {
       hint = '该应收已结清或未收余额为 0，不可再登记催收承诺。'
     } else if (err.code === '06_006_TRADE_DUP') {
       hint = '同一资金账户下该银行交易号已存在，请勿重复登记到账。'
+    } else if (err.code === '06_014_GUARD') {
+      hint = '同主体、客户、币种、期间存在重叠活动对账单；如需更正已发布账单请走「替代」生成新版（先发布新版再替代旧版）。'
+    } else if (err.code === '06_014_STATEMENT_GAP') {
+      hint = '本次重建账期与历史活动版本区间不一致且未声明 previous_id；已保留表单，请核对账期或改用替代向导。'
+    } else if (err.code === '06_014_SAME_RANGE') {
+      hint = '替代新版的账期须与旧版 starts_on / ends_on 完全一致。'
+    } else if (err.code === '06_035_STATE' || err.code === '06_035_STATE/GUARD') {
+      hint = '仅草稿（draft）可定版；请刷新详情核对当前状态，禁止重复发布或改动已发布快照。'
+    } else if (err.code === '06_036_STATE' || err.code === '06_036_STATE/GUARD') {
+      hint = '仅异议中（disputed）账单可执行解决；当前状态不允许该动作。'
+    } else if (err.code === '06_036_GUARD') {
+      hint = '仍有未解决（open/processing）异议或账务等式不平；请先逐条答复全部异议并核对期初至期末等式。'
+    } else if (err.code === '06_037_STATE' || err.code === '06_037_STATE/GUARD') {
+      hint = '当前账单状态不允许替代（仅 published / disputed / confirmed 可替代，replaced 为终态）。'
+    } else if (err.code === '06_037_GUARD') {
+      hint = '须先发布替代新版（存在 revision 更高、previous_id 指向本版且已有 publish 凭据的新版）后才能替代旧版；请按「先发布新版再替代旧版」顺序操作。'
+    } else if (err.code === '06_038_STATE' || err.code === '06_038_STATE/GUARD') {
+      hint = '仅待处理（open）异议可接办，可能已被他人接办，请刷新异议列表核对最新状态。'
+    } else if (err.code === '06_039_STATE' || err.code === '06_039_STATE/GUARD') {
+      hint = '仅处理中（processing）异议可答复。'
+    } else if (err.code === '06_039_GUARD') {
+      hint = '无权答复该异议：仅当前处理人、申请人所属客户财务负责人或财务负责人可答复。'
+    } else if (err.code === '06_018_OLD_REVISION') {
+      hint = '账单已发布新版本或已被替代，请阅读最新版本后重新确认。'
+    } else if (err.code === '06_018_DISPUTE_OPEN') {
+      hint = '存在未处理异议，须先处理完毕再确认。'
+    } else if (err.code === '06_016_STATEMENT_HIDDEN') {
+      hint = '该对账单当前不可查看或不在您的授权范围内（草稿与跨客户账单均按此口径处理）。'
+    } else if (err.code === '06_015_STATEMENT_SCOPE') {
+      hint = '超出当前企业授权法人范围。'
     } else if (err.code === 'INVALID_FIELD') {
       hint = '请求字段格式、长度、金额精度或引用范围不符合接口约束，请按下方字段错误逐项修正。'
     } else if (err.code.endsWith('_CURSOR')) {
