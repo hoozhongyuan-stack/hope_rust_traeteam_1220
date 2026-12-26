@@ -1,0 +1,25 @@
+{
+  "rule": "SQL 仅用于隔离环境合成初始主数据/权限/源单夹具与 1 笔漏记应收源单补录；账单/异议生命周期状态变更 100% 经真实 HTTP API 与浏览器 UI 完成。",
+  "initialSqlSeed": {
+    "scriptOrigin": "隔离测试库初始化脚本（合成数据，非真实客户数据）",
+    "tables": [
+      "org_employee / org_assignment / iam_account / iam_binding（staff 与 customer 测试成员，pwd_hash 复制自本地测试 admin，证据不导出哈希）",
+      "iam_member / iam_member_site / iam_rule / ct_disclosure（客户角色、只读成员规则、逐单披露范围）",
+      "crm_customer / ct_contract / ct_version / ct_line（合成客户甲/乙与合同 HT-B4S3-A1/A2/A3/A4/B1）",
+      "fin_plan / fin_receivable / fin_ar_line / fin_adjustment / wf_instance / fin_receipt / fin_claim / fin_allocation / fin_bank_account / fin_bill_request / fin_bill_item / fin_invoice（2026-11 期初、应收、调整审批、到账核销、预收与发票源单）"
+    ],
+    "periodCreatedViaApi": "fin_period 2026-11-01~2026-11-30 由 finance_lead 走真实 API /api/v1/staff/definitions/fin-period 创建",
+    "secretsPolicy": "pwd_hash、hope_session、CSRF、Authorization 一律不写入证据文件（network-calls.jsonl 已递归脱敏并核验）"
+  },
+  "scriptSqlWrites": [
+    "AR-S3-A1-SUP：fin_plan(installment=third, 12000.00) + fin_receivable(12000.00) + fin_ar_line(12000.00)，模拟 V1 发布后才发现的漏记原单应收；逐条 SQL 见 sql-fixtures.jsonl"
+  ],
+  "businessLifecycleWritesAllViaRealApiOrUi": [
+    "API-06-014 生成对账单/替代草稿",
+    "API-06-035 定版发布 / 036 解决恢复发布 / 037(sm0621-1-a05) 替代旧版",
+    "API-06-038 异议接办 / 039 异议答复",
+    "API-06-017 客户提交异议 / 018 客户在线确认"
+  ],
+  "sqlReadOnlyVerify": "其余 SQL 均为 SELECT 只读核验（落库凭据计数、row_version 与状态复核），输出见 sql-readonly-verify.jsonl",
+  "api019AndOutOfScope": "未实现导出、附件上传/下载、线下回签、员工代客确认；连禁用占位按钮也不提供；API-06-019 /documents 实测维持 404。"
+}
