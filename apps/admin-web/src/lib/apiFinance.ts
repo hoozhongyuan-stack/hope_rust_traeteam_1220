@@ -12,6 +12,16 @@ import {
   type CreatePlanBody,
   type FinResourceKey,
 } from './financeRules'
+import { FIN_S2_RESOURCE_SPECS, type FinS2ResourceKey, type FinS2Spec } from './financeS2Rules'
+
+export type AnyFinResourceKey = FinResourceKey | FinS2ResourceKey
+
+function finSpecOf(resource: AnyFinResourceKey): FinS2Spec | undefined {
+  return (
+    (FIN_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource] ||
+    (FIN_S2_RESOURCE_SPECS as Record<string, FinS2Spec>)[resource]
+  )
+}
 
 export type FinRow = Record<string, unknown> & { id?: string }
 
@@ -41,8 +51,8 @@ export interface FinListOptions {
   hydrateDetails?: boolean
 }
 
-export function buildFinListQuery(resource: FinResourceKey, options: FinListOptions = {}): Record<string, string | number> {
-  const spec = FIN_RESOURCE_SPECS[resource]
+export function buildFinListQuery(resource: AnyFinResourceKey, options: FinListOptions = {}): Record<string, string | number> {
+  const spec = finSpecOf(resource)
   if (!spec) throw new Error(`未登记的财务资源：${String(resource)}`)
   const query: Record<string, string | number> = {}
   const limit = options.limit ?? 20
@@ -73,8 +83,8 @@ export function buildFinListQuery(resource: FinResourceKey, options: FinListOpti
   return query
 }
 
-export async function getFinRecord(resource: FinResourceKey, id: string): Promise<FinRow> {
-  const spec = FIN_RESOURCE_SPECS[resource]
+export async function getFinRecord(resource: AnyFinResourceKey, id: string): Promise<FinRow> {
+  const spec = finSpecOf(resource)
   const kebab = spec?.kebab || resource
   const res = await apiRequest<FinRow>('GET', `/api/v1/staff/records/${encodeURIComponent(kebab)}/${encodeURIComponent(id)}`)
   return res.data || {}
@@ -94,10 +104,10 @@ async function mapWithConcurrency<T, R>(items: T[], concurrency: number, worker:
   return out
 }
 
-export async function listFinPage(resource: FinResourceKey, options: FinListOptions = {}): Promise<FinListResult> {
-  const spec = FIN_RESOURCE_SPECS[resource]
+export async function listFinPage(resource: AnyFinResourceKey, options: FinListOptions = {}): Promise<FinListResult> {
+  const spec = finSpecOf(resource)
   const query = buildFinListQuery(resource, options)
-  const res = await apiRequest<{ items?: FinRow[] }>('GET', `/api/v1/staff/records/${encodeURIComponent(spec.kebab)}`, { query })
+  const res = await apiRequest<{ items?: FinRow[] }>('GET', `/api/v1/staff/records/${encodeURIComponent(spec?.kebab || resource)}`, { query })
   const rawItems = Array.isArray(res.data?.items) ? res.data.items : []
   const hasMore = Boolean(res.page?.has_more)
   const nextCursor = res.page?.next_cursor ?? null
@@ -134,7 +144,7 @@ export async function listFinPage(resource: FinResourceKey, options: FinListOpti
 
 /** 拉取同一过滤条件下的多页记录（带硬上限 maxItems，超出返回 truncated=true 供页面显式提示）。 */
 export async function findManyFinRecords(
-  resource: FinResourceKey,
+  resource: AnyFinResourceKey,
   filters: FinFilterInput = {},
   options: { maxItems?: number; pageSize?: number; hydrateDetails?: boolean } = {},
 ): Promise<{ items: FinRow[]; truncated: boolean; detailErrors: Record<string, string> }> {
