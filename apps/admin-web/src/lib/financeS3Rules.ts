@@ -514,21 +514,109 @@ function statementStatusLabelByKind(kind: 'statement' | 'dispute', status: unkno
   return `${meta.label}（${strOrEmpty(status) || '—'}）`
 }
 
-/** 从 sys-audit changes（{before, after}）提取异议 reason / decision，用于弥补 087 detail_cols 未返回这两列的事实。 */
-export function extractDisputeAuditFields(items: Array<Record<string, unknown>>): Record<string, { reason?: string; decision?: string }> {
-  const out: Record<string, { reason?: string; decision?: string }> = {}
-  // 列表按 happened_at DESC 返回，倒序遍历使较新审计覆盖较旧值
-  for (const item of [...items].reverse()) {
-    const objId = strOrEmpty(item.object_id)
-    if (!objId || item.object_type !== 'fin_dispute' || item.result !== 'allow') continue
-    const changes = (item.changes && typeof item.changes === 'object' ? item.changes : {}) as Record<string, unknown>
-    const after = (changes.after && typeof changes.after === 'object' ? changes.after : {}) as Record<string, unknown>
-    const entry = out[objId] || {}
-    if (typeof after.reason === 'string' && after.reason) entry.reason = after.reason
-    if (typeof after.decision === 'string' && after.decision) entry.decision = after.decision
-    if (Object.keys(entry).length) out[objId] = entry
+/**
+ * 087 字段展示模式（b4/backend-s3 9a7630d：get_record 按 field_modes 返回全文 / 掩码 / 省略键）：
+ *  服务端 get_record 对 reason/decision 的处理：
+ *   - field_modes=full → 原样字符串（full）
+ *   - field_modes=hidden → 从 JSON 对象删除该键（省略）
+ *   - field_modes=masked 或其他缺省 → mask_sensitive_text：长度 1 输出 "***"，长度 >=2 输出 "{首字符}***"
+ *  087 响应不附带 field_modes 元数据，因此前端以「087 对象是否含该键 + 值是否为服务端掩码形态（末尾 ***）」确定性判定，
+ *  绝不用字符串猜测全文、绝不把掩码值标注成原文、也绝不回退到 sys_audit 拼凑文本。
+ */
+export type DisputeFieldMode = 'full' | 'masked' | 'hidden' | 'empty' | 'error' | 'loading'
+
+export interface DisputeFieldView {
+  mode: DisputeFieldMode
+  text: string
+  tagText: string
+  tagType: 'success' | 'warning' | 'info' | 'danger'
+  /** 是否为服务端返回的完整原文（仅 full 为 true） */
+  isOriginal: boolean
+}
+
+/** 服务端 mask_sensitive_text 的输出形态：恰为 "***"（单字符原值掩码）或以 "***" 结尾（首字符+***）。 */
+export function isMaskedFieldText(v: unknown): boolean {
+  return typeof v === 'string' && v.endsWith('***') && v.trim().length >= 3
+}
+
+export function dispute087FieldView(opts: {
+  field: 'reason' | 'decision'
+  loading: boolean
+  row: Record<string, unknown> | null | undefined
+  error?: string
+}): DisputeFieldView {
+  const { field, loading, row, error } = opts
+  if (error) {
+    return {
+      mode: 'error',
+      text: `087 详情读取失败（${error}），本页不展示未经 087 确认的文本。`,
+      tagText: '087失败',
+      tagType: 'danger',
+      isOriginal: false,
+    }
   }
-  return out
+  if (!row) {
+    return {
+      mode: 'loading',
+      text: loading ? '正在通过 087 详情接口读取受控字段…' : '087 未返回该条异议详情记录。',
+      tagText: loading ? '加载中' : '未返回',
+      tagType: 'info',
+      isOriginal: false,
+    }
+  }
+  if (!Object.prototype.hasOwnProperty.call(row, field)) {
+    return {
+      mode: 'hidden',
+      text: '当前账号按服务端字段权限（field_modes=hidden）未获返回该字段，087 响应已省略此键，非空文本原文。',
+      tagText: '权限省略',
+      tagType: 'warning',
+      isOriginal: false,
+    }
+  }
+  const raw = row[field]
+  if (raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+    if (field === 'decision' && raw === null) {
+      return {
+        mode: 'empty',
+        text: '尚未形成处理结论（087 decision 为空；异议尚未答复或结论字段为空）。',
+        tagText: '暂无结论',
+        tagType: 'info',
+        isOriginal: false,
+      }
+    }
+    return {
+      mode: field === 'decision' ? 'empty' : 'hidden',
+      text: field === 'decision' ? '尚未形成处理结论（decision 为空文本）。' : '087 返回的 reason 为空文本。',
+      tagText: field === 'decision' ? '暂无结论' : '原文为空',
+      tagType: 'info',
+      isOriginal: false,
+    }
+  }
+  if (typeof raw !== 'string') {
+    return {
+      mode: 'error',
+      text: `087 返回的 ${field} 类型异常（非文本），已拒绝按原文展示。`,
+      tagText: '类型异常',
+      tagType: 'danger',
+      isOriginal: false,
+    }
+  }
+  if (isMaskedFieldText(raw)) {
+    return {
+      mode: 'masked',
+      text: `已按字段权限掩码（masked，以下仅为掩码值而非完整原文）：${raw}`,
+      tagText: '已掩码',
+      tagType: 'warning',
+      isOriginal: false,
+    }
+  }
+  return {
+    mode: 'full',
+    text: raw,
+    tagText: '全文',
+    tagType: 'success',
+    isOriginal: true,
+  }
 }
 
 export function rowVersionOf(row: Record<string, unknown> | null | undefined): number {

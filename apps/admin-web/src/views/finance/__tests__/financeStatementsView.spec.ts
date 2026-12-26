@@ -117,6 +117,8 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
   let statements = new Map<string, ReturnType<typeof makeStatement>>()
   let lines = new Map<string, Array<ReturnType<typeof makeLine>>>()
   let disputes: Array<ReturnType<typeof makeDispute>> = []
+  let dispute087FieldOverrides = new Map<string, Record<string, unknown>>()
+  let dispute087ErrorIds = new Set<string>()
   let wrappers: VueWrapper[] = []
 
   function seedDefault() {
@@ -145,6 +147,12 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
       makeDispute(D_PROC, disputedLine2, 'processing', '300.00', 8),
       makeDispute(D_RESOLVED, lines.get(S_DRAFT)![0].id, 'resolved', '50.00', 3),
     ]
+    dispute087FieldOverrides = new Map<string, Record<string, unknown>>([
+      [D_OPEN, { reason: '客户认为12月服务费金额偏高', decision: null }],
+      [D_PROC, { reason: '回款未体现在明细', decision: '银行回单已核对，待补充核销分配' }],
+      [D_RESOLVED, { reason: '草稿明细金额需核对', decision: '已核对并说明口径' }],
+    ])
+    dispute087ErrorIds = new Set<string>()
   }
 
   beforeEach(() => {
@@ -165,12 +173,12 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
         if (oid) {
           return { data: { items: [{ id: 'audit-1', object_type: String((opts?.query as Record<string, unknown>)?.object_type || 'fin_statement'), object_id: oid, action: 'publish', actor_id: 'emp-01', happened_at: '2026-12-26T10:00:00+08:00', result: 'allow', changes: { after: { status: 'published' } } }] }, requestId: 'req-audit-panel' } as never
         }
+        // 故意放入不同的审计文案：用于证明异议卡绝不借用 sys_audit 补 reason/decision
         return {
           data: {
             items: [
-              { object_type: 'fin_dispute', object_id: D_OPEN, result: 'allow', changes: { after: { reason: '客户认为12月服务费金额偏高' } } },
-              { object_type: 'fin_dispute', object_id: D_PROC, result: 'allow', changes: { after: { reason: '回款未体现在明细' } } },
-              { object_type: 'fin_dispute', object_id: D_PROC, result: 'allow', changes: { after: { decision: '银行回单已核对，待补充核销分配' } } },
+              { object_type: 'fin_dispute', object_id: D_OPEN, result: 'allow', changes: { after: { reason: 'SYS_AUDIT_BATCH_SHOULD_NOT_BE_USED_REASON' } } },
+              { object_type: 'fin_dispute', object_id: D_PROC, result: 'allow', changes: { after: { decision: 'SYS_AUDIT_BATCH_SHOULD_NOT_BE_USED_DECISION' } } },
             ],
           },
           requestId: 'req-sys-audit-batch',
@@ -195,6 +203,19 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
         const r = statements.get(String(id))
         if (!r) throw new ApiClientError(404, '06_085_HIDDEN', '该记录不存在或您无权查看')
         return { ...r }
+      }
+      if (resource === 'fin_dispute') {
+        if (dispute087ErrorIds.has(String(id))) throw new ApiClientError(403, 'FORBIDDEN', '无 087 读取权限')
+        const d = disputes.find((x) => x.id === String(id))
+        if (!d) throw new ApiClientError(404, '06_087_HIDDEN', '该记录不存在或您无权查看')
+        const overrides = dispute087FieldOverrides.has(String(id))
+          ? dispute087FieldOverrides.get(String(id))!
+          : { reason: '默认087异议原因', decision: null }
+        // 严格按 087 detail_cols 投影：reason/decision 只来自 field_modes 处理后的 overrides（hidden 时键被省略）
+        const base087: Record<string, unknown> = { ...d }
+        delete base087.reason
+        delete base087.decision
+        return { ...base087, ...overrides }
       }
       throw new ApiClientError(404, 'NOT_FOUND', 'not found')
     })
@@ -277,7 +298,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
       return { data: { id: row.id, status: row.status, row_version: row.row_version, action_code: code, history_id: 'hist-0001' }, requestId: 'req-action-ok', etagVersion: row.row_version }
     })
 
-    vi.mocked(actionDispute).mockImplementation(async (id, code, _body, rowVersion) => {
+    vi.mocked(actionDispute).mockImplementation(async (id, code, body, rowVersion) => {
       const d = disputes.find((x) => x.id === String(id))
       if (!d) throw new ApiClientError(404, 'NOT_FOUND', '异议不存在')
       if (d.row_version !== rowVersion) throw new ApiClientError(412, 'STALE_VERSION', '异议版本已变化')
@@ -287,6 +308,11 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
       } else {
         if (d.status !== 'processing') throw new ApiClientError(409, '06_039_STATE', '非 processing')
         d.status = 'resolved'
+        const prevFields = dispute087FieldOverrides.get(String(id)) || {}
+        dispute087FieldOverrides.set(String(id), {
+          ...prevFields,
+          decision: body?.conclusion || '',
+        })
       }
       d.row_version += 1
       return { data: { id: d.id, status: d.status, row_version: d.row_version, action_code: code, history_id: 'hist-disp-1' }, requestId: 'req-disp-ok', etagVersion: d.row_version }
@@ -634,9 +660,31 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     const { wrapper } = await mountView()
     await openDetailById(wrapper, S_DISPUTED)
 
-    // 审计批量回填展示了 reason 与 decision 原文
-    expect(wrapper.text()).toContain('客户认为12月服务费金额偏高')
-    expect(wrapper.text()).toContain('回款未体现在明细')
+    // D-025：reason/decision 直接展示 087 详情原文，不依赖 sys_audit 批量回填（062 行本身无 reason/decision）
+    const rOpen = wrapper.get(`[data-testid="dispute-reason-${D_OPEN}"]`)
+    expect(rOpen.attributes('data-field-mode')).toBe('full')
+    expect(rOpen.get('[data-is-original]').attributes('data-is-original')).toBe('true')
+    expect(rOpen.text()).toContain('客户认为12月服务费金额偏高')
+    const dOpenInit = wrapper.get(`[data-testid="dispute-decision-${D_OPEN}"]`)
+    expect(dOpenInit.attributes('data-field-mode')).toBe('empty')
+    expect(dOpenInit.text()).toContain('尚未形成处理结论')
+
+    const rProc = wrapper.get(`[data-testid="dispute-reason-${D_PROC}"]`)
+    expect(rProc.attributes('data-field-mode')).toBe('full')
+    expect(rProc.text()).toContain('回款未体现在明细')
+    expect(wrapper.get(`[data-testid="dispute-decision-${D_PROC}"]`).text()).toContain('银行回单已核对，待补充核销分配')
+    expect(wrapper.text()).not.toContain('SYS_AUDIT_BATCH_SHOULD_NOT_BE_USED')
+
+    // 从不发起不带 object_id 的 sys_audit 批量补文案请求，也不以 object_type=fin_dispute 查审计补字段
+    const sysAuditCalls = vi.mocked(apiRequest).mock.calls.filter(([, p]) => String(p).includes('sys-audit'))
+    for (const [, , o] of sysAuditCalls) {
+      const q = ((o as { query?: Record<string, unknown> } | undefined)?.query || {}) as Record<string, unknown>
+      expect(q.object_id).toBeTruthy()
+      expect(q.object_type).not.toBe('fin_dispute')
+    }
+    // 每条本版异议均通过 087 详情接口读取
+    expect(getS3Record).toHaveBeenCalledWith('fin_dispute', D_OPEN)
+    expect(getS3Record).toHaveBeenCalledWith('fin_dispute', D_PROC)
 
     // 点击定位关联明细 -> 中间明细高亮且过滤交互可用
     await wrapper.get(`[data-testid="locate-line-${D_OPEN}"]`).trigger('click')
@@ -693,6 +741,67 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(wrapper.get('[data-testid="last-action-receipt"]').text()).toContain('父账单仍为 disputed 时不会自动恢复确认')
     // 答复完本条后父账单仍 disputed，解决按钮仍可见
     expect(wrapper.find('[data-testid="btn-resolve-statement"]').exists()).toBe(true)
+    // 087 重新拉取后直接展示最新 decision 全文（无需审计补文案）
+    const dOpenAfter = wrapper.get(`[data-testid="dispute-decision-${D_OPEN}"]`)
+    expect(dOpenAfter.attributes('data-field-mode')).toBe('full')
+    expect(dOpenAfter.text()).toContain('核实原单无误，维持原对账金额并说明计算口径')
+  })
+
+  it('D-025 S3-15 087 按 field_modes 返回掩码与省略时如实展示：绝不把掩码当原文、不读 062 残留字段或 sys_audit', async () => {
+    // masked：087 返回掩码文本；hidden：087 响应省略 reason 键（即使 062 行或审计里塞了 reason 也不使用）
+    dispute087FieldOverrides.set(D_OPEN, { reason: '客***', decision: '决***' })
+    dispute087FieldOverrides.set(D_PROC, { decision: '087未掩码的结论全文' })
+    const dOpen062 = disputes.find((d) => d.id === D_OPEN) as unknown as Record<string, unknown>
+    dOpen062.reason = '062列表残留reason绝不能展示'
+    dOpen062.decision = '062列表残留decision绝不能展示'
+    const dProc062 = disputes.find((d) => d.id === D_PROC) as unknown as Record<string, unknown>
+    dProc062.reason = '062另一条残留reason绝不能展示'
+
+    const { wrapper } = await mountView()
+    await openDetailById(wrapper, S_DISPUTED)
+
+    const rOpen = wrapper.get(`[data-testid="dispute-reason-${D_OPEN}"]`)
+    expect(rOpen.attributes('data-field-mode')).toBe('masked')
+    expect(rOpen.get('[data-is-original]').attributes('data-is-original')).toBe('false')
+    expect(rOpen.text()).toContain('已掩码')
+    expect(rOpen.text()).toContain('非完整原文')
+    expect(rOpen.text()).toContain('客***')
+    expect(wrapper.get(`[data-testid="dispute-card-${D_OPEN}"]`).text()).not.toContain('客户认为12月服务费金额偏高')
+
+    const dOpen = wrapper.get(`[data-testid="dispute-decision-${D_OPEN}"]`)
+    expect(dOpen.attributes('data-field-mode')).toBe('masked')
+    expect(dOpen.get('[data-is-original]').attributes('data-is-original')).toBe('false')
+
+    const rProc = wrapper.get(`[data-testid="dispute-reason-${D_PROC}"]`)
+    expect(rProc.attributes('data-field-mode')).toBe('hidden')
+    expect(rProc.get('[data-is-original]').attributes('data-is-original')).toBe('false')
+    expect(rProc.text()).toContain('权限省略')
+    expect(rProc.text()).toContain('省略此键')
+    expect(rProc.text()).not.toContain('***')
+
+    // 062 行上即便存在残留字段也绝不展示
+    expect(wrapper.text()).not.toContain('062列表残留')
+    expect(wrapper.text()).not.toContain('062另一条残留')
+    // hidden 的 reason 不影响同卡 decision 正常展示 087 全文
+    const dProc = wrapper.get(`[data-testid="dispute-decision-${D_PROC}"]`)
+    expect(dProc.attributes('data-field-mode')).toBe('full')
+    expect(dProc.text()).toContain('087未掩码的结论全文')
+  })
+
+  it('D-025 S3-16 单条 087 详情读取失败时该卡显示 087 错误态而不借用其他来源，其余卡片不受影响', async () => {
+    dispute087ErrorIds.add(D_OPEN)
+    const { wrapper } = await mountView()
+    await openDetailById(wrapper, S_DISPUTED)
+
+    const rOpen = wrapper.get(`[data-testid="dispute-reason-${D_OPEN}"]`)
+    expect(rOpen.attributes('data-field-mode')).toBe('error')
+    expect(rOpen.get('[data-is-original]').attributes('data-is-original')).toBe('false')
+    expect(rOpen.text()).toContain('087 详情读取失败')
+    expect(rOpen.text()).not.toContain('客户认为12月服务费金额偏高')
+
+    const rProc = wrapper.get(`[data-testid="dispute-reason-${D_PROC}"]`)
+    expect(rProc.attributes('data-field-mode')).toBe('full')
+    expect(rProc.text()).toContain('回款未体现在明细')
   })
 
   it('S3-13 无 038/039 权限的员工看不到接办/答复按钮；页签切换可查看 063 凭据与 sys_audit 留痕（内嵌 issued_at/confirm_by/row_version）', async () => {

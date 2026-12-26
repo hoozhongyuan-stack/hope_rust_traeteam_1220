@@ -3,15 +3,14 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useSessionStore } from '@/stores/session'
-import { apiRequest } from '@/lib/http'
 import { formatMoney } from '@/lib/decimal'
 import { formatDateTime } from '@/lib/time'
 import { isUuid, strOrEmpty } from '@/lib/financeRules'
 import {
   actionSpecWithTarget,
   computeStatementEquation,
+  dispute087FieldView,
   disputeStatusMeta,
-  extractDisputeAuditFields,
   filterLoadedStatements,
   findHigherActiveVersion,
   groupStatementVersions,
@@ -157,8 +156,10 @@ const disputesLoading = ref(false)
 const disputesError = ref<unknown>(null)
 const disputeStatusFilter = ref('')
 const disputeLineFilter = ref('')
-const disputeAuditFields = ref<Record<string, { reason?: string; decision?: string }>>({})
-const disputeAuditNote = ref('')
+/** 087 详情返回的异议行（含按权限裁剪后的 reason/decision）；绝不从 062 列表行或 sys_audit 取 reason/decision */
+const dispute087Rows = ref<Record<string, FinRow>>({})
+const dispute087Errors = ref<Record<string, string>>({})
+const dispute087Loading = ref(false)
 
 const actionRows = ref<FinRow[]>([])
 const actionsLoading = ref(false)
@@ -178,6 +179,9 @@ async function loadStatementChildren(id: string, epoch: number) {
   linesError.value = null
   disputesError.value = null
   actionsError.value = null
+  dispute087Rows.value = {}
+  dispute087Errors.value = {}
+  dispute087Loading.value = true
 
   const linePromise = findS3Records('fin_statement_line', { statement_id: id }, { maxItems: 500, pageSize: 100, hydrateDetails: true })
     .then((r) => {
@@ -194,8 +198,8 @@ async function loadStatementChildren(id: string, epoch: number) {
       if (epoch === detailEpoch) linesLoading.value = false
     })
 
-  // 062 列表无 statement_id 过滤参数：拉取白名单内记录后按本版 line_id 在前端归集
-  const disputePromise = findS3Records('fin_dispute', {}, { maxItems: 500, pageSize: 100, hydrateDetails: true })
+  // 062 列表无 statement_id 过滤参数且不含 reason/decision 列：按本版 line_id 归集后，仅对本版异议逐条读取 087 详情
+  const disputePromise = findS3Records('fin_dispute', {}, { maxItems: 500, pageSize: 100, hydrateDetails: false })
     .then((r) => {
       if (epoch !== detailEpoch) return
       allDisputes.value = r.items
@@ -223,24 +227,38 @@ async function loadStatementChildren(id: string, epoch: number) {
       if (epoch === detailEpoch) actionsLoading.value = false
     })
 
-  void loadDisputeAuditFields(epoch)
   await Promise.all([linePromise, disputePromise, actionPromise])
+  if (epoch !== detailEpoch) return
+
+  const lineIds = new Set(lines.value.map((l) => strOrEmpty(l.id)).filter(Boolean))
+  const ownDisputes = allDisputes.value.filter((d) => lineIds.has(strOrEmpty(d.line_id)))
+  await loadDispute087Details(ownDisputes, epoch)
 }
 
-async function loadDisputeAuditFields(epoch: number) {
-  try {
-    const res = await apiRequest<{ items?: Array<Record<string, unknown>> }>('GET', '/api/v1/staff/records/sys-audit', {
-      query: { object_type: 'fin_dispute', limit: 100 },
-    })
-    if (epoch !== detailEpoch) return
-    disputeAuditFields.value = extractDisputeAuditFields(res.data?.items || [])
-    disputeAuditNote.value = ''
-  } catch {
-    if (epoch !== detailEpoch) return
-    disputeAuditFields.value = {}
-    disputeAuditNote.value =
-      '087 detail_cols 未返回 reason / decision 原文，且当前账号无法批量读取 sys_audit（或无权访问）。页面不伪造原因与结论；请使用具备审计权限账号在下方 sys_audit 中检索对应异议 ID。'
-  }
+/** 仅对本页（本版对账单）关联异议调用 087 详情接口读取 reason/decision；单条失败独立记录，不影响其他卡片。 */
+async function loadDispute087Details(ownDisputes: FinRow[], epoch: number) {
+  const list = ownDisputes.filter((d) => Boolean(strOrEmpty(d.id)))
+  dispute087Loading.value = true
+  let cursor = 0
+  const concurrency = Math.min(6, Math.max(1, list.length))
+  const lanes = Array.from({ length: concurrency }, async () => {
+    while (cursor < list.length) {
+      const idx = cursor
+      cursor += 1
+      const did = strOrEmpty(list[idx].id)
+      try {
+        const detailRow = await getS3Record('fin_dispute', did)
+        if (epoch !== detailEpoch) return
+        dispute087Rows.value[did] = detailRow
+      } catch (err) {
+        if (epoch !== detailEpoch) return
+        const msg = (err as { message?: unknown })?.message
+        dispute087Errors.value[did] = typeof msg === 'string' && msg ? msg : '087 请求失败'
+      }
+    }
+  })
+  await Promise.all(lanes)
+  if (epoch === detailEpoch) dispute087Loading.value = false
 }
 
 async function selectStatement(id: string, opts: { syncUrl?: boolean } = {}) {
@@ -269,6 +287,9 @@ async function selectStatement(id: string, opts: { syncUrl?: boolean } = {}) {
     lines.value = []
     allDisputes.value = []
     actionRows.value = []
+    dispute087Rows.value = {}
+    dispute087Errors.value = {}
+    dispute087Loading.value = false
     return
   }
   detailLoading.value = false
@@ -301,6 +322,9 @@ watch(
     lines.value = []
     allDisputes.value = []
     actionRows.value = []
+    dispute087Rows.value = {}
+    dispute087Errors.value = {}
+    dispute087Loading.value = false
     void router.replace({ path: '/finance/statements' })
     void loadList(true)
   },
@@ -498,14 +522,30 @@ function lineById(lineId: string): FinRow | undefined {
   return lines.value.find((l) => strOrEmpty(l.id) === lineId)
 }
 
-function disputeReason(row: FinRow): string {
-  const direct = strOrEmpty(row.reason)
-  return direct || disputeAuditFields.value[strOrEmpty(row.id)]?.reason || ''
+/** 动作按钮与状态判断使用 087 已加载的最新状态与 row_version（未加载完成前回退 062 行，但 reason/decision 绝不用 062 行）。 */
+function effectiveDisputeRow(row: FinRow): FinRow {
+  const d087 = dispute087Rows.value[strOrEmpty(row.id)]
+  return d087 ? { ...row, ...d087 } : row
 }
 
-function disputeDecision(row: FinRow): string {
-  const direct = strOrEmpty(row.decision)
-  return direct || disputeAuditFields.value[strOrEmpty(row.id)]?.decision || ''
+function reasonViewOf(row: FinRow) {
+  const id = strOrEmpty(row.id)
+  return dispute087FieldView({
+    field: 'reason',
+    loading: dispute087Loading.value,
+    row: dispute087Rows.value[id],
+    error: dispute087Errors.value[id],
+  })
+}
+
+function decisionViewOf(row: FinRow) {
+  const id = strOrEmpty(row.id)
+  return dispute087FieldView({
+    field: 'decision',
+    loading: dispute087Loading.value,
+    row: dispute087Rows.value[id],
+    error: dispute087Errors.value[id],
+  })
 }
 
 function ownerLabel(row: FinRow): string {
@@ -902,7 +942,7 @@ onMounted(async () => {
                 </el-button>
               </div>
               <p class="small muted">
-                说明：062 查询参数不含 statement_id，本列表拉取已加载异议后按本版明细行 line_id 在前端归集（仅筛选当前已加载数据，最多 500 条）。
+                说明：062 查询参数不含 statement_id，本列表按本版明细行 line_id 归集（仅筛选当前已加载数据，最多 500 条）；异议原因与处理结论直接读取自 087 详情接口，按服务端字段权限展示全文、掩码值或权限省略，掩码值不冒充原文，不借用审计日志拼凑文案。
               </p>
               <FinErrorAlert v-if="disputesError" :error="disputesError" title="读取异议失败（062/087）" @clear="disputesError = null" />
               <div v-loading="disputesLoading">
@@ -916,7 +956,7 @@ onMounted(async () => {
                   :data-testid="`dispute-card-${d.id}`"
                 >
                   <div class="dispute-head">
-                    <el-tag size="small" :type="disputeStatusMeta(d.status).type">{{ disputeStatusMeta(d.status).label }}（{{ d.status }}）</el-tag>
+                    <el-tag size="small" :type="disputeStatusMeta(effectiveDisputeRow(d).status).type">{{ disputeStatusMeta(effectiveDisputeRow(d).status).label }}（{{ effectiveDisputeRow(d).status }}）</el-tag>
                     <strong class="mono">{{ formatMoney(d.amount) }}</strong>
                   </div>
                   <div class="small" style="margin-top: 6px">
@@ -931,38 +971,52 @@ onMounted(async () => {
                   <div class="small"><span class="muted">申请人：</span><span class="mono">{{ strOrEmpty(d.applicant_id).slice(0, 8) || '—' }}…</span> · 提出于 {{ formatDateTime(strOrEmpty(d.created_at)) }}</div>
 
                   <div class="dispute-text">
-                    <div><span class="muted">异议原因 reason：</span>{{ disputeReason(d) || '（087 未返回且未能从 sys_audit 获取）' }}</div>
-                    <div v-if="d.status === 'resolved' || disputeDecision(d)" style="margin-top: 4px">
-                      <span class="muted">处理结论 decision：</span>{{ disputeDecision(d) || '（087 未返回 decision 原文，请经下方 sys-audit 检索核实）' }}
+                    <div
+                      class="dispute-field-line"
+                      :data-testid="`dispute-reason-${d.id}`"
+                      :data-field-mode="reasonViewOf(d).mode"
+                    >
+                      <span class="muted">异议原因 reason：</span>
+                      <el-tag size="small" :type="reasonViewOf(d).tagType" style="margin-right: 4px">{{ reasonViewOf(d).tagText }}</el-tag>
+                      <span :class="{ 'muted': !reasonViewOf(d).isOriginal }" :data-is-original="reasonViewOf(d).isOriginal">{{ reasonViewOf(d).text }}</span>
                     </div>
-                    <div v-if="d.resolved_at" class="small muted" style="margin-top: 2px">解决时间：{{ formatDateTime(strOrEmpty(d.resolved_at)) }}</div>
-                    <div class="small muted mono" style="margin-top: 2px">dispute id={{ d.id }} · row_version={{ d.row_version }}</div>
+                    <div
+                      class="dispute-field-line"
+                      style="margin-top: 4px"
+                      :data-testid="`dispute-decision-${d.id}`"
+                      :data-field-mode="decisionViewOf(d).mode"
+                    >
+                      <span class="muted">处理结论 decision：</span>
+                      <el-tag size="small" :type="decisionViewOf(d).tagType" style="margin-right: 4px">{{ decisionViewOf(d).tagText }}</el-tag>
+                      <span :class="{ 'muted': !decisionViewOf(d).isOriginal }" :data-is-original="decisionViewOf(d).isOriginal">{{ decisionViewOf(d).text }}</span>
+                    </div>
+                    <div v-if="effectiveDisputeRow(d).resolved_at" class="small muted" style="margin-top: 2px">解决时间：{{ formatDateTime(strOrEmpty(effectiveDisputeRow(d).resolved_at)) }}</div>
+                    <div class="small muted mono" style="margin-top: 2px">dispute id={{ d.id }} · row_version={{ effectiveDisputeRow(d).row_version }}</div>
                   </div>
 
                   <div class="dispute-actions">
                     <el-button
-                      v-if="canAcceptDispute(d)"
+                      v-if="canAcceptDispute(effectiveDisputeRow(d))"
                       size="small"
                       type="primary"
                       plain
                       :data-testid="`btn-accept-dispute-${d.id}`"
-                      @click="openDisputeAction('disputeAccept', d)"
+                      @click="openDisputeAction('disputeAccept', effectiveDisputeRow(d))"
                     >
                       接办
                     </el-button>
                     <el-button
-                      v-if="canResolveDispute(d)"
+                      v-if="canResolveDispute(effectiveDisputeRow(d))"
                       size="small"
                       type="success"
                       plain
                       :data-testid="`btn-resolve-dispute-${d.id}`"
-                      @click="openDisputeAction('disputeResolve', d)"
+                      @click="openDisputeAction('disputeResolve', effectiveDisputeRow(d))"
                     >
                       答复
                     </el-button>
                   </div>
                 </el-card>
-                <p v-if="disputeAuditNote" class="small muted">{{ disputeAuditNote }}</p>
               </div>
             </template>
             <el-empty v-else description="请先在左栏选择对账单版本" :image-size="60" />

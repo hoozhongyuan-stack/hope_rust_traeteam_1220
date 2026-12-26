@@ -17,11 +17,12 @@ import {
   buildConflictComparisonRows,
   buildStatementActionBody,
   computeStatementEquation,
+  dispute087FieldView,
   disputeStatusMeta,
-  extractDisputeAuditFields,
   filterLoadedStatements,
   findHigherActiveVersion,
   groupStatementVersions,
+  isMaskedFieldText,
   isPendingDisputeStatus,
   isReplaceableStatementStatus,
   isStaleVersionError,
@@ -283,16 +284,64 @@ describe('412/428 判断、对照卡行与审计字段提取', () => {
     expect(c2.serverRows[0].value).toContain('尚未拉取成功')
   })
 
-  it('extractDisputeAuditFields 从 changes.after 提取 reason/decision 且忽略非允许记录', () => {
-    const m = extractDisputeAuditFields([
-      { object_type: 'fin_dispute', object_id: U1, result: 'allow', changes: { before: null, after: { decision: '已核实调整' } } },
-      { object_type: 'fin_dispute', object_id: U1, result: 'allow', changes: { before: null, after: { reason: '金额不符' } } },
-      { object_type: 'fin_statement', object_id: U2, result: 'allow', changes: { after: { reason: '不相关' } } },
-      { object_type: 'fin_dispute', object_id: U3, result: 'deny', changes: { after: { reason: '拒绝记录不取' } } },
-    ])
-    expect(m[U1]).toEqual({ reason: '金额不符', decision: '已核实调整' })
-    expect(m[U2]).toBeUndefined()
-    expect(m[U3]).toBeUndefined()
+  it('D-025 / 087：dispute087FieldView 直接展示 087 reason/decision 全文，isOriginal=true 且文本与原文严格相等', () => {
+    const reason = '客户对十一月服务里程碑验收口径有异议（087 原文）'
+    const decision = '已核对合同附件与工单记录，维持原金额并附计算说明'
+    const vR = dispute087FieldView({ field: 'reason', loading: false, row: { reason, decision } })
+    const vD = dispute087FieldView({ field: 'decision', loading: false, row: { reason, decision } })
+    expect(vR).toMatchObject({ mode: 'full', text: reason, tagText: '全文', isOriginal: true })
+    expect(vD).toMatchObject({ mode: 'full', text: decision, isOriginal: true })
+  })
+
+  it('D-025 / 087：掩码（"***" 或 "客***"）判为 masked、isOriginal=false，绝不冒充完整原文', () => {
+    expect(isMaskedFieldText('***')).toBe(true)
+    expect(isMaskedFieldText('客***')).toBe(true)
+    expect(isMaskedFieldText('正常原文')).toBe(false)
+    expect(isMaskedFieldText(null)).toBe(false)
+
+    for (const masked of ['***', '客***']) {
+      const v = dispute087FieldView({ field: 'reason', loading: false, row: { reason: masked } })
+      expect(v.mode).toBe('masked')
+      expect(v.isOriginal).toBe(false)
+      expect(v.tagText).toBe('已掩码')
+      expect(v.text).toContain('非完整原文')
+      expect(v.text).toContain(masked)
+      // 仅当原文本身就是掩码形态时才不等于被冒充的原文：视图显式标记非原文
+      expect(v.text).not.toBe(masked)
+    }
+
+    // 保守口径：任何以 *** 结尾的文本都不冒充完整原文
+    const tailStars = dispute087FieldView({ field: 'decision', loading: false, row: { decision: '服务验收***' } })
+    expect(tailStars.mode).toBe('masked')
+    expect(tailStars.isOriginal).toBe(false)
+  })
+
+  it('D-025 / 087：field_modes=hidden 省略键时判为 hidden（权限省略），decision 为 null 判为 empty，均非原文', () => {
+    // 服务端 hidden 直接从 JSON 删除该键
+    const rowNoReason = { decision: null }
+    const vHidden = dispute087FieldView({ field: 'reason', loading: false, row: rowNoReason })
+    expect(vHidden.mode).toBe('hidden')
+    expect(vHidden.isOriginal).toBe(false)
+    expect(vHidden.tagText).toBe('权限省略')
+    expect(vHidden.text).toContain('省略此键')
+    expect(vHidden.text).not.toContain('***')
+
+    const vEmptyDecision = dispute087FieldView({ field: 'decision', loading: false, row: rowNoReason })
+    expect(vEmptyDecision.mode).toBe('empty')
+    expect(vEmptyDecision.isOriginal).toBe(false)
+    expect(vEmptyDecision.text).toContain('尚未形成处理结论')
+  })
+
+  it('D-025 / 087：087 加载中、未返回、请求失败与异常类型均不展示任何猜测原文', () => {
+    expect(dispute087FieldView({ field: 'reason', loading: true, row: null })).toMatchObject({ mode: 'loading', isOriginal: false })
+    expect(dispute087FieldView({ field: 'reason', loading: false, row: null }).text).toContain('087 未返回')
+    const errView = dispute087FieldView({ field: 'reason', loading: false, row: undefined, error: 'HTTP 403' })
+    expect(errView.mode).toBe('error')
+    expect(errView.isOriginal).toBe(false)
+    expect(errView.text).toContain('087 详情读取失败')
+    const typeErr = dispute087FieldView({ field: 'reason', loading: false, row: { reason: 12345 } })
+    expect(typeErr.mode).toBe('error')
+    expect(typeErr.isOriginal).toBe(false)
   })
 })
 
