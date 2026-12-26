@@ -1,0 +1,555 @@
+{
+  "baseline": "741e2a872b15e66e894befef2f4d764bbd457d57 (origin/b4/backend)",
+  "branch": "b4/frontend",
+  "acceptanceStatus": "实现完成，本地门禁与真实 API 走查通过；待 05 独立验收（未执行）",
+  "simulatedHttpInterceptionsRegistered": 0,
+  "nonAuthApiCallsMeasured": 1496,
+  "uniqueRequestIds": 1496,
+  "httpStatusBreakdown": {
+    "200": 1388,
+    "403": 101,
+    "409": 2,
+    "422": 2,
+    "412": 2,
+    "404": 1
+  },
+  "fixturesRecorded": [
+    {
+      "ts": "2026-12-26T02:41:12.906Z",
+      "kind": "fin_trigger_fixture",
+      "planId": "01a2b039-3f9d-7c58-8ed6-40adc721eb1f",
+      "conditionKey": "date:2026-12-20"
+    },
+    {
+      "ts": "2026-12-26T02:41:54.828Z",
+      "kind": "fin_trigger_fixture",
+      "planId": "01a2b036-834d-7e3c-a97e-01c10a07881a",
+      "conditionKey": "date:2026-12-22"
+    },
+    {
+      "ts": "2026-12-26T02:47:31.926Z",
+      "kind": "wf_instance_approved_fixture",
+      "id": "01a2b03f-0d50-71b4-85ae-9cba2d37270c\nINSERT 0 1",
+      "resource": "fin_adjustment",
+      "action": "create",
+      "object_id": "01a2b039-fb17-7f2c-82d1-de754e716750",
+      "source_version": 1,
+      "applicantAccountId": "20000000-0000-4000-8000-000000000003",
+      "decidedBy": "20000000-0000-4000-8000-000000000002"
+    },
+    {
+      "ts": "2026-12-26T02:48:20.128Z",
+      "kind": "wf_instance_approved_fixture",
+      "id": "01a2b03f-c99b-7034-9a5a-c55e77d96b0e",
+      "resource": "fin_adjustment",
+      "action": "create",
+      "object_id": "01a2b039-fb17-7f2c-82d1-de754e716750",
+      "source_version": 1,
+      "applicantAccountId": "20000000-0000-4000-8000-000000000003",
+      "decidedBy": "20000000-0000-4000-8000-000000000002"
+    },
+    {
+      "ts": "2026-12-26T02:56:19.120Z",
+      "kind": "concurrency_version_bump_fixture",
+      "table": "fin_receipt",
+      "id": "01a2b03d-844f-7e17-86c7-00d1c83e94de",
+      "fromVersion": 2,
+      "toVersion": 3,
+      "note": "隔离库模拟并发写入导致 row_version +1，触发真实服务端 412 If-Match 冲突"
+    },
+    {
+      "ts": "2026-12-26T03:11:19.931Z",
+      "kind": "concurrent_row_version_bump_for_412",
+      "table": "fin_claim",
+      "id": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+      "from": 2,
+      "to": 3,
+      "reason": "P4-04 验证 If-Match 真实 412 与重基线，不改任何金额/状态字段"
+    },
+    {
+      "ts": "2026-12-26T03:11:33.172Z",
+      "kind": "wf_instance_approved_fixture",
+      "id": "01a2b055-0b31-7a2f-b572-45bd51c654f6",
+      "resource": "fin_allocation",
+      "action": "cross_contract",
+      "object_id": "01a2b047-cd36-7af8-8fb1-c491274a8d81",
+      "source_version": 2,
+      "applicantAccountId": "20000000-0000-4000-8000-000000000003",
+      "decidedBy": "20000000-0000-4000-8000-000000000002"
+    },
+    {
+      "ts": "2026-12-26T03:20:20.365Z",
+      "kind": "wf_instance_approved_fixture",
+      "id": "01a2b05d-168a-7a2e-9a09-c22494908dcf",
+      "resource": "fin_allocation",
+      "action": "reverse",
+      "object_id": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "source_version": 1,
+      "applicantAccountId": "20000000-0000-4000-8000-000000000003",
+      "decidedBy": "20000000-0000-4000-8000-000000000002"
+    },
+    {
+      "ts": "2026-12-26T03:20:31.957Z",
+      "kind": "wf_instance_approved_fixture",
+      "id": "01a2b05d-43d3-7162-b002-177362c36b9d",
+      "resource": "fin_allocation",
+      "action": "reverse",
+      "object_id": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "source_version": 1,
+      "applicantAccountId": "20000000-0000-4000-8000-000000000003",
+      "decidedBy": "20000000-0000-4000-8000-000000000002"
+    }
+  ],
+  "reconciliations": [
+    {
+      "label": "客户预收手工核销 6000.00 勾稽（前端修复后 live 提交）",
+      "arOutstandingDelta": "6000.00",
+      "claimAllocatedDelta": "6000.00",
+      "allocationLinesSum": "6000.00",
+      "requestId": "922bae1c-8a63-49a8-9817-029d48db6f6c"
+    },
+    {
+      "label": "部分反核销 1000.00 勾稽（原正向 3000 保留不动，新增 -1000 冲正）",
+      "arAllocatedDelta": "-1000.00",
+      "arOutstandingDelta": "1000.00",
+      "claimAllocatedDelta": "-1000.00",
+      "originalAllocationAmountUnchanged": "3000.00",
+      "negativeLinesSum": "-1000.00"
+    },
+    {
+      "label": "全额反核销闭环（AR2 未收 50000 -> 47000 -> 48000 -> 恢复 50000；认领已核销 3000 -> 2000 -> 0）",
+      "initialArOutstanding": "50000.00",
+      "finalArOutstanding": "50000.00",
+      "initialClaimAllocated": "0.00",
+      "finalClaimAllocated": "0.00",
+      "totalReversedAbs": "3000.00",
+      "originalPositivePreserved": "3000.00"
+    }
+  ],
+  "allocations": {
+    "auto": {
+      "id": "01a2b054-dad6-7299-aeeb-66ba76209659",
+      "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+      "arId": "01a2b03a-031e-7c2c-9683-ac24c5121a90",
+      "amount": "10000.00"
+    },
+    "cross": {
+      "id": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "claimId": "01a2b047-cd36-7af8-8fb1-c491274a8d81",
+      "arId": "01a2b039-5655-7449-a5fd-eae795a59c49",
+      "amount": "3000.00",
+      "approvalId": "01a2b055-0b31-7a2f-b572-45bd51c654f6"
+    },
+    "manual": {
+      "id": "01a2b058-d869-72d8-9482-1eb1906e313b",
+      "amount": "6000.00",
+      "arId": "01a2b039-fb15-7fc9-a31f-8649743a35e1",
+      "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383"
+    }
+  },
+  "reversals": [
+    {
+      "id": "01a2b05d-1811-74f4-82f8-791d4da9f398",
+      "originalId": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "amount": "-1000.00",
+      "kind": "partial",
+      "approvalId": "01a2b05d-168a-7a2e-9a09-c22494908dcf"
+    },
+    {
+      "id": "01a2b05d-4429-71dc-82d2-0e91805b4e54",
+      "originalId": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "amount": "-2000.00",
+      "kind": "full_remaining",
+      "approvalId": "01a2b05d-43d3-7162-b002-177362c36b9d"
+    }
+  ],
+  "approvals": [
+    {
+      "id": "01a2b055-0b31-7a2f-b572-45bd51c654f6",
+      "resource": "fin_allocation",
+      "action": "cross_contract",
+      "object_id": "01a2b047-cd36-7af8-8fb1-c491274a8d81",
+      "fixture": "sql_wf_instance"
+    },
+    {
+      "id": "01a2b05d-168a-7a2e-9a09-c22494908dcf",
+      "resource": "fin_allocation",
+      "action": "reverse",
+      "object_id": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "source_version": 1,
+      "fixture": "sql_wf_instance"
+    },
+    {
+      "id": "01a2b05d-43d3-7162-b002-177362c36b9d",
+      "resource": "fin_allocation",
+      "action": "reverse",
+      "object_id": "01a2b055-0b7f-76f1-9a55-c23b21eb41e2",
+      "source_version": 1,
+      "fixture": "sql_wf_instance"
+    }
+  ],
+  "passedStepRecords": [
+    {
+      "id": "B4-S1-W01",
+      "title": "UI-06 权限隔离：org_admin 无财务权限点，菜单隐藏且直达路由进 /403",
+      "status": "pass",
+      "durationMs": 4389,
+      "detail": {
+        "finPermissionCount": 0,
+        "financeMenuItemCount": 0,
+        "finalUrl": "http://localhost:15184/403?from=/finance/receivables",
+        "bodyHas403": true
+      },
+      "sourceFile": "results-phase1.json"
+    },
+    {
+      "id": "B4-S1-W05",
+      "title": "UI-06-01 浮动用量登记（API-06-002 上传客户确认凭据 + 用量登记）",
+      "status": "pass",
+      "durationMs": 5072,
+      "detail": {
+        "usageId": "01a2b035-7001-7b73-91e9-1f11c7ae4c57",
+        "amount": "15006.00",
+        "autoUsagePlan": "01a2b035-7005-7ccd-95fd-ef2dc00e5ce5|waiting|15006.00"
+      },
+      "sourceFile": "results-phase1.json"
+    },
+    {
+      "id": "B4-S1-W07",
+      "title": "UI-06-01 计划取消（API-06-024 / sm0602-1-a02）后端路由绑定缺陷取证（不伪报成功）",
+      "status": "pass",
+      "durationMs": 40693,
+      "detail": {
+        "httpStatus": 422,
+        "responseCode": "06_023_STATE",
+        "requestId": "df6e909e-38e6-425f-9df6-ec0787de15ac",
+        "routeGapAlertShown": true,
+        "draftPreserved": true,
+        "dbStatusUnchanged": "waiting",
+        "note": "后端 routes.rs:812-815 将 /fin-plan/{id}/{action} 仅挂载到 transition_plan_book；a02 过鉴权后被 plan_book 422 06_023_STATE 拒绝，非前端伪造"
+      },
+      "sourceFile": "results-phase1.json"
+    },
+    {
+      "id": "B4-S1-W02r",
+      "title": "UI-06-03 建立 2026-12 开放期间（API-06-021）",
+      "status": "pass",
+      "durationMs": 4871,
+      "detail": {
+        "periodRow": "01a2b038-92bd-7ec4-9e11-6c227d0513e0|open|2026-12-01|2026-12-31"
+      },
+      "sourceFile": "results-phase1b.json"
+    },
+    {
+      "id": "B4-S1-W04r",
+      "title": "UI-06-01 读取版本基数后验证本地合计不符拦截（0 HTTP 发送）",
+      "status": "pass",
+      "durationMs": 6891,
+      "detail": {
+        "localBlockMessage": "计划合计 70000 与非浮动合同项合计 80000.00 不一致（06_001_PLAN_SUM）",
+        "sumCard": "计划合计（Σ 期次金额） 70000.00 非浮动基数 / 锁定参考额 80000.00 差额（计划 − 基数） -10000  基数口径：合同项非浮动行精确合计（共 1 项，已剔除浮动计价项）；服务端对非浮动 ct_line.amount 合计不一致返回 409 06_001_PLAN_SUM 并提示差额。",
+        "httpPostsSent": 0
+      },
+      "sourceFile": "results-phase1b.json"
+    },
+    {
+      "id": "B4-S1-W06b",
+      "title": "UI-06-01 建立并入账 V2 计划 50000（为跨合同核销提供 AR2）及用量计划入账",
+      "status": "pass",
+      "durationMs": 12432,
+      "detail": {
+        "plan2Id": "01a2b039-3f9d-7c58-8ed6-40adc721eb1f",
+        "ar2": [
+          "01a2b039-5655-7449-a5fd-eae795a59c49",
+          "AR-20261226-125746D7",
+          "50000.00"
+        ]
+      },
+      "sourceFile": "results-phase1b.json"
+    },
+    {
+      "id": "B4-S1-W06c",
+      "title": "UI-06-01 V1 第2期 80000 固定计划入账 + 15006 浮动用量计划入账",
+      "status": "pass",
+      "durationMs": 8462,
+      "detail": {
+        "ar1No": "AR-20261226-B42365E7",
+        "ar1Id": "01a2b039-fb15-7fc9-a31f-8649743a35e1",
+        "ar1Amount": "80000.00",
+        "usageBook": {
+          "status": 200,
+          "message": "成功"
+        }
+      },
+      "sourceFile": "results-phase1c.json"
+    },
+    {
+      "id": "B4-S1-W08",
+      "title": "UI-06-02 应收工作台详情、五卡片、分摊行与登记催收承诺（API-06-004）",
+      "status": "pass",
+      "durationMs": 7119,
+      "detail": {
+        "httpStatus": 200,
+        "requestId": "4ec7fc0a-7725-400d-b244-6b83a4c860f8",
+        "dunningDb": "01a2b03b-549f-7a79-8184-ac302ab9d8ba|01a2b039-fb15-7fc9-a31f-8649743a35e1|与客户财务电话核对首期款，确认月底前安排 30000 回款",
+        "toastOrMessageChecked": true
+      },
+      "sourceFile": "results-phase2.json"
+    },
+    {
+      "id": "B4-S1-W10r",
+      "title": "UI-06-04 手工登记三笔真实到账（含异名付款到账）",
+      "status": "pass",
+      "durationMs": 16178,
+      "detail": {
+        "r1": {
+          "tradeNo": "TR-UI-20261226-001",
+          "amount": "60000.00"
+        },
+        "r2": {
+          "tradeNo": "TR-UI-20261226-002",
+          "amount": "20000.00"
+        },
+        "r3": {
+          "tradeNo": "TR-UI-20261226-003",
+          "amount": "12000.00"
+        }
+      },
+      "sourceFile": "results-phase2b.json"
+    },
+    {
+      "id": "B4-S1-W11r",
+      "title": "UI-06-04 银行流水 CSV 预检（含零金额差异行）与批次执行 sm0610-1-a01",
+      "status": "pass",
+      "durationMs": 14143,
+      "detail": {
+        "localPreviewText": "本地预检预览：共 3 行，本地格式初判可过 2 行、疑似异常 1 行。 本地预检仅做格式预览；重复交易号（库内）与开放期间归属以服务端预检为准",
+        "precheckData": {
+          "accepted": 2,
+          "errors_id": "01a2b03d-c9df-768a-8f4e-882e01ff1d66",
+          "import_id": "01a2b03d-c9e0-7934-894e-3b2d84a78935",
+          "rejected": 1
+        },
+        "summaryCardText": "预检批次已生成（status=pending，import_id=01a2b03d-c9e0-7934-894e-3b2d84a78935）\n\n总行数：3\n可导入行数：2\n疑似重复行数：0\n格式/账户/币种不符失败行数：1（总拒绝 1）\n\n预检成功仅创建 pending 批次，未记到账；请点击下方对应批次「导入」正式入账。",
+        "runHttp": {
+          "status": 200,
+          "body": {
+            "request_id": "2c001131-8be4-43e4-a982-abdf1f0d9452",
+            "code": "OK",
+            "message": "成功",
+            "status": "success",
+            "data": {
+              "action_code": "sm0610-1-a01",
+              "history_id": "01a2b03d-dced-7cde-9c6c-37e34cc1b119",
+              "id": "01a2b03d-c9e0-7934-894e-3b2d84a78935",
+              "row_version": 2,
+              "status": "failed"
+            }
+          }
+        },
+        "batchDb": "01a2b03d-c9e0-7934-894e-3b2d84a78935|failed",
+        "receiptsCreated": [
+          "CSV-T-001|15000.00|unclaimed",
+          "CSV-T-002|8800.50|unclaimed"
+        ]
+      },
+      "sourceFile": "results-phase2b.json"
+    },
+    {
+      "id": "B4-S1-W12r",
+      "title": "UI-06-05 正常客户认领（默认剩余可申请额、修改后提交 pending 计入占用）",
+      "status": "pass",
+      "durationMs": 4377,
+      "detail": {
+        "defaultAmountShown": "60000",
+        "manualUuidFallbackUsed": true,
+        "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+        "fundBarAfter": "到账总额 60000 已核实认领额（approved） 0 待核实申请占用（pending） 25000 剩余可申请额 35000"
+      },
+      "sourceFile": "results-phase3b.json"
+    },
+    {
+      "id": "B4-S1-W13r",
+      "title": "UI-06-05 申请人自审前端拦截（06_028_GUARD 不发送请求）",
+      "status": "pass",
+      "durationMs": 2081,
+      "detail": {
+        "errorShown": "申请人不得自审/自行驳回（06_028_GUARD）：以下认领的申请人即当前登录人，请切换复核人办理：01a2b045",
+        "requestNotSent": true
+      },
+      "sourceFile": "results-phase3b.json"
+    },
+    {
+      "id": "B4-S1-W14r",
+      "title": "UI-06-05 异名代付无证明本地拦截（06_007_PAYER_PROOF 预防）+ 上传关系证明提交 + 凭证受控下载",
+      "status": "pass",
+      "durationMs": 5836,
+      "detail": {
+        "localBlockMessage": "付款方与客户名称不一致（代付），必须上传关系证明（06_007_PAYER_PROOF）",
+        "proxyWarningShown": true,
+        "claimProxyId": "01a2b045-7dea-7dee-afea-c78717901008",
+        "downloadInfo": {
+          "downloadEventFired": true,
+          "filename": "payer-proxy-proof.txt",
+          "savedBytes": 93
+        }
+      },
+      "sourceFile": "results-phase3b.json"
+    },
+    {
+      "id": "B4-S1-W18r",
+      "title": "UI-06-05 真实 412 If-Match 冲突：冲突对照卡、保留草稿更新基线且不自动重提",
+      "status": "pass",
+      "durationMs": 8179,
+      "detail": {
+        "firstStatus": 412,
+        "firstCode": "STALE_VERSION",
+        "firstMessage": "原版本失效，请重新读取后提交",
+        "requestId": "1b047f90-0d67-4dc8-ad15-fc419775994e",
+        "conflictCardRendered": true,
+        "keepLocalNoAutoResubmit": true,
+        "draftAmountKept": "1000.00",
+        "cardClosed": true,
+        "manualResubmitStatus": 200
+      },
+      "sourceFile": "results-phase3b.json"
+    },
+    {
+      "id": "B4-S1-W15c",
+      "title": "UI-06-05 创建绑定 C1 合同的认领（R1 上 8000，用于跨合同核销）",
+      "status": "pass",
+      "durationMs": 5921,
+      "detail": {
+        "claimA4Id": "01a2b047-cd36-7af8-8fb1-c491274a8d81",
+        "contractId": "32000000-0000-4000-8000-000000000001"
+      },
+      "sourceFile": "results-phase3c.json"
+    },
+    {
+      "id": "P4-01",
+      "title": "UI-06-06 初始页加载与可用认领列表（API-06-051）",
+      "status": "pass",
+      "durationMs": 1589,
+      "detail": {
+        "rowCount": 2,
+        "sumText": "当前页已加载可用未冻结余额合计（仅统计本页行）：33000",
+        "shotPath": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/29-allocations-initial-and-available-claims.png",
+        "simulatedHttpResponses": 0
+      },
+      "sourceFile": "results-phase4.json"
+    },
+    {
+      "id": "P4-02",
+      "title": "UI-06-06 无 API-06-052 权限点角色（admin）路由守卫拦截 /403 + 菜单隐藏 + 服务端 API 403",
+      "status": "pass",
+      "durationMs": 2276,
+      "detail": {
+        "shotPath": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/30-allocations-no-permission-admin.png",
+        "redirectedUrl": "http://localhost:15184/403?from=/finance/allocations",
+        "fromQ": "/finance/allocations",
+        "menuItemCount": 0,
+        "serverApiCheck": {
+          "status": 403,
+          "code": "FORBIDDEN",
+          "requestId": "01a2b054-d0bb-7776-bdb8-94badb589741"
+        }
+      },
+      "sourceFile": "results-phase4.json"
+    },
+    {
+      "id": "P4-03",
+      "title": "UI-06-06 深链/直接定位非 approved 认领拒绝进入核销面板",
+      "status": "pass",
+      "durationMs": 210,
+      "detail": {
+        "rejectedClaim": "01a2b041-984d-7204-917c-160e3a018ef0",
+        "warnText": "指定认领 01a2b041… 当前状态为 rejected，非已核实（approved）状态，不可执行核销（已取消自动预选）",
+        "shotPath": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/31-alloc-non-approved-claim-rejected-guard.png"
+      },
+      "sourceFile": "results-phase4.json"
+    },
+    {
+      "id": "B1",
+      "title": "UI-06-06 客户预收手工分摊：成功框在刷新后保留（实测修复）+ 账务勾稽",
+      "status": "pass",
+      "durationMs": 8208,
+      "detail": {
+        "shotConfirm": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/35b-alloc-manual-confirm-card-live.png",
+        "shotSuccess": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/36-alloc-manual-success-box-preserved.png",
+        "shotLedger": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/36b-alloc-auto-ledger-row.png",
+        "newAllocId": "01a2b058-d869-72d8-9482-1eb1906e313b",
+        "requestId": "922bae1c-8a63-49a8-9817-029d48db6f6c"
+      },
+      "sourceFile": "results-phase4b.json"
+    },
+    {
+      "id": "B2",
+      "title": "UI-06-06 跨合同已核销结果台账与审批依据核验",
+      "status": "pass",
+      "durationMs": 3673,
+      "detail": {
+        "shotLedger": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/39-cross-contract-allocation-ledger.png",
+        "rowDb": {
+          "amount": "3000.00",
+          "ar_id": "01a2b039-5655-7449-a5fd-eae795a59c49",
+          "approval_id": "01a2b055-0b31-7a2f-b572-45bd51c654f6",
+          "reviewer_id": "10000000-0000-4000-8000-000000000002"
+        }
+      },
+      "sourceFile": "results-phase4c.json"
+    },
+    {
+      "id": "B3",
+      "title": "UI-06-06 台账非法筛选拦截、API-06-077 详情抽屉、053 明细与 078 行详情",
+      "status": "pass",
+      "durationMs": 10505,
+      "detail": {
+        "shotDrawer": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/40-allocation-detail-drawer-077-053-078.png",
+        "shotLines": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/41-allocation-lines-tab-and-standalone-drawer.png"
+      },
+      "sourceFile": "results-phase4c.json"
+    },
+    {
+      "id": "B4",
+      "title": "UI-06-06 部分反核销（API-06-009）：超可冲前端拦截 + 真实审批消费 + 负向冲正账务恢复",
+      "status": "pass",
+      "durationMs": 9391,
+      "detail": {
+        "shotFilled": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/43-reverse-dialog-filled-before-submit.png",
+        "shotLedger": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/44-reverse-partial-success-ledger.png",
+        "negId": "01a2b05d-1811-74f4-82f8-791d4da9f398",
+        "requestId": "299409d2-cb74-4aca-b82d-00a38832afef"
+      },
+      "sourceFile": "results-phase4d.json"
+    },
+    {
+      "id": "B5",
+      "title": "UI-06-06 冲回单不可二次冲回 + 剩余全额冲回后应收恢复未收/认领可用恢复/原单不可再冲",
+      "status": "pass",
+      "durationMs": 11420,
+      "detail": {
+        "shotNoRereverse": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/45-reversal-row-cannot-be-reversed-again.png",
+        "shotLedger": "/workspace/hope_rust_traeteam_1220-soezjnq1/evidence/b4-s1/46-reverse-full-ar-restored-unpaid.png",
+        "after": {
+          "ar": {
+            "ar_no": "AR-20261226-125746D7",
+            "status": "unpaid",
+            "allocated": "0.00",
+            "outstanding": "50000.00",
+            "row_version": 4
+          },
+          "claim": {
+            "status": "approved",
+            "amount": "8000.00",
+            "allocated": "0.00",
+            "row_version": 5
+          }
+        },
+        "lastRevRequestId": "2f57e42f-8002-4539-9756-b15d48e6a8ff"
+      },
+      "sourceFile": "results-phase4d.json"
+    }
+  ],
+  "commitSha": "3a2c6757e1760fec7e6672a41a40b8b462d68ed5",
+  "remoteRef": "refs/heads/b4/frontend"
+}

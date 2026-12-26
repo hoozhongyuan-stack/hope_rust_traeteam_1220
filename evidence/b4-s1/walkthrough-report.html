@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>B4-S1 应收与收款核销（UI-06-01～06）真实 API 浏览器走查报告</title>
+<style>
+  :root { color-scheme: light; --ink:#1f2329; --muted:#646a73; --line:#dee0e3; --brand:#1456f0; --ok:#137333; --bad:#b3261e; --bg:#f7f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:28px 32px; }
+  main { max-width:1280px; margin:0 auto; padding:24px 28px 60px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:22px 24px; margin-bottom:20px; }
+  h1 { margin:0 0 8px; font-size:24px; } h2 { margin:0 0 14px; font-size:19px; } h3 { margin:20px 0 10px; font-size:16px; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; background:#f2f3f5; padding:1px 5px; border-radius:4px; word-break:break-all; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  .b-wait { background:#fff4e5; color:#b26a00; } .b-block { background:#fdecea; color:#b3261e; } .b-ok { background:#e8f5e9; color:#137333; }
+  table { width:100%; border-collapse:collapse; margin:10px 0 16px; font-size:12.5px; }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { background:#f5f6f8; font-weight:600; }
+  tr.ok td:nth-child(4) { color:var(--ok); font-weight:600; } tr.bad td:nth-child(4) { color:var(--bad); font-weight:600; }
+  .wrap { max-width:340px; word-break:break-all; }
+  .kv { display:grid; grid-template-columns:190px 1fr; gap:6px 16px; margin:8px 0 12px; } .kv div:nth-child(odd) { color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:14px; }
+  .shot { margin:0; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#fff; }
+  .shot img { display:block; width:100%; height:230px; object-fit:contain; background:#eef0f3; cursor:zoom-in; }
+  .shot figcaption { padding:8px 10px; font-size:12px; color:var(--muted); border-top:1px solid var(--line); }
+  .callout { border-left:4px solid var(--brand); background:#f0f5ff; padding:10px 14px; margin:10px 0; border-radius:0 6px 6px 0; }
+  .callout.warn { border-left-color:#d97706; background:#fffbeb; }
+  .callout.danger { border-left-color:var(--bad); background:#fef3f2; }
+  ul { margin:6px 0; padding-left:22px; } li { margin:4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>B4-S1「应收与收款核销」后台页面 — 真实 API 浏览器走查报告</h1>
+  <div>
+    范围：<code>REQ-06</code> · <code>UI-06-01</code>～<code>UI-06-06</code>　
+    <span class="badge b-wait">待 05 独立验收</span>
+    <span class="badge b-block">B4-S1-FE-B01 后端计划取消路由未挂载（阻断该单动作闭环）</span>
+  </div>
+</header>
+<main>
+<section>
+  <h2>1. 基线、环境、验证性质与真实请求统计</h2>
+  <div class="kv">
+    <div>提交哈希</div><div><code>3a2c6757e1760fec7e6672a41a40b8b462d68ed5</code>（已推送 origin/b4/frontend，ls-remote 一致）</div>
+    <div>分支与基线</div><div><code>b4/frontend</code>，基于 <code>origin/b4/backend</code>（<code>741e2a872b15e66e894befef2f4d764bbd457d57</code>）新建</div>
+    <div>后端与数据</div><div>真实编译运行的 <code>hope-api</code>（127.0.0.1:18184）+ PostgreSQL 18（127.0.0.1:55448，库 <code>hope_b4_fe</code>）</div>
+    <div>前端与浏览器</div><div>Vite dev（<code>http://localhost:15184</code>，<code>/api</code> 代理至真实 hope-api）+ Chrome（Playwright 驱动 UI 登录/点击/填写/下载，不以接口脚本伪造页面状态）</div>
+    <div>HTTP 模拟拦截</div><div><strong>0</strong>：全部走查脚本经静态扫描确认 <code>.route(</code> 出现 <strong>0</strong> 次；没有任何 mock/fake 响应、拦截改写或假成功</div>
+    <div>实测非认证 API 调用</div><div>按唯一 request_id 去重后共 <strong>1496</strong> 次请求，HTTP 状态分布：<code>{&quot;200&quot;: 1388, &quot;403&quot;: 101, &quot;409&quot;: 2, &quot;422&quot;: 2, &quot;412&quot;: 2, &quot;404&quot;: 1}</code>（其中 403 含权限隔离测试的真实服务端拒绝；409/412/422 为下表所列真实业务/并发/审批拦截）</div>
+    <div>验收边界</div><div>本报告属于 04 前端实现自测与真实 API 联调证据，<strong>不替代 05 独立验收</strong>；交付状态一律为「待验收」。未合并 main、未打 tag、未部署、未改后端代码（<code>crates/</code>、<code>apps/api/</code>、<code>migrations/</code> diff 为空）。</div>
+  </div>
+  <div class="callout">
+    <strong>服务端鉴权独立生效：</strong><code>org_admin</code>（0 个财务权限点）访问 <code>/finance/allocations</code> 被路由守卫重定向 <code>/403?from=/finance/allocations</code>，左侧无财务菜单，直接 <code>fetch</code> <code>API-06-052</code> 列表接口同样返回 <strong>HTTP 403</strong>。财务角色访问无权限资源（如员工/客户基础资料查询）时返回真实 403，前端如实提示并回退显示 ID 前缀，不伪装名称或空数据。
+  </div>
+</section>
+
+<section>
+  <h2>2. 六个页面覆盖与权限点核对（PRODUCT.md §11 / TECH.md §18 / hope-finance 代码契约）</h2>
+  <table>
+    <thead><tr><th>UI 编号</th><th>路由</th><th>入口权限码</th><th>视图文件</th><th>真实走查覆盖（已核对 permissions.ts / apiFinance.ts 权威映射）</th></tr></thead>
+    <tbody>
+      <tr><td><code>UI-06-01</code></td><td><code>/finance/plans</code></td><td><code>API-06-041</code> / <code>043</code></td><td><code>FinancePlansView.vue</code></td><td>建计划 <code>API-06-001</code>（本地 06_001_PLAN_SUM 基数核对拦截 + 服务端 409 06_001_PLAN_SUM 拦截）、计划详情 <code>API-06-066</code>、上传凭据与用量登记 <code>API-06-002</code>（200）、触发凭据核对、人工入账 <code>API-06-023</code>/<code>sm0602-1-a01</code>（200 三次，条件不满足真实 409 <code>06_023_GUARD</code>）、取消 <code>API-06-024</code>/<code>sm0602-1-a02</code>（真实 422 <code>06_023_STATE</code>，阻断 B4-S1-FE-B01）</td></tr>
+      <tr><td><code>UI-06-02</code></td><td><code>/finance/receivables</code></td><td><code>API-06-044</code></td><td><code>FinanceReceivablesView.vue</code></td><td>应收列表筛选与游标分页、详情读取 <code>API-06-069</code> 与子行 <code>API-06-045</code>/070、登记催收承诺 <code>API-06-004</code>（200，If-Match=应收 row_version）、调整应收/延期 <code>API-06-003</code>（基于 fin_ar_line.row_version，审批复核通过后生效并消费 wf_instance）</td></tr>
+      <tr><td><code>UI-06-03</code></td><td><code>/finance/periods-accounts</code></td><td><code>API-06-040</code> / <code>048</code></td><td><code>FinancePeriodsAccountsView.vue</code></td><td>新建财务期间 <code>API-06-021</code>（200，期间详情 <code>API-06-065</code>）、银行账户创建（fin_bank_account:create）与账号掩码、账户停用 <code>API-06-025</code>（200）与重新启用 <code>API-06-026</code>（200，恢复 active=true）、字段级/操作级权限点控制</td></tr>
+      <tr><td><code>UI-06-04</code></td><td><code>/finance/receipts</code></td><td><code>API-06-050</code></td><td><code>FinanceReceiptsView.vue</code></td><td>手工登记到账 <code>API-06-006</code>（POST /receipts 200 三次，含异名付款）、CSV 本地格式预览与流水预检 <code>API-06-005</code>（POST /receipt-imports 200）、导入执行 <code>API-06-027</code>/<code>sm0610-1-a01</code>（合法行同步落库 fin_receipt，含拒绝行批次如实显示 failed）、回单附件受控下载（二次鉴权）</td></tr>
+      <tr><td><code>UI-06-05</code></td><td><code>/finance/claims</code></td><td><code>API-06-051</code></td><td><code>FinanceClaimsView.vue</code></td><td>认领列表 <code>API-06-051</code> 与未认领池 <code>API-06-050</code>、申请认领 <code>API-06-007</code>（If-Match=fin_receipt.row_version；客户预收、代付 proof_id、待核实 pending 计入资金占用、超额前端拦截）、自审拦截（06_028_GUARD 不发请求）、核实 <code>API-06-028</code>/<code>sm0612-1-a01</code>（conclusion 写 sys_audit）、驳回 <code>API-06-029</code>/<code>sm0612-1-a02</code>（仅 reason）、撤销 <code>API-06-030</code>/<code>sm0612-1-a03</code>、详情 <code>API-06-076</code>、认领申请真实 412（同账户并发申请推高 fin_receipt.row_version 自然触发，保留草稿重基线后手动重提 200）、凭证受控下载</td></tr>
+      <tr><td><code>UI-06-06</code></td><td><code>/finance/allocations</code></td><td><code>API-06-052</code></td><td><code>FinanceAllocationsView.vue</code></td><td>分配 <code>API-06-008</code>（自动 due_first 与手工 items、客户预收跨合同确认门槛、跨合同 cross_contract 真实 422 <code>06_008_APPROVAL</code> 与有效审批 200 消费、真实 412 冲突卡保留草稿重提）、台账 <code>API-06-052</code> 与派生态、核销详情 <code>077</code> / 分摊行列表 <code>053</code> / 明细详情 <code>078</code>、反核销 <code>API-06-009</code>（部分 1000 与剩余全额 2000 冲正、审批消费、超额前端拦截、冲回单不可二次冲回、全冲回按钮禁用）、无权限 /403 与服务端 403</td></tr>
+    </tbody>
+  </table>
+  <p style="color:var(--muted);font-size:12.5px;">S2/S3 的退款、开票、对账页面未做任何修改（git diff 不含退款/发票/对账视图）。</p>
+</section>
+
+<section>
+  <h2>3. 账务与审批勾稽（前端金额用 BigInt 分，核对值取自 PostgreSQL NUMERIC 转字符串）</h2>
+  <table>
+    <thead><tr><th>勾稽场景</th><th>前后精确差值与凭据留存核对</th></tr></thead>
+    <tbody><tr><td>客户预收手工核销 6000.00 勾稽（前端修复后 live 提交）</td><td class="wrap"><code>arOutstandingDelta=6000.00；claimAllocatedDelta=6000.00；allocationLinesSum=6000.00；requestId=922bae1c-8a63-49a8-9817-029d48db6f6c</code></td></tr><tr><td>部分反核销 1000.00 勾稽（原正向 3000 保留不动，新增 -1000 冲正）</td><td class="wrap"><code>arAllocatedDelta=-1000.00；arOutstandingDelta=1000.00；claimAllocatedDelta=-1000.00；originalAllocationAmountUnchanged=3000.00；negativeLinesSum=-1000.00</code></td></tr><tr><td>全额反核销闭环（AR2 未收 50000 -&gt; 47000 -&gt; 48000 -&gt; 恢复 50000；认领已核销 3000 -&gt; 2000 -&gt; 0）</td><td class="wrap"><code>initialArOutstanding=50000.00；finalArOutstanding=50000.00；initialClaimAllocated=0.00；finalClaimAllocated=0.00；totalReversedAbs=3000.00；originalPositivePreserved=3000.00</code></td></tr></tbody>
+  </table>
+  <div class="callout">
+    <strong>冲销可追溯验证（AGENTS.md §3）：</strong>跨合同认领（C1）对 C2 应收核销 3000 后，先部分反核销 1000、再全额反核销剩余 2000。两笔分别产生 <code>amount=-1000</code> 与 <code>amount=-2000</code> 的独立负向 <code>fin_allocation</code>（<code>original_id</code> 指向原核销单）与负向 <code>fin_allocation_line</code>；原正向 <code>3000.00</code> 凭据始终不变、不删除不覆盖。两次反核销审批实例均由服务端消费（<code>wf_instance.consumed_at</code> 非空）。
+  </div>
+</section>
+
+<section>
+  <h2>4. 真实写操作请求与响应（网络日志原样导出）</h2>
+  <p>幂等键展示前 8 位；<code>If-Match</code> 为实际发送的请求头值（带引号）。4xx/412 后重新提交均轮换新的 <code>Idempotency-Key</code>（符合 <code>IdempotencySession</code> 规则）。</p>
+  <div style="max-height:560px;overflow:auto;border:1px solid var(--line);border-radius:6px;">
+  <table style="margin:0;">
+    <thead><tr><th>方法 / 路径</th><th>If-Match</th><th>幂等键</th><th>HTTP / code</th><th>request_id</th><th>请求体摘要</th></tr></thead>
+    <tbody><tr class="bad"><td><code>POST /api/v1/staff/receivable-plans</code></td><td>&quot;1&quot;</td><td><code>e63d11f8…</code></td><td>409 <code>06_001_PLAN_SUM</code></td><td><code>4c813793-b6a7-4eb4-bcf9-38e82b308627</code></td><td class="wrap"><code>{&quot;version_id&quot;: &quot;34000000-0000-4000-8000-000000000001&quot;, &quot;owner_id&quot;: &quot;10000000-0000-4000-8000-000000000003&quot;, &quot;installments&quot;: [{&quot;installment&quot;: 1, &quot;amount&quot;: &quot;100.00&quot;, &quot;trigge…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/usages</code></td><td>&quot;1&quot;</td><td><code>79a466fe…</code></td><td>200 <code>OK</code></td><td><code>5e0d9282-3e45-4361-be6f-36cf70cae88c</code></td><td class="wrap"><code>{&quot;line_id&quot;: &quot;35000000-0000-4000-8000-000000000102&quot;, &quot;batch_no&quot;: &quot;BATCH-2026-12-FE-01&quot;, &quot;quantity&quot;: &quot;12&quot;, &quot;unit_price&quot;: &quot;1250.50&quot;, &quot;confirmed_at&quot;: &quot;2026-12-26T02:36:59.000…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receivable-plans</code></td><td>&quot;1&quot;</td><td><code>72773bcd…</code></td><td>200 <code>OK</code></td><td><code>fa99ca55-e464-455e-b065-f64dbb438504</code></td><td class="wrap"><code>{&quot;version_id&quot;: &quot;34000000-0000-4000-8000-000000000001&quot;, &quot;owner_id&quot;: &quot;10000000-0000-4000-8000-000000000003&quot;, &quot;installments&quot;: [{&quot;installment&quot;: 2, &quot;amount&quot;: &quot;80000.00&quot;, &quot;trig…</code></td></tr><tr class="bad"><td><code>POST /api/v1/staff/actions/fin-plan/01a2b036-834d-7e3c-a97e-01c10a07881a/sm0602-1-a02</code></td><td>&quot;1&quot;</td><td><code>bc4ab14b…</code></td><td>422 <code>06_023_STATE</code></td><td><code>df6e909e-38e6-425f-9df6-ec0787de15ac</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;合同范围调整测试取消&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/definitions/fin-period</code></td><td>&quot;1&quot;</td><td><code>aa54369d…</code></td><td>200 <code>OK</code></td><td><code>62106c97-529e-48c5-b730-b6e426ca6de9</code></td><td class="wrap"><code>{&quot;entity_id&quot;: &quot;01a2b003-a9dc-7b69-b9bc-afefc6d690c4&quot;, &quot;starts_on&quot;: &quot;2026-12-01&quot;, &quot;ends_on&quot;: &quot;2026-12-31&quot;}</code></td></tr><tr class="bad"><td><code>POST /api/v1/staff/actions/fin-plan/01a2b036-834d-7e3c-a97e-01c10a07881a/sm0602-1-a01</code></td><td>&quot;1&quot;</td><td><code>e5a7e837…</code></td><td>409 <code>06_023_GUARD</code></td><td><code>e403aa4a-2802-40fa-a4e8-b181d61ab796</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;固定日期 2026-12-22 触发记录已核实，按计划金额 80000 入账&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receivable-plans</code></td><td>&quot;1&quot;</td><td><code>ac20259b…</code></td><td>200 <code>OK</code></td><td><code>d2db07ea-5b73-4efa-9e90-51c4092b2271</code></td><td class="wrap"><code>{&quot;version_id&quot;: &quot;34000000-0000-4000-8000-000000000002&quot;, &quot;owner_id&quot;: &quot;10000000-0000-4000-8000-000000000003&quot;, &quot;installments&quot;: [{&quot;installment&quot;: 1, &quot;amount&quot;: &quot;50000.00&quot;, &quot;trig…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-plan/01a2b039-3f9d-7c58-8ed6-40adc721eb1f/sm0602-1-a01</code></td><td>&quot;1&quot;</td><td><code>f7719094…</code></td><td>200 <code>OK</code></td><td><code>c94d8dc8-b6c1-41f8-b7f2-13caa6bce860</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;二期合同 V2 运维首期触发满足，确认入账&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-bank-account/33000000-0000-4000-8000-000000000002/sm0609-1-a01</code></td><td>&quot;1&quot;</td><td><code>ac329707…</code></td><td>200 <code>OK</code></td><td><code>94bebb7f-18f6-4862-9a0c-bb4771e1a326</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;走查验证账户停用边界（完成后立即恢复）&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-plan/01a2b036-834d-7e3c-a97e-01c10a07881a/sm0602-1-a01</code></td><td>&quot;1&quot;</td><td><code>847e0ed0…</code></td><td>200 <code>OK</code></td><td><code>e5cc5bfa-7c96-4659-921c-8fe780429f83</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;固定日期 2026-12-22 触发已核实，按计划金额 80000 入账&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-plan/01a2b035-7005-7ccd-95fd-ef2dc00e5ce5/sm0602-1-a01</code></td><td>&quot;1&quot;</td><td><code>41cef272…</code></td><td>200 <code>OK</code></td><td><code>abd246cf-5707-4489-9804-9c5ebfc3c6ac</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;客户确认 12 人天用量及触发凭据齐备，登记用量应收&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-bank-account/33000000-0000-4000-8000-000000000002/sm0609-1-a02</code></td><td>&quot;2&quot;</td><td><code>13ba1440…</code></td><td>200 <code>OK</code></td><td><code>cdd05443-6a25-4085-9d7d-6a1161f736fc</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;停用边界验证完毕，恢复账户启用&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receivables/01a2b039-fb15-7fc9-a31f-8649743a35e1/contacts</code></td><td>&quot;1&quot;</td><td><code>09190cbb…</code></td><td>200 <code>OK</code></td><td><code>4ec7fc0a-7725-400d-b244-6b83a4c860f8</code></td><td class="wrap"><code>{&quot;contacted_at&quot;: &quot;2026-12-26T02:30:00.000Z&quot;, &quot;note&quot;: &quot;与客户财务电话核对首期款，确认月底前安排 30000 回款&quot;, &quot;promised_amount&quot;: &quot;30000.00&quot;, &quot;promised_on&quot;: &quot;2026-12-31&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts</code></td><td>&quot;1&quot;</td><td><code>4b240df2…</code></td><td>200 <code>OK</code></td><td><code>1cffdb73-0880-4e8f-aa96-f194bd3aca12</code></td><td class="wrap"><code>{&quot;account_id&quot;: &quot;33000000-0000-4000-8000-000000000001&quot;, &quot;trade_no&quot;: &quot;TR-UI-20261226-001&quot;, &quot;payer&quot;: &quot;上海星海软件有限公司&quot;, &quot;received_at&quot;: &quot;2026-12-26T02:45:49.000Z&quot;, &quot;amount&quot;: &quot;6000…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts</code></td><td>&quot;1&quot;</td><td><code>58f77d44…</code></td><td>200 <code>OK</code></td><td><code>bfaec66f-122c-4779-a47d-b79b0a73586d</code></td><td class="wrap"><code>{&quot;account_id&quot;: &quot;33000000-0000-4000-8000-000000000001&quot;, &quot;trade_no&quot;: &quot;TR-UI-20261226-002&quot;, &quot;payer&quot;: &quot;张三代付&quot;, &quot;received_at&quot;: &quot;2026-12-26T02:45:53.000Z&quot;, &quot;amount&quot;: &quot;20000.00&quot;,…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts</code></td><td>&quot;1&quot;</td><td><code>b4460348…</code></td><td>200 <code>OK</code></td><td><code>9707f1d7-1524-4ee8-b927-b85ad409f968</code></td><td class="wrap"><code>{&quot;account_id&quot;: &quot;33000000-0000-4000-8000-000000000001&quot;, &quot;trade_no&quot;: &quot;TR-UI-20261226-003&quot;, &quot;payer&quot;: &quot;上海星海软件有限公司&quot;, &quot;received_at&quot;: &quot;2026-12-26T02:45:58.000Z&quot;, &quot;amount&quot;: &quot;1200…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipt-imports</code></td><td>&quot;1&quot;</td><td><code>e8387a0b…</code></td><td>200 <code>OK</code></td><td><code>7eef4e22-a879-42eb-acea-fb7daba96b54</code></td><td class="wrap"><code>{&quot;account_id&quot;: &quot;33000000-0000-4000-8000-000000000001&quot;, &quot;file_id&quot;: &quot;01a2b03d-c9d1-731f-93aa-31bb6eb454d5&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-import/01a2b03d-c9e0-7934-894e-3b2d84a78935/sm0610-1-a01</code></td><td>&quot;1&quot;</td><td><code>150dbbbd…</code></td><td>200 <code>OK</code></td><td><code>2c001131-8be4-43e4-a982-abdf1f0d9452</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;执行已预检银行流水批次导入&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receivable-lines/01a2b039-fb17-7f2c-82d1-de754e716750/adjustments</code></td><td>&quot;1&quot;</td><td><code>efa09c83…</code></td><td>200 <code>OK</code></td><td><code>def86800-2313-47b7-b2df-3d1af13a31ca</code></td><td class="wrap"><code>{&quot;kind&quot;: &quot;defer&quot;, &quot;delta&quot;: &quot;0.00&quot;, &quot;new_due&quot;: &quot;2027-02-10&quot;, &quot;cause&quot;: &quot;客户申请延期至 2 月回款，已审批&quot;, &quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;approval_id&quot;: &quot;01a2b03f-c9…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-a82e-76b5-a435-e555da898432/claims</code></td><td>&quot;1&quot;</td><td><code>c01ec870…</code></td><td>200 <code>OK</code></td><td><code>7e4c2914-b387-4440-b3e4-e562313a0a85</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;5000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-dce9-7af2-bb27-6d0538b7c22a/claims</code></td><td>&quot;1&quot;</td><td><code>c677f4c9…</code></td><td>200 <code>OK</code></td><td><code>59500907-264b-47d8-b6f1-a6563015310b</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;3000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-844f-7e17-86c7-00d1c83e94de/claims</code></td><td>&quot;1&quot;</td><td><code>5f1a6c00…</code></td><td>200 <code>OK</code></td><td><code>f58f74ea-b8b6-42c2-a5bb-d427814df3ea</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;25000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-9635-7100-b71c-a03270c1d606/claims</code></td><td>&quot;1&quot;</td><td><code>a4f32e5d…</code></td><td>200 <code>OK</code></td><td><code>f2e3ef88-2b3f-4abe-97c9-5488a850d5b1</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;5000.00&quot;, &quot;proof_id&quot;: &quot;01a2b045-7b0a-75ab-8871-b273bf515a1d&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b045-5eac-7ebf-8cb8-531eca9cc383/sm0612-1-a01</code></td><td>&quot;1&quot;</td><td><code>e551b74c…</code></td><td>200 <code>OK</code></td><td><code>44681bee-e82d-44b0-91c7-8370b223237d</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;财务主管核实首期回款到账&quot;, &quot;conclusion&quot;: &quot;付款人户名与上海星海一致，金额与到账回单相符，同意认领&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b042-1993-7617-9c3e-15adb7160f80/sm0612-1-a02</code></td><td>&quot;1&quot;</td><td><code>e9ce0d6c…</code></td><td>200 <code>OK</code></td><td><code>8229ac55-e4eb-4eb7-8fa8-6dbe87fdb088</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;客户归属合同信息不全，退回补充说明&quot;}</code></td></tr><tr class="bad"><td><code>POST /api/v1/staff/receipts/01a2b03d-844f-7e17-86c7-00d1c83e94de/claims</code></td><td>&quot;2&quot;</td><td><code>d0eaf3b1…</code></td><td>412 <code>STALE_VERSION</code></td><td><code>1b047f90-0d67-4dc8-ad15-fc419775994e</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;1000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-844f-7e17-86c7-00d1c83e94de/claims</code></td><td>&quot;3&quot;</td><td><code>c535019a…</code></td><td>200 <code>OK</code></td><td><code>db420cdc-bd81-43cf-907e-7aa5cf1642c0</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;1000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/receipts/01a2b03d-844f-7e17-86c7-00d1c83e94de/claims</code></td><td>&quot;3&quot;</td><td><code>d34395e3…</code></td><td>200 <code>OK</code></td><td><code>d8c225d0-72fd-4769-a291-78fcbea0e706</code></td><td class="wrap"><code>{&quot;customer_id&quot;: &quot;31000000-0000-4000-8000-000000000001&quot;, &quot;contract_id&quot;: &quot;32000000-0000-4000-8000-000000000001&quot;, &quot;amount&quot;: &quot;8000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b041-984d-7204-917c-160e3a018ef0/sm0612-1-a02</code></td><td>&quot;1&quot;</td><td><code>0753022b…</code></td><td>200 <code>OK</code></td><td><code>7894cbf5-d429-4dff-862f-3b19b632ad4e</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;客户归属合同信息不全，驳回补充（走查验证 a02 请求体）&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b045-7dea-7dee-afea-c78717901008/sm0612-1-a01</code></td><td>&quot;1&quot;</td><td><code>b79b61db…</code></td><td>200 <code>OK</code></td><td><code>339aeffb-6bd5-419b-be00-16566c70ce83</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;代付证明核实通过&quot;, &quot;conclusion&quot;: &quot;代付授权文件齐全，同意归属上海星海&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b045-7dea-7dee-afea-c78717901008/sm0612-1-a03</code></td><td>&quot;2&quot;</td><td><code>d68d2ee2…</code></td><td>200 <code>OK</code></td><td><code>a55badff-fffc-4e6e-b9a6-db938adf6cab</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;重复申请，客户确认撤销认领&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/actions/fin-claim/01a2b047-cd36-7af8-8fb1-c491274a8d81/sm0612-1-a01</code></td><td>&quot;1&quot;</td><td><code>c1ecf815…</code></td><td>200 <code>OK</code></td><td><code>9fa100bd-4515-430a-a583-3a17c0bbda73</code></td><td class="wrap"><code>{&quot;reason&quot;: &quot;跨合同分配测试认领核实&quot;, &quot;conclusion&quot;: &quot;确认归属 C1 合同收款，审核通过&quot;}</code></td></tr><tr class="bad"><td><code>POST /api/v1/staff/claims/01a2b045-5eac-7ebf-8cb8-531eca9cc383/allocations</code></td><td>&quot;2&quot;</td><td><code>feb1f0e1…</code></td><td>412 <code>STALE_VERSION</code></td><td><code>35adcec5-c254-4def-a657-c2bc86ec269f</code></td><td class="wrap"><code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;10000.00&quot;}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/claims/01a2b045-5eac-7ebf-8cb8-531eca9cc383/allocations</code></td><td>&quot;3&quot;</td><td><code>b93423bb…</code></td><td>200 <code>OK</code></td><td><code>7dd47a22-76a0-4974-ba70-c42b90fe93fe</code></td><td class="wrap"><code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;10000.00&quot;}</code></td></tr><tr class="bad"><td><code>POST /api/v1/staff/claims/01a2b047-cd36-7af8-8fb1-c491274a8d81/allocations</code></td><td>&quot;2&quot;</td><td><code>cc37648a…</code></td><td>422 <code>06_008_APPROVAL</code></td><td><code>fd1eafd0-6a3b-4e52-a032-3b431e68673e</code></td><td class="wrap"><code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;3000.00&quot;, &quot;items&quot;: [{&quot;ar_id&quot;: &quot;01a2b039-5655-7449-a5fd-eae795a59c49&quot;, &quot;amount&quot;: &quot;3000.00&quot;}], &quot;approval_id…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/claims/01a2b047-cd36-7af8-8fb1-c491274a8d81/allocations</code></td><td>&quot;2&quot;</td><td><code>11c3c2a8…</code></td><td>200 <code>OK</code></td><td><code>0fc4e211-f7ce-4e64-a18f-c0ab5a504c12</code></td><td class="wrap"><code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;3000.00&quot;, &quot;items&quot;: [{&quot;ar_id&quot;: &quot;01a2b039-5655-7449-a5fd-eae795a59c49&quot;, &quot;amount&quot;: &quot;3000.00&quot;}], &quot;approval_id…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/claims/01a2b045-5eac-7ebf-8cb8-531eca9cc383/allocations</code></td><td>&quot;4&quot;</td><td><code>afb43479…</code></td><td>200 <code>OK</code></td><td><code>922bae1c-8a63-49a8-9817-029d48db6f6c</code></td><td class="wrap"><code>{&quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;amount&quot;: &quot;6000.00&quot;, &quot;items&quot;: [{&quot;ar_id&quot;: &quot;01a2b039-fb15-7fc9-a31f-8649743a35e1&quot;, &quot;amount&quot;: &quot;6000.00&quot;}]}</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/allocations/01a2b055-0b7f-76f1-9a55-c23b21eb41e2/reversals</code></td><td>&quot;1&quot;</td><td><code>221fb0a5…</code></td><td>200 <code>OK</code></td><td><code>299409d2-cb74-4aca-b82d-00a38832afef</code></td><td class="wrap"><code>{&quot;amount&quot;: &quot;1000.00&quot;, &quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;approval_id&quot;: &quot;01a2b05d-168a-7a2e-9a09-c22494908dcf&quot;, &quot;reason&quot;: &quot;B4-S1 走查：部分反核销冲回 1000（财务冲正非退款…</code></td></tr><tr class="ok"><td><code>POST /api/v1/staff/allocations/01a2b055-0b7f-76f1-9a55-c23b21eb41e2/reversals</code></td><td>&quot;1&quot;</td><td><code>9c5bc515…</code></td><td>200 <code>OK</code></td><td><code>2f57e42f-8002-4539-9756-b15d48e6a8ff</code></td><td class="wrap"><code>{&quot;amount&quot;: &quot;2000.00&quot;, &quot;period_id&quot;: &quot;01a2b038-92bd-7ec4-9e11-6c227d0513e0&quot;, &quot;approval_id&quot;: &quot;01a2b05d-43d3-7162-b002-177362c36b9d&quot;, &quot;reason&quot;: &quot;B4-S1 走查：剩余 2000 全额冲回闭环验证&quot;}</code></td></tr></tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <h2>5. SQL 夹具与真实链路边界（透明披露）</h2>
+  <div class="callout warn">
+    <strong>未通过 SQL 直接修改业务金额或伪造核销结果。</strong>SQL 仅用于以下四类辅助，其余业务动作均经 UI 触发真实 API 完成：
+    <ul>
+      <li><strong>合成基础主数据初始化</strong>：测试员工账号（<code>fin_cashier</code>、<code>fin_lead</code>）、角色规则绑定、测试客户 A/B、合同 C1/C2 与版本/标的、初始银行账户（全部为合成数据，不含真实客户数据）。</li>
+      <li><strong>触发凭据夹具（2 条 <code>fin_trigger</code>）</strong>：模拟外部触发事件已发生，供 UI 触发核对与入账接口真实校验。</li>
+      <li><strong>已批准审批实例夹具（<code>wf_instance</code>）</strong>：延期调整、跨合同 <code>cross_contract</code>、反核销 <code>reverse</code> 的审批单通过 SQL 插入 <code>state='approved'</code>、<code>applicant_id=操作人 account</code>、<code>decided_by=fin_lead account</code>、<code>source_version=当前绑定 row_version</code>、<code>consumed_at=NULL</code>。审批创建与决定页面本身属 <strong>B5 顺延</strong>，不在本批范围。提交时由服务端 <code>validate_approval</code> 独立鉴权与校验并一次性消费（已验证 <code>consumed_at</code> 非空）。</li>
+      <li><strong>并发版本递增夹具</strong>：共记录 2 次 <code>row_version = row_version + 1</code>（不改任何金额/状态字段），用于在核销提交环节稳定构造服务端真实 <code>412 STALE_VERSION</code>。另，UI-06-05 认领申请的 412（<code>request_id=1b047f90-0d67-4dc8-ad15-fc419775994e</code>）是同一账户先后真实提交认领申请自然推高 <code>fin_receipt.row_version</code> 所致，<strong>非 SQL 注入</strong>。</li>
+    </ul>
+  </div>
+  <table>
+    <thead><tr><th>夹具类别</th><th>记录摘要</th></tr></thead>
+    <tbody><tr><td><code>fin_trigger_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T02:41:12.906Z&quot;, &quot;kind&quot;: &quot;fin_trigger_fixture&quot;, &quot;planId&quot;: &quot;01a2b039-3f9d-7c58-8ed6-40adc721eb1f&quot;, &quot;conditionKey&quot;: &quot;date:2026-12-20&quot;}</code></td></tr><tr><td><code>fin_trigger_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T02:41:54.828Z&quot;, &quot;kind&quot;: &quot;fin_trigger_fixture&quot;, &quot;planId&quot;: &quot;01a2b036-834d-7e3c-a97e-01c10a07881a&quot;, &quot;conditionKey&quot;: &quot;date:2026-12-22&quot;}</code></td></tr><tr><td><code>wf_instance_approved_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T02:47:31.926Z&quot;, &quot;kind&quot;: &quot;wf_instance_approved_fixture&quot;, &quot;id&quot;: &quot;01a2b03f-0d50-71b4-85ae-9cba2d37270c\nINSERT 0 1&quot;, &quot;resource&quot;: &quot;fin_adjustment&quot;, &quot;action&quot;: &quot;create&quot;, &quot;object_id&quot;: &quot;01a2b039-fb17-7f2c-82d1-de754e716750&quot;, &quot;source_version&quot;: 1, &quot;ap</code></td></tr><tr><td><code>wf_instance_approved_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T02:48:20.128Z&quot;, &quot;kind&quot;: &quot;wf_instance_approved_fixture&quot;, &quot;id&quot;: &quot;01a2b03f-c99b-7034-9a5a-c55e77d96b0e&quot;, &quot;resource&quot;: &quot;fin_adjustment&quot;, &quot;action&quot;: &quot;create&quot;, &quot;object_id&quot;: &quot;01a2b039-fb17-7f2c-82d1-de754e716750&quot;, &quot;source_version&quot;: 1, &quot;applicantAccou</code></td></tr><tr><td><code>concurrency_version_bump_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T02:56:19.120Z&quot;, &quot;kind&quot;: &quot;concurrency_version_bump_fixture&quot;, &quot;table&quot;: &quot;fin_receipt&quot;, &quot;id&quot;: &quot;01a2b03d-844f-7e17-86c7-00d1c83e94de&quot;, &quot;fromVersion&quot;: 2, &quot;toVersion&quot;: 3, &quot;note&quot;: &quot;隔离库模拟并发写入导致 row_version +1，触发真实服务端 412 If-Match 冲突&quot;}</code></td></tr><tr><td><code>concurrent_row_version_bump_for_412</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T03:11:19.931Z&quot;, &quot;kind&quot;: &quot;concurrent_row_version_bump_for_412&quot;, &quot;table&quot;: &quot;fin_claim&quot;, &quot;id&quot;: &quot;01a2b045-5eac-7ebf-8cb8-531eca9cc383&quot;, &quot;from&quot;: 2, &quot;to&quot;: 3, &quot;reason&quot;: &quot;P4-04 验证 If-Match 真实 412 与重基线，不改任何金额/状态字段&quot;}</code></td></tr><tr><td><code>wf_instance_approved_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T03:11:33.172Z&quot;, &quot;kind&quot;: &quot;wf_instance_approved_fixture&quot;, &quot;id&quot;: &quot;01a2b055-0b31-7a2f-b572-45bd51c654f6&quot;, &quot;resource&quot;: &quot;fin_allocation&quot;, &quot;action&quot;: &quot;cross_contract&quot;, &quot;object_id&quot;: &quot;01a2b047-cd36-7af8-8fb1-c491274a8d81&quot;, &quot;source_version&quot;: 2, &quot;applic</code></td></tr><tr><td><code>wf_instance_approved_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T03:20:20.365Z&quot;, &quot;kind&quot;: &quot;wf_instance_approved_fixture&quot;, &quot;id&quot;: &quot;01a2b05d-168a-7a2e-9a09-c22494908dcf&quot;, &quot;resource&quot;: &quot;fin_allocation&quot;, &quot;action&quot;: &quot;reverse&quot;, &quot;object_id&quot;: &quot;01a2b055-0b7f-76f1-9a55-c23b21eb41e2&quot;, &quot;source_version&quot;: 1, &quot;applicantAcco</code></td></tr><tr><td><code>wf_instance_approved_fixture</code></td><td class="wrap"><code>{&quot;ts&quot;: &quot;2026-12-26T03:20:31.957Z&quot;, &quot;kind&quot;: &quot;wf_instance_approved_fixture&quot;, &quot;id&quot;: &quot;01a2b05d-43d3-7162-b002-177362c36b9d&quot;, &quot;resource&quot;: &quot;fin_allocation&quot;, &quot;action&quot;: &quot;reverse&quot;, &quot;object_id&quot;: &quot;01a2b055-0b7f-76f1-9a55-c23b21eb41e2&quot;, &quot;source_version&quot;: 1, &quot;applicantAcco</code></td></tr></tbody>
+  </table>
+</section>
+
+<section>
+  <h2>6. 走查与单测中发现并已修复的前端问题</h2>
+  <table>
+    <thead><tr><th>问题</th><th>影响</th><th>修复与验证</th></tr></thead>
+    <tbody>
+      <tr><td><code>useCursorList</code> 遇 400 <code>*_CURSOR</code> 自动回首屏后 <code>next()</code> 仍把页码 +1</td><td>游标失效恢复后页码显示与数据不一致</td><td>拆出内部 <code>loadPageOutcome</code> 区分 <code>'reset'</code> 与 <code>'loaded'</code>；单测覆盖</td></tr>
+      <tr><td><code>FinActionDialog</code>「刷新失败项版本」把行状态改为 <code>pending</code></td><td>按钮由「重试未成功项」变回全量执行，存在误重发已成功项风险</td><td>刷新后保持 <code>failed</code>，且 <code>execute</code> 永久排除 <code>status==='success'</code> 项；单测覆盖</td></tr>
+      <tr><td><code>ClaimAllocatePanel</code> 提交成功后调用 <code>loadContext()</code> 把 <code>lastSuccessIds</code> 清空</td><td>真实 200 成功结果面板（allocation_ids/剩余额）闪现即消失</td><td><code>loadContext({ preserveSuccess: true })</code>；新增单测 + 浏览器实测等待 3 秒后面板仍可见（截图 36）</td></tr>
+      <tr><td><code>ReverseAllocationDialog</code> 用 <code>hydrateDetails:false</code> 查 <code>fin_allocation</code> 与 <code>fin_period</code></td><td>后端 <code>list_cols</code> 不含 <code>original_id</code> 与 <code>starts_on/ends_on</code>，导致「已反冲」恒为 0、期间下拉显示空日期「～」</td><td>改为 <code>hydrateDetails: true</code>（077/065 补全）并加缺字段兜底标签；新增单测 + 浏览器实测显示「已反冲 1000 / 最大可冲 2000」，截图 43 与 36c 显示 <code>2026-12-01 ～ 2026-12-31</code></td></tr>
+      <tr><td><code>ClaimAllocatePanel</code> 开放期间下拉同样用 <code>hydrateDetails:false</code>；反核销弹窗校验报错在用户改值后残留</td><td>期间起止日期空白；已改正表单仍挂旧红条</td><td>期间改 <code>hydrateDetails:true</code>；反核销弹窗加表单字段 watch 清除旧 <code>formError</code>；浏览器实测编辑后错误提示数从 1 变 0</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>7. 阻断项与非阻断差异 / 待确认项</h2>
+  <div class="callout danger">
+    <strong>阻断 B4-S1-FE-B01（后端路由挂载缺陷，仅影响 UI-06-01「取消计划」单动作真实闭环）：</strong>
+    <ul>
+      <li>位置：<code>apps/api/src/routes.rs:812-815</code> 将 <code>/api/v1/staff/actions/fin-plan/{id}/{action}</code> 只挂载到 <code>transition_plan_book</code>；<code>transition_plan_cancel</code>（<code>apps/api/src/handlers/finance.rs:756</code>）已实现但未挂载。</li>
+      <li><code>transition_plan_book</code>（<code>handlers/finance.rs:715-720</code>）显式拒绝非 <code>sm0602-1-a01</code> 动作并返回 <code>422 06_023_STATE</code>。</li>
+      <li>真实请求证据：<code>POST /api/v1/staff/actions/fin-plan/01a2b036-834d-7e3c-a97e-01c10a07881a/sm0602-1-a02</code>，<code>If-Match: "1"</code>，返回 <code>422</code> / <code>06_023_STATE</code>，<code>request_id=df6e909e-38e6-425f-9df6-ec0787de15ac</code>，计划状态未变；截图 <code>10-plan-cancel-backend-route-gap.png</code>。</li>
+      <li>前端处理：按正式契约发送 <code>sm0602-1-a02</code>，在弹窗中对 <code>06_023_STATE</code> 取消场景展示路由差异说明并保留草稿与错误 request_id，不伪造取消成功。</li>
+      <li>建议：03 修复动作分派/路由挂载，并复核 <code>service::action_plan_cancel</code>（<code>crates/finance/src/service.rs:981</code>）的前置条件；修复后由 05 复验取消闭环。前端未修改后端 Rust 代码。</li>
+    </ul>
+  </div>
+  <table>
+    <thead><tr><th>编号</th><th>非阻断差异 / 观察</th><th>影响与前端处置</th><th>建议确认方</th></tr></thead>
+    <tbody>
+      <tr><td>NB-1 客户预收跨合同审批口径</td><td><code>crates/finance/src/ops.rs:1595</code> 仅在 <code>claim.contract_id</code> 非空且与目标 <code>contract_id</code> 不同时强制服务端 <code>cross_contract</code> 审批；客户预收（<code>contract_id=NULL</code>）抵合同应收服务端不强制校验/消费审批单</td><td>前端采用更严格 UI 门槛：客户预收跨合同须填写审批单号或勾选「已核对授权依据并确认办理」，并在界面明确提示服务端当前未强制消费该审批字段。若正式口径要求后端强制审批，需 03 补充</td><td>02 / 03 / 05</td></tr>
+      <tr><td>NB-2 认领金额序列化与核实结论字段</td><td>API 返回金额数值无尾零（如 JSON <code>3000</code>）；<code>fin_claim</code> 表无 <code>conclusion</code> 列，<code>a01</code> 的 <code>conclusion</code> 写入 <code>sys_audit</code></td><td>展示层按原值回显、计算层统一 <code>decimal.ts</code> BigInt 分；认领详情抽屉显式注明「核实结论与原因记录于审计事件 sys_audit」，不伪造 <code>conclusion</code> 字段</td><td>05 知悉</td></tr>
+      <tr><td>NB-3 手工到账创建响应快照结构</td><td><code>POST /api/v1/staff/receipts</code> 返回 <code>finish_write_snapshot</code> 结构，<code>data.id</code> 不在顶层</td><td><code>CreateReceiptDialog</code> 不依赖 <code>data.id</code>，创建成功后重新加载列表可立即看到新流水（真实 200 三次均正常回读）</td><td>05 知悉</td></tr>
+      <tr><td>NB-4 游标分页为服务端单向 after 语义</td><td><code>API-06-040</code> / <code>052</code> 等列表接口按 <code>after</code> 正向游标翻页（无通用逆向 before 游标）</td><td>前端提供游标步进「下一页」与「重新查询 / 回首页」（清空游标），遇到失效游标 400 自动回首屏并警告，不伪造任意页码跳转</td><td>05 知悉</td></tr>
+      <tr><td>NB-5 跨模块名称联想 403 回退</td><td>财务角色无 <code>org_employee</code> / <code>crm_customer</code> 读权限（403）</td><td>选择器与列表如实显示 ID 前缀并提示「名称查询 403，已回退显示 ID」，不缓存越权名称、不显示伪装名称</td><td>05 知悉（隔离生效）</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>8. 本地工程门禁（最终代码全量重跑通过）</h2>
+  <table>
+    <thead><tr><th>命令</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td><code>pnpm typecheck</code>（<code>pnpm -r typecheck</code>，含 <code>apps/admin-web</code> 与 <code>apps/web</code>）</td><td><span class="badge b-ok">通过</span> 0 错误</td></tr>
+      <tr><td><code>pnpm test</code>（<code>pnpm -r test</code>，Vitest + V8 覆盖率门槛 ≥80%）</td><td><span class="badge b-ok">通过</span> <code>apps/admin-web</code> 37 个测试文件 / <strong>283</strong> 用例全过，覆盖率 Stmts <strong>99.62%</strong>、Branch <strong>92.57%</strong>、Funcs <strong>99.64%</strong>、Lines <strong>99.62%</strong>；<code>apps/web</code> 20 文件 / 188 用例全过（覆盖率 88.73% / 81.28% / 88.77% / 88.73%）</td></tr>
+      <tr><td><code>pnpm build</code>（<code>pnpm -r build</code>，<code>vue-tsc --noEmit &amp;&amp; vite build</code>）</td><td><span class="badge b-ok">通过</span> <code>apps/admin-web</code> 与 <code>apps/web</code> 均构建成功</td></tr>
+      <tr><td><code>python3 scripts/ci/check_docs.py</code> 与 <code>sha256sum -c SHA256SUMS.txt</code></td><td><span class="badge b-ok">通过</span> 文档基线、13 份需求校验和一致</td></tr>
+      <tr><td>禁用项自查</td><td>新增/修改财务前端代码无 <code>@ts-ignore</code>、无浮点金额运算、无放宽 lint/覆盖率门槛；未使用 <code>--no-verify</code></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>9. 截图证据画廊（52 张，点击任意截图查看原始 PNG）</h2>
+  <h3>权限隔离、财务期间与账户掩码/停启（UI-06-03 及路由守卫）</h3><div class="grid">
+        <figure class="shot">
+          <a href="01-admin-403-and-menu-hidden.png" target="_blank" rel="noopener"><img src="01-admin-403-and-menu-hidden.png" alt="org_admin 0 个财务权限点：财务菜单隐藏，直达 /finance/receivables 进入 /403" loading="lazy" /></a>
+          <figcaption><code>01-admin-403-and-menu-hidden.png</code><br/>org_admin 0 个财务权限点：财务菜单隐藏，直达 /finance/receivables 进入 /403</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="02-periods-2026-12-open-created.png" target="_blank" rel="noopener"><img src="02-periods-2026-12-open-created.png" alt="新建开放财务期间（API-06-021 fin_period:create，2026-12-01～2026-12-31）" loading="lazy" /></a>
+          <figcaption><code>02-periods-2026-12-open-created.png</code><br/>新建开放财务期间（API-06-021 fin_period:create，2026-12-01～2026-12-31）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="03-account-mask-tbd79.png" target="_blank" rel="noopener"><img src="03-account-mask-tbd79.png" alt="银行账户列表与字段掩码展示（API-06-048 list / API-06-073 read）" loading="lazy" /></a>
+          <figcaption><code>03-account-mask-tbd79.png</code><br/>银行账户列表与字段掩码展示（API-06-048 list / API-06-073 read）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="03b-account-disable-enable-restored.png" target="_blank" rel="noopener"><img src="03b-account-disable-enable-restored.png" alt="账户停用后重新启用恢复（sm0609-1-a01 / sm0609-1-a02，API-06-025/026，active=true）" loading="lazy" /></a>
+          <figcaption><code>03b-account-disable-enable-restored.png</code><br/>账户停用后重新启用恢复（sm0609-1-a01 / sm0609-1-a02，API-06-025/026，active=true）</figcaption>
+        </figure></div><h3>收款计划、用量与入账/取消边界（UI-06-01）</h3><div class="grid">
+        <figure class="shot">
+          <a href="04-plan-sum-mismatch-blocked.png" target="_blank" rel="noopener"><img src="04-plan-sum-mismatch-blocked.png" alt="读取版本基数后本地合计 70000 与非浮动基数 80000 不一致拦截（06_001_PLAN_SUM 预校验，0 HTTP 发送）" loading="lazy" /></a>
+          <figcaption><code>04-plan-sum-mismatch-blocked.png</code><br/>读取版本基数后本地合计 70000 与非浮动基数 80000 不一致拦截（06_001_PLAN_SUM 预校验，0 HTTP 发送）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="06-usage-filled-with-uploaded-proof.png" target="_blank" rel="noopener"><img src="06-usage-filled-with-uploaded-proof.png" alt="浮动用量填写并上传客户确认凭据（API-06-002 前置受控上传）" loading="lazy" /></a>
+          <figcaption><code>06-usage-filled-with-uploaded-proof.png</code><br/>浮动用量填写并上传客户确认凭据（API-06-002 前置受控上传）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="07-usage-recorded-in-list.png" target="_blank" rel="noopener"><img src="07-usage-recorded-in-list.png" alt="用量登记成功入库（API-06-002，15006.00 元并生成关联计划）" loading="lazy" /></a>
+          <figcaption><code>07-usage-recorded-in-list.png</code><br/>用量登记成功入库（API-06-002，15006.00 元并生成关联计划）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="08-plan-detail-condition-checklist.png" target="_blank" rel="noopener"><img src="08-plan-detail-condition-checklist.png" alt="计划详情抽屉（API-06-066 fin_plan:read，条件 JSON、金额与状态展示）" loading="lazy" /></a>
+          <figcaption><code>08-plan-detail-condition-checklist.png</code><br/>计划详情抽屉（API-06-066 fin_plan:read，条件 JSON、金额与状态展示）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="09-plan-booked-ar-generated.png" target="_blank" rel="noopener"><img src="09-plan-booked-ar-generated.png" alt="计划人工入账成功（API-06-023 sm0602-1-a01，生成应收 AR-20261226-B42365E7 80000）" loading="lazy" /></a>
+          <figcaption><code>09-plan-booked-ar-generated.png</code><br/>计划人工入账成功（API-06-023 sm0602-1-a01，生成应收 AR-20261226-B42365E7 80000）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="09b-c2-plan-booked-ar2.png" target="_blank" rel="noopener"><img src="09b-c2-plan-booked-ar2.png" alt="C2 合同计划入账生成跨合同目标应收 AR2 50000" loading="lazy" /></a>
+          <figcaption><code>09b-c2-plan-booked-ar2.png</code><br/>C2 合同计划入账生成跨合同目标应收 AR2 50000</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="10-plan-cancel-backend-route-gap.png" target="_blank" rel="noopener"><img src="10-plan-cancel-backend-route-gap.png" alt="阻断 B4-S1-FE-B01：计划取消 API-06-024（sm0602-1-a02）返回 422 06_023_STATE，展示路由差异说明并保留草稿" loading="lazy" /></a>
+          <figcaption><code>10-plan-cancel-backend-route-gap.png</code><br/>阻断 B4-S1-FE-B01：计划取消 API-06-024（sm0602-1-a02）返回 422 06_023_STATE，展示路由差异说明并保留草稿</figcaption>
+        </figure></div><h3>应收详情、催收承诺与延期调整（UI-06-02）</h3><div class="grid">
+        <figure class="shot">
+          <a href="11-receivable-dunning-recorded.png" target="_blank" rel="noopener"><img src="11-receivable-dunning-recorded.png" alt="登记催收承诺成功（API-06-004，If-Match=fin_receivable.row_version，request_id=4ec7fc0a…）" loading="lazy" /></a>
+          <figcaption><code>11-receivable-dunning-recorded.png</code><br/>登记催收承诺成功（API-06-004，If-Match=fin_receivable.row_version，request_id=4ec7fc0a…）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="12a-receivable-adjust-defer-preview.png" target="_blank" rel="noopener"><img src="12a-receivable-adjust-defer-preview.png" alt="应收延期调整预览与影响说明（API-06-003，基于 fin_ar_line.row_version）" loading="lazy" /></a>
+          <figcaption><code>12a-receivable-adjust-defer-preview.png</code><br/>应收延期调整预览与影响说明（API-06-003，基于 fin_ar_line.row_version）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="12-receivable-adjust-defer-approved.png" target="_blank" rel="noopener"><img src="12-receivable-adjust-defer-approved.png" alt="延期调整经审批复核后核销生效（后端 validate_approval 校验并消费审批实例）" loading="lazy" /></a>
+          <figcaption><code>12-receivable-adjust-defer-approved.png</code><br/>延期调整经审批复核后核销生效（后端 validate_approval 校验并消费审批实例）</figcaption>
+        </figure></div><h3>手工流水、CSV 预检与导入批次（UI-06-04）</h3><div class="grid">
+        <figure class="shot">
+          <a href="13-receipts-manual-created-list.png" target="_blank" rel="noopener"><img src="13-receipts-manual-created-list.png" alt="手工登记到账 3 笔（API-06-006 POST /receipts 200）并在列表回读" loading="lazy" /></a>
+          <figcaption><code>13-receipts-manual-created-list.png</code><br/>手工登记到账 3 笔（API-06-006 POST /receipts 200）并在列表回读</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="14a-csv-local-preview.png" target="_blank" rel="noopener"><img src="14a-csv-local-preview.png" alt="CSV 本地格式预览（明确标注仅格式初判，重复与期间归属以服务端预检为准）" loading="lazy" /></a>
+          <figcaption><code>14a-csv-local-preview.png</code><br/>CSV 本地格式预览（明确标注仅格式初判，重复与期间归属以服务端预检为准）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="14-receipt-import-precheck-summary.png" target="_blank" rel="noopener"><img src="14-receipt-import-precheck-summary.png" alt="服务端流水预检汇总（API-06-005，总行 3 / 可导入 2 / 失败行说明）" loading="lazy" /></a>
+          <figcaption><code>14-receipt-import-precheck-summary.png</code><br/>服务端流水预检汇总（API-06-005，总行 3 / 可导入 2 / 失败行说明）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="15-receipt-import-executed-batch.png" target="_blank" rel="noopener"><img src="15-receipt-import-executed-batch.png" alt="批次导入执行 sm0610-1-a01（API-06-027）：合法行同步入账，含拒绝行批次如实显示 failed" loading="lazy" /></a>
+          <figcaption><code>15-receipt-import-executed-batch.png</code><br/>批次导入执行 sm0610-1-a01（API-06-027）：合法行同步入账，含拒绝行批次如实显示 failed</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="16-receipts-after-csv-import-list.png" target="_blank" rel="noopener"><img src="16-receipts-after-csv-import-list.png" alt="导入后银行流水列表回读新增到账" loading="lazy" /></a>
+          <figcaption><code>16-receipts-after-csv-import-list.png</code><br/>导入后银行流水列表回读新增到账</figcaption>
+        </figure></div><h3>认领申请、代付证明、自审拦截、审批、撤销与 412（UI-06-05）</h3><div class="grid">
+        <figure class="shot">
+          <a href="17-claim-create-form-ready.png" target="_blank" rel="noopener"><img src="17-claim-create-form-ready.png" alt="认领申请单（API-06-007）与剩余可申请额、账户/合同选择与幂等键" loading="lazy" /></a>
+          <figcaption><code>17-claim-create-form-ready.png</code><br/>认领申请单（API-06-007）与剩余可申请额、账户/合同选择与幂等键</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="18-claim-created-pending-fundbar.png" target="_blank" rel="noopener"><img src="18-claim-created-pending-fundbar.png" alt="正常认领 25000 提交成功为 pending，资金占用条显示待核实占用 25000（pending 计入占用）" loading="lazy" /></a>
+          <figcaption><code>18-claim-created-pending-fundbar.png</code><br/>正常认领 25000 提交成功为 pending，资金占用条显示待核实占用 25000（pending 计入占用）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="19-claim-self-review-blocked.png" target="_blank" rel="noopener"><img src="19-claim-self-review-blocked.png" alt="申请人自审拦截（06_028_GUARD，前端拦截不发送请求；后端同样拦截）" loading="lazy" /></a>
+          <figcaption><code>19-claim-self-review-blocked.png</code><br/>申请人自审拦截（06_028_GUARD，前端拦截不发送请求；后端同样拦截）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="20-claim-proxy-proof-required-block.png" target="_blank" rel="noopener"><img src="20-claim-proxy-proof-required-block.png" alt="异名代付未上传关系证明本地拦截（预防 06_007_PAYER_PROOF）" loading="lazy" /></a>
+          <figcaption><code>20-claim-proxy-proof-required-block.png</code><br/>异名代付未上传关系证明本地拦截（预防 06_007_PAYER_PROOF）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="21-claim-proxy-with-proof-submitted.png" target="_blank" rel="noopener"><img src="21-claim-proxy-with-proof-submitted.png" alt="上传关系证明后带 proof_id 提交代付认领成功" loading="lazy" /></a>
+          <figcaption><code>21-claim-proxy-with-proof-submitted.png</code><br/>上传关系证明后带 proof_id 提交代付认领成功</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="22-claim-approved-by-lead.png" target="_blank" rel="noopener"><img src="22-claim-approved-by-lead.png" alt="财务主管核实通过 sm0612-1-a01（API-06-028，结论写 sys_audit）" loading="lazy" /></a>
+          <figcaption><code>22-claim-approved-by-lead.png</code><br/>财务主管核实通过 sm0612-1-a01（API-06-028，结论写 sys_audit）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="23-claim-detail-drawer-076.png" target="_blank" rel="noopener"><img src="23-claim-detail-drawer-076.png" alt="认领详情抽屉（API-06-076 fin_claim:read，注明核实结论见 sys_audit）" loading="lazy" /></a>
+          <figcaption><code>23-claim-detail-drawer-076.png</code><br/>认领详情抽屉（API-06-076 fin_claim:read，注明核实结论见 sys_audit）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="24-claim-rejected-no-conclusion.png" target="_blank" rel="noopener"><img src="24-claim-rejected-no-conclusion.png" alt="驳回认领 sm0612-1-a02（API-06-029，Body 仅 reason，不带 conclusion）" loading="lazy" /></a>
+          <figcaption><code>24-claim-rejected-no-conclusion.png</code><br/>驳回认领 sm0612-1-a02（API-06-029，Body 仅 reason，不带 conclusion）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="25-claim-revoked-a03.png" target="_blank" rel="noopener"><img src="25-claim-revoked-a03.png" alt="核实后撤销认领 sm0612-1-a03（API-06-030，释放资金占用）" loading="lazy" /></a>
+          <figcaption><code>25-claim-revoked-a03.png</code><br/>核实后撤销认领 sm0612-1-a03（API-06-030，释放资金占用）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="26-if-match-412-conflict-card.png" target="_blank" rel="noopener"><img src="26-if-match-412-conflict-card.png" alt="真实 412 STALE_VERSION 冲突对照卡（If-Match 2 vs 服务端 3，由同账户并发申请推高 fin_receipt.row_version 自然触发）" loading="lazy" /></a>
+          <figcaption><code>26-if-match-412-conflict-card.png</code><br/>真实 412 STALE_VERSION 冲突对照卡（If-Match 2 vs 服务端 3，由同账户并发申请推高 fin_receipt.row_version 自然触发）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="27-if-match-after-rebase-submit-ok.png" target="_blank" rel="noopener"><img src="27-if-match-after-rebase-submit-ok.png" alt="保留草稿更新基线后手动重提成功（request_id=db420cdc-bd81-43cf-907e-7aa5cf1642c0，未自动重发）" loading="lazy" /></a>
+          <figcaption><code>27-if-match-after-rebase-submit-ok.png</code><br/>保留草稿更新基线后手动重提成功（request_id=db420cdc-bd81-43cf-907e-7aa5cf1642c0，未自动重发）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="28-claims-mixed-statuses-overview.png" target="_blank" rel="noopener"><img src="28-claims-mixed-statuses-overview.png" alt="认领多状态（pending/approved/rejected/revoked）总览与筛选" loading="lazy" /></a>
+          <figcaption><code>28-claims-mixed-statuses-overview.png</code><br/>认领多状态（pending/approved/rejected/revoked）总览与筛选</figcaption>
+        </figure></div><h3>核销分配、跨合同审批与反核销冲正闭环（UI-06-06）</h3><div class="grid">
+        <figure class="shot">
+          <a href="29-allocations-initial-and-available-claims.png" target="_blank" rel="noopener"><img src="29-allocations-initial-and-available-claims.png" alt="可用认领池（API-06-051 fin_claim:list）与核销分配页初始化，本页可用余额合计" loading="lazy" /></a>
+          <figcaption><code>29-allocations-initial-and-available-claims.png</code><br/>可用认领池（API-06-051 fin_claim:list）与核销分配页初始化，本页可用余额合计</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="30-allocations-no-permission-admin.png" target="_blank" rel="noopener"><img src="30-allocations-no-permission-admin.png" alt="无 API-06-052 权限角色访问被守卫重定向 /403?from=/finance/allocations（服务端直连 API 亦 403）" loading="lazy" /></a>
+          <figcaption><code>30-allocations-no-permission-admin.png</code><br/>无 API-06-052 权限角色访问被守卫重定向 /403?from=/finance/allocations（服务端直连 API 亦 403）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="31-alloc-non-approved-claim-rejected-guard.png" target="_blank" rel="noopener"><img src="31-alloc-non-approved-claim-rejected-guard.png" alt="直接定位 rejected 认领：显式提示非 approved 不可核销且不渲染核销面板" loading="lazy" /></a>
+          <figcaption><code>31-alloc-non-approved-claim-rejected-guard.png</code><br/>直接定位 rejected 认领：显式提示非 approved 不可核销且不渲染核销面板</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="32-alloc-customer-advance-ack-guard.png" target="_blank" rel="noopener"><img src="32-alloc-customer-advance-ack-guard.png" alt="客户预收跨合同未勾选授权确认时前端拦截（不发 POST）" loading="lazy" /></a>
+          <figcaption><code>32-alloc-customer-advance-ack-guard.png</code><br/>客户预收跨合同未勾选授权确认时前端拦截（不发 POST）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="33-alloc-confirm-card-before-412.png" target="_blank" rel="noopener"><img src="33-alloc-confirm-card-before-412.png" alt="分配影响确认卡（影响对象、本次核销金额与防重提示）" loading="lazy" /></a>
+          <figcaption><code>33-alloc-confirm-card-before-412.png</code><br/>分配影响确认卡（影响对象、本次核销金额与防重提示）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="34-alloc-412-conflict-card-local2-server3.png" target="_blank" rel="noopener"><img src="34-alloc-412-conflict-card-local2-server3.png" alt="分配真实 412：本地 If-Match=2 vs 服务端最新 row_version=3（版本并发递增夹具）" loading="lazy" /></a>
+          <figcaption><code>34-alloc-412-conflict-card-local2-server3.png</code><br/>分配真实 412：本地 If-Match=2 vs 服务端最新 row_version=3（版本并发递增夹具）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="35-alloc-rebased-draft-preserved-ready.png" target="_blank" rel="noopener"><img src="35-alloc-rebased-draft-preserved-ready.png" alt="点击「保留草稿并更新基线」后草稿保留且按钮更新为 If-Match=3（不自动重发）" loading="lazy" /></a>
+          <figcaption><code>35-alloc-rebased-draft-preserved-ready.png</code><br/>点击「保留草稿并更新基线」后草稿保留且按钮更新为 If-Match=3（不自动重发）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="35b-alloc-manual-confirm-card-live.png" target="_blank" rel="noopener"><img src="35b-alloc-manual-confirm-card-live.png" alt="客户预收手工分摊 6000 确认卡（修复后实时走查）" loading="lazy" /></a>
+          <figcaption><code>35b-alloc-manual-confirm-card-live.png</code><br/>客户预收手工分摊 6000 确认卡（修复后实时走查）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="36-alloc-manual-success-box-preserved.png" target="_blank" rel="noopener"><img src="36-alloc-manual-success-box-preserved.png" alt="修复后核销成功框保留展示 allocation_ids 与剩余 9000（注：截图拍摄于期间标签补全修复前，最终标签见 36c）" loading="lazy" /></a>
+          <figcaption><code>36-alloc-manual-success-box-preserved.png</code><br/>修复后核销成功框保留展示 allocation_ids 与剩余 9000（注：截图拍摄于期间标签补全修复前，最终标签见 36c）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="36b-alloc-auto-ledger-row.png" target="_blank" rel="noopener"><img src="36b-alloc-auto-ledger-row.png" alt="台账回读（API-06-052）：客户预收自动 10000 与手工 6000 正向核销记录" loading="lazy" /></a>
+          <figcaption><code>36b-alloc-auto-ledger-row.png</code><br/>台账回读（API-06-052）：客户预收自动 10000 与手工 6000 正向核销记录</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="36c-alloc-panel-period-label-final.png" target="_blank" rel="noopener"><img src="36c-alloc-panel-period-label-final.png" alt="最终代码核销面板开放期间下拉正确补全 2026-12-01 ～ 2026-12-31（API-06-065）" loading="lazy" /></a>
+          <figcaption><code>36c-alloc-panel-period-label-final.png</code><br/>最终代码核销面板开放期间下拉正确补全 2026-12-01 ～ 2026-12-31（API-06-065）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="37-cross-contract-manual-due-lines-and-missing-approval.png" target="_blank" rel="noopener"><img src="37-cross-contract-manual-due-lines-and-missing-approval.png" alt="跨合同手工分摊子行预览（API-06-045 fin_ar_line）与缺 cross_contract 审批单前端拦截" loading="lazy" /></a>
+          <figcaption><code>37-cross-contract-manual-due-lines-and-missing-approval.png</code><br/>跨合同手工分摊子行预览（API-06-045 fin_ar_line）与缺 cross_contract 审批单前端拦截</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="38-cross-contract-422-approval-rejected.png" target="_blank" rel="noopener"><img src="38-cross-contract-422-approval-rejected.png" alt="跨合同无效审批号触发服务端真实 422 06_008_APPROVAL（request_id=fd1eafd0…）" loading="lazy" /></a>
+          <figcaption><code>38-cross-contract-422-approval-rejected.png</code><br/>跨合同无效审批号触发服务端真实 422 06_008_APPROVAL（request_id=fd1eafd0…）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="39-cross-contract-allocation-ledger.png" target="_blank" rel="noopener"><img src="39-cross-contract-allocation-ledger.png" alt="跨合同 3000 有效审批核销 200 成功入台账（request_id=0fc4e211…，审批已消费）" loading="lazy" /></a>
+          <figcaption><code>39-cross-contract-allocation-ledger.png</code><br/>跨合同 3000 有效审批核销 200 成功入台账（request_id=0fc4e211…，审批已消费）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="40-allocation-detail-drawer-077-053-078.png" target="_blank" rel="noopener"><img src="40-allocation-detail-drawer-077-053-078.png" alt="核销详情抽屉（API-06-077）+ 分摊明细表（API-06-053）+ 行明细详情（API-06-078）" loading="lazy" /></a>
+          <figcaption><code>40-allocation-detail-drawer-077-053-078.png</code><br/>核销详情抽屉（API-06-077）+ 分摊明细表（API-06-053）+ 行明细详情（API-06-078）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="41-allocation-lines-tab-and-standalone-drawer.png" target="_blank" rel="noopener"><img src="41-allocation-lines-tab-and-standalone-drawer.png" alt="核销分摊明细页签服务端 allocation_id 过滤与独立明细抽屉" loading="lazy" /></a>
+          <figcaption><code>41-allocation-lines-tab-and-standalone-drawer.png</code><br/>核销分摊明细页签服务端 allocation_id 过滤与独立明细抽屉</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="42-reverse-front-end-excess-guard.png" target="_blank" rel="noopener"><img src="42-reverse-front-end-excess-guard.png" alt="反核销超额（3500 &gt; 可冲 3000）前端拦截，不发送 POST" loading="lazy" /></a>
+          <figcaption><code>42-reverse-front-end-excess-guard.png</code><br/>反核销超额（3500 &gt; 可冲 3000）前端拦截，不发送 POST</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="43-reverse-dialog-filled-before-submit.png" target="_blank" rel="noopener"><img src="43-reverse-dialog-filled-before-submit.png" alt="最终代码反核销填写态（开放期日期已补全、编辑后旧超额提示已清除，本图未点提交）" loading="lazy" /></a>
+          <figcaption><code>43-reverse-dialog-filled-before-submit.png</code><br/>最终代码反核销填写态（开放期日期已补全、编辑后旧超额提示已清除，本图未点提交）</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="44-reverse-partial-success-ledger.png" target="_blank" rel="noopener"><img src="44-reverse-partial-success-ledger.png" alt="部分反核销 1000 真实 200：原正向 3000 显示「部分冲回」+ 新增负向「反核销（冲回）-1000」" loading="lazy" /></a>
+          <figcaption><code>44-reverse-partial-success-ledger.png</code><br/>部分反核销 1000 真实 200：原正向 3000 显示「部分冲回」+ 新增负向「反核销（冲回）-1000」</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="45-reversal-row-cannot-be-reversed-again.png" target="_blank" rel="noopener"><img src="45-reversal-row-cannot-be-reversed-again.png" alt="负向冲回单详情显示「反核销（冲回）」且不渲染再次反核销按钮" loading="lazy" /></a>
+          <figcaption><code>45-reversal-row-cannot-be-reversed-again.png</code><br/>负向冲回单详情显示「反核销（冲回）」且不渲染再次反核销按钮</figcaption>
+        </figure>
+        <figure class="shot">
+          <a href="46-reverse-full-ar-restored-unpaid.png" target="_blank" rel="noopener"><img src="46-reverse-full-ar-restored-unpaid.png" alt="全额冲回剩余 2000 后闭环：原单「全冲回」且按钮禁用，负向合计 -3000，AR2 恢复未收 50000/unpaid" loading="lazy" /></a>
+          <figcaption><code>46-reverse-full-ar-restored-unpaid.png</code><br/>全额冲回剩余 2000 后闭环：原单「全冲回」且按钮禁用，负向合计 -3000，AR2 恢复未收 50000/unpaid</figcaption>
+        </figure></div>
+  <h3>附带原始证据文件</h3>
+  <ul><li><code>downloaded-proof-payer-proxy-proof.txt</code></li><li><code>walkthrough-summary.json</code>（结构化步骤结果、SQL 勾稽、夹具与真实调用清单）</li></ul>
+</section>
+</main>
+</body>
+</html>
