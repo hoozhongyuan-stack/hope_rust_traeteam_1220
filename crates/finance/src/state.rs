@@ -58,6 +58,45 @@ pub const SM0613_1: &[Transition] = &[
     t("SM0613-1-A04", "partial", "reversed"),
 ];
 
+pub const SM0615_1: &[Transition] = &[
+    t("SM0615-1-A01", "pending", "ready"),
+    t("SM0615-1-A02", "ready", "checking"),
+    t("SM0615-1-A03", "checking", "failed"),
+    t("SM0615-1-A04", "failed", "ready"),
+    t("SM0615-1-A05", "checking", "success"),
+    t("SM0615-1-A06", "pending", "cancelled"),
+    t("SM0615-1-A07", "ready", "cancelled"),
+    t("SM0615-1-A08", "failed", "cancelled"),
+];
+
+pub const SM0616_1: &[Transition] = &[
+    t("SM0616-1-A01", "pending", "unknown"),
+    t("SM0616-1-A02", "pending", "success"),
+    t("SM0616-1-A03", "unknown", "success"),
+    t("SM0616-1-A04", "pending", "failed"),
+    t("SM0616-1-A05", "unknown", "failed"),
+];
+
+pub const SM0617_1: &[Transition] = &[
+    t("SM0617-1-A01", "pending", "ready"),
+    t("SM0617-1-A02", "ready", "issued"),
+    t("SM0617-1-A03", "issued", "delivered"),
+    t("SM0617-1-A04", "pending", "rejected"),
+    t("SM0617-1-A05", "pending", "cancelled"),
+    t("SM0617-1-A06", "ready", "cancelled"),
+];
+
+pub const SM0619_1: &[Transition] = &[
+    t("SM0619-1-A01", "valid", "partial"),
+    t("SM0619-1-A02", "partial", "partial"),
+    t("SM0619-1-A03", "valid", "reversed"),
+    t("SM0619-1-A04", "partial", "reversed"),
+    t("SM0619-1-A05", "partial", "valid"),
+    t("SM0619-1-A06", "reversed", "valid"),
+    t("SM0619-1-A07", "reversed", "partial"),
+    t("SM0619-1-A08", "valid", "void"),
+];
+
 /// 精确匹配动作边（忽略大小写）；不存在或来源状态不符 → 当前状态无适用边。
 pub fn require_transition(
     sm: &'static [Transition],

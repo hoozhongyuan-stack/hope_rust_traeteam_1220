@@ -3,6 +3,7 @@ pub mod b2;
 pub mod b2_ops;
 pub mod b3;
 pub mod finance;
+pub mod finance_s2;
 pub mod iam;
 pub mod project;
 pub mod public;

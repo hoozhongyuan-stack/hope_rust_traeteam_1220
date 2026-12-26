@@ -111,6 +111,76 @@ pub struct PeriodReq {
     pub ends_on: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefundReq {
+    pub claim_id: Uuid,
+    pub amount: Value,
+    pub payee: String,
+    pub account_ref: String,
+    pub reason: String,
+    #[serde(default)]
+    pub proof_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefundPaymentReq {
+    pub attempt: i64,
+    pub account_id: Uuid,
+    pub result: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    pub amount: Value,
+    #[serde(default)]
+    pub paid_at: Option<String>,
+    #[serde(default)]
+    pub proof_id: Option<Uuid>,
+    #[serde(default)]
+    pub period_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvoiceReq {
+    pub invoice_no: String,
+    #[serde(default)]
+    pub original_id: Option<Uuid>,
+    pub issued_on: String,
+    pub net: Value,
+    pub tax: Value,
+    pub gross: Value,
+    pub file_id: Uuid,
+    pub lines: Vec<InvoiceLineReq>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvoiceLineReq {
+    pub item_id: Uuid,
+    pub description: String,
+    pub tax_rate: Value,
+    pub net: Value,
+    pub tax: Value,
+    pub gross: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BillApplyReq {
+    pub entity_id: Uuid,
+    pub buyer_name: String,
+    pub tax_no: String,
+    pub invoice_kind: String,
+    pub destination: String,
+    /// 可选显式基数口径（TBD-87 白名单 effective/receivable/allocation）；未传按合同条款解析。
+    #[serde(default)]
+    pub basis_kind: Option<String>,
+    pub items: Vec<BillApplyItemReq>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BillApplyItemReq {
+    pub line_id: Uuid,
+    pub amount: Value,
+    pub tax_rate: Value,
+}
+
 /// 021 以外的动作通用体（reason 必填由各动作单独校验）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionReq {

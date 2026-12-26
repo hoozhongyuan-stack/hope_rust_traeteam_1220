@@ -233,6 +233,101 @@ const S1_RESOURCES: &[FinResourceSpec] = &[
         detail_cols: "t.id, t.account_id, t.profile_id, t.linked_at, t.ended_at, t.created_at, t.updated_at, t.row_version",
         filters: &[("account_id", "uuid"), ("profile_id", "uuid")],
     },
+    // ---- B4 S2（06.15～06.20） ----
+    FinResourceSpec {
+        resource: "fin_refund",
+        list_no: "054",
+        detail_no: "079",
+        from_sql: "fin_refund t JOIN fin_claim c ON c.id = t.claim_id JOIN fin_receipt r ON r.id = c.receipt_id JOIN fin_bank_account a ON a.id = r.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id",
+        entity_expr: "a.entity_id",
+        customer_expr: "c.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, t.applicant_id)",
+        list_cols: "t.id, t.refund_no, t.amount::text AS amount, t.status, t.claim_id, t.contract_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.refund_no, t.claim_id, t.contract_id, t.amount::text AS amount, t.payee, t.account_ref, t.proof_id, t.applicant_id, t.approval_id, t.status, t.created_at, t.updated_at, t.row_version",
+        filters: &[
+            ("claim_id", "uuid"),
+            ("contract_id", "uuid"),
+            (
+                "status",
+                "enum:pending|ready|checking|failed|success|cancelled",
+            ),
+        ],
+    },
+    FinResourceSpec {
+        resource: "fin_refund_payment",
+        list_no: "055",
+        detail_no: "080",
+        from_sql: "fin_refund_payment t JOIN fin_refund r ON r.id = t.refund_id JOIN fin_claim c ON c.id = r.claim_id JOIN fin_receipt rc ON rc.id = c.receipt_id JOIN fin_bank_account a ON a.id = rc.account_id LEFT JOIN crm_customer cu ON cu.id = c.customer_id",
+        entity_expr: "a.entity_id",
+        customer_expr: "c.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, r.applicant_id)",
+        list_cols: "t.id, t.amount::text AS amount, t.status, t.refund_id, t.account_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.refund_id, t.attempt, t.account_id, t.reference, t.amount::text AS amount, t.paid_at, t.period_id, t.proof_id, t.operator_id, t.status, t.created_at, t.updated_at, t.row_version",
+        filters: &[
+            ("refund_id", "uuid"),
+            ("account_id", "uuid"),
+            ("status", "enum:pending|unknown|failed|success"),
+        ],
+    },
+    FinResourceSpec {
+        resource: "fin_bill_request",
+        list_no: "056",
+        detail_no: "081",
+        from_sql: "fin_bill_request t LEFT JOIN crm_customer cu ON cu.id = t.customer_id",
+        entity_expr: "t.entity_id",
+        customer_expr: "t.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, t.applicant_id)",
+        list_cols: "t.id, t.request_no, t.amount::text AS amount, t.status, t.entity_id, t.customer_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.request_no, t.entity_id, t.customer_id, t.currency, t.invoice_kind, t.amount::text AS amount, t.applicant_id, t.approval_id, t.status, t.created_at, t.updated_at, t.row_version",
+        filters: &[
+            ("entity_id", "uuid"),
+            ("customer_id", "uuid"),
+            (
+                "status",
+                "enum:pending|ready|issued|delivered|rejected|cancelled",
+            ),
+        ],
+    },
+    FinResourceSpec {
+        resource: "fin_bill_item",
+        list_no: "057",
+        detail_no: "082",
+        from_sql: "fin_bill_item t JOIN fin_bill_request b ON b.id = t.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id",
+        entity_expr: "b.entity_id",
+        customer_expr: "b.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, b.applicant_id)",
+        list_cols: "t.id, t.amount::text AS amount, t.request_id, t.line_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.request_id, t.line_id, t.basis_kind, t.basis_amount::text AS basis_amount, t.amount::text AS amount, t.reserved::text AS reserved, t.tax_rate::text AS tax_rate, t.created_at, t.updated_at, t.row_version",
+        filters: &[("request_id", "uuid"), ("line_id", "uuid")],
+    },
+    FinResourceSpec {
+        resource: "fin_invoice",
+        list_no: "058",
+        detail_no: "083",
+        from_sql: "fin_invoice t JOIN fin_bill_request b ON b.id = t.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id",
+        entity_expr: "t.entity_id",
+        customer_expr: "b.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, b.applicant_id)",
+        list_cols: "t.id, t.invoice_no, t.kind, t.status, t.request_id, t.entity_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.request_id, t.entity_id, t.invoice_no, t.kind, t.issued_on, t.net::text AS net, t.tax::text AS tax, t.gross::text AS gross, t.file_id, t.void_at, t.delivered_at, t.status, t.created_at, t.updated_at, t.row_version",
+        filters: &[
+            ("request_id", "uuid"),
+            ("entity_id", "uuid"),
+            ("status", "enum:valid|partial|reversed|void"),
+        ],
+    },
+    FinResourceSpec {
+        resource: "fin_invoice_line",
+        list_no: "059",
+        detail_no: "084",
+        from_sql: "fin_invoice_line t JOIN fin_invoice i ON i.id = t.invoice_id JOIN fin_bill_request b ON b.id = i.request_id LEFT JOIN crm_customer cu ON cu.id = b.customer_id",
+        entity_expr: "i.entity_id",
+        customer_expr: "b.customer_id",
+        owner_expr: "COALESCE(cu.owner_id, b.applicant_id)",
+        list_cols: "t.id, t.invoice_id, t.item_id, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.invoice_id, t.seq, t.item_id, t.description, t.tax_rate::text AS tax_rate, t.net::text AS net, t.tax::text AS tax, t.gross::text AS gross, t.created_at, t.updated_at, t.row_version",
+        filters: &[("invoice_id", "uuid"), ("item_id", "uuid")],
+    },
 ];
 
 fn spec_of(resource: &str) -> Option<&'static FinResourceSpec> {
@@ -491,11 +586,11 @@ async fn mask_value(
     value: &mut Value,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    if spec.resource == "fin_bank_account"
+    if matches!(spec.resource, "fin_bank_account" | "fin_refund")
         && let Some(obj) = value.as_object_mut()
         && let Some(Value::String(raw)) = obj.get("account_ref").cloned()
     {
-        let full = has_full_field(pool, principal, "fin_bank_account", "account_ref", now).await?;
+        let full = has_full_field(pool, principal, spec.resource, "account_ref", now).await?;
         if !full {
             obj.insert(
                 "account_ref".to_string(),

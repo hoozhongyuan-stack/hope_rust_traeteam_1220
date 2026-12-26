@@ -3,7 +3,8 @@ use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
-    auth, b2, b2_ops, b3, finance, iam, project, public, records, settings, sites, ticket,
+    auth, b2, b2_ops, b3, finance, finance_s2, iam, project, public, records, settings, sites,
+    ticket,
 };
 use crate::middleware::request_context;
 use crate::state::AppState;
@@ -825,6 +826,33 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/staff/actions/fin-claim/{id}/{action}",
             post(finance::transition_claim),
         )
+        // 模块 06 财务批次 S2（B4）：退款与开票
+        .route("/api/v1/staff/refunds", post(finance_s2::create_refund))
+        .route(
+            "/api/v1/staff/refunds/{id}/payments",
+            post(finance_s2::register_refund_payment),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-refund/{id}/{action}",
+            post(finance_s2::transition_refund),
+        )
+        .route(
+            "/api/v1/staff/invoice-requests/{id}/invoices",
+            post(finance_s2::register_invoice),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-bill-request/{id}/{action}",
+            post(finance_s2::transition_bill_request),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-invoice/{id}/{action}",
+            post(finance_s2::transition_invoice),
+        )
+        .route(
+            "/api/v1/portal/invoice-requests",
+            post(finance_s2::portal_apply_invoice),
+        )
+        .route("/api/v1/portal/invoices", get(finance_s2::portal_invoices))
         // 通用记录列表与详情（逐对象鉴权）
         .route(
             "/api/v1/staff/records/{resource}",

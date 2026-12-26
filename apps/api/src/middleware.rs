@@ -32,6 +32,20 @@ fn has_bearer(headers: &HeaderMap) -> bool {
         .is_some_and(|t| t.starts_with("Bearer ") && !t.trim()[7..].trim().is_empty())
 }
 
+/// 客户中心与后台禁止共享缓存：所有客户门户响应强制 `private, no-store`。
+fn apply_portal_no_store(path: &str, response: &mut Response) {
+    if path.starts_with("/api/v1/portal/") {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            HeaderValue::from_static("no-cache"),
+        );
+    }
+}
+
 pub async fn request_context(
     State(_state): State<AppState>,
     mut req: Request,
@@ -68,11 +82,12 @@ pub async fn request_context(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if provided != expected {
-            let resp = ApiErr::new(
+            let mut resp = ApiErr::new(
                 &incoming,
                 ApiError::new(403, "CSRF_FAILED", "缺少或无效的 CSRF 令牌"),
             )
             .into_response();
+            apply_portal_no_store(&path, &mut resp);
             return resp;
         }
     }
@@ -81,6 +96,7 @@ pub async fn request_context(
     let mut response = next.run(req).await;
     let status = response.status().as_u16();
     let elapsed = started.elapsed().as_millis();
+    apply_portal_no_store(&path, &mut response);
     if let Ok(value) = HeaderValue::from_str(&incoming) {
         response.headers_mut().insert("X-Request-ID", value);
     }

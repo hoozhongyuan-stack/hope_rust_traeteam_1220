@@ -1185,3 +1185,83 @@ python3 scripts/ci/check_docs.py
 - 本地门禁实测（2026-12-26，真实 PostgreSQL 18 隔离库）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **100** 项 = 单元 **45** + 集成 **55**（b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11 / **b4_s1 3**）；`python3 scripts/ci/check_docs.py` 通过；`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)` 13 份全部 OK。
 - 迁移自测：全新库 0015 升级成功；重复执行 `hope-migrate migrate` 无副作用；执行 `scripts/db/b4_finance_rollback.sql` 后 25 张 `fin_*` 表与 B4 规则清空，再次升级恢复；`scripts/db/b4_bank_account_init.sql` 首建成功（写 allow 审计）且重复执行被唯一约束拒绝（不建第二行、写 deny 审计、退出码非 0）。
 - 兼容性适配：`b3_integration::it_03_06_first_payment_gate_and_b4_fixture` 改用 0015 正式 `fin_claim/fin_receipt/fin_period/fin_bank_account` 夹具（不再临时建表）；`b3_project_integration` 三处「无 fin_* 表」断言改为「0015 已建 25 张表且 B3 不落任何 fin_* 应收记录」；`b1_integration::it_15_04` 纳入 B4 回退演练。
+
+## 19 B4 财务批次 S2：退款与开票（后端与契约，分支 `b4/backend-s2`）
+
+> 依据：`docs/PRODUCT.md` §11（B4M6-24～60、TBD-77～92、P0 卡 A、§11.4.4 审批依据、§11.5.2/§11.5.3 权限与门户准入）、正式需求 02 §4、数据库详细设计 06.15～06.20 与 SM0615-1/SM0616-1/SM0617-1/SM0619-1、API 接口详细设计 API-06-010/011/012/013/020/031～034/054～059/079～084、`AGENTS.md`。分支 `b4/backend-s2` 自 `origin/b4/frontend` 最新提交 `8dde729`（含 S1 全部已验收内容与 QUALITY §22）新建；不合并 main、不打 tag、不部署。S2 范围仅 UI-06-07 退款、UI-06-08 开票与客户中心发票读取侧；S3 对账与账单中心、客户中心账单页、导出、附件、线下回签、员工代客开票及模块 07/08/10/12 未实施且未伪造接口。
+
+### 19.1 工程结构与挂载
+
+- `crates/finance/src/refund.rs`（010/011/031 与 SM0615-1/SM0616-1）：`create_refund`（锁认领、校验 `approved` 与可退可用余额、冻结 `frozen += amount`、写 `pending` 与审计）、`register_refund_payment`（锁退款单、`If-Match`、账户同主体且启用、四要素严格校验、`unknown` 写核实待办、同 `attempt` 核实/成功、异 `attempt` 或已成功 409 防重付、成功冻结转实退并结清待办）、`action_refund`（a01 批准、a04 重办、a06/a07/a08 取消；自审双保险 `06_027_GUARD`、审批一次性消费、取消解冻）。
+- `crates/finance/src/invoice.rs`（012/013/032/033/034 与 SM0617-1/SM0619-1）：`apply_invoice_request`（客户自助申请、占用 `reserved`）、`register_invoice`（正票/红票登记、幂等不重复释放占用、红票累计校验与占用释放、原票 `partial/reversed` 更新）、`action_bill_request`（a01/a04 审批、a02 开齐守卫、a03 交付、a05/a06 撤销守卫与释放）、`action_void_invoice`（a08 仅 `valid→void`，红票作废后按剩余非 void 红票恢复原票状态并写审计）、`parse_tax_rate`/`resolve_basis_kind`。
+- `crates/finance/src/portal.rs`（020 与 TBD-88 A）：`authorize_portal_fin`（`Realm::Customer` + 有效成员/站点授权 + 站点门户开放 + 客户可用 + 动作准入 `member_role='admin'` 或显式 `iam_rule`，Deny 优先且校验 `scope_spec` 客户/主体范围）、`has_contract_disclosure_pool`、`portal_invoices`（SQL 过滤所属客户 + 已交付/票面已交付 + 非 `void` + 金额披露；仅返回 6 字段真实契约）。
+- `crates/finance/src/state.rs` 追加 `SM0615_1`、`SM0616_1`、`SM0617_1`、`SM0619_1`；`models.rs` 追加 `RefundReq`/`RefundPaymentReq`/`InvoiceReq`/`InvoiceLineReq`/`BillApplyReq`/`BillApplyItemReq`。
+- `crates/finance/src/query.rs` 追加 6 个资源挂载（054/079 `fin-refund`、055/080 `fin-refund-payment`、056/081 `fin-bill-request`、057/082 `fin-bill-item`、058/083 `fin-invoice`、059/084 `fin-invoice-line`）；列表/详情金额列以 `::text` 返回字符串，`fin_refund.account_ref` 默认掩码（仅 `field_modes=full` 明文）。
+- `apps/api/src/handlers/finance_s2.rs` 与 `routes.rs` 挂载：`POST /api/v1/staff/refunds`、`POST /api/v1/staff/refunds/{id}/payments`、`POST /api/v1/staff/actions/fin-refund/{id}/{action}`、`POST /api/v1/staff/invoice-requests/{id}/invoices`、`POST /api/v1/staff/actions/fin-bill-request/{id}/{action}`、`POST /api/v1/staff/actions/fin-invoice/{id}/{action}`、`POST /api/v1/portal/invoice-requests`、`GET /api/v1/portal/invoices`。
+- `apps/api/src/middleware.rs`：对全部 `/api/v1/portal/` 响应（含 CSRF 早退错误）统一写 `Cache-Control: no-store` 与 `Pragma: no-cache`，保持 B1 既有 no-store 断言不变。
+
+### 19.2 迁移与回退（0016，只追加）
+
+- `migrations/20261226000200_b4_finance_s2.sql`（序号 0016）：**无表结构变更**（06.15～06.20 共 6 张 `fin_*` 表及索引/约束已在 0015 建齐）；仅追加 48 条最小权限 `iam_rule`：
+  - `finance(0007)`：S2 六资源 `list/read`、`fin_refund:create`、`fin_refund_payment:create`、`fin_invoice:create`、`fin_refund` 动作 `sm0615-1-a04/a06/a07/a08`、`fin_bill_request` 动作 `sm0617-1-a02/a03/a05/a06`；开票相关规则带 `field_modes={"tax_no":"full"}`。
+  - `finance_lead(0010)`：S2 六资源 `list/read`、`fin_refund` 动作 `sm0615-1-a01/a06/a07/a08`、`fin_bill_request` 动作 `sm0617-1-a01/a04/a05/a06`、`fin_invoice` 动作 `sm0619-1-a08`、`fin_refund:update`、`fin_bill_request:update`（复核资格与非申请人校验）。
+  - `sales(0003)`/`sales_manager(0004)`：仅 `fin_refund:create`（`self_and_collab` / `self_and_subordinates`，TBD-82 A），严禁 `011/031/a01/a06~a08`。
+  - `auditor(0008)` 的 25 表只读已由 0015 覆盖，不重复写入；`org_admin` 不授予任何 `fin_*` 规则。
+- `scripts/db/b4_finance_s2_rollback.sql`：事务内仅删除本迁移追加的 48 条 `(role_id, resource, action)` 规则并删除 `_sqlx_migrations` 00200 记录；不触碰 S1 的 25 张表与其余规则，可回退后重放恢复。
+- 回退演练实测（临时 PostgreSQL 18 隔离库）：0015+0016 升级两次幂等、`check-separation violations=0`；执行回退后 S2 规则由 60 条降至 S1 原 12 条、00200 记录清零；再次 `hope-migrate migrate` 恢复 60 条。
+
+### 19.3 S2 接口与错误码要点
+
+| 接口 | 路径/动作 | 关键口径 |
+|---|---|---|
+| API-06-010 | `POST /api/v1/staff/refunds` | 认领须 `approved`（否则 422 `06_010_STATE`）；可退可用 = `amount - allocated - refunded - frozen`，超额 409 `06_010_REFUND_EXCESS` 且不增冻结；锁认领原子 `frozen += amount`；返回 `refund_id`、`frozen`；`applicant_id=principal.employee_id`；`sales/sales_manager` 仅负责/协作客户范围内可申请（`authorize_target` 以认领客户/负责人判定，范围外 403） |
+| API-06-011 | `POST /api/v1/staff/refunds/{id}/payments` | 必带 `If-Match`（428/412）；`attempt` 须正整数；账户须同主体且启用，否则 422 `INVALID_FIELD`；`result=success` 须与退款等额 + `paid_at`(RFC3339) + 本人 ready `proof_id` + 覆盖支付日（北京时间）的同主体开放 `period_id`，缺失/不符 422 `06_011_PAYMENT_PROOF`；`result=failed` 须 `proof_id` 或 `reference`；同 `attempt`：`unknown→unknown` 幂等返回、`unknown→success/failed` 核实更新、`pending→*` 驱动；异 `attempt` 或已有成功 409 `06_011_PAYMENT_BUSY`；`unknown` 保持冻结并写 `desk_todo(refund_payment_check)`，成功 `frozen→refunded` 并结清待办；`reference` 跨退款重复 409 `06_011_PAYMENT_BUSY`；待审/已取消等状态 422 `06_011_STATE` |
+| API-06-031 与补白名单 | `POST /api/v1/staff/actions/fin-refund/{id}/{action}` | 白名单 `sm0615-1-a01/a04/a06/a07/a08`，非法尾码 IAM 403 + 处理器 422 `06_031_STATE`；`If-Match` 必需；a01 `pending→ready` 强制消费审批并落 `approval_id`；a04 `failed→ready` 须无未决尝试且核验原单批准；a06 `pending→cancelled`、a07 `ready→cancelled`、a08 `failed→cancelled` 强制消费取消审批并解冻；检查中/终态无出边 422 `06_031_STATE`；业务自审（申请人或决定人为退款申请人员工）409 `06_027_GUARD` 且审批不消费；异名收款（payee 与原付款人/客户名称均不同）须 ready 依据否则 409 `06_031_GUARD` |
+| API-06-012 | `POST /api/v1/portal/invoice-requests` | 仅 `Realm::Customer`（员工会话 403）；四层准入 + `member_role='admin'` 或 `fin_bill_request:portal_create`；校验客户可用、购方抬头/税号与客户档案一致（不符 422 `06_012_BUYER_MISMATCH`）、主体有效且与合同一致、票种合法、税率 0..=1 最多 8 位、`items[].line_id` 无重复且归属当前客户/主体/生效版本、合同生效且有金额披露；按 `line_id` 升序行锁 `ct_line`，按开票口径算 `basis_amount`，`amount <= basis - 净已开 - 在途占用`，超额 409 `06_012_INVOICE_LIMIT`（details 含 `line_id`/可用/请求额）；跨合同/币种 422 `06_012_BUYER_MISMATCH`；落 `pending` 申请、明细预留 `reserved=amount`、买方快照 `{buyer_name,tax_no}`、`destination={"text":...}` 与审计；返回 `request_id`（幂等快照） |
+| API-06-013 | `POST /api/v1/staff/invoice-requests/{id}/invoices` | `If-Match` 必需；正票申请须 `ready`，`net+tax=gross` 且明细合计一致否则 409 `06_013_TAX_SUM`（details 含 item_id）；`item_id` 须为申请项且原票红冲须为其原票明细；`file_id` 本人 ready、`issued_on` 落开放期间、`description≤180` 否则 422；正票校验单项/累计不超占用并释放 `reserved`（原额减已开），不改变申请状态；红票须三列及明细均为负、累计绝对值不超原票 item 与票面，超额 422 `06_013_RED_EXCESS`；红票登记后逐笔更新原票 `valid/partial/reversed` 并审计；同幂等键重放返回首响应快照且不重复释放占用 |
+| API-06-032/033/034 与补白名单 | `POST /api/v1/staff/actions/fin-bill-request/{id}/{action}` | 白名单 `sm0617-1-a01/a02/a03/a04/a05/a06`；a01 批准（`pending→ready`，强制消费审批、复核占用与先票后款依据、超额 409 `06_034_GUARD`）、a04 驳回（`pending→rejected`）；a02 开齐确认（`ready→issued`，每项有效正票须开齐否则 409 `06_032_GUARD`，清零 `reserved`）；a03 交付（`issued→delivered`，须有非 void 正票否则 409 `06_033_GUARD`，写票面 `delivered_at`/`delivery` 与请求 `destination.delivery`、写申请与逐票审计）；a05 `pending→cancelled`、a06 `ready→cancelled`（已存在非 void 发票 409 `06_034_GUARD`，释放全部 reserved 并作废开票待办）；无出边/已终态 422 `06_034_STATE`；a02/a03/a05/a06 沿用原单已批 `approval_id`（见 §19.7） |
+| SM0619-1-A08 | `POST /api/v1/staff/actions/fin-invoice/{id}/{action}` | 仅 `valid→void`（其余含 delivered/void 422 `06_013_STATE`）；`reason` 1～500（空/超长 422 `INVALID_FIELD`）；不改 net/tax/gross 与交付字段；红票作废后按剩余非 void 红票恢复原票状态（全 void 时 `partial→valid` A05 或 `reversed→valid` A06，仍有余票 `reversed→partial` A07 / `partial→partial` A02），写前后状态与原因审计；忽略伪造 `approval_id` 不消费审批 |
+| API-06-020 | `GET /api/v1/portal/invoices` | 仅客户会话；四层准入 + `member_role='admin'` 或 `fin_invoice:portal_list`；可选 `contract_id`（须属当前客户且有金额披露，否则 422 `06_020_BUYER`）、`cursor`（`o:<offset>`，非法 400 `06_020_CURSOR`）、`limit`（1..=100，越界 422 `06_020_FILTER`）；仅返回当前客户、所属申请已交付或票面已交付、非 `void`、合同金额披露有效（`scope` 含 `amount/payment_nodes`）的票；每项严格 6 字段 `{id, invoice_no, gross(两位小数字符串), status, file_id, binding_id:null}`，不拼接他接口字段；响应 `no-store` |
+| API-06-054～059/079～084 | `GET /api/v1/staff/records/{resource}[/{id}]` | 逐对象鉴权 + SQL 数据范围过滤（主体硬隔离；销售/主管按负责/协作范围）；字段与筛选严格按 API 文档；`fin-refund.account_ref` 默认脱敏（`field_modes=full` 明文）；不可见/不存在 404 不泄露 |
+
+- 统一错误 HTTP 口径：状态/审批不符/输入规则 422；前置守卫、重复与唯一冲突 409；缺 `If-Match` 428、旧版本 412；无规则/范围外 403；不可见对象 404。S2 动作错误码统一按所属 SM 编号：`06_031_STATE/_GUARD/_EVIDENCE`、`06_032_STATE/_GUARD/_EVIDENCE`、`06_033_STATE/_GUARD/_EVIDENCE`、`06_034_STATE/_GUARD/_EVIDENCE`；自审守卫统一 409 `06_027_GUARD`（与 S1 一致）。所有写操作经 `start_write`/`finish_write_snapshot` 实现幂等首响应快照重放，同事务写脱敏 `sys_audit`。
+
+### 19.4 状态机与派生口径
+
+- SM0615-1 退款主单：A01 pending→ready、A02 ready→checking、A03 checking→failed、A04 failed→ready、A05 checking→success、A06 pending→cancelled、A07 ready→cancelled、A08 failed→cancelled；`checking/success/cancelled` 终态无出边（终态再调 422）。
+- SM0616-1 退款付款尝试：A01 pending→unknown、A02 pending→success、A03 unknown→success、A04 pending→failed、A05 unknown→failed；`pending` 仅作为插入瞬时态，落库后为 `unknown/failed/success`；同一 `(refund_id, attempt)` 唯一，同一退款同日仅允许一个非 `failed` 尝试（`uq_fin_refund_payment_04` 部分唯一索引）以及全局仅一条成功。
+- SM0617-1 开票申请：A01 pending→ready、A02 ready→issued、A03 issued→delivered、A04 pending→rejected、A05 pending→cancelled、A06 ready→cancelled；`delivered/rejected/cancelled` 终态无出边。
+- SM0619-1 发票：A01 valid→partial、A02 partial→partial、A03 valid→reversed、A04 partial→reversed、A05 partial→valid、A06 reversed→valid、A07 reversed→partial、A08 valid→void；红票登记按累计金额置原票 partial/reversed；红票作废按剩余有效红票恢复；`void` 终态不可再作废/冲销，金额与交付字段保持不变只追加审计。
+- 派生与联动：退款成功精确 `fin_claim.frozen -= amount`、`refunded += amount`；认领可用 = `amount - allocated - refunded - frozen` 恒等；开票申请占用 `fin_bill_item.reserved` 与申请 `amount` 一致，013 正票释放占用（原额−已开）、a02/a05/a06 清零释放；开票基数默认 `allocation`（净核销 `fin_allocation_line` 汇总），合同条款明确先票后款或显式口径时按 `effective`（`ct_line.amount`）/`receivable`（未冲销应收行净额）。
+
+### 19.5 权限与门户准入
+
+- 员工侧逐对象鉴权：010 以 `fin_claim` 归属目标判定 `fin_refund:create`（销售/主管仅 `self_and_collab`/`self_and_subordinates`）；011 以 `fin_refund` 归属判定 `fin_refund_payment:create`；013 以 `fin_bill_request` 归属判定 `fin_invoice:create`；动作尾码按资源 ID 加载目标后按 `action` 精确鉴权；无规则 403，处理器白名单再次拒绝未知动作码。
+- 客户门户四层准入（`authorize_portal_fin`）：① `principal.realm == Customer` 且绑定 `customer_id`；② `iam_member` 有效（`active` 且未过期），若有会话站点则须 `iam_member_site` 有效且 `cms_site` 未删除/停用/回收且 `portal_policy.enabled != false`；③ `crm_customer` 未删除、未 `disabled`、未 `ended`；④ 动作准入：`member_role='admin'` 或当前成员账号/成员有效 `iam_rule` allow 命中 `fin_bill_request:portal_create` / `fin_invoice:portal_list`，Deny 优先且 `scope_spec.customer_ids/entity_ids` 覆盖目标。020 额外逐合同要求 `ct_disclosure` 未撤销且在有效期内、`scope` 含 `amount` 或 `payment_nodes`；跨客户/无归属不泄露行数与字段。
+- `field_modes`：`fin_bill_request`/`fin_bill_item`/`fin_invoice`/`fin_invoice_line` 的 `tax_no` 仅 `finance`/`finance_lead` 明文；`fin_refund.account_ref` 默认掩码。
+
+### 19.6 金额、幂等、并发与审计
+
+- 金额统一 `BigDecimal`/`NUMERIC(20,2)`，接口十进制字符串（列表/详情 `::text`），禁止浮点；税率 `0..=1` 最多 8 位小数；金额/税额/价税合计最多 2 位小数，非法精度 422 `INVALID_FIELD`；红票三列与明细恒为负、`net+tax=gross`。
+- 并发：010 锁 `fin_claim FOR UPDATE` 串行冻结；011 锁 `fin_refund FOR UPDATE` 并依赖部分唯一索引兜底防并发双成功/双未知；012 按 `line_id` 升序锁 `ct_line FOR UPDATE OF l` 后计算 `available`，避免并发超占与死锁；013 锁 `fin_bill_request` 与申请项/原票，幂等键重放不重复释放占用；a07/a08 等状态动作锁主行并校验 `If-Match`。
+- 幂等：所有写接口 `Idempotency-Key` 首响应快照重放（同键同载荷返回原响应、同键异载荷 409 `KEY_CONFLICT`）；`If-Match` 缺失 428 `VERSION_REQUIRED`、旧版本 412 `STALE_VERSION`。
+- 审计：退款申请/付款尝试/主单状态、开票申请/发票登记/红冲原票状态/交付（含逐票）/作废恢复均同事务写 `sys_audit`，记录对象、前后摘要与 `action_code`；不记录完整账号/凭据内容；`unknown` 付款尝试生成 `desk_todo(node_key='refund_payment_check', round_no=attempt)`，成功或重办/取消收口。
+
+### 19.7 契约差异与 S2 口径登记（不阻塞）
+
+1. **TBD-77～92 与 B4-P0 卡 A**：全部按 `docs/PRODUCT.md` §11 的 A 默认口径执行；S2 仅落地 `UI-06-07` 退款、`UI-06-08` 开票与客户中心发票 020，S3 对账/账单中心/客户中心账单页、导出、附件下载、线下回签、员工代客开票（TBD-82 B）及模块 07/08/10/12 未实施、未注册路由。
+2. **开票口径解析（D-021）**：012 正式入参无 `basis_kind`，服务端按合同 `payment_terms/service_terms/requirements/work_scope` 可机读字段解析；白名单 `effective/receivable/allocation`，默认 `allocation`；显式传非法值 422 `INVALID_FIELD`，显式 `effective` 但合同无先票后款依据时 422；建议 02/03 在正式契约中固定可机读键名示例（当前兼容 `basis_kind/basis/invoice_basis/billing_basis` 与 `pre_invoice*/invoice_before*/invoice_first/advance_invoice/先票后款`）。
+3. **审批沿用口径（D-021）**：a01/a04 与退款取消/批准强制消费新审批；032/033/034 a05/a06 与 031 a04 沿用原单 `approval_id` 核验已批且已消费，不二次消费；因 012 直造夹具可能无原 `approval_id`，原单为空且请求未显式传时放行（不伪造消费记录），请求显式传则按审批单核验，不符 422 `_EVIDENCE`；B5 审批中心接入后按正式送审链替换夹具。
+4. **交付记录**：033 在 `fin_invoice.delivery` 写 `{method, recipient, evidence_ids, evidence_id, operator_id, reason, delivered_at}`，同时写入 `fin_bill_request.destination.delivery`，对申请与每张交付票写 `sys_audit`；无独立附件下载/外发接口，通知客户查看以内部门户可见性与审计事实为准（外部投递 B6）。
+5. **020 字段诚实性（DIFF-B4-06/B4M6-42）**：严格按当前契约返回 `id, invoice_no, gross, status, file_id, binding_id:null`；不返回/不反算 `net/tax/tax_rate/buyer_name/tax_no/kind/original_id/issued_on`，如负责人后续批准增补再更新 TECH 与前端。
+6. **销售退款申请（TBD-82 A）**：`sales/sales_manager` 仅获 `fin_refund:create` 并受认领归属数据范围约束；不授 S2 读/付款/审批/撤销；若负责人改判 TBD-82 B，仅移除种子规则并保持越权拒绝不变。
+7. **权限差异观察**：`PRODUCT §11.5.2` 表格将 `sm0617-1-a05/a06` 列在 `finance` 经办、`finance_lead` 仅列 `a01/a04`，而 B4M6-41 要求「主管/财务账号分别配齐 034 与 a06」；0016 对 `finance` 与 `finance_lead` 均授 `sm0617-1-a05/a06` 以满足场景（主管同时绑 finance+finance_lead 时仍受自审与开票守卫约束），建议 02 在矩阵中明确主管是否保留撤销尾码。
+8. **未知付款防重付双保险**：应用层按 `(refund_id, status IN pending/unknown/success)` 与全局 `has_success` 判定，数据库层由 `uq_fin_refund_payment_01/04` 唯一约束兜底；`reference` 非空跨退款重复返回 409 `06_011_PAYMENT_BUSY`，同一退款内允许重复引用核实场景不误判。
+
+### 19.8 测试与验证（真实 PostgreSQL 18 隔离库）
+
+- 新增 `apps/api/tests/b4_s2_integration.rs`（2 项）：
+  1. `b4_s2_refund_payment_guards_idem_and_scope`：010 申请（缺 reason 422、成功冻结 `frozen=10000.00`、超额 409 `06_010_REFUND_EXCESS`、余额不足不增冻结）、011 待审 422、审批缺/无效 422、业务自审与决定人自审 409 `06_027_GUARD` 且审批不消费、合规批准 200 一次性消费并落 `approval_id`、无尾码权限 403、停用账户/缺要素 422、unknown 待办与异 `attempt` 409 `06_011_PAYMENT_BUSY`、同 `attempt` 未付核实→failed→a04 重办→unknown→成功；成功付款冻结转实退、幂等重放、已成功后新 `attempt` 拒付（409）；`If-Match` 428/412、销售/跨范围 403/404 与详情 `account_ref` 脱敏、记录列表/详情字段。
+  2. `b4_s2_invoice_red_restore_portal_and_limits`：012 客户自助（税额/抬头/税号/重复/跨合同/额度 409/披露/员工会话 403/非法 `basis_kind` 422）、申请占用与 013 正票校验（`TAX_SUM` 409、重复 item/错项/文件未 ready/闭期/描述超长 422、幂等重放不重复释放）、032 未开齐 409 `06_032_GUARD` 与伪造审批 422、开齐后 032 200 `issued`、033 交付 200（`delivered_at`/`delivery`/逐票审计）、020 六字段/no-store/跨客户与无归属隔离、红票负数/超额 `06_013_RED_EXCESS`/累计超限/错原票 422、红冲后原票 `partial/reversed`、a08 红票作废恢复原票 `valid/partial`、作废幂等重放与伪造 approval 不消费、重复作废 422、034 撤销（a05 pending→cancelled、a06 ready→cancelled 释放 reserved、已开票 B_part 409 `06_034_GUARD`、issued 撤销 422、驳回 a04 与非法尾码双层拒绝）、交付后再次撤销 422。
+- 全工作区门禁实测（2026-12-26，真实 PostgreSQL 18 临时隔离实例）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **102** 项（单元 **45** + 集成 **57**：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11 / b4_s1 3 / **b4_s2 2**）；`python3 scripts/ci/check_docs.py` 通过；`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)` 13 份全部 OK；迁移 0015+0016 新建库升级两次幂等、`check-separation violations=0`、S2 回退与重放恢复实测通过（§19.2）。
+- Node 侧（本分支未改动 `apps/admin-web`/`apps/web`，相对 `b4/frontend` 零差异，仅回归确认）：`pnpm install --frozen-lockfile` 通过；`pnpm -r typecheck` 通过；`pnpm -r test` 全过（admin-web 38 文件 **292** 项、web 20 文件 **188** 项）；`pnpm -r build` 双端通过（本地 Node v22.23.4/pnpm 10.12.4，满足 `engines.node >=22.12.0`；CI 使用 Node 24 同组命令）。
