@@ -365,7 +365,7 @@ const S1_RESOURCES: &[FinResourceSpec] = &[
         customer_expr: "s.customer_id",
         owner_expr: "COALESCE(t.owner_id, cu.owner_id)",
         list_cols: "t.id, t.amount::text AS amount, t.status, t.line_id, t.applicant_id, t.updated_at, t.row_version",
-        detail_cols: "t.id, t.line_id, t.applicant_id, t.amount::text AS amount, t.proof_id, t.owner_id, t.resolved_at, t.status, t.created_at, t.updated_at, t.row_version",
+        detail_cols: "t.id, t.line_id, t.applicant_id, t.amount::text AS amount, t.reason, t.decision, t.proof_id, t.owner_id, t.resolved_at, t.status, t.created_at, t.updated_at, t.row_version",
         filters: &[
             ("line_id", "uuid"),
             ("applicant_id", "uuid"),
@@ -635,6 +635,15 @@ fn mask_account_ref(raw: &str) -> String {
     format!("********{tail}")
 }
 
+fn mask_sensitive_text(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(_) if chars.next().is_none() => "***".to_string(),
+        Some(first) => format!("{first}***"),
+    }
+}
+
 async fn mask_value(
     pool: &PgPool,
     principal: &Principal,
@@ -828,18 +837,27 @@ pub async fn get_record(
         .map_err(ApiError::internal)?
         .ok_or_else(hidden)?;
     let mut value: Value = row.try_get("row").map_err(ApiError::internal)?;
-    if let Some(obj) = value.as_object_mut()
-        && let Some(fields) = decision
-            .fields
-            .fields
-            .clone()
-            .into_iter()
-            .zip(decision.fields.modes.clone())
-            .find(|(f, _)| f == "account_ref")
-            .map(|(_, m)| m)
-        && fields == "hidden"
-    {
-        obj.remove("account_ref");
+    if let Some(obj) = value.as_object_mut() {
+        if hope_core::field_mode(&decision.fields, "account_ref") == Some("hidden") {
+            obj.remove("account_ref");
+        }
+        // 087 受控字段：full 返回全文；hidden 省略；未授 full（含 masked 或缺省）按掩码返回。
+        for field in ["reason", "decision"] {
+            if let Some(Value::String(raw)) = obj.get(field).cloned() {
+                if raw.is_empty() {
+                    continue;
+                }
+                match hope_core::field_mode(&decision.fields, field).unwrap_or("masked") {
+                    "full" => {}
+                    "hidden" => {
+                        obj.remove(field);
+                    }
+                    _ => {
+                        obj.insert(field.to_string(), Value::String(mask_sensitive_text(&raw)));
+                    }
+                }
+            }
+        }
     }
     mask_value(pool, principal, spec, &mut value, now).await?;
     Ok(value)
