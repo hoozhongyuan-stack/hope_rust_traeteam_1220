@@ -1,16 +1,28 @@
 /**
- * B4-S3 客户中心对账与账单（UI-06-10 / TECH §20.4）纯函数与契约字段白名单。
- * 公开 DTO 严格对齐 crates/finance/src/statement.rs 实现：
- *  - API-06-015 列表每项仅 6 字段：id / revision / entity_id / currency / closing / status（draft 不返回）
- *  - API-06-016 详情严格：revision / opening / accrued / adjusted / allocated / closing / advance / overdue / lines / row_version
+ * B4-S3 客户中心对账与账单（UI-06-10 / TECH §20.4 及 D-025）纯函数与契约字段白名单。
+ * 公开 DTO 严格对齐 b4/backend-s3（9a7630d）crates/finance/src/statement.rs 实现：
+ *  - API-06-015 列表每项 8 字段：id / revision / statement_no / chain_key / entity_id / currency / closing / status（draft 不返回）
+ *  - API-06-016 详情 12 字段：revision / statement_no / chain_key / opening / accrued / adjusted / allocated / closing / advance / overdue / lines / row_version
  *  - lines 每行：seq / line_id / kind / source_no / amount
+ *  - 06_018_OLD_REVISION 固定 HTTP 409，顶层 details 含本链最新 chain_key / statement_no / latest_revision / latest_statement_id
  * 金额全部使用 BigInt 分精确运算，禁止浮点参与任何金额计算。
  */
 import { isPortalUuid } from './invoice-portal'
 
-export const PORTAL_BILL_LIST_FIELDS = ['id', 'revision', 'entity_id', 'currency', 'closing', 'status'] as const
+export const PORTAL_BILL_LIST_FIELDS = [
+  'id',
+  'revision',
+  'statement_no',
+  'chain_key',
+  'entity_id',
+  'currency',
+  'closing',
+  'status',
+] as const
 export const PORTAL_BILL_DETAIL_FIELDS = [
   'revision',
+  'statement_no',
+  'chain_key',
   'opening',
   'accrued',
   'adjusted',
@@ -26,6 +38,8 @@ export const PORTAL_BILL_LINE_FIELDS = ['seq', 'line_id', 'kind', 'source_no', '
 export interface PortalBillSummary {
   id: string
   revision: number
+  statement_no: string
+  chain_key: string
   entity_id: string
   currency: string
   closing: string
@@ -42,6 +56,8 @@ export interface PortalBillLine {
 
 export interface PortalBillDetail {
   revision: number
+  statement_no: string
+  chain_key: string
   opening: string
   accrued: string
   adjusted: string
@@ -110,12 +126,17 @@ export function pickPortalBillLine(raw: unknown): PortalBillLine | null {
   }
 }
 
-/** 015 列表项严格 6 字段拣选（服务端 BFF 与客户端双端执行，剥离一切非契约字段）。 */
+function isStatementNo(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 64
+}
+
+/** 015 列表项严格 8 字段拣选（服务端 BFF 与客户端双端执行，剥离一切非契约字段）。 */
 export function pickPortalBillSummary(raw: unknown): PortalBillSummary | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
   if (!isNonEmptyId(r.id)) return null
   if (typeof r.revision !== 'number' || !Number.isInteger(r.revision) || r.revision < 1) return null
+  if (!isStatementNo(r.statement_no) || !isNonEmptyId(r.chain_key)) return null
   if (!isNonEmptyId(r.entity_id)) return null
   if (typeof r.currency !== 'string' || !/^[A-Z]{3}$/.test(r.currency)) return null
   if (!isMoneyText(r.closing)) return null
@@ -123,6 +144,8 @@ export function pickPortalBillSummary(raw: unknown): PortalBillSummary | null {
   return {
     id: r.id,
     revision: r.revision,
+    statement_no: r.statement_no.trim(),
+    chain_key: r.chain_key.trim(),
     entity_id: r.entity_id,
     currency: r.currency,
     closing: r.closing.trim(),
@@ -140,12 +163,13 @@ export function normalizePortalBillItems(rawList: unknown): PortalBillSummary[] 
   return out
 }
 
-/** 016 详情严格 10 字段拣选（绝不返回 customer_id / statement_no / reviewer_id / 内部备注等非契约字段）。 */
+/** 016 详情严格 12 字段拣选（绝不返回 customer_id / reviewer_id / 内部备注等非契约字段）。 */
 export function pickPortalBillDetail(raw: unknown): PortalBillDetail | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
   if (typeof r.revision !== 'number' || !Number.isInteger(r.revision) || r.revision < 1) return null
   if (typeof r.row_version !== 'number' || !Number.isInteger(r.row_version) || r.row_version < 1) return null
+  if (!isStatementNo(r.statement_no) || !isNonEmptyId(r.chain_key)) return null
   const moneyKeys = ['opening', 'accrued', 'adjusted', 'allocated', 'closing', 'advance', 'overdue'] as const
   for (const k of moneyKeys) {
     if (!isMoneyText(r[k])) return null
@@ -158,6 +182,8 @@ export function pickPortalBillDetail(raw: unknown): PortalBillDetail | null {
   }
   return {
     revision: r.revision,
+    statement_no: r.statement_no.trim(),
+    chain_key: r.chain_key.trim(),
     opening: String(r.opening).trim(),
     accrued: String(r.accrued).trim(),
     adjusted: String(r.adjusted).trim(),
@@ -311,24 +337,135 @@ export function buildBillRouteQuery(input: { entityId?: string; startsOn?: strin
   return out
 }
 
-/** 在已加载的 015 项里找同主体的最高有效公开版本（用于旧版提示与 06_018_OLD_REVISION 后定位最新版）。 */
-export function findNewestActiveBillForEntity(
+const PUBLIC_ACTIVE_STATUSES = new Set(['published', 'disputed', 'confirmed'])
+
+function isPublicActiveStatus(status: string): boolean {
+  return PUBLIC_ACTIVE_STATUSES.has(status)
+}
+
+/** 在已加载的 015 项里按 chain_key 精确找同链最高有效公开版本（绝不按 entity_id 跨合同链猜测）。 */
+export function findNewestActiveBillForChain(
   items: PortalBillSummary[],
-  entityId: string,
+  chainKey: string,
 ): PortalBillSummary | null {
+  const ck = (chainKey || '').trim()
+  if (!ck) return null
   const candidates = items
-    .filter((b) => b.entity_id === entityId && (b.status === 'published' || b.status === 'disputed' || b.status === 'confirmed'))
+    .filter((b) => b.chain_key === ck && isPublicActiveStatus(b.status))
     .sort((a, b) => b.revision - a.revision)
   return candidates[0] || null
 }
 
-/** 找已加载列表里同主体更高 revision 的已发布/确认版本（仅对 published 提示有更高可确认版）。 */
+/** 找已加载列表里同 chain_key 的更高 revision 公开版本（chain_key 缺失或无同链更高版时返回 null，绝不跳转）。 */
 export function findHigherPublishedBill(items: PortalBillSummary[], current: PortalBillSummary | null | undefined): PortalBillSummary | null {
-  if (!current) return null
+  if (!current || !current.chain_key || !current.chain_key.trim()) return null
   const higher = items
-    .filter((b) => b.entity_id === current.entity_id && b.revision > current.revision && (b.status === 'published' || b.status === 'disputed' || b.status === 'confirmed'))
+    .filter(
+      (b) =>
+        b.chain_key === current.chain_key &&
+        b.id !== current.id &&
+        b.revision > current.revision &&
+        isPublicActiveStatus(b.status),
+    )
     .sort((a, b) => b.revision - a.revision)
   return higher[0] || null
+}
+
+/** 06_018_OLD_REVISION 409 响应 details 白名单字段（只保留链定位与版本定位标量，不接收任意内部对象）。 */
+export interface OldRevisionDetails {
+  chain_key: string
+  statement_no: string
+  latest_revision: number
+  latest_statement_id: string
+}
+
+function pickPositiveInt(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 1) return v
+  if (typeof v === 'string' && /^[1-9]\d*$/.test(v.trim())) {
+    const n = Number(v.trim())
+    return Number.isSafeInteger(n) && n >= 1 ? n : null
+  }
+  return null
+}
+
+export function pickOldRevisionDetails(raw: unknown): OldRevisionDetails | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.chain_key !== 'string' || !isNonEmptyId(r.chain_key)) return null
+  if (!isStatementNo(r.statement_no)) return null
+  const rev = pickPositiveInt(r.latest_revision) ?? pickPositiveInt(r.revision)
+  const sidRaw = r.latest_statement_id !== undefined ? r.latest_statement_id : r.statement_id
+  if (rev === null || typeof sidRaw !== 'string' || !isPortalUuid(sidRaw)) return null
+  return {
+    chain_key: r.chain_key.trim(),
+    statement_no: r.statement_no.trim(),
+    latest_revision: rev,
+    latest_statement_id: sidRaw.trim(),
+  }
+}
+
+export type OldRevisionTargetResult = { status: 'exact'; target: PortalBillSummary } | { status: 'none'; reason: string }
+
+/**
+ * 旧版确认被拒后的跳转目标解析（纯函数、无副作用，绝不自动跳转）：
+ *  1) 优先使用 409 details：要求 details.chain_key 非空且与当前账单 chain_key 一致；目标 ID 必须在当前已加载列表中，
+ *     且该列表项自身的 chain_key 与 statement_no 均与 details 一致，revision 严格更高、状态为公开有效态；
+ *  2) 无 details 时仅按当前账单 chain_key 在已加载列表精确匹配同链更高公开版本（绝不按 entity_id 猜）；
+ *  3) 任一条件不满足（目标缺失、分页/筛选外、ID 指向当前版本自身、链标识不一致等）返回 none + 安全提示原因。
+ */
+export function resolveOldRevisionTarget(
+  items: PortalBillSummary[],
+  current: PortalBillSummary | null | undefined,
+  details: OldRevisionDetails | null | undefined,
+): OldRevisionTargetResult {
+  if (!current || !current.id) {
+    return { status: 'none', reason: '当前选中账单信息缺失，无法核对链归属，本页不执行跳转。' }
+  }
+  const currentChain = (current.chain_key || '').trim()
+  if (details) {
+    const dChain = (details.chain_key || '').trim()
+    if (!dChain) {
+      return { status: 'none', reason: '服务端 details 缺少有效 chain_key，为避免误切到其他合同链，本页不执行跳转。' }
+    }
+    if (currentChain && currentChain !== dChain) {
+      return { status: 'none', reason: '服务端 details 的 chain_key 与当前账单 chain_key 不一致，已拦截跨链跳转。' }
+    }
+    if (details.latest_statement_id === current.id) {
+      return {
+        status: 'none',
+        reason: '服务端确认当前链最新可见版本即为本版本（details 未给出更高目标），请核对提交的 revision 参数或刷新当前详情后重试，本页不跳转。',
+      }
+    }
+    const candidate = items.find((b) => b.id === details.latest_statement_id)
+    if (!candidate) {
+      return {
+        status: 'none',
+        reason: '服务端 details 指定的本链最新版本不在当前已加载列表中（可能受主体筛选或分页限制）。为避免误跳其他版本，本页不自动跳转；请清除筛选或点击刷新列表后核对。',
+      }
+    }
+    if (candidate.chain_key !== dChain || (currentChain && candidate.chain_key !== currentChain)) {
+      return { status: 'none', reason: '列表目标项 chain_key 与 details 链标识不一致，已拦截错误跳转。' }
+    }
+    if (candidate.statement_no !== details.statement_no) {
+      return { status: 'none', reason: '列表目标项 statement_no 与 details 单号不一致，已拦截跨单跳转。' }
+    }
+    if (candidate.revision <= current.revision || candidate.revision !== details.latest_revision) {
+      return { status: 'none', reason: 'details 目标版本号未严格高于当前版本或与列表不一致，已拦截异常跳转。' }
+    }
+    if (!isPublicActiveStatus(candidate.status)) {
+      return { status: 'none', reason: 'details 目标版本当前不是公开有效状态，已拦截跳转。' }
+    }
+    return { status: 'exact', target: candidate }
+  }
+
+  if (!currentChain) {
+    return { status: 'none', reason: '当前账单缺少 chain_key 且未收到 details，无法按链精确定位，本页不跳转。' }
+  }
+  const higher = findHigherPublishedBill(items, current)
+  if (!higher) {
+    return { status: 'none', reason: '未在当前列表中找到同 chain_key 的更高公开版本，本页不做按主体猜测跳转。' }
+  }
+  return { status: 'exact', target: higher }
 }
 
 export interface DisputeBodyInput {
@@ -444,13 +581,15 @@ export interface BillErrorView {
   /** 017 超额等：保留异议表单并高亮当前行 */
   keepDisputeForm: boolean
   issues: Array<{ field?: string; message: string }>
+  /** 仅 06_018_OLD_REVISION（HTTP 409）挂载经白名单校验的同链最新版本 details */
+  oldRevisionDetails: OldRevisionDetails | null
 }
 
 export function billPortalErrorView(
   status: number,
   code: string,
   message?: string,
-  opts: { requestId?: string; context?: BillErrorContext; issues?: unknown } = {},
+  opts: { requestId?: string; context?: BillErrorContext; issues?: unknown; details?: unknown } = {},
 ): BillErrorView {
   const ctx = opts.context || 'query'
   const c = String(code || '')
@@ -483,20 +622,23 @@ export function billPortalErrorView(
     confirmDeniedAction: false,
     keepDisputeForm: ctx === 'dispute',
     issues,
+    oldRevisionDetails: null,
   }
 
-  // 1. 按精确业务错误码优先匹配（对状态码不敏感：后端实现为 409 guard，部分环境/网关可能映射 422，一律按 code 明确提示）
+  // 1. 按精确业务错误码优先匹配（后端 9a7630d 口径：06_018_OLD_REVISION 与 06_018_DISPUTE_OPEN 固定为 HTTP 409 guard；
+  //    兼容保留按 code 识别——即便网关曾改写为 422 也不误判成普通状态/校验错误；反之 409 的普通业务码不会误落入这两类）
   if (c === '06_018_OLD_REVISION') {
     return {
       ...base,
       kind: 'old_revision',
-      title: '该账单已发布新版本或已被替代（06_018_OLD_REVISION）',
+      title: '该账单版本已失效或本链已有更高版本（HTTP 409 · 06_018_OLD_REVISION）',
       message:
-        '本次针对旧版的确认已被服务端拒绝，系统不会替您自动确认任何版本。已为您重新读取最新版本状态与金额，请仔细核对最新版本后重新手动勾选确认。',
+        '服务端以 HTTP 409（06_018_OLD_REVISION）拒绝了本次旧版确认：请求的版本号与当前版本不一致、已存在更高有效版本或该版本已被替代，本次确认未生效，系统绝不会自动替您确认任何版本。本页已重新读取当前账单数据并停留在本账单；仅在下方精确匹配到同 chain_key 的最新版本时，才会提供手动切换按钮供您核对后自行确认。',
       clearDetail: false,
       reloadLatest: true,
       resetConfirmAck: true,
       keepDisputeForm: false,
+      oldRevisionDetails: pickOldRevisionDetails(opts.details),
     }
   }
 
@@ -504,9 +646,9 @@ export function billPortalErrorView(
     return {
       ...base,
       kind: 'dispute_open',
-      title: '存在未处理异议，暂不能确认（06_018_DISPUTE_OPEN）',
+      title: '存在未处理异议，暂不能确认（HTTP 409 · 06_018_DISPUTE_OPEN）',
       message:
-        '服务端检测到当前账单仍有未处理完毕的异议（open/processing），本次确认未生效。请先通过下方「提交对账异议」补充问题或联系对接财务处理异议，待异议全部解决后再核对确认。',
+        '服务端以 HTTP 409（06_018_DISPUTE_OPEN）拒绝了本次确认：当前账单明细上仍有未处理完毕的异议（open/processing），本次确认未生效。请先通过下方「提交对账异议」补充问题或联系对接财务处理异议，待异议全部解决并恢复发布后，再手动核对确认；系统不会自动重提确认。',
       clearDetail: false,
       reloadLatest: true,
       resetConfirmAck: true,

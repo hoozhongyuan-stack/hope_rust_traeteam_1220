@@ -14,6 +14,8 @@ const BILL2 = '22222222-2222-4222-8222-222222222222'
 const ENT1 = '33333333-3333-4333-8333-333333333333'
 const LINE1 = '44444444-4444-4444-8444-444444444444'
 const LINE2 = '55555555-5555-4555-8555-555555555555'
+const CHAIN_1 = '66666666-6666-4666-8666-666666666666'
+const LATEST_2 = '77777777-7777-4777-8777-777777777777'
 
 const COOKIE = 'other=1; hope_session=cust-session-token'
 
@@ -103,7 +105,7 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     expect(staffMock.calls.every((c) => c.url.pathname === '/api/v1/auth/me')).toBe(true)
   })
 
-  it('015 列表：BFF 二次白名单只输出严格 6 字段并转发筛选 query；错误状态与 code 原样透传不伪装空态', async () => {
+  it('D-025 015 列表：BFF 二次白名单只输出严格 8 字段（含 statement_no/chain_key）并转发筛选 query；错误状态与 code 原样透传', async () => {
     const mock = routerFetch({
       'GET /api/v1/portal/statements': (url) => {
         expect(url.searchParams.get('entity_id')).toBe(ENT1)
@@ -117,11 +119,12 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
               {
                 id: BILL1,
                 revision: 2,
+                statement_no: 'DZ-202611-001',
+                chain_key: CHAIN_1,
                 entity_id: ENT1,
                 currency: 'CNY',
                 closing: '850.00',
                 status: 'published',
-                statement_no: 'SECRET-NO',
                 customer_id: ENT1,
                 reviewer_id: 'boss',
               },
@@ -141,8 +144,18 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     const items = (res.body.data as { items: Array<Record<string, unknown>> }).items
     expect(items).toHaveLength(1)
     expect(Object.keys(items[0]).sort()).toEqual([...PORTAL_BILL_LIST_FIELDS].sort())
+    expect(items[0].statement_no).toBe('DZ-202611-001')
+    expect(items[0].chain_key).toBe(CHAIN_1)
+    expect(JSON.stringify(items[0])).not.toContain('boss')
     expect(mock.calls.at(-1)!.headers.Cookie).toContain('hope_session=cust-session-token')
-    // 列表不将草稿或未知字段透传
+
+    // 上游若漏出缺少 chain_key 的项，BFF 白名单校验直接过滤不透传
+    const noCkMock = routerFetch({
+      'GET /api/v1/portal/statements': () =>
+        jsonResponse(200, okEnvelope({ items: [{ id: BILL1, revision: 1, statement_no: 'DZ-1', entity_id: ENT1, currency: 'CNY', closing: '1.00', status: 'published' }] })),
+    })
+    const noCkRes = await listPortalBillsBff(API, COOKIE, {}, noCkMock.fn)
+    expect((noCkRes.body.data as { items: unknown[] }).items).toEqual([])
 
     // 06_015_STATEMENT_SCOPE 422 原样透传
     const scopeMock = routerFetch({
@@ -173,7 +186,7 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     expect(nres.body.code).toBe('UPSTREAM_UNAVAILABLE')
   })
 
-  it('016 详情：非 UUID id（含路径穿越尝试）直接 400 拦截且不触达后端任何业务路径；正常详情严格 10/5 字段', async () => {
+  it('D-025 016 详情：非 UUID id（含路径穿越尝试）直接 400 拦截且不触达后端业务路径；正常详情严格 12/5 字段', async () => {
     const tMock = routerFetch({})
     for (const bad of ['../../documents', 'not-uuid', '1111/..%2F..%2Fdocuments', '']) {
       const res = await getPortalBillBff(API, COOKIE, bad, tMock.fn)
@@ -188,6 +201,7 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
           200,
           okEnvelope({
             revision: 2,
+            chain_key: CHAIN_1,
             opening: '1000',
             accrued: '200.00',
             adjusted: '-50.00',
@@ -218,9 +232,12 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     expect(res.etag).toBe('"6"')
     const d = res.body.data as Record<string, unknown>
     expect(Object.keys(d).sort()).toEqual([...PORTAL_BILL_DETAIL_FIELDS].sort())
+    expect(d.statement_no).toBe('DZ-INTERNAL')
+    expect(d.chain_key).toBe(CHAIN_1)
     const line = (d.lines as Array<Record<string, unknown>>)[0]
     expect(Object.keys(line).sort()).toEqual([...PORTAL_BILL_LINE_FIELDS].sort())
     expect(JSON.stringify(d)).not.toContain('cost')
+    expect(JSON.stringify(d)).not.toContain('staff-1')
 
     // 跨客户 / 草稿：422 06_016_STATEMENT_HIDDEN 原样透传，data 为 null
     const hideMock = routerFetch({
@@ -308,7 +325,7 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     expect((await createPortalBillDisputeBff(API, COOKIE, writeInput(), fMock.fn)).status).toBe(403)
   })
 
-  it('018 确认：body 严格只转发 revision，If-Match 传 row_version；06_018_OLD_REVISION / 06_018_DISPUTE_OPEN / 412 / 403 原样透传', async () => {
+  it('D-025 018 确认：body 仅 revision、If-Match 传 row_version；OLD_REVISION 409 details 白名单透传且非旧版码剥离 details', async () => {
     const okMock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: (_url, body) => {
         expect(body).toEqual({ revision: 2 })
@@ -328,35 +345,86 @@ describe('UI-06-10 客户中心账单 BFF（API-06-015～018 私有代理与字�
     expect(call.body).toEqual({ revision: 2 })
     expect(JSON.stringify(call.body)).not.toContain('999')
 
+    // HTTP 409 + details（主字段 + 别名 + 多余内部字段）：仅透传 4 主字段与规范化别名（共 6 键）
     const oldMock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
-        jsonResponse(409, errEnvelope('06_018_OLD_REVISION', '存在更高已发布版本或已被替代')),
+        jsonResponse(409, {
+          ...errEnvelope('06_018_OLD_REVISION', '存在更高已发布版本或已被替代'),
+          details: {
+            chain_key: CHAIN_1,
+            statement_no: 'DZ-202611-001',
+            latest_revision: 2,
+            latest_statement_id: LATEST_2,
+            revision: 2,
+            statement_id: LATEST_2,
+            internal_secret: 'SHOULD-NOT-PASS-DETAILS',
+          },
+        }),
     })
     const oldRes = await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 1 } }), oldMock.fn)
     expect(oldRes.status).toBe(409)
     expect(oldRes.body.code).toBe('06_018_OLD_REVISION')
     expect(oldRes.body.data).toBeNull()
+    expect(oldRes.body.details).toEqual({
+      chain_key: CHAIN_1,
+      statement_no: 'DZ-202611-001',
+      latest_revision: 2,
+      latest_statement_id: LATEST_2,
+      revision: 2,
+      statement_id: LATEST_2,
+    })
+    expect(JSON.stringify(oldRes.body)).not.toContain('SHOULD-NOT-PASS-DETAILS')
 
-    // 若上游映射为 422 同样原样透传（客户端按 code 识别）
+    // 上游无 details：BFF 不造 details
+    const oldNoDetails = routerFetch({
+      [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
+        jsonResponse(409, errEnvelope('06_018_OLD_REVISION', '存在更高已发布版本或已被替代')),
+    })
+    const oldNoDRes = await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 1 } }), oldNoDetails.fn)
+    expect(oldNoDRes.status).toBe(409)
+    expect('details' in oldNoDRes.body).toBe(false)
+
+    // 上游 details 结构非法（latest_statement_id 非 UUID）：BFF 剥离 details，不原样透传
+    const oldBadDetails = routerFetch({
+      [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
+        jsonResponse(409, {
+          ...errEnvelope('06_018_OLD_REVISION', '旧版本'),
+          details: { chain_key: CHAIN_1, statement_no: 'DZ-202611-001', latest_revision: 2, latest_statement_id: 'bad-id' },
+        }),
+    })
+    const oldBadRes = await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 1 } }), oldBadDetails.fn)
+    expect(oldBadRes.status).toBe(409)
+    expect(oldBadRes.body.code).toBe('06_018_OLD_REVISION')
+    expect('details' in oldBadRes.body).toBe(false)
+
+    // 若上游映射为 422 同样原样透传（客户端按 code 识别），details 仍按白名单处理
     const old422Mock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
         jsonResponse(422, errEnvelope('06_018_OLD_REVISION', '旧版本')),
     })
     expect((await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 1 } }), old422Mock.fn)).status).toBe(422)
 
+    // 409 DISPUTE_OPEN 即使上游夹带 details 也一律剥离；412 STALE_VERSION 同理
     const dispOpenMock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
-        jsonResponse(409, errEnvelope('06_018_DISPUTE_OPEN', '存在未处理异议')),
+        jsonResponse(409, {
+          ...errEnvelope('06_018_DISPUTE_OPEN', '存在未处理异议'),
+          details: { chain_key: CHAIN_1, statement_no: 'DZ-202611-001', latest_revision: 2, latest_statement_id: LATEST_2 },
+        }),
     })
     const dRes = await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 2 } }), dispOpenMock.fn)
     expect(dRes.status).toBe(409)
     expect(dRes.body.code).toBe('06_018_DISPUTE_OPEN')
+    expect('details' in dRes.body).toBe(false)
 
     const staleMock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () =>
-        jsonResponse(412, errEnvelope('STALE_VERSION', 'row_version 已变化')),
+        jsonResponse(412, { ...errEnvelope('STALE_VERSION', 'row_version 已变化'), details: { internal: 1 } }),
     })
-    expect((await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 2 } }), staleMock.fn)).status).toBe(412)
+    const staleRes = await confirmPortalBillBff(API, COOKIE, writeInput({ body: { revision: 2 } }), staleMock.fn)
+    expect(staleRes.status).toBe(412)
+    expect(staleRes.body.code).toBe('STALE_VERSION')
+    expect('details' in staleRes.body).toBe(false)
 
     const forbiddenMock = routerFetch({
       [`POST /api/v1/portal/statements/${BILL1}/confirm`]: () => jsonResponse(403, errEnvelope('FORBIDDEN', '无确认权限')),

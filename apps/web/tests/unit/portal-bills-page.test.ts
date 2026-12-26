@@ -11,6 +11,10 @@ const ENT_A = 'e1000000-0000-4000-8000-000000000001'
 const ENT_B = 'e2000000-0000-4000-8000-000000000002'
 const L1 = 'f1000000-0000-4000-8000-000000000001'
 const L2 = 'f2000000-0000-4000-8000-000000000002'
+const CHAIN_1 = 'c1000000-0000-4000-8000-000000000001'
+const CHAIN_2 = 'c2000000-0000-4000-8000-000000000002'
+const B_OTHER_CHAIN = 'b2000000-0000-4000-8000-000000000002'
+const B_UNLOADED = 'b3000000-0000-4000-8000-000000000003'
 
 const mockRoute = reactive<{ query: Record<string, unknown>; fullPath: string }>({
   query: {},
@@ -38,9 +42,12 @@ vi.mock('../../app/composables/usePortalTicketClient', () => ({
 }))
 
 function listItem(id: string, rev: number, status: string, closing = '900.00', entityId = ENT_A, extra: Record<string, unknown> = {}) {
+  const ck = typeof extra.chain_key === 'string' ? extra.chain_key : CHAIN_1
   return {
     id,
     revision: rev,
+    statement_no: `DZ-${ck.slice(0, 8)}`,
+    chain_key: ck,
     entity_id: entityId,
     currency: 'CNY',
     closing,
@@ -52,6 +59,8 @@ function listItem(id: string, rev: number, status: string, closing = '900.00', e
 function detailPayload(rev = 1, rowVersion = 4, overrides: Record<string, unknown> = {}) {
   return {
     revision: rev,
+    statement_no: 'DZ-DEFAULT',
+    chain_key: CHAIN_1,
     opening: '1000.00',
     accrued: '200.00',
     adjusted: '0.00',
@@ -264,53 +273,197 @@ describe('UI-06-10 /portal/bills 页面组件（SSR 壳、确认/异议、隔离
     expect(requests.filter((r) => r.url.endsWith('/confirm'))).toHaveLength(1)
   })
 
-  it.each([409, 422])('P-05 旧版确认被拒绝（HTTP %i + code 06_018_OLD_REVISION）：明确提示、切到最新已发布版、勾选重置且绝不自动确认新版', async (httpStatus) => {
-    // 初始只有 V1 published，确认失败后 V2 已发布
+  it.each([409, 422])('D-025 P-05a 多链同主体旧版确认被拒（HTTP %i · 06_018_OLD_REVISION）：按 details 精确匹配本链 V2，不自动跳转，手动点击才切到本链', async (httpStatus) => {
+    // 同一客户主体 ENT_A 下并存两条合同链：链 1（statement_no DZ-SAME-001）与链 2（DZ-OTHER-002，revision 更高=5 且排最前）
+    const otherChainItem = () => listItem(B_OTHER_CHAIN, 5, 'published', '777.00', ENT_A, { chain_key: CHAIN_2, statement_no: 'DZ-OTHER-002' })
+    const b1Item = () => listItem(B1, 1, 'published', '900.00', ENT_A, { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001' })
+    const b2Item = () => listItem(B2, 2, 'published', '920.00', ENT_A, { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001' })
+
     let publishedNew = false
     listHandler = () => ({
       status: 200,
       body: {
         code: 'OK',
-        data: {
-          items: publishedNew
-            ? [listItem(B1, 1, 'replaced'), listItem(B2, 2, 'published', '920.00')]
-            : [listItem(B1, 1, 'published')],
-        },
+        data: { items: publishedNew ? [otherChainItem(), b2Item(), b1Item()] : [otherChainItem(), b1Item()] },
         page: { has_more: false, next_cursor: null, limit: 20 },
       },
     })
+    detailHandler = (id) => {
+      const map: Record<string, { rev: number; rv: number; closing: string; no: string; ck: string }> = {
+        [B1]: { rev: 1, rv: 4, closing: '900.00', no: 'DZ-SAME-001', ck: CHAIN_1 },
+        [B2]: { rev: 2, rv: 3, closing: '920.00', no: 'DZ-SAME-001', ck: CHAIN_1 },
+        [B_OTHER_CHAIN]: { rev: 5, rv: 2, closing: '777.00', no: 'DZ-OTHER-002', ck: CHAIN_2 },
+      }
+      const m = map[id] || map[B1]
+      return {
+        status: 200,
+        body: { code: 'OK', data: detailPayload(m.rev, m.rv, { closing: m.closing, statement_no: m.no, chain_key: m.ck }) },
+      }
+    }
     confirmHandler = () => {
       publishedNew = true
       return {
         status: httpStatus,
-        body: { code: '06_018_OLD_REVISION', message: '账单已被替代或存在更新版本', request_id: 'req-old-rev' },
+        body: {
+          code: '06_018_OLD_REVISION',
+          message: '账单已被替代或存在更新版本',
+          request_id: 'req-old-rev',
+          details: {
+            chain_key: CHAIN_1,
+            statement_no: 'DZ-SAME-001',
+            latest_revision: 2,
+            latest_statement_id: B2,
+            revision: 2,
+            statement_id: B2,
+          },
+        },
       }
     }
-    detailHandler = (id) => ({
-      status: 200,
-      body: { code: 'OK', data: detailPayload(id === B2 ? 2 : 1, id === B2 ? 3 : 4, id === B2 ? { closing: '920.00' } : {}) },
-    })
 
     const w = await mountPage()
-    await w.get('[data-testid="bill-confirm-ack"]').setValue(true)
-    expect((w.get('[data-testid="bill-confirm-ack"]').element as HTMLInputElement).checked).toBe(true)
+    await w.get(`[data-testid="bill-card-${B1}"]`).trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="bill-detail-statement-no"]').text()).toContain('DZ-SAME-001')
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥900.00')
+    // 链 2 虽有更高 revision=5，但 chain_key 不同，绝不触发本链「更高版本」提示
+    expect(w.find('[data-testid="bill-higher-version-notice"]').exists()).toBe(false)
 
+    await w.get('[data-testid="bill-confirm-ack"]').setValue(true)
     await w.get('[data-testid="bill-confirm-submit"]').trigger('click')
     await flushPromises()
     await flushPromises()
 
     const alert = w.get('[data-testid="bill-old-revision-alert"]')
+    expect(alert.attributes('data-kind')).toBe('old_revision')
     expect(alert.attributes('data-code')).toBe('06_018_OLD_REVISION')
-    expect(alert.text()).toContain('新版本或已被替代')
-    expect(alert.text()).toContain('request-old-rev'.replace('request', 'req'))
-    expect(alert.text()).toContain('不会替您自动确认')
+    expect(alert.attributes('data-http-status')).toBe(String(httpStatus))
+    expect(alert.text()).toContain('HTTP 409')
+    expect(alert.text()).toContain('req-old-rev')
+    expect(alert.text()).toContain('不会自动替您确认')
 
-    // 已切到最新版本 V2 供阅读，确认按钮文案为确认 V2，但勾选框被强制重置为 false
-    expect(w.get('[data-testid="bill-confirm-submit"]').text()).toContain('确认 V2 版本账单')
-    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥920.00')
+    // 核心收紧：仍停留在原账单 B1，绝不自动跳到 V2 或另一链的 V5；勾选被重置，且不自动重发确认
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥900.00')
+    expect(w.get('[data-testid="bill-confirm-submit"]').text()).toContain('确认 V1 版本账单')
     expect((w.get('[data-testid="bill-confirm-ack"]').element as HTMLInputElement).checked).toBe(false)
-    // 只有第一次点击触发了 1 次 confirm POST，切到 V2 后没有自动重发
     expect(requests.filter((r) => r.url.endsWith('/confirm'))).toHaveLength(1)
+
+    // 精确匹配到同 chain_key 的 B2：渲染手动切换按钮（指向 B2 而非链 2 的 B_OTHER_CHAIN）
+    expect(w.find('[data-testid="old-revision-no-safe-target"]').exists()).toBe(false)
+    const switchBtn = w.get('[data-testid="btn-switch-old-revision-target"]')
+    expect(switchBtn.attributes('data-target-id')).toBe(B2)
+    expect(switchBtn.attributes('data-chain-key')).toBe(CHAIN_1)
+    expect(switchBtn.attributes('data-statement-no')).toBe('DZ-SAME-001')
+
+    // 客户显式点击后才切换到精确匹配的 B2，且仍不自动确认
+    await switchBtn.trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥920.00')
+    expect(w.text()).toContain('已按同链 chain_key 精确切换至 DZ-SAME-001 的 V2')
+    expect(requests.filter((r) => r.url.endsWith('/confirm'))).toHaveLength(1)
+  })
+
+  it.each([
+    {
+      name: 'details 自指当前版本自身（如请求 revision 不符的后端回退）',
+      details: { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001', latest_revision: 1, latest_statement_id: B1 },
+    },
+    {
+      name: 'details 目标不在当前已加载列表',
+      details: { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001', latest_revision: 2, latest_statement_id: B_UNLOADED },
+    },
+    {
+      name: 'details chain_key 指向另一链（跨链拦截）',
+      details: { chain_key: CHAIN_2, statement_no: 'DZ-OTHER-002', latest_revision: 5, latest_statement_id: B_OTHER_CHAIN },
+    },
+  ])('D-025 P-05b 旧版确认 409 无精确匹配（$name）：显示安全提示、无任何跳转按钮且不离开当前账单', async ({ details }) => {
+    const items = [
+      listItem(B_OTHER_CHAIN, 5, 'published', '777.00', ENT_A, { chain_key: CHAIN_2, statement_no: 'DZ-OTHER-002' }),
+      listItem(B1, 1, 'published', '900.00', ENT_A, { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001' }),
+    ]
+    listHandler = () => ({
+      status: 200,
+      body: { code: 'OK', data: { items }, page: { has_more: false, next_cursor: null, limit: 20 } },
+    })
+    detailHandler = (id) => ({
+      status: 200,
+      body: {
+        code: 'OK',
+        data: id === B1
+          ? detailPayload(1, 4, { statement_no: 'DZ-SAME-001', chain_key: CHAIN_1, closing: '900.00' })
+          : detailPayload(5, 2, { statement_no: 'DZ-OTHER-002', chain_key: CHAIN_2, closing: '777.00' }),
+      },
+    })
+    confirmHandler = () => ({
+      status: 409,
+      body: { code: '06_018_OLD_REVISION', message: '版本已失效', request_id: 'req-old-none', details },
+    })
+
+    const w = await mountPage()
+    await w.get(`[data-testid="bill-card-${B1}"]`).trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="bill-confirm-ack"]').setValue(true)
+    await w.get('[data-testid="bill-confirm-submit"]').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(w.get('[data-testid="bill-old-revision-alert"]').attributes('data-http-status')).toBe('409')
+    const safe = w.get('[data-testid="old-revision-no-safe-target"]')
+    expect(safe.text()).toContain('安全提示（不跳转）')
+    expect(w.find('[data-testid="btn-switch-old-revision-target"]').exists()).toBe(false)
+    expect(w.find('[data-testid="old-revision-exact-target"]').exists()).toBe(false)
+    // 仍停留在 B1 自身，金额未被切到 B2 或另一链 B_OTHER_CHAIN
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥900.00')
+    expect(w.get('[data-testid="bill-detail-statement-no"]').text()).toContain('DZ-SAME-001')
+    expect(w.find('[data-testid="btn-old-revision-reload"]').exists()).toBe(true)
+    expect(requests.filter((r) => r.url.endsWith('/confirm'))).toHaveLength(1)
+  })
+
+  it('D-025 P-05c bill-higher-version-notice 按 chain_key 精确指向本链更高版（不被同主体另一链更高 revision 抢占）', async () => {
+    const items = [
+      listItem(B_OTHER_CHAIN, 5, 'published', '777.00', ENT_A, { chain_key: CHAIN_2, statement_no: 'DZ-OTHER-002' }),
+      listItem(B1, 1, 'published', '900.00', ENT_A, { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001' }),
+      listItem(B2, 2, 'published', '920.00', ENT_A, { chain_key: CHAIN_1, statement_no: 'DZ-SAME-001' }),
+    ]
+    listHandler = () => ({
+      status: 200,
+      body: { code: 'OK', data: { items }, page: { has_more: false, next_cursor: null, limit: 20 } },
+    })
+    detailHandler = (id) => ({
+      status: 200,
+      body: {
+        code: 'OK',
+        data:
+          id === B1
+            ? detailPayload(1, 4, { statement_no: 'DZ-SAME-001', chain_key: CHAIN_1, closing: '900.00' })
+            : id === B2
+              ? detailPayload(2, 3, { statement_no: 'DZ-SAME-001', chain_key: CHAIN_1, closing: '920.00' })
+              : detailPayload(5, 2, { statement_no: 'DZ-OTHER-002', chain_key: CHAIN_2, closing: '777.00' }),
+      },
+    })
+
+    const w = await mountPage()
+    await w.get(`[data-testid="bill-card-${B1}"]`).trigger('click')
+    await flushPromises()
+
+    const notice = w.get('[data-testid="bill-higher-version-notice"]')
+    expect(notice.text()).toContain('chain_key 精确匹配')
+    const btn = w.get('[data-testid="btn-switch-higher-bill"]')
+    expect(btn.attributes('data-target-id')).toBe(B2)
+    expect(btn.attributes('data-chain-key')).toBe(CHAIN_1)
+    expect(btn.attributes('data-statement-no')).toBe('DZ-SAME-001')
+
+    await btn.trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥920.00')
+    // 已在链 1 的 V2，链 1 无更高版：不再提示
+    expect(w.find('[data-testid="bill-higher-version-notice"]').exists()).toBe(false)
+
+    // 切到链 2 的 V1（另造一个链 2 的 V1 场景：选中链 2 V5 时链 2 无更高版也不提示）
+    await w.get(`[data-testid="bill-card-${B_OTHER_CHAIN}"]`).trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="bill-closing"]').text()).toBe('¥777.00')
+    expect(w.find('[data-testid="bill-higher-version-notice"]').exists()).toBe(false)
   })
 
   it('P-06 未决异议 06_018_DISPUTE_OPEN（409）：明确提示先处理异议、不伪造成功、重读后进入异议中状态仍可继续提异议', async () => {

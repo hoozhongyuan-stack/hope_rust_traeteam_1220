@@ -12,11 +12,11 @@ import {
   canConfirmBillStatus,
   canSubmitDisputeOnStatus,
   findHigherPublishedBill,
-  findNewestActiveBillForEntity,
   formatBillMoney,
   normalizePortalBillItems,
   pickPortalBillDetail,
   readBillRouteQuery,
+  resolveOldRevisionTarget,
   type BillErrorContext,
   type BillErrorView,
   type PortalBillDetail,
@@ -136,6 +136,10 @@ const confirmBusy = ref(false)
 const confirmError = ref<BillErrorView | null>(null)
 const confirmSuccessText = ref('')
 const confirmDenied = ref(false)
+/** 旧版 409 后仅当精确匹配同 chain_key/details 目标时填充，供用户手动点击切换；无匹配时为空（绝不自动跳转） */
+const oldRevisionTargetId = ref('')
+const oldRevisionSafeReason = ref('')
+const switchNotice = ref('')
 
 const disputeFormOpen = ref(false)
 const disputeLineId = ref('')
@@ -153,6 +157,10 @@ const currentStatus = computed(() => selectedSummary.value?.status || '')
 const currentBadge = computed(() => billStatusMeta(currentStatus.value))
 const currentEquation = computed(() => billEquation(detail.value))
 const higherPublished = computed(() => findHigherPublishedBill(listItems.value, selectedSummary.value))
+const oldRevisionTargetSummary = computed(() => {
+  if (!oldRevisionTargetId.value) return null
+  return listItems.value.find((b) => b.id === oldRevisionTargetId.value) || null
+})
 
 const entityOptions = computed(() => {
   const ids = Array.from(new Set(listItems.value.map((b) => b.entity_id).filter(Boolean)))
@@ -176,6 +184,7 @@ function parseErrorPayload(r: FetchResult, context: BillErrorContext): BillError
     requestId: typeof r.body.request_id === 'string' ? r.body.request_id : '',
     context,
     issues: r.body.errors,
+    details: r.body.details,
   })
 }
 
@@ -194,6 +203,9 @@ function resetConfirmState() {
   confirmError.value = null
   confirmSuccessText.value = ''
   confirmDenied.value = false
+  oldRevisionTargetId.value = ''
+  oldRevisionSafeReason.value = ''
+  switchNotice.value = ''
 }
 
 function resetDisputeFormState() {
@@ -359,6 +371,9 @@ async function selectBill(itemOrId: PortalBillSummary | string) {
   confirmError.value = null
   confirmSuccessText.value = ''
   confirmDenied.value = false
+  oldRevisionTargetId.value = ''
+  oldRevisionSafeReason.value = ''
+  switchNotice.value = ''
   resetDisputeFormState()
   syncUrlQuery()
   await loadDetail(id)
@@ -519,6 +534,9 @@ async function submitConfirm() {
   const built = buildBillConfirmBody({ revision: detail.value.revision })
   confirmError.value = null
   confirmSuccessText.value = ''
+  oldRevisionTargetId.value = ''
+  oldRevisionSafeReason.value = ''
+  switchNotice.value = ''
 
   if (!built.ok) {
     confirmError.value = billPortalErrorView(422, 'INVALID_FIELD', built.error, { context: 'confirm' })
@@ -528,10 +546,11 @@ async function submitConfirm() {
   confirmBusy.value = true
   const targetId = selectedId.value
   const targetRevision = built.body.revision
+  const targetRowVersion = detail.value.row_version
   const r = await postWithCsrf(
     `/api/portal/statements/${encodeURIComponent(targetId)}/confirm`,
     built.body,
-    detail.value.row_version,
+    targetRowVersion,
     confirmIdemKey.value,
   )
   confirmBusy.value = false
@@ -571,30 +590,55 @@ async function submitConfirm() {
   }
 
   if (err.reloadLatest) {
-    // 旧版 06_018_OLD_REVISION：重读列表，并优先定位同主体最新已发布版本供客户阅读（绝不自动勾选或自动确认）
+    // 旧版 06_018_OLD_REVISION（HTTP 409）：只重读列表与“当前版本”详情，绝不自动跳转到任何其他版本。
+    // 只有按 details / chain_key 精确匹配到同链更高公开版本时，才展示“切换到同链最新版”按钮供客户手动点击。
     if (err.kind === 'old_revision') {
-      const entityForChain = selectedSummary.value?.entity_id || ''
       await loadList({ append: false })
-      const newestPublished = [...listItems.value]
-        .filter((b) => (!entityForChain || b.entity_id === entityForChain) && b.status === 'published')
-        .sort((a, b) => b.revision - a.revision)[0]
-      const fallbackActive = findNewestActiveBillForEntity(listItems.value, entityForChain)
-      const nextTarget = newestPublished || fallbackActive
-      if (nextTarget) {
-        selectedId.value = nextTarget.id
-        selectedSummary.value = nextTarget
-        await loadDetail(nextTarget.id)
-      } else if (selectedId.value) {
-        await loadDetail(selectedId.value)
-      }
-      // 再次确保勾选框未勾选（重载后绝不自动确认）
+      await loadDetail(targetId)
       confirmAck.value = false
-      syncUrlQuery()
+      applyOldRevisionResolution()
+      return
     } else {
-      // 未决异议 / 状态变化 / 412 冲突：重读当前账单最新状态与 row_version，保留错误提示
+      // 未决异议（409 06_018_DISPUTE_OPEN）/ 状态变化 / 412 冲突：重读当前账单最新状态与 row_version，保留错误提示
       await reloadCurrentAfterAction()
     }
   }
+}
+
+/** 仅计算当前页面可安全切换的同链目标，不做任何跳转副作用。 */
+function applyOldRevisionResolution() {
+  if (!confirmError.value || confirmError.value.kind !== 'old_revision') {
+    oldRevisionTargetId.value = ''
+    oldRevisionSafeReason.value = ''
+    return
+  }
+  const res = resolveOldRevisionTarget(listItems.value, selectedSummary.value, confirmError.value.oldRevisionDetails)
+  if (res.status === 'exact') {
+    oldRevisionTargetId.value = res.target.id
+    oldRevisionSafeReason.value = ''
+  } else {
+    oldRevisionTargetId.value = ''
+    oldRevisionSafeReason.value = res.reason
+  }
+}
+
+/** 客户显式点击「切换到同链最新版」按钮：跳转前再次校验同链精确匹配，校验不过绝不跳转。 */
+async function switchToOldRevisionTarget() {
+  if (!oldRevisionTargetId.value || !confirmError.value || confirmError.value.kind !== 'old_revision') return
+  applyOldRevisionResolution()
+  const target = oldRevisionTargetSummary.value
+  if (!target || target.id === selectedId.value) return
+  await selectBill(target.id)
+  switchNotice.value = `已按同链 chain_key 精确切换至 ${target.statement_no} 的 V${target.revision}，请核对金额与明细后自行决定是否勾选确认。`
+}
+
+/** 安全重读本账单与列表（不改变选中账单），重算是否存在精确匹配的切换目标。 */
+async function reloadOldRevisionContext() {
+  const current = selectedId.value
+  await loadList({ append: false })
+  if (current) await loadDetail(current)
+  confirmAck.value = false
+  applyOldRevisionResolution()
 }
 
 function shortUuid(id: string | undefined): string {
@@ -638,7 +682,7 @@ defineExpose({ onCheckContextSwitch })
         草稿（draft）、他客户账单与超出您当前企业法人范围的对象均不会返回；跨客户与无权限访问返回一致提示，不泄露账单是否存在。
       </p>
       <p class="muted-note">
-        列表每项严格按契约仅含 6 个字段（版本号、主体标识、币种、期末未收、状态等），详情严格按 10 个字段披露汇总与冻结明细，不含内部备注、审批人或未公开成本信息。
+        列表每项严格按契约仅含 8 个字段（版本号、单号 statement_no、同链标识 chain_key、主体标识、币种、期末未收、状态），详情严格按 12 个字段披露单号、同链标识、期初至期末汇总与冻结明细，不含内部备注、审批人或未公开成本信息。
         本页不提供账单导出、附件下载、线下回签或代客确认入口。
       </p>
     </section>
@@ -750,6 +794,9 @@ defineExpose({ onCheckContextSwitch })
               <span class="bill-closing" :data-testid="`bill-card-closing-${b.id}`">{{ formatBillMoney(b.closing) }}</span>
               <span class="bill-currency">{{ b.currency }}</span>
             </div>
+            <div class="bill-card-meta" :data-testid="`bill-card-no-${b.id}`">
+              <span>单号 {{ b.statement_no }}</span>
+            </div>
             <div class="bill-card-meta">
               <span>签约主体 {{ shortUuid(b.entity_id) }}</span>
               <span>编号 {{ shortUuid(b.id) }}</span>
@@ -769,6 +816,9 @@ defineExpose({ onCheckContextSwitch })
         <!-- 顶部动作状态提示（确认成功横幅持久显示，不被刷新冲掉） -->
         <div v-if="confirmSuccessText" class="notice-banner notice-success" role="status" data-testid="bill-confirm-success">
           {{ confirmSuccessText }}
+        </div>
+        <div v-if="switchNotice" class="notice-banner notice-info" role="status" data-testid="bill-switched-info">
+          {{ switchNotice }}
         </div>
 
         <div v-if="!mounted || detailLoading" class="detail-placeholder" data-testid="bills-detail-loading">
@@ -794,6 +844,7 @@ defineExpose({ onCheckContextSwitch })
                 对账单 V{{ detail.revision }}
                 <span class="bill-badge" :class="currentBadge.className" data-testid="bill-detail-status">{{ currentBadge.label }}</span>
               </h2>
+              <p class="muted-note" data-testid="bill-detail-statement-no">单号 {{ detail.statement_no }}</p>
               <p class="muted-note">
                 主体 {{ shortUuid(selectedSummary?.entity_id || '') }} · 币种 {{ selectedSummary?.currency || '—' }} · row_version={{ detail.row_version }}
               </p>
@@ -816,8 +867,16 @@ defineExpose({ onCheckContextSwitch })
             本版本已被更高版本替代（replaced 历史版本），仅供查阅追溯，不可再确认或提交异议；历史确认与异议记录保留在原版。
           </div>
           <div v-else-if="higherPublished" class="notice-banner notice-info" data-testid="bill-higher-version-notice">
-            同一主体下已存在更高版本 <strong>V{{ higherPublished.revision }}</strong>（{{ billStatusMeta(higherPublished.status).shortLabel }}）。如准备确认，请先核对最新版本。
-            <button type="button" class="link-btn" data-testid="btn-switch-higher-bill" @click="selectBill(higherPublished)">切换到 V{{ higherPublished.revision }}</button>
+            同版本链（chain_key 精确匹配）已存在更高版本 <strong>V{{ higherPublished.revision }}</strong>（单号 {{ higherPublished.statement_no }} · {{ billStatusMeta(higherPublished.status).shortLabel }}）。如准备确认，请先切换核对最新版本。
+            <button
+              type="button"
+              class="link-btn"
+              data-testid="btn-switch-higher-bill"
+              :data-target-id="higherPublished.id"
+              :data-chain-key="higherPublished.chain_key"
+              :data-statement-no="higherPublished.statement_no"
+              @click="selectBill(higherPublished)"
+            >切换到 V{{ higherPublished.revision }}</button>
           </div>
 
           <!-- 汇总等式 -->
@@ -999,11 +1058,38 @@ defineExpose({ onCheckContextSwitch })
               role="alert"
               :data-kind="confirmError.kind"
               :data-code="confirmError.code"
+              :data-http-status="confirmError.status"
               :data-testid="confirmError.kind === 'old_revision' ? 'bill-old-revision-alert' : confirmError.kind === 'dispute_open' ? 'bill-dispute-open-alert' : 'bill-confirm-error'"
             >
               <div class="notice-title">{{ confirmError.title }}</div>
               <p>{{ confirmError.message }}</p>
               <p class="notice-meta">错误码：{{ confirmError.code }} · HTTP {{ confirmError.status }}<span v-if="confirmError.requestId"> · request_id：{{ confirmError.requestId }}</span></p>
+
+              <template v-if="confirmError.kind === 'old_revision'">
+                <div v-if="oldRevisionTargetSummary" class="old-revision-exact-target" data-testid="old-revision-exact-target">
+                  <p>
+                    同链精确匹配最新可见版本：单号 <strong>{{ oldRevisionTargetSummary.statement_no }}</strong> ·
+                    版本 <strong>V{{ oldRevisionTargetSummary.revision }}</strong> · 期末未收 {{ formatBillMoney(oldRevisionTargetSummary.closing) }}
+                  </p>
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-sm"
+                    data-testid="btn-switch-old-revision-target"
+                    :data-target-id="oldRevisionTargetSummary.id"
+                    :data-chain-key="oldRevisionTargetSummary.chain_key"
+                    :data-statement-no="oldRevisionTargetSummary.statement_no"
+                    @click="switchToOldRevisionTarget"
+                  >
+                    切换到同链最新版 V{{ oldRevisionTargetSummary.revision }}
+                  </button>
+                </div>
+                <div v-else class="old-revision-safe-notice" data-testid="old-revision-no-safe-target">
+                  <p><strong>安全提示（不跳转）：</strong>{{ oldRevisionSafeReason || '未找到精确匹配的同链最新版本，本页不执行跳转。' }}</p>
+                </div>
+                <div class="form-actions" style="margin-top: 8px">
+                  <button type="button" class="btn btn-outline btn-sm" data-testid="btn-old-revision-reload" @click="reloadOldRevisionContext">重新读取本账单与列表</button>
+                </div>
+              </template>
             </div>
 
             <template v-if="!confirmDenied && currentStatus === 'published'">

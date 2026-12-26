@@ -3,6 +3,7 @@ import {
   parseIfMatchHeader,
   pickBillConfirmBodyFields,
   pickBillDisputeBodyFields,
+  pickOldRevisionDetails,
   pickPortalBillDetail,
 } from '../../shared/utils/bill-portal'
 import { backendFetch, checkPortalSession, isUuid, type FetchLike } from './public-core'
@@ -69,15 +70,27 @@ function passBillError(
   }
   const b = res.body || {}
   const status = res.status && res.status >= 400 ? res.status : 502
+  const code = typeof b.code === 'string' && b.code ? b.code : 'UPSTREAM_ERROR'
+  // 仅对 06_018_OLD_REVISION（HTTP 409）白名单透传链定位 details（含 revision/statement_id 别名规范化后透传）；
+  // 其他错误码一律剥离上游 details，防止内部诊断或越权字段外泄。
+  const oldDetails = code === '06_018_OLD_REVISION' ? pickOldRevisionDetails(b.details) : null
+  const safeOldDetails = oldDetails
+    ? {
+        ...oldDetails,
+        revision: oldDetails.latest_revision,
+        statement_id: oldDetails.latest_statement_id,
+      }
+    : null
   return {
     status,
     body: {
-      code: typeof b.code === 'string' && b.code ? b.code : 'UPSTREAM_ERROR',
+      code,
       message: typeof b.message === 'string' && b.message ? b.message : fallback,
       data: null,
       status: 'failed',
       ...(b.request_id ? { request_id: b.request_id } : {}),
       ...(Array.isArray(b.errors) ? { errors: b.errors } : {}),
+      ...(safeOldDetails ? { details: safeOldDetails } : {}),
     },
   }
 }
@@ -113,7 +126,7 @@ async function requireBillWriteGuards(
   return { ok: true, cookie: auth.cookie, csrf, key, rowVersion }
 }
 
-/** API-06-015 客户中心对账单列表：BFF 二次白名单只保留 6 个字段，错误原样透传。 */
+/** API-06-015 客户中心对账单列表：BFF 二次白名单保留契约 8 字段，错误原样透传。 */
 export async function listPortalBillsBff(
   apiBaseUrl: string,
   cookieHeader: string | undefined,
@@ -159,7 +172,7 @@ export async function listPortalBillsBff(
   }
 }
 
-/** API-06-016 客户中心对账单详情：严格 ID 校验防止路径穿越，严格 10 字段拣选。 */
+/** API-06-016 客户中心对账单详情：严格 ID 校验防止路径穿越，严格 12 字段拣选。 */
 export async function getPortalBillBff(
   apiBaseUrl: string,
   cookieHeader: string | undefined,
