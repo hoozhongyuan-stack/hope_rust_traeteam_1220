@@ -1,0 +1,600 @@
+{
+  "runId": "apply-72960005",
+  "startedAt": "2026-12-26T08:16:00.002Z",
+  "finishedAt": "2026-12-26T08:16:06.382Z",
+  "branch": "b4/frontend-s2",
+  "headCommitBeforeEvidence": "18d80320c364866099959e06fc208c8220816841",
+  "backendBaseCommit": "750819c4d342682658d882f37344bc0b9906fa81",
+  "environment": {
+    "hopeApi": "http://127.0.0.1:18791",
+    "nitroWeb": "http://localhost:13192",
+    "postgres": "127.0.0.1:55461/hope_b4s2 (PostgreSQL 18)",
+    "browser": "Google Chrome (Playwright chromium, headless, --no-proxy-server)",
+    "mockUsed": false,
+    "routeInterceptMockUsed": false
+  },
+  "fixtureIds": {
+    "ENTITY_ID": "01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e",
+    "CUST_A": "01910000-0000-7000-8000-000000000301",
+    "C_APPLY": "01910000-0000-7000-8000-00000000060a",
+    "C_NARROW": "01910000-0000-7000-8000-00000000060b",
+    "L_NORMAL": "01910000-0000-7000-8000-00000000081a",
+    "L_PARTIAL": "01910000-0000-7000-8000-00000000081b",
+    "L_GIFT": "01910000-0000-7000-8000-00000000081c",
+    "L_NARROW_LINE": "01910000-0000-7000-8000-00000000081d"
+  },
+  "baseline": {
+    "lNormalAvailable": "7000.00",
+    "lPartialAvailable": "5400.00",
+    "cApplyStatus": "HT-B4S2-APPLY-A|active|01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e|01910000-0000-7000-8000-000000000301",
+    "memberRoles": "01910000-0000-7000-8000-000000000401|admin|01910000-0000-7000-8000-000000000301\n01910000-0000-7000-8000-000000000402|member|01910000-0000-7000-8000-000000000301\n01910000-0000-7000-8000-0000000004a1|admin|01910000-0000-7000-8000-000000000301"
+  },
+  "passedCount": 7,
+  "failedCount": 0,
+  "steps": [
+    {
+      "id": "AP-SSR",
+      "requirement": "UI-06-11 / REQ-06 登录区 SSR 与缓存隔离",
+      "title": "登录态 SSR 仅输出静态壳，响应 no-store 且禁索引、不含合同明细",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "带门户会话 GET /portal/invoices?tab=apply 返回 200",
+          "pass": true,
+          "status": 200
+        },
+        {
+          "name": "Cache-Control 包含 no-store",
+          "pass": true,
+          "cacheControl": "no-store, private, max-age=0"
+        },
+        {
+          "name": "SSR HTML 含 robots noindex,nofollow,noarchive",
+          "pass": true
+        },
+        {
+          "name": "SSR HTML 仅包含静态壳 portal-invoices-ssr-shell",
+          "pass": true
+        },
+        {
+          "name": "SSR HTML 不含任何 entity_id / line_id 私有值",
+          "pass": true
+        },
+        {
+          "name": "未登录访问 /portal/invoices 服务端 302 跳转登录",
+          "pass": true,
+          "status": 302
+        }
+      ],
+      "screenshots": [],
+      "evidence": {
+        "status": 200,
+        "cacheControl": "no-store, private, max-age=0",
+        "htmlLength": 8563,
+        "unauthStatus": 302
+      },
+      "startedAt": "2026-12-26T08:16:02.691Z",
+      "finishedAt": "2026-12-26T08:16:02.735Z"
+    },
+    {
+      "id": "AP-ADMIN-GIFT",
+      "requirement": "UI-06-11 / API-06-012 / D-023",
+      "title": "admin 申请 Tab 打开：自动取披露 entity_id，赠送行禁用且强制改值被拦截",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "entity_id 由披露合同列表自动提取填充（非手输）",
+          "pass": true,
+          "expected": "01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e",
+          "actual": "01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e"
+        },
+        {
+          "name": "admin 不显示“暂无可开票主体”降级提示",
+          "pass": true
+        },
+        {
+          "name": "admin 申请表单正常渲染",
+          "pass": true
+        },
+        {
+          "name": "赠送行 option disabled=true 且 data-gift=true",
+          "pass": true,
+          "giftDisabled": true,
+          "giftDataAttr": "true"
+        },
+        {
+          "name": "赠送行选项文案标明“赠送标的”",
+          "pass": true,
+          "giftText": "第 3 项 · 门户闭环-赠送培训礼包（01910000…） · 赠送标的（不可开票）"
+        },
+        {
+          "name": "强行将 select 值改为赠送 line_id 后，组件立即清空选中值",
+          "pass": true,
+          "actual": ""
+        },
+        {
+          "name": "显示明确赠送标的不可开票提示",
+          "pass": true,
+          "clientErrText": "所选标的为赠送标的，赠送行不可开票（已禁用选择）。"
+        },
+        {
+          "name": "赠送行拦截全程未发出任何 012 POST 请求",
+          "pass": true
+        }
+      ],
+      "screenshots": [
+        "evidence/b4-s2/apply-01-admin-gift-option-disabled.png",
+        "evidence/b4-s2/apply-02-admin-gift-forced-change-blocked.png"
+      ],
+      "evidence": {
+        "giftOptionLabel": "第 3 项 · 门户闭环-赠送培训礼包（01910000…） · 赠送标的（不可开票）"
+      },
+      "startedAt": "2026-12-26T08:16:02.917Z",
+      "finishedAt": "2026-12-26T08:16:03.504Z"
+    },
+    {
+      "id": "AP-ADMIN-SUCCESS",
+      "requirement": "UI-06-11 / API-06-012 / TBD-88 A / CT-06",
+      "title": "admin 真实提交 012 成功落库（fin_bill_request pending + fin_bill_item reserved）",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "税号输入自动去空格并转大写",
+          "pass": true,
+          "actual": "91310000TEST0001XX"
+        },
+        {
+          "name": "选中标的自动带出披露 tax_rate",
+          "pass": true,
+          "taxRate": "0.13000000"
+        },
+        {
+          "name": "预估含税合计按十进制字符串正确显示 1,000.00",
+          "pass": true,
+          "grossText": "申请含税合计（Σ amount）：¥ 1,000.00"
+        },
+        {
+          "name": "预估税额 115.04 与不含税 884.96 精确匹配",
+          "pass": true,
+          "taxText": "预估税额 ¥115.04 / 预估不含税 ¥884.96（仅参考，最终未税额与税额以实际开具票面 013 为准）"
+        },
+        {
+          "name": "admin 填写完成后提交按钮为可点击启用态",
+          "pass": true
+        },
+        {
+          "name": "012 接口真实返回 HTTP 200 且 code=OK",
+          "pass": true,
+          "status": 200,
+          "code": "OK"
+        },
+        {
+          "name": "返回真实 request_id",
+          "pass": true,
+          "requestId": "01a2b16b-d44d-71de-b487-68180cc0ece4"
+        },
+        {
+          "name": "浏览器提交 012 顶层严格 6 个契约字段（不含 contract_id/basis_kind 等）",
+          "pass": true,
+          "topKeys": [
+            "buyer_name",
+            "destination",
+            "entity_id",
+            "invoice_kind",
+            "items",
+            "tax_no"
+          ]
+        },
+        {
+          "name": "items[] 仅含 line_id/amount/tax_rate，line_id 取自披露 lines[].line_id",
+          "pass": true,
+          "item": {
+            "line_id": "01910000-0000-7000-8000-00000000081a",
+            "amount": "1000.00",
+            "tax_rate": "0.13000000"
+          }
+        },
+        {
+          "name": "页面展示成功回执且 request_id 与服务端一致",
+          "pass": true,
+          "domReqId": "01a2b16b-d44d-71de-b487-68180cc0ece4"
+        },
+        {
+          "name": "成功提交后不残留错误提示",
+          "pass": true
+        },
+        {
+          "name": "SQL 核验：状态 pending、申请人 admin、主体/客户一致、明细 line_id 与 reserved=1000.00 精确落库",
+          "pass": true,
+          "dbRow": "pending|01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e|01910000-0000-7000-8000-000000000301|1000.00|01910000-0000-7000-8000-000000000401|1000.00|1000.00|01910000-0000-7000-8000-00000000081a|effective"
+        }
+      ],
+      "screenshots": [
+        "evidence/b4-s2/apply-03-admin-apply-success.png"
+      ],
+      "evidence": {
+        "httpStatus": 200,
+        "response": {
+          "request_id": "4c12c217-3b30-48ba-a83f-c8836dff3543",
+          "code": "OK",
+          "message": "成功",
+          "status": "success",
+          "data": {
+            "request_id": "01a2b16b-d44d-71de-b487-68180cc0ece4",
+            "reserved": "1000.00"
+          }
+        },
+        "sqlRow": "pending|01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e|01910000-0000-7000-8000-000000000301|1000.00|01910000-0000-7000-8000-000000000401|1000.00|1000.00|01910000-0000-7000-8000-00000000081a|effective",
+        "destination": "portal-apply-admin-72960005@example.com"
+      },
+      "startedAt": "2026-12-26T08:16:03.504Z",
+      "finishedAt": "2026-12-26T08:16:03.905Z"
+    },
+    {
+      "id": "AP-ADMIN-409-RETRY",
+      "requirement": "UI-06-11 / API-06-012（06_012_INVOICE_LIMIT）",
+      "title": "admin 超额提交返回真实 409 并展示可用/申请额度，表单保留且修正金额后可继续提交成功",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "超额提交真实返回 HTTP 409 06_012_INVOICE_LIMIT",
+          "pass": true,
+          "status": 409,
+          "code": "06_012_INVOICE_LIMIT"
+        },
+        {
+          "name": "错误视图 kind=limit",
+          "pass": true,
+          "errKind": "limit"
+        },
+        {
+          "name": "额度不足明细精确展示 line_id、available 与 requested",
+          "pass": true,
+          "liLineId": "01910000-0000-7000-8000-00000000081b",
+          "liAvail": "5400.00",
+          "expectedAvail": "5400.00",
+          "liReq": "99999999.00"
+        },
+        {
+          "name": "409 后表单行与金额保留不清空，便于用户修正",
+          "pass": true
+        },
+        {
+          "name": "409 不触发无主体或无权限伪装",
+          "pass": true
+        },
+        {
+          "name": "409 超额申请未产生 fin_bill_request 记录（未超占额度）",
+          "pass": true,
+          "count": "0"
+        },
+        {
+          "name": "修正金额后重新提交返回 HTTP 200 成功",
+          "pass": true,
+          "status": 200,
+          "code": "OK",
+          "body": {
+            "request_id": "9de4877e-3f42-4e35-aa66-d33bbe1ff739",
+            "code": "OK",
+            "message": "成功",
+            "status": "success",
+            "data": {
+              "request_id": "01a2b16b-d796-7173-b24d-26d92ba9013f",
+              "reserved": "200.00"
+            }
+          }
+        },
+        {
+          "name": "修正后 200.00 申请落库 pending 且占用额度 200.00",
+          "pass": true,
+          "row2": "pending|200.00|200.00|01910000-0000-7000-8000-00000000081b"
+        }
+      ],
+      "screenshots": [
+        "evidence/b4-s2/apply-04-admin-limit-409.png",
+        "evidence/b4-s2/apply-05-admin-limit-retry-success.png"
+      ],
+      "evidence": {
+        "availableBefore": "5400.00",
+        "http409": {
+          "status": 409,
+          "body": {
+            "code": "06_012_INVOICE_LIMIT",
+            "message": "开票额度不足",
+            "data": null,
+            "errors": [
+              {
+                "field": "items.line_id",
+                "row": 1,
+                "code": "06_012_INVOICE_LIMIT",
+                "message": "line_id=01910000-0000-7000-8000-00000000081b available=5400.00 requested=99999999.00"
+              }
+            ],
+            "request_id": "6b607a66-976f-478c-b9f4-301ee8443872"
+          }
+        },
+        "retryHttp": {
+          "status": 200,
+          "body": {
+            "request_id": "9de4877e-3f42-4e35-aa66-d33bbe1ff739",
+            "code": "OK",
+            "message": "成功",
+            "status": "success",
+            "data": {
+              "request_id": "01a2b16b-d796-7173-b24d-26d92ba9013f",
+              "reserved": "200.00"
+            }
+          }
+        }
+      },
+      "startedAt": "2026-12-26T08:16:03.905Z",
+      "finishedAt": "2026-12-26T08:16:04.703Z"
+    },
+    {
+      "id": "AP-PLAIN-403",
+      "requirement": "UI-06-11 / API-06-012 / TBD-88 A",
+      "title": "普通成员（member_role=member）真实 403：明确无权限提示，绝不伪装成无主体/未披露降级",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "直连后端探针：普通成员提交 012 返回 403 FORBIDDEN「未授予该客户财务权限」",
+          "pass": true,
+          "status": 403,
+          "body": {
+            "request_id": "01a2b16b-cd04-7765-8420-23b4fbdcbac5",
+            "code": "FORBIDDEN",
+            "message": "未授予该客户财务权限",
+            "status": "failed",
+            "data": null
+          }
+        },
+        {
+          "name": "BFF 探针：Nuxt BFF 原样透传上游 403 与原因（不改写为降级或 200）",
+          "pass": true,
+          "status": 403,
+          "body": {
+            "code": "FORBIDDEN",
+            "message": "未授予该客户财务权限",
+            "data": null,
+            "request_id": "37c7d3ae-0134-474c-b420-188dac0e28ce"
+          }
+        },
+        {
+          "name": "直连与 BFF 探针均被拒绝，SQL 核验落库条数为 0",
+          "pass": true,
+          "count": "0"
+        },
+        {
+          "name": "普通成员有金额披露时同样可见主体 entity_id（与普通成员可读合同一致）",
+          "pass": true,
+          "entityVal": "01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e"
+        },
+        {
+          "name": "普通成员不出现“暂无可开票主体”降级伪装",
+          "pass": true
+        },
+        {
+          "name": "普通成员填好真实披露标的后提交按钮可点击（不由前端伪造权限，交由后端裁决）",
+          "pass": true
+        },
+        {
+          "name": "提交前不误报无权限",
+          "pass": true
+        },
+        {
+          "name": "浏览器内普通成员提交 012 真实返回 HTTP 403 FORBIDDEN",
+          "pass": true,
+          "status": 403,
+          "code": "FORBIDDEN",
+          "message": "未授予该客户财务权限"
+        },
+        {
+          "name": "页面展示醒目“无权限提示：当前账号无开票申请权限”横幅",
+          "pass": true,
+          "bannerText": "无权限提示：当前账号无开票申请权限"
+        },
+        {
+          "name": "提示说明后端原因（未授予该客户财务权限）、TBD-88 A 规则与 fin_bill_request:portal_create 授权路径",
+          "pass": true,
+          "errText": "无权限提示：当前账号无开票申请权限当前账号无开票申请权限未授予该客户财务权限按客户财务四层准入（TBD-88 A），普通成员（member_role=member）须由企业管理员授予 fin_bill_request:portal_create 权限后方可申请开票；企业管理员（admin）默认具备申请资格。本次未占用任何额度，也不会伪装成合同主体或明细降级。"
+        },
+        {
+          "name": "403 后绝不伪装成“暂无可开票主体”降级",
+          "pass": true
+        },
+        {
+          "name": "403 后绝不伪装成“未获得明细查看授权”降级",
+          "pass": true
+        },
+        {
+          "name": "403 后绝不显示虚假成功",
+          "pass": true
+        },
+        {
+          "name": "403 后表单保留已填内容供参考，不静默重置",
+          "pass": true
+        },
+        {
+          "name": "SQL 核验普通成员浏览器提交后未占用任何额度（落库 0 条）",
+          "pass": true,
+          "count": "0"
+        }
+      ],
+      "screenshots": [
+        "evidence/b4-s2/apply-06-plain-before-submit.png",
+        "evidence/b4-s2/apply-07-plain-403-forbidden-no-degrade.png"
+      ],
+      "evidence": {
+        "browserHttp": {
+          "status": 403,
+          "body": {
+            "code": "FORBIDDEN",
+            "message": "未授予该客户财务权限",
+            "data": null,
+            "request_id": "8dd5ce67-f437-4f51-a751-492ccf13fe04"
+          }
+        },
+        "destination": "portal-apply-plain-72960005@example.com"
+      },
+      "startedAt": "2026-12-26T08:16:04.705Z",
+      "finishedAt": "2026-12-26T08:16:05.668Z"
+    },
+    {
+      "id": "AP-NARROW-DEGRADE",
+      "requirement": "UI-06-11 / D-023 field_modes 与披露范围",
+      "title": "收窄披露（仅标题/版本）时保持降级禁用，不泄露 entity_id/lines、不显示无权限误判",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "显示“暂无可开票合同主体”披露范围提示",
+          "pass": true
+        },
+        {
+          "name": "降级态提交按钮存在且 disabled=true",
+          "pass": true,
+          "submitCount": 1,
+          "submitDisabled": true
+        },
+        {
+          "name": "降级态不渲染申请表单（不存在手输 entity_id 或 line_id 的输入框）",
+          "pass": true
+        },
+        {
+          "name": "披露收窄不显示 403 无权限错误（区分“未披露”与“财务准入拒绝”）",
+          "pass": true
+        },
+        {
+          "name": "申请区 DOM 不含 entity_id 值、未披露标的 line_id 或其他合同编号",
+          "pass": true
+        },
+        {
+          "name": "浏览器真实请求 /api/portal/contracts 返回 200",
+          "pass": true
+        },
+        {
+          "name": "门户合同列表响应仅 1 条窄披露合同且不含 entity_id / lines 键",
+          "pass": true,
+          "keys": [
+            "contract_no",
+            "id",
+            "title"
+          ]
+        }
+      ],
+      "screenshots": [
+        "evidence/b4-s2/apply-08-narrow-disclosure-degraded-disabled.png"
+      ],
+      "evidence": {
+        "contractsListItems": [
+          {
+            "contract_no": "HT-B4S2-NARROW-A",
+            "id": "01910000-0000-7000-8000-00000000060b",
+            "title": "华东云智-仅标题版本窄披露合同"
+          }
+        ]
+      },
+      "startedAt": "2026-12-26T08:16:05.670Z",
+      "finishedAt": "2026-12-26T08:16:06.236Z"
+    },
+    {
+      "id": "AP-SECURITY",
+      "requirement": "AGENTS §5 / UI-06-11",
+      "title": "门户全程未调用员工端接口、BFF 响应均带 no-store、网络与 DOM 不含 CSRF/会话令牌泄露",
+      "status": "passed",
+      "assertions": [
+        {
+          "name": "全部浏览器上下文 0 次调用员工端 /staff/ 接口",
+          "pass": true,
+          "staffCount": 0
+        },
+        {
+          "name": "所有带 Cache-Control 的 /api/portal/* 响应均含 no-store",
+          "pass": true,
+          "checked": 26,
+          "bad": 0
+        },
+        {
+          "name": "浏览器真实产生 admin 200 成功请求",
+          "pass": true
+        },
+        {
+          "name": "浏览器真实产生普通成员 403 拒绝请求",
+          "pass": true
+        },
+        {
+          "name": "浏览器真实产生 admin 409 超额拒绝请求",
+          "pass": true
+        },
+        {
+          "name": "020 已交付票据响应不泄露 net/tax/approval_id/entity_id 字段",
+          "pass": true
+        }
+      ],
+      "screenshots": [],
+      "evidence": {
+        "applyPostSummary": [
+          {
+            "seq": 11,
+            "persona": "cust_a_admin",
+            "status": 200,
+            "code": "OK"
+          },
+          {
+            "seq": 12,
+            "persona": "cust_a_admin",
+            "status": 409,
+            "code": "06_012_INVOICE_LIMIT"
+          },
+          {
+            "seq": 13,
+            "persona": "cust_a_admin",
+            "status": 200,
+            "code": "OK"
+          },
+          {
+            "seq": 22,
+            "persona": "cust_a_plain",
+            "status": 403,
+            "code": "FORBIDDEN"
+          }
+        ]
+      },
+      "startedAt": "2026-12-26T08:16:06.237Z",
+      "finishedAt": "2026-12-26T08:16:06.239Z"
+    }
+  ],
+  "apiProbes": [
+    {
+      "name": "普通成员直连后端 API-06-012（TBD-88 A）",
+      "url": "http://127.0.0.1:18791/api/v1/portal/invoice-requests",
+      "status": 403,
+      "cacheControl": "no-store",
+      "body": {
+        "request_id": "01a2b16b-cd04-7765-8420-23b4fbdcbac5",
+        "code": "FORBIDDEN",
+        "message": "未授予该客户财务权限",
+        "status": "failed",
+        "data": null
+      }
+    },
+    {
+      "name": "普通成员经 Nuxt BFF 提交 API-06-012（403 透传不降级）",
+      "url": "http://localhost:13192/api/portal/invoice-requests",
+      "status": 403,
+      "cacheControl": "no-store, private, max-age=0",
+      "body": {
+        "code": "FORBIDDEN",
+        "message": "未授予该客户财务权限",
+        "data": null,
+        "request_id": "37c7d3ae-0134-474c-b420-188dac0e28ce"
+      }
+    }
+  ],
+  "h5NarrowViewport": {
+    "screenshot": "evidence/b4-s2/apply-09-h5-admin-apply-form.png",
+    "viewportCssPx": 390,
+    "innerWidth": 390,
+    "scrollWidth": 390,
+    "noHorizontalOverflow": true
+  }
+}
