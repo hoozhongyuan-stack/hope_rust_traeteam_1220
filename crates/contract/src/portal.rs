@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
-use hope_core::{ApiError, AppResult, FieldModes, Page, Principal, Realm, TargetObject, evaluate};
+use hope_core::{
+    ApiError, AppResult, FieldModes, Page, Principal, Realm, TargetObject, evaluate, field_mode,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -96,6 +98,91 @@ fn scope_has(scope: &Value, key: &str) -> bool {
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(key)))
 }
 
+/// 开票字段（entity_id、标的 lines）的披露范围门槛：需披露金额或回款节点（对齐 TBD-88 ③）。
+fn invoice_scope(scope: &Value) -> bool {
+    scope_has(scope, "amount") || scope_has(scope, "payment_nodes")
+}
+
+/// 客户可见合同标的（仅开票所需公开字段，不返回内部成本/关联键/工作范围等字段）。
+async fn portal_lines(pool: &PgPool, version_id: Uuid) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, line_no, title, unit, qty::text AS qty, unit_price::text AS unit_price,
+               tax_rate::text AS tax_rate, amount::text AS amount, gift
+        FROM ct_line
+        WHERE version_id = $1
+        ORDER BY line_no ASC, id ASC
+        "#,
+    )
+    .bind(version_id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "line_id": r.try_get::<Uuid, _>("id").map_err(ApiError::internal)?,
+            "line_no": r.try_get::<i32, _>("line_no").map_err(ApiError::internal)?,
+            "title": r.try_get::<String, _>("title").map_err(ApiError::internal)?,
+            "unit": r.try_get::<String, _>("unit").map_err(ApiError::internal)?,
+            "qty": r.try_get::<String, _>("qty").map_err(ApiError::internal)?,
+            "unit_price": r.try_get::<String, _>("unit_price").map_err(ApiError::internal)?,
+            "tax_rate": r.try_get::<String, _>("tax_rate").map_err(ApiError::internal)?,
+            "amount": r.try_get::<String, _>("amount").map_err(ApiError::internal)?,
+            "gift": r.try_get::<bool, _>("gift").map_err(ApiError::internal)?,
+        }));
+    }
+    Ok(out)
+}
+
+/// 行级字段掩码：显式 `lines.<字段>` 优先，其次沿用顶层同名字段策略（hidden 移除 / masked 输出 `***`）。
+fn apply_lines_field_modes(lines: &mut [Value], fields: &FieldModes) {
+    for line in lines {
+        let Some(obj) = line.as_object_mut() else {
+            continue;
+        };
+        for key in ["amount", "tax_rate", "unit_price", "qty"] {
+            let mode =
+                field_mode(fields, &format!("lines.{key}")).or_else(|| field_mode(fields, key));
+            match mode {
+                Some("full") => {}
+                Some("hidden") => {
+                    obj.remove(key);
+                }
+                Some("masked") => {
+                    obj.insert(key.to_string(), json!("***"));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 在门户列表项/详情中附加开票所需的 `entity_id` 与可见标的 `lines`（仅金额类披露范围）。
+async fn attach_invoice_fields(
+    target: &mut Value,
+    info: &DisclosureInfo,
+    fields: &FieldModes,
+    pool: &PgPool,
+) -> AppResult<()> {
+    if !invoice_scope(&info.scope) {
+        return Ok(());
+    }
+    if field_mode(fields, "entity_id") != Some("hidden")
+        && let Some(obj) = target.as_object_mut()
+    {
+        obj.insert("entity_id".into(), json!(info.entity_id));
+    }
+    if field_mode(fields, "lines") != Some("hidden") {
+        let mut lines = portal_lines(pool, info.version_id).await?;
+        apply_lines_field_modes(&mut lines, fields);
+        if let Some(obj) = target.as_object_mut() {
+            obj.insert("lines".into(), Value::Array(lines));
+        }
+    }
+    Ok(())
+}
+
 /// API-03-008 列出获授权合同（仅当前客户明确开放的正式版本）。
 pub async fn portal_list(
     pool: &PgPool,
@@ -177,11 +264,11 @@ pub async fn portal_list(
             break;
         }
         let v: Value = row.try_get("row").map_err(ApiError::internal)?;
-        if let Some(id) = v
+        let contract_id = v
             .get("id")
             .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-        {
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(id) = contract_id {
             let ts = v
                 .get("updated_at")
                 .and_then(Value::as_str)
@@ -196,6 +283,15 @@ pub async fn portal_list(
             "title": v.get("title").cloned().unwrap_or(Value::Null),
             "contract_no": v.get("contract_no").cloned().unwrap_or(Value::Null)
         });
+        if let Some(id) = contract_id
+            && let Some(info) = latest_disclosure(pool, id, member_id).await?
+            && info.customer_id == customer_id
+            && info.revoked_at.is_none()
+            && matches!(info.state.as_str(), "locked" | "active")
+            && matches!(info.legal_state.as_str(), "draft" | "pending" | "active")
+        {
+            attach_invoice_fields(&mut item, &info, &fields, pool).await?;
+        }
         crate::mask::apply_ct_field_modes(&mut item, &fields);
         items.push(item);
     }
@@ -222,6 +318,7 @@ struct DisclosureInfo {
     revoked_at: Option<DateTime<Utc>>,
     contract_title: String,
     customer_id: Uuid,
+    entity_id: Uuid,
     legal_state: String,
     fixed_amount: Option<String>,
     signed_file_id: Option<Uuid>,
@@ -232,25 +329,11 @@ async fn latest_disclosure(
     contract_id: Uuid,
     member_id: Uuid,
 ) -> AppResult<Option<DisclosureInfo>> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            Uuid,
-            i32,
-            String,
-            Value,
-            Option<DateTime<Utc>>,
-            String,
-            Uuid,
-            String,
-            Option<String>,
-            Option<Uuid>,
-        ),
-    >(
+    let row = sqlx::query(
         r#"
-        SELECT d.id, v.id, v.revision, v.state, d.scope, d.revoked_at,
-               c.title, c.customer_id, c.legal_state, v.fixed_amount::text, v.signed_file_id
+        SELECT d.id, v.id AS version_id, v.revision, v.state, d.scope, d.revoked_at,
+               c.title, c.customer_id, c.entity_id, c.legal_state,
+               v.fixed_amount::text AS fixed_amount, v.signed_file_id
         FROM ct_disclosure d
         JOIN ct_version v ON v.id = d.version_id
         JOIN ct_contract c ON c.id = v.contract_id
@@ -264,18 +347,22 @@ async fn latest_disclosure(
     .fetch_optional(pool)
     .await
     .map_err(ApiError::internal)?;
-    Ok(row.map(|r| DisclosureInfo {
-        id: r.0,
-        version_id: r.1,
-        revision: r.2,
-        state: r.3,
-        scope: r.4,
-        revoked_at: r.5,
-        contract_title: r.6,
-        customer_id: r.7,
-        legal_state: r.8,
-        fixed_amount: r.9,
-        signed_file_id: r.10,
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    Ok(Some(DisclosureInfo {
+        id: r.try_get("id").map_err(ApiError::internal)?,
+        version_id: r.try_get("version_id").map_err(ApiError::internal)?,
+        revision: r.try_get("revision").map_err(ApiError::internal)?,
+        state: r.try_get("state").map_err(ApiError::internal)?,
+        scope: r.try_get("scope").map_err(ApiError::internal)?,
+        revoked_at: r.try_get("revoked_at").map_err(ApiError::internal)?,
+        contract_title: r.try_get("title").map_err(ApiError::internal)?,
+        customer_id: r.try_get("customer_id").map_err(ApiError::internal)?,
+        entity_id: r.try_get("entity_id").map_err(ApiError::internal)?,
+        legal_state: r.try_get("legal_state").map_err(ApiError::internal)?,
+        fixed_amount: r.try_get("fixed_amount").map_err(ApiError::internal)?,
+        signed_file_id: r.try_get("signed_file_id").map_err(ApiError::internal)?,
     }))
 }
 
@@ -344,6 +431,7 @@ pub async fn portal_view(
     let _ = info.id;
     let mut out = Value::Object(data);
     let fields = portal_fields(pool, principal, contract_id, "read", now).await?;
+    attach_invoice_fields(&mut out, &info, &fields, pool).await?;
     crate::mask::apply_ct_field_modes(&mut out, &fields);
     Ok(out)
 }

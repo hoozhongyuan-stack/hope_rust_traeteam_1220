@@ -1263,5 +1263,35 @@ python3 scripts/ci/check_docs.py
 - 新增 `apps/api/tests/b4_s2_integration.rs`（2 项）：
   1. `b4_s2_refund_payment_guards_idem_and_scope`：010 申请（缺 reason 422、成功冻结 `frozen=10000.00`、超额 409 `06_010_REFUND_EXCESS`、余额不足不增冻结）、011 待审 422、审批缺/无效 422、业务自审与决定人自审 409 `06_027_GUARD` 且审批不消费、合规批准 200 一次性消费并落 `approval_id`、无尾码权限 403、停用账户/缺要素 422、unknown 待办与异 `attempt` 409 `06_011_PAYMENT_BUSY`、同 `attempt` 未付核实→failed→a04 重办→unknown→成功；成功付款冻结转实退、幂等重放、已成功后新 `attempt` 拒付（409）；`If-Match` 428/412、销售/跨范围 403/404 与详情 `account_ref` 脱敏、记录列表/详情字段。
   2. `b4_s2_invoice_red_restore_portal_and_limits`：012 客户自助（税额/抬头/税号/重复/跨合同/额度 409/披露/员工会话 403/非法 `basis_kind` 422）、申请占用与 013 正票校验（`TAX_SUM` 409、重复 item/错项/文件未 ready/闭期/描述超长 422、幂等重放不重复释放）、032 未开齐 409 `06_032_GUARD` 与伪造审批 422、开齐后 032 200 `issued`、033 交付 200（`delivered_at`/`delivery`/逐票审计）、020 六字段/no-store/跨客户与无归属隔离、红票负数/超额 `06_013_RED_EXCESS`/累计超限/错原票 422、红冲后原票 `partial/reversed`、a08 红票作废恢复原票 `valid/partial`、作废幂等重放与伪造 approval 不消费、重复作废 422、034 撤销（a05 pending→cancelled、a06 ready→cancelled 释放 reserved、已开票 B_part 409 `06_034_GUARD`、issued 撤销 422、驳回 a04 与非法尾码双层拒绝）、交付后再次撤销 422。
-- 全工作区门禁实测（2026-12-26，真实 PostgreSQL 18 临时隔离实例）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **102** 项（单元 **45** + 集成 **57**：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11 / b4_s1 3 / **b4_s2 2**）；`python3 scripts/ci/check_docs.py` 通过；`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)` 13 份全部 OK；迁移 0015+0016 新建库升级两次幂等、`check-separation violations=0`、S2 回退与重放恢复实测通过（§19.2）。
+- 全工作区门禁实测（2026-12-26，真实 PostgreSQL 18 临时隔离实例；含 §19.9 跨模块补齐后复跑）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **103** 项（单元 **45** + 集成 **58**：b1 8 / b2 19 / b3 6 / b3_project 8 / b3_ticket 11 / b4_s1 3 / **b4_s2 3**）；`python3 scripts/ci/check_docs.py` 通过；`(cd docs/requirements && sha256sum -c SHA256SUMS.txt)` 13 份全部 OK；迁移 0015+0016+0017 新建库升级两次幂等、`check-separation violations=0`、S2 0016 与 0017 回退与重放恢复实测通过（§19.2、§19.9）。
 - Node 侧（本分支未改动 `apps/admin-web`/`apps/web`，相对 `b4/frontend` 零差异，仅回归确认）：`pnpm install --frozen-lockfile` 通过；`pnpm -r typecheck` 通过；`pnpm -r test` 全过（admin-web 38 文件 **292** 项、web 20 文件 **188** 项）；`pnpm -r build` 双端通过（本地 Node v22.23.4/pnpm 10.12.4，满足 `engines.node >=22.12.0`；CI 使用 Node 24 同组命令）。
+
+### 19.9 跨模块补齐（D-023）：门户合同披露 `entity_id`/`lines` 与种子客户成员基线合同读取
+
+- **真实联调缺口**：04 在客户中心「申请开票」联调中发现 `GET /api/v1/portal/contracts` 对本地种子客户成员 `cust_guard_demo` 返回 403（`no_matching_rule`），且门户合同列表/详情未返回开票所需的 `entity_id` 与合同标的 `lines`，页面只能降级无法填表提交（012 提交本身已可用）。
+- **根因**：B3 迁移 0011 已为 `customer_member(0009)` 授予 `ct_contract:list/read/documents`，但 `apps/web/scripts/seed-local.mjs` 创建的客户成员仅写入 `iam_member`，没有 `iam_binding` 角色绑定（也无 `iam_member_site`），`load_rules` 因无绑定返回空规则导致 403；同时 `hope_contract::portal::portal_view` 仅输出 `title/revision/amount/file_ids`，列表仅输出 `id/title/contract_no`。
+- **权限补齐（三道保障，均不绕过撤权）**：
+  1. `migrations/20261226000300_b4_s2_portal_contract_grant.sql`（序号 0017）：幂等确保 `customer_member(0009)` 具备 `ct_contract list/read/documents` 基线规则；为「生效客户成员且账号/成员从未有过 0009 绑定记录」（含账户级绑定判断）补齐 `iam_binding`，不触碰已撤销/已过期/账户级绑定。
+  2. `crates/iam/src/auth.rs` `load_rules_in`：对 `realm='customer'`、`iam_member.state='active'`、且 `iam_binding` 中不存在该成员/账号任何 0009 绑定行（包括已撤销/过期行）的种子客户成员，默认载入 `customer_member(0009)` 基线角色规则；若存在任意绑定行（含 `revoked_at` 非空）则不触发，撤销/过期/停用不绕过。
+  3. `apps/web/scripts/seed-local.mjs`：种子客户成员重跑时先清理旧 `iam_binding`/`iam_member_site`，插入 `iam_member` 后补齐 `customer_member(0009)` 绑定及 `siteA/siteB` 站点授权（`iam_member_site`），并在 `fixtures` 标注。
+- **门户合同契约字段（向后兼容，仅披露范围内追加）**：
+  - 接口：`GET /api/v1/portal/contracts`（列表每项）、`GET /api/v1/portal/contracts/{id}`（详情），既有 `id/contract_no/title/revision/amount/file_ids` 字段与范围裁剪语义不变。
+  - 门槛：仅当该合同最新有效披露 `ct_disclosure.scope` 包含 `amount` 或 `payment_nodes`（与 012 申请、TBD-88 ③ 金额类披露门槛一致）时追加 `entity_id` 与 `lines`；仅 `body` 等窄披露或未披露时不返回这两个字段（详情未披露/跨客户仍 404，列表按所属客户+披露过滤，跨客户不泄露）。
+  - `entity_id`：`ct_contract.entity_id` 的 UUID 字符串，供 012 请求体 `entity_id` 直接提交。
+  - `lines[]` 白名单字段（不返回 `stable_key/quote_line_id/product_id/edition_id/pricing/work_scope/version_id/created_at/updated_at/row_version/due_on` 等内部字段）：
+
+    | 字段 | 类型 | 说明 |
+    |---|---|---|
+    | `line_id` | UUID 字符串 | `ct_line.id`，直接作为 012 `items[].line_id` |
+    | `line_no` | 整数 | 标的行号（按 `line_no ASC, id ASC` 排序） |
+    | `title` | 字符串 | 标的名称 |
+    | `unit` | 字符串 | 计量单位 |
+    | `qty` | 十进制字符串 | 数量（`numeric(20,6)::text`，如 `"1.000000"`） |
+    | `unit_price` | 十进制字符串 | 单价（`numeric(20,6)::text`，如 `"11300.000000"`） |
+    | `tax_rate` | 十进制字符串 | 税率比例（`numeric(12,8)::text`，如 `"0.13000000"`） |
+    | `amount` | 十进制字符串 | 标的含税金额（`numeric(20,2)::text`，如 `"11300.00"`） |
+    | `gift` | 布尔 | 是否赠送标的（金额为 0，开票表单应禁用选择） |
+  - 字段掩码：沿用 `FieldModes`（`{"fields":[...],"modes":[...]}` 对齐数组）。顶层 `entity_id`/`lines`/`amount` 及行字段支持 `hidden`（移除）、`masked`（输出 `"***"`）、`full`；行级优先读取 `lines.<field>`，未配置时沿用顶层同名策略（如顶层 `amount=hidden` 同时移除 `lines[].amount`，顶层 `tax_rate` 同理作用于 `lines[].tax_rate`）。
+- **回退**：`scripts/db/b4_s2_portal_contract_grant_rollback.sql` 仅删除本迁移补齐的基线绑定（按 `granted_by=本人账号` 且 `created_at=starts_at=成员 created_at` 精确匹配），保留 0011 既有基线规则与撤销/过期绑定；删除 `_sqlx_migrations` 00300 记录允许重放。
+- **测试**：`apps/api/tests/b4_s2_integration.rs` 新增第 3 项 `b4_s2_portal_contract_invoice_fields_and_seed_member`：种子客户成员（仅 `iam_member`、无绑定）列表/详情 200 可读并返回 `entity_id` 与 `lines`（断言 `line_id`、`line_no`、`title`、`unit`、`qty`、`unit_price`、`tax_rate`、`amount`、`gift` 及内部字段均不存在）；仅 `body` 披露时详情仅 `title/revision`（`entity_id/lines/amount/file_ids` 均收敛）；未披露详情 404；跨客户列表不含且详情 404；账号级 `field_modes` 隐藏 `entity_id/lines` 时即使有金额披露也不返回；已有撤销绑定行时不触发基线兜底（403）。
+- **迁移实测（隔离 PostgreSQL 18）**：0017 空库升级两次幂等、`check-separation violations=0`；模拟无绑定种子成员与已撤销绑定成员后执行 0017：仅无绑定成员新增 1 条绑定，已撤销成员保持 revoked，基线规则仍 3 条；回退脚本删除回填绑定（revoked 保留）并删 00300 记录；再次 `hope-migrate migrate` 重新补齐 1 条有效绑定并恢复记录。
