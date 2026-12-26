@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct PortalMember {
+    pub account_id: Uuid,
     pub member_id: Uuid,
     pub customer_id: Uuid,
     pub is_admin: bool,
@@ -18,12 +19,20 @@ pub struct PortalMember {
 pub enum PortalAction {
     ApplyInvoice,
     QueryInvoices,
+    QueryStatements,
+    ReadStatement,
+    CreateDispute,
+    ConfirmStatement,
 }
 
 fn portal_rule_action(action: PortalAction) -> (&'static str, &'static str) {
     match action {
         PortalAction::ApplyInvoice => ("fin_bill_request", "portal_create"),
         PortalAction::QueryInvoices => ("fin_invoice", "portal_list"),
+        PortalAction::QueryStatements => ("fin_statement", "portal_list"),
+        PortalAction::ReadStatement => ("fin_statement", "portal_read"),
+        PortalAction::CreateDispute => ("fin_dispute", "portal_create"),
+        PortalAction::ConfirmStatement => ("fin_statement", "portal_confirm"),
     }
 }
 
@@ -142,10 +151,75 @@ pub async fn authorize_portal_fin(
         }
     }
     Ok(PortalMember {
+        account_id: principal.account_id,
         member_id,
         customer_id,
         is_admin,
     })
+}
+
+/// 客户法人级显式门户规则（仅 scope_spec.customer_ids 明确包含当前客户时生效）。
+pub async fn has_customer_level_portal_rule(
+    pool: &PgPool,
+    account_id: Uuid,
+    member_id: Uuid,
+    resource: &str,
+    action: &str,
+    customer_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let rules = load_rules(pool, account_id, Some(member_id), now).await?;
+    let mut allowed = false;
+    let mut denied = false;
+    for rule in &rules {
+        if rule.starts_at > now || rule.ends_at.is_some_and(|e| e <= now) {
+            continue;
+        }
+        if rule.resource != "*" && rule.resource != resource {
+            continue;
+        }
+        if rule.action != "*" && rule.action != action {
+            continue;
+        }
+        if rule.scope_spec.customer_ids.is_empty()
+            || !rule.scope_spec.customer_ids.contains(&customer_id)
+        {
+            continue;
+        }
+        match rule.effect {
+            Effect::Allow => allowed = true,
+            Effect::Deny => denied = true,
+        }
+    }
+    Ok(allowed && !denied)
+}
+
+/// 账单对象可见性（§11.5.3）：合同账单须有效披露含 amount/payment_nodes；
+/// 跨合同汇总账单仅 admin 或显式客户法人级 portal_read 可见。
+pub async fn statement_visible(
+    pool: &PgPool,
+    member: &PortalMember,
+    contract_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    match contract_id {
+        Some(cid) => has_contract_disclosure_pool(pool, member.member_id, cid, now).await,
+        None => {
+            if member.is_admin {
+                return Ok(true);
+            }
+            has_customer_level_portal_rule(
+                pool,
+                member.account_id,
+                member.member_id,
+                "fin_statement",
+                "portal_read",
+                member.customer_id,
+                now,
+            )
+            .await
+        }
+    }
 }
 
 fn has_scope_amount(scope: &Value) -> bool {

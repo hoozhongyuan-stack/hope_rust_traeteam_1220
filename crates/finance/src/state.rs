@@ -97,6 +97,19 @@ pub const SM0619_1: &[Transition] = &[
     t("SM0619-1-A08", "valid", "void"),
 ];
 
+pub const SM0621_1: &[Transition] = &[
+    t("SM0621-1-A01", "draft", "published"),
+    t("SM0621-1-A03", "disputed", "published"),
+    t("SM0621-1-A05", "published", "replaced"),
+    t("SM0621-1-A06", "disputed", "replaced"),
+    t("SM0621-1-A07", "confirmed", "replaced"),
+];
+
+pub const SM0623_1: &[Transition] = &[
+    t("SM0623-1-A01", "open", "processing"),
+    t("SM0623-1-A02", "processing", "resolved"),
+];
+
 /// 精确匹配动作边（忽略大小写）；不存在或来源状态不符 → 当前状态无适用边。
 pub fn require_transition(
     sm: &'static [Transition],

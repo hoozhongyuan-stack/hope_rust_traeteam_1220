@@ -13,6 +13,7 @@ pub mod query;
 pub mod refund;
 pub mod service;
 pub mod state;
+pub mod statement;
 pub mod worker;
 
 use std::str::FromStr;

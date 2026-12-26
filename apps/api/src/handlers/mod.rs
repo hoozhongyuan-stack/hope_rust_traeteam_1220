@@ -4,6 +4,7 @@ pub mod b2_ops;
 pub mod b3;
 pub mod finance;
 pub mod finance_s2;
+pub mod finance_s3;
 pub mod iam;
 pub mod project;
 pub mod public;
@@ -276,6 +277,10 @@ fn row_version_sql(table: &str) -> Option<&'static str> {
         "fin_allocation" => "SELECT row_version FROM fin_allocation WHERE id = $1",
         "fin_allocation_line" => "SELECT row_version FROM fin_allocation_line WHERE id = $1",
         "fin_account_profile" => "SELECT row_version FROM fin_account_profile WHERE id = $1",
+        "fin_statement" => "SELECT row_version FROM fin_statement WHERE id = $1",
+        "fin_statement_line" => "SELECT row_version FROM fin_statement_line WHERE id = $1",
+        "fin_dispute" => "SELECT row_version FROM fin_dispute WHERE id = $1",
+        "fin_statement_action" => "SELECT row_version FROM fin_statement_action WHERE id = $1",
         _ => return None,
     })
 }

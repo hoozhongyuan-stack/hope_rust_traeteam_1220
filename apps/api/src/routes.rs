@@ -3,8 +3,8 @@ use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
-    auth, b2, b2_ops, b3, finance, finance_s2, iam, project, public, records, settings, sites,
-    ticket,
+    auth, b2, b2_ops, b3, finance, finance_s2, finance_s3, iam, project, public, records, settings,
+    sites, ticket,
 };
 use crate::middleware::request_context;
 use crate::state::AppState;
@@ -853,6 +853,35 @@ pub fn router(state: AppState) -> Router {
             post(finance_s2::portal_apply_invoice),
         )
         .route("/api/v1/portal/invoices", get(finance_s2::portal_invoices))
+        // 模块 06 财务批次 S3（B4）：对账与账单中心（API-06-019 凭据清单按 TBD-89 维持 404）
+        .route(
+            "/api/v1/staff/statements",
+            post(finance_s3::create_statement),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-statement/{id}/{action}",
+            post(finance_s3::transition_statement),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-dispute/{id}/{action}",
+            post(finance_s3::transition_dispute),
+        )
+        .route(
+            "/api/v1/portal/statements",
+            get(finance_s3::portal_statements),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}",
+            get(finance_s3::portal_statement_detail),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}/disputes",
+            post(finance_s3::portal_create_dispute),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}/confirm",
+            post(finance_s3::portal_confirm_statement),
+        )
         // 通用记录列表与详情（逐对象鉴权）
         .route(
             "/api/v1/staff/records/{resource}",

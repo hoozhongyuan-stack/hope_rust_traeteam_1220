@@ -181,6 +181,36 @@ pub struct BillApplyItemReq {
     pub tax_rate: Value,
 }
 
+/// API-06-014 生成对账单（含替代草稿）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateStatementReq {
+    pub entity_id: Uuid,
+    pub customer_id: Uuid,
+    pub currency: String,
+    pub starts_on: String,
+    pub ends_on: String,
+    #[serde(default)]
+    pub contract_id: Option<Uuid>,
+    #[serde(default)]
+    pub previous_id: Option<Uuid>,
+}
+
+/// API-06-017 客户提交对账异议。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisputeReq {
+    pub line_id: Uuid,
+    pub amount: Value,
+    pub reason: String,
+    #[serde(default)]
+    pub proof_id: Option<Uuid>,
+}
+
+/// API-06-018 客户确认对账单。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmReq {
+    pub revision: i32,
+}
+
 /// 021 以外的动作通用体（reason 必填由各动作单独校验）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionReq {
