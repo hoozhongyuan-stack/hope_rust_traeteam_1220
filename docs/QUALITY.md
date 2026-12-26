@@ -1510,3 +1510,161 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **B3-S3-OBS-01 已关闭**：03 补充 `it_05_10`/`it_05_11` 与 `sla` 单测，04 补充 15 项真实 E2E 断言；本轮独立探针再次覆盖暂停/等待客户跨 2 服务小时及 Worker 负向，不再列为测试覆盖缺口。
 - **仍保留的非阻断/未测项**：`B3-S3-OBS-02`（隐藏策略 404）与 `B3-S3-OBS-03`（`ct_disclosure` 接口 TBD-49、跨批权益/知识/外部投递）维持 §19 登记；性能压测、生产部署/高可用/备份恢复演练未做（按指令）；未对 79 个接口逐一负向穷举。
 - **状态**：按指令将 `docs/PROGRESS.md` S3 后端与前端两行由「待验收」转「已验收」（验收人 05，验收日期 2026-12-25，依据本节 §20）；批次行「签约与履约」仍为「进行中」（§19 剩余财务/资产/跨模块端到端待 B4/B6）；未合并 main、未打 tag、未部署。
+
+## 21 B3 S2 最小补丁批次独立复验（`b3/project-patch` @ `92d2d6f`；通过，可转「已验收」）
+
+> 复验日期：2026-12-25（北京时间；实测跨至 2026-12-26 00:02）
+> 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md` 并更新 `docs/PROGRESS.md` 本批对应行）
+> 复验对象：`origin/b3/project-patch` HEAD `92d2d6f6c25792e0687b67034a7ccee98ca8bda3`（实现提交 `813dd7d25bbfe969130aa681fc2036b3d0652f5a`；`92d2d6f` 仅文档对齐 D-014～D-016 与 P0-3 A 五组范围/已执行子集）；基线 `5b342a9`（`b3/project-frontend`）
+> 依据：`docs/PROJECT.md` D-014～D-016（P0-3 A 本批执行范围）、`docs/TECH.md` §16.13、`docs/QUALITY.md` §18 遗留清单
+> 独立证据归档：`/home/trae/b3-qa-evidence/s2-patch-reverify/`（`probes/probe.py`、`probes/probe.log`、`probes/probe-results.json`、`probes/migration-drill.log`、`probes/rust-gates.log`、`probes/docs-gates.log`、`ci/`）
+
+### 21.1 结论
+
+**通过。本批无残余阻断，可转「已验收」。** 按 A 口径以隔离 PG18 + 真实 `hope-api` 黑盒探针逐项实测，**130/130 断言通过**（未依赖 03 自述与新测试是否通过）；迁移 0015 独立演练 **50/50 断言通过**；Rust `fmt/clippy/build/test` 全绿 **78 项**；文档与需求归档校验通过；CI `51808212626`（实现 `813dd7d`）与 `51809252401`（HEAD `92d2d6f`）四任务 `success`；本分支改动未触及 S1/S3 已验收代码与结论。另记录 4 项非阻断观察（见 19.4），均不阻断本批验收。
+
+| 复验重点 | 结果 | 独立探针实测摘要 |
+|---|---|---|
+| ① 风险误录解除与受控枚举 | **通过** | `04_006_SEVERITY`/`04_008_SEVERITY` 未知值 422；`阻断/critical/blocker` 阻断 A03/上线，`高/high` 非阻断；解除资格限责任人/项目经理/交付主管（其余成员/非成员/销售均 403 且零副作用）；`If-Match` 缺 428/旧 412；`reason` 必填；重复解除 422 `04_006_STATE`；`closed_by/resolution_note/closed_at`、`pm_event(risk_closed)`、`sys_audit` 留痕且手机号脱敏；`archived` 项目 409 `04_006_GUARD` |
+| ② `ended` 后 017/014 与 029 提示 | **通过** | 终止前 017 200；A13 终止后 017 422 `04_017_ROUND`、014 422 `04_014_ROUND`（均提示项目已终止），`pending`/`row_version`/`decided_at` 不变，事件/整改任务/明细零新增；终止事件 `facts.pending_acceptances=1/2/0` 与 `warning` 正确；未终止项目 014 仍可 200 `passed` |
+| ③ 018 交期与 016 确认/退回 | **通过** | 018 返回 `ends_on=2027-04-15`、`original_ends_on=2027-03-31`、`plan_end=2027-03-31`，`milestones` 仅本项目公开字段（注入他项目里程碑被过滤）；无 `change` scope 409 `04_018_DISCLOSURE`；016 缺 428/旧 412；退回不替换 `plan_end`、确认替换为 `2027-04-15` 且项目版本 +1，事件/审计基线 `plan_end_from/to/replaced` 正确 |
+| ④ 缺失字段、脱敏、游标分页 | **通过** | 15 类 `pm_*` 资源列表/详情补齐字段逐表核验；`pm_event` `body/changes` 接 `redacted_value`（空格手机号/邮箱、敏感键 `phone/email/secret` 掩码；`field_modes` 隐藏 `rights` 时不派生 `scopes`）；60 条隐藏任务前置跨 2 批，`limit=2` 三页 2/2/1 不空页不短页无重漏，`limit=100` 取全 5 条；52 隐藏项目前置返回唯一可见项目；带 `project_id` 过滤游标正常；非法游标 400 `04_065_CURSOR`、`limit=0` 422 `04_065_FILTER` |
+| ⑤ 成员与披露 scope 维护鉴权 | **通过** | 规则仅 `project_service` `pm_project/member`（`self_and_collab`）；经理/交付主管 200，普通成员/非成员/销售/客户 403；`If-Match` 缺 428/旧 412（增改删）；`all/*/未知/混用/双 ID/无 ID` 均 422；员工手传 scope 422；跨客户 403、停用成员 422 `04_061_MEMBER`；去重规范顺序；重复有效成员 409 `04_061_DUPLICATE`；无变化 422 `04_061_EMPTY`；跨项目路径 404；删除物理移除并留痕；撤权后门户 017 立即 422；`/auth/me` 含 `API-04-095/096/097` |
+| ⑥ 迁移 0015、账号分离、S1/S3 边界 | **通过** | 两次 `migrate` 幂等；0015 回退 `574→566` 规则、`178→170` pm 规则、两列 `2→0`、0012/0013 保留；重迁移恢复；`b3_project_rollback` 后 `pm` 表 0/规则 0、`ct=176/cms_site=13/cms_%/crm_%=127/总 396` 不变；再迁移全恢复；运行账号 DDL `CREATE/ALTER` 均拒绝；`check-separation violations=0`；API 仅用 `DATABASE_URL` 启动；diff 未触及 `crates/contract`、`crates/iam`、`crates/ticket`、`apps/admin-web`、`apps/web`、`docs/requirements`、0012/0013；仅 `b1_integration` 回退断言随 0015 由 170→178 |
+
+### 21.2 独立环境与门禁实测
+
+- **环境**：隔离 PG18 集群 `/tmp/qa-s2patch-pgdata`（`127.0.0.1:55441`；`hope_migrator` 与 `hope_runtime` 分离，`check-separation` 输出 `migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`）；Rust `1.100.1`（`RUSTUP_TOOLCHAIN=stable`、`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/home/trae/cc`）；真实 `hope-api`（`/tmp/qa-s2patch/target/debug/hope-api`，`127.0.0.1:18093`，仅注入运行账号 `DATABASE_URL`，未注入 `MIGRATE_DATABASE_URL`）；独立库 `hope_qa_drill`（迁移演练）与 `hope_qa_probe`（黑盒探针，`hope-migrate migrate` + `bootstrap-admin` + `check-separation` 后启动）。被测树 `92d2d6f` 干净（复验期间未改实现）。
+- **Rust 门禁**（`probes/rust-gates.log`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` `rc=0`；`cargo build --workspace --all-targets` `rc=0`；`cargo test --workspace --all-features -- --test-threads=4` **78 passed / 0 failed**（单元 36：core 15、contract 10、crm 5、iam 2、settings 1、delivery 3；集成 42：`b1_integration` 8、`b2_integration` 19、`b3_integration` 6、`b3_project_integration` 9）。
+- **文档门禁**（`probes/docs-gates.log`）：`python3 scripts/ci/check_docs.py` `rc=0`；`docs/requirements` `sha256sum -c SHA256SUMS.txt` `rc=0`。
+- **CI 独立核对**（`ci/`）：运行 `51808212626` head `813dd7d` `completed/success`（jobs 接口本次遇匿名限流，仅核对 run 元数据）；最新运行 `51809252401` head `92d2d6f` 四任务 `文档与基线检查`、`探测业务目录`、`Rust（格式、静态检查、构建、迁移校验、测试）`、`Node（类型检查、测试、构建）` 均 `completed/success`；本地已独立复跑对应 Rust 门禁与迁移/账号分离。
+- **迁移 0015 与回退演练**（`probes/migration-drill.log`，50/50）：首次迁移 15 个文件、124 表、18 张 `pm_*`、574 条规则（`pm_*` 178、`ct_*` 176、`cms_site` 13、`cms_%/crm_%` 127），`pm_risk.closed_by`（uuid）与 `resolution_note`（text）存在，0015 规则 2 条 `all_authorized` + 6 条 `self_and_collab`（含 `member`、A04、A10～A13），`pm_*` 规则无重复；二次 `migrate` 幂等；执行 `scripts/db/b3_project_patch_rollback.sql` 后规则 574→566、`pm_*` 178→170、两列 0、0012/0013 记录保留、表仍 124、`ct=176`/`cms_%/crm_%=127` 不变；再 `migrate` 恢复 574/178/两列 2/0015 记录 1；执行 `scripts/db/b3_project_rollback.sql` 后 `pm_*` 表 0、`pm_*` 规则 0、总规则 396、`ct=176`、`cms_site=13`、`cms_%/crm_%=127`、0012/0013/0015 记录均移除；再 `migrate` 全恢复（124 表、18 pm 表、574 规则、178 pm 规则、0015 一次）且 `check-separation` 通过；运行账号执行 `CREATE TABLE`/`ALTER TABLE` 均被拒。
+- **S1/S3 边界**：`git diff --name-status 5b342a9..92d2d6f` 仅 `apps/api/src/{handlers/project.rs,routes.rs}`、`apps/api/tests/{b1_integration.rs,b3_project_integration.rs}`、`crates/core/src/permissions.rs`、`crates/delivery/src/{lib,models,portal,query,service}.rs`、`docs/{PROGRESS,PROJECT,TECH}.md`、新增 0015 迁移/回退与 `scripts/db/b3_project_rollback.sql`；未改 `crates/contract`、`crates/iam`、`crates/ticket`（S3 尚未开始）、`apps/admin-web`、`apps/web`、`docs/requirements` 及 0012/0013 迁移；`b1_integration` 仅将回退前 `pm_*` 规则断言由 170 改为 178（0015 增补 8 条）；S1/S3 既有验收结论与 `docs/QUALITY.md` §18 未被改写；S1/S2 相关集成与合同单测全绿。
+
+### 21.3 六项复验重点实测（真实 API 黑盒探针）
+
+探针 `probes/probe.py` 全部业务写操作走真实 HTTP（`/auth/sessions`、`If-Match`、`Idempotency-Key`、CSRF），仅账号/合同/项目/审批/部分数据前置夹具用 SQL 构造；结果见 `probes/probe-results.json`（130/130）。
+
+1. **风险误录解除与受控枚举**
+   - 枚举：风险 `severity=自定义高危` → 422 `04_006_SEVERITY`；缺陷 `severity=未知严重度` → 422 `04_008_SEVERITY`；`阻断`/`critical`/`blocker` 创建 200 且阻断 A03（409 `04_024_GUARD`）/上线申请（409 `04_009_CHECKLIST`）；`高`/`high` 创建 200 且不阻断（关闭阻断风险后 A03 200、上线申请 200）。
+   - 资格与零副作用：普通项目成员 `pm3`（已入项目 `pm_member`）、非成员 `observer`、`sales` 解除均 403 `FORBIDDEN`，风险 `closed_at=NULL`、`row_version=1`、`risk_closed` 事件 0；责任人 `pm2`、项目经理 `pm`、交付主管 `lead`（经理链上级）分别 200。
+   - 协议与留痕：旧 `If-Match` 412 `STALE_VERSION`、缺 `If-Match` 428 `VERSION_REQUIRED`、空 `reason` 422 `INVALID_FIELD`；责任人解除 200 返回 `status=closed`、`closed_by`、`resolution_note`、`closed_at`、`row_version+1`、`action_code=sm0410-1-a02`、`history_id`；同幂等键重放 200 同形且 `pm_event`/`sys_audit` 各仍 1 条；新键重复解除 422 `04_006_STATE`；DB `closed_by/resolution_note/closed_at` 落库；`pm_event(risk_closed)` 含 `from=open/to=closed/owner_id/severity/closed_by/action_code/history_id/resolution_note`；`sys_audit(pm_risk.sm0410-1-a02, allow)` `changes.after` 含 `closed_by/from/to/resolution_note` 且手机号脱敏为 `138****8000`（无明文）；`archived` 项目风险解除 409 `04_006_GUARD`。
+
+2. **项目 `ended` 后门户 017/014 与 `pending_acceptances`**
+   - `review` 项目加客户披露成员（四 scope）→ 发起验收 200（`reviewer_id` 冻结为该客户成员）→ 017 查看 200 `pending`；A13 终止 200 `ended`，终止事件 `facts.pending_acceptances=1`、`pending_acceptance_warning` 含“未决验收轮次”。
+   - 终止后 017 → 422 `04_017_ROUND`“项目已终止”；014 确认（合法轮次/明细/`If-Match`）→ 422 `04_014_ROUND`“项目已终止”；验收仍 `pending`、`row_version` 与 `decided_at` 不变、明细 `passed` 未写、`pm_event`/`pm_task` 数量不增（零副作用）。
+   - 无未决轮次项目终止 `pending_acceptances=0` 且 `warning=null`；SQL 夹具 2 条 `pending` 项目终止 `pending_acceptances=2` 且 `warning` 非空；未终止项目 014 正常 200 `passed`（门禁不误伤）。
+
+3. **变更 018/016 交期回传**
+   - 087 变更详情补齐 `before_spec`/`after_spec`/`delta`；018 客户（仅 `change` scope）返回 `ends_on=2027-04-15`、`original_ends_on=2027-03-31`、`plan_end=2027-03-31`，`milestones` 仅含本项目 M1 且键集严格为 `{id,code,title,due_on,result}`（SQL 注入他项目里程碑 UUID 被过滤）；仅 `progress` 成员 018 → 409 `04_018_DISCLOSURE`。
+   - 016 缺 `If-Match` 428、旧 `If-Match` 412 且状态/交期不变；退回（CH2）200 `status=draft`、`plan_end_replaced=false`、`plan_end` 保持 `2027-03-31`、DB 不变、`pm_event(change_returned)` 与审计基线 `plan_end_replaced=false`；确认（CH1）200 `status=running`、`ends_on=2027-04-15`、`previous_plan_end=2027-03-31`、`plan_end=2027-04-15`、`plan_end_replaced=true`，DB `plan_end` 替换且项目 `row_version+1`，`pm_event(change_confirmed)` 与 `sys_audit(pm_change.portal_decision)` 基线 `plan_end_from/to/replaced` 正确。
+
+4. **缺失字段、`pm_event` 脱敏、游标分页**
+   - 逐表核验：`059` 项目列表 `manager_id/plan_start/plan_end` 与详情 `target/early_limit`；`060` `quantity/scope/released_at`；`061` `member_id/role/rights/starts_at/ends_at/employee_name/member_name/scopes`；`080` `spec`；`081` `criteria/weight/baseline_on`；`082` `detail/criteria/reason`；`065` `owner_id/planned_hours/progress/start_on`；`067` `worked_on/hours/content/approved_by/billable`；`070` 缺陷字段；`071` 上线字段；`073` 验收字段；`075/093` 事件 `body/changes/published/happened_at`；`076` 明细 `passed/issue/fix_task_id`；`086` 风险字段；`087` 变更字段均存在且值正确。
+   - `pm_event` 详情/列表对 `body`、`changes` 调用 `redacted_value`：`body="联系人 13800138000 / test@example.com ..."` 输出为 `138****8000 / t***@example.com`；`changes` 的 `phone=138****8000`、`email=t***@example.com`、`secret=[REDACTED]`、`note` 内空格手机号 `139****9000`，均无对应明文；`pm_member` 临时将 `project_service` 列表规则 `field_modes` 设为隐藏 `rights` 时，响应不派生 `scopes`（不绕过裁剪），随后恢复规则。
+   - 分页：60 条隐藏任务（`updated_at` 较新）前置、5 条可见任务较旧；受限账号 `pm-task?limit=2` 三页返回 2/2/1 条可见、`has_more` 依次 `true/true/false`、末页 `next_cursor=null`，跨页无重复/漏项且全部为可见项目；`project_id` 过滤 + 游标第 1 页 2 条；`limit=100` 一次返回 5 条且 `has_more=false`；52 个隐藏项目前置时 `pm-project?limit=2` 返回唯一可见项目（不空页/不短页）；非法游标 400 `04_065_CURSOR`、`limit=0` 422 `04_065_FILTER`。
+
+5. **成员与披露 scope 增删改鉴权**
+   - 规则：`pm_project/member` 仅 `project_service` 1 条且 `self_and_collab`；`/auth/me`（`pm`）含 `API-04-095/096/097`。
+   - 新增：经理 `pm` 与交付主管 `lead` 200；员工成员 `rights={"scopes":["all"],"source":"manual"}`；普通项目成员 `pm3`、非成员 `observer`、`sales`、客户身份均 403 且未落库；缺 `If-Match` 428/旧 412；客户成员 `all`/`*`/未知/数组与布尔混用/双 ID/无 ID 均 422；员工成员手传 scope 422；非本项目客户成员 403；停用客户成员 422 `04_061_MEMBER`；合法新增 `['change','progress','progress']` 200 去重规范为 `["progress","change"]` 且 `scopes` 四布尔正确；客户/员工重复有效成员均 409 `04_061_DUPLICATE`。
+   - 修改：普通成员/非成员/销售 403 且 `rights` 未变；缺 428/旧 412；客户 scope `all` 422、员工改 scope 422、无变化 422 `04_061_EMPTY`；经理与主管改 scope/布尔开关 200 且 `rights` 与 `scopes` 一致；跨项目路径 404 且未改。
+   - 删除与撤权：普通成员 403 记录仍在；缺 428/旧 412；经理/主管 200 `deleted=true` 且物理移除；`pm_event(member_added/updated/removed)` 与 `sys_audit` 留痕存在；成员新增后客户 017 200，PATCH 撤回 `acceptance` 后 017 立即 422 `04_017_ROUND`，DELETE 后 017 立即 422 `04_017_ROUND`，门户项目列表不再含该项目。
+
+6. **迁移 0015 与 S1/S3 边界**：见 19.2。
+
+### 21.4 非阻断观察、残余与未测项
+
+- **残余阻断：0 项。**
+- **OBS-19-01（非阻断，文档/错误码口径）**：风险解除传入未知动作码 `sm0410-1-a99` 实测 **403 `FORBIDDEN`**（鉴权层先于服务端动作分支拒绝，fail-closed、零副作用），与 `docs/TECH.md` §16.13.1“动作编码未知同码（422 `04_006_STATE`）”措辞不一致；建议后续统一文案或在鉴权前做受控动作白名单校验。不影响 A 口径安全与状态正确性。
+- **OBS-19-02（非阻断，动作码与派生状态一致性）**：`due_on=2026-12-20` 的逾期风险用 `sm0410-1-a02`（未逾期）解除被接受 200，事件 `from=overdue`、`action_code=sm0410-1-a02`，派生状态与留痕正确但动作标签与派生状态未强制匹配；建议后续批次按 `due_on` 强制 a02/a03 匹配。
+- **OBS-19-03（非阻断，共享脱敏能力边界）**：`pm_event.body` 自由文本中紧邻中文的手机号（如“联系电话13800138000”）与任意 token 字符串（如“secret-token-123”）未被共享 `hope_core::redact_text` 识别，输出仍含明文；`changes` 敏感键与空格分隔手机号/邮箱均正确掩码。本批按 D-016 仅要求接入既有 `redacted_value`，该边界属核心脱敏既有能力（影响所有审计/日志文本），建议另立专项评估增强中文语境/任意凭据模式识别，不阻断本批。
+- **未测/未变更项**：前端未重跑（本分支 `apps/admin-web`/`apps/web` 零差异，S1/S2 前端已验收证据沿用 §18，S1/S3 结论未改）；S3 工单模块未开始；压测、真实 OSS/Worker、生产迁移/回退未执行（须另批）；B4/B5 及 D-016 未纳入本批的 013 变更可发现/展示、项目状态历史、计划修正接口继续排队，不判通过。
+
+### 21.5 状态与交付
+
+- 按指令将 `docs/PROGRESS.md` 本批（`b3/project-patch` 最小补丁后端）行由「待验收」转「**已验收**」并更新文首北京时间；S1/S2/S3 既有验收结论未改。
+- 本轮仅追加 `docs/QUALITY.md` §21 并更新 `docs/PROGRESS.md` 本批行；未修改实现代码、未合并 main、未打 tag、未部署；证据目录 `/home/trae/b3-qa-evidence/s2-patch-reverify/`。
+
+## 22 B4 S1 模块 06 应收与收款核销前后端独立验收（通过：0 阻断，可转「已验收」）
+
+> 验收日期：2026-12-26（北京时间）
+> 验收人：05 独立质量与安全（只读审查，未修改被测实现；仅追加本节 `docs/QUALITY.md`，并按指令将 `docs/PROGRESS.md` B4-S1 前后端两行转「已验收」、关闭 `B4-S1-FE-B01`）
+> 被测树：`origin/b4/frontend` HEAD `bc21c8267ef64e522b2a4a27ddf5a9d39d124560`（合并 `origin/b4/backend` `e1e667891eb022389b3baf1563f799163ede93b2`；独立核对 `git diff origin/b4/backend HEAD -- apps/api crates migrations scripts/db apps/worker docs/TECH.md` **0 行差异**）；分支 `b4/frontend`，未合并 main、未打 tag、未部署
+> 验收依据：`docs/PRODUCT.md` §11（含 B4M6 与 §11.9 范围边界）、`docs/TECH.md` §18、`docs/PROJECT.md` D-018/D-019、`docs/QUALITY.md` §20/§21
+> 独立证据归档：`/home/trae/b4-s1-reverify-evidence/`（`probes/probe.py`、`probes/setup_fixtures.py`、`probes/ui_check.mjs`、`probes/api-probe-results.json`、`probes/ui-results.json`、`logs/*.log`）
+
+### 22.1 结论
+
+**通过。B4-S1 前后端 6 项重点复验与迁移/文档/前端不伪造全部实测通过，无阻断项，B4-S1 前后端两行可转「已验收」。** 本轮未复用 04 的 E2E 结果作为独立结论：以全新隔离 PG18.7 + 真实编译 `hope-api`（仅运行账号 `DATABASE_URL`）建立独立黑盒探针，全部业务写操作走真实 HTTP（`/auth/sessions` Cookie+CSRF、`If-Match`、`Idempotency-Key`），仅合成账号/客户/合同/审批/跨主体/60 条分页前置夹具用 SQL 构造（已在探针源码披露）；另用真实 Chrome 驱动真实 Vite 构建的六页做 27 项 UI 断言（无路由 mock）。
+
+| 重点复验项 | 结果 | 独立实测摘要 |
+|---|---|---|
+| 1 计划取消三项修复 | **通过** | 无变更 **409 `06_024_GUARD`**；仅高版本 `locked` **仍 409 `06_024_GUARD`**；V2 生效后 **200** 返回 `cancelled`、`action_code=sm0602-1-a02`、`row_version=2`、`history_id=sys_audit.id`、审计 `after.status=cancelled`，无新增应收；`booked` 取消 **422 `06_024_STATE`**；普通财务 **403 `FORBIDDEN`** 且零副作用；真实 UI 401→409 提示→V3 生效后 200 刷新「已取消」闭环 |
+| 2 客户预收跨合同审批 | **通过** | `contract_id=NULL` 认领跨合同核销缺省/动作不符/对象不符/版本过期/提交人不符/资源类型不符均 **422 `06_008_APPROVAL`** 且零核销、审批未消费；有效审批 200 一次性消费（`consumed_by=操作人`）、重放同 `allocation_ids` 不双记、复用已消费审批 **422 `06_008_APPROVAL`**；认领 600→应收 partial/outstanding 400、分摊行/台账一致、无退款行；非空合同跨合同同规则、同合同免批、跨客户混配 409 回滚 |
+| 3 S1 六页权限/掩码/412/幂等/分页/反核销 | **通过** | 真实 API 黑盒 **151/151** 断言通过；真浏览器六页 **27/27** 通过；角色（财务/财务主管/销售 A/B/审计/跨主体）列表范围、404 隐藏、403 越权、默认掩码、`field_modes=full`、缺 If-Match 428/过期 412、幂等重放与 `KEY_CONFLICT`、64 条游标 4 页遍历与游标/筛选错误码、反核销负向行与原单/认领/应收/分摊行勾稽、全库勾稽 SQL 不一致 0 |
+| 4 迁移 0015 幂等/账号分离/回退重建 | **通过** | 全新库 `migrate` 两次幂等（16 迁移/168 表/25 `fin_*`/185 `fin_*` 规则/24 条 `sys_file|sys_upload` 规则/通配 0）；`check-separation`：`runtime_ddl=false violations=0`，运行账号 `CREATE TABLE` 被拒；回退后 143 表/0 `fin_*`/0 `fin_*` 规则/15 迁移/非本批规则 md5 不变；重迁移完整恢复；初始化脚本 profile 关联、重复账号拒绝与审计、064/089 真实可达、猜测 POST 404 且零建档 |
+| 5 D-018/D-019 与待决策项 | **通过** | 全仓（docs/scripts/migrations）`D-015` 0 处；`PROJECT.md` 决策行 16 条无重号，`D-018`/`D-019` 各 1 条定义（引用除外）；`TBD-77～92` 全部在文档可查（计数 7～21 不等）；`B4-P0-1～4` 均有据（计数 4～12） |
+| 6 前端不得伪造范围外入口 | **通过** | 六页静态扫描 + 真浏览器可交互元素扫描（button/a/tab/menu）均无退款/开票/发票/对账/结算单/导出/回签/线下签署入口；六页网络请求无 `refund|invoice|statement|export|offline|sign` 端点；财务菜单严格 6 项；新建资金账户提交禁用零写请求；受控下载均为真实文件接口；后端未挂载 S2/S3 路由（API-06-010～020 中退款/开票/对账类无路由） |
+
+### 22.2 独立环境与门禁实测
+
+- **环境**：全新隔离 PostgreSQL 18.7 集群（`initdb` 新建于 `/tmp/qa-b4-s1/pgdata`，`127.0.0.1:55488`；`hope_migrator` 迁移账号 + `hope_runtime` 运行账号）；Rust stable `1.100.1`（`RUSTUP_TOOLCHAIN=stable`，`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/home/trae/cc`）；Node `v24.24.0` / pnpm `10.12.4`；真实编译 `hope-migrate`/`hope-api`（`127.0.0.1:18488`，仅注入运行账号 `DATABASE_URL`）；真实 Vite 开发服务（`127.0.0.1:15184`，代理真实 API，无 `page.route` mock）；Chrome 真浏览器（Playwright-core，headless）。
+- **文档与基线门禁**：`python3 scripts/ci/check_docs.py` 通过；`docs/requirements` `sha256sum -c SHA256SUMS.txt` 全部 OK（详见本轮修改后复跑记录）。
+- **Rust 门禁**（`logs/clippy.log`、`logs/rust-test.log`）：`cargo fmt --all -- --check` 通过；`cargo clippy --offline --workspace --all-targets --all-features -- -D warnings` `rc=0`；`cargo build --offline --workspace --all-targets` `rc=0`；`cargo test --offline --workspace --jobs 3` **100 passed / 0 failed / 0 ignored**（29 个测试结果行；含 `b4_s1_plan_cancel_dispatch_preconditions_and_illegal_action`、`b4_s1_plan_usage_adjust_period_and_scope`、`b4_s1_bank_import_claim_allocate_reverse_and_file_guard` 三项 B4-S1 集成测试）。
+- **Node 门禁**（`logs/ntypecheck.log`、`logs/ntest.log`、`logs/nbuild.log`）：`pnpm install --frozen-lockfile` 成功；`pnpm -r --if-present typecheck` `rc=0`；`pnpm -r --if-present test`：admin-web **38 文件 / 292 项通过**（覆盖率 99.62/92.59/99.64/99.62）、web **20 文件 / 188 项通过**；`pnpm -r --if-present build` `rc=0`。
+- **被测树边界**：`git diff origin/b4/backend HEAD -- apps/api crates migrations scripts/db apps/worker docs/TECH.md` 为空；本轮未改任何实现/测试/迁移/前端代码，只改 `docs/QUALITY.md`、`docs/PROGRESS.md`。
+
+### 22.3 重点 1：计划取消三项修复（`C2`–`C9`、`U10`、`U16`–`U20`）
+
+- **权限与协议**：普通财务 `cashier` 调 `sm0602-1-a02` → **403 `FORBIDDEN`**，计划仍 `waiting`、`row_version` 不变；缺 `If-Match` → **428 `VERSION_REQUIRED`**；过期 `If-Match` 在取消/入账/认领/核销/反核销/调整/账户启停/期间关账均 **412 `STALE_VERSION`**；`reason` 缺失 422。
+- **无已生效变更守卫**：合同仅 v1 生效时取消 → **409 `06_024_GUARD`**；新增 v2 仅 `locked` 时仍 **409 `06_024_GUARD`**（未把 locked 误算生效）；v1 置 `replaced`、v2 置 `active` 且 `active_revision=2` 后取消 → **200**：`status=cancelled`、`action_code=sm0602-1-a02`、`row_version=1→2`、`history_id` 精确等于 `sys_audit.id`，审计 `changes.after={status:cancelled,action_code,reason}`，`fin_receivable` 该计划 **0** 行；已取消再取消/再入账 → 422 `06_024_STATE`/`06_023_STATE`。
+- **booked 终态**：真实入账生成应收后 `booked` 再取消 → **422 `06_024_STATE`**；响应无 `ar_id` 字段但 DB `fin_receivable` 唯一（1 行、金额/到期日正确）。
+- **真实 UI**：`cashier` 在 UI-06-01 对 `waiting` 计划无「取消」按钮（仅有其权限内的入账）；`lead` 可见；通过 UI 取消无变更计划收到 409 且对话框展示 `06_024_GUARD`；SQL 夹具推进 V3 生效后再次 UI 取消 200 并刷新为「已取消」，DB `cancelled/row_version=2`、审计 1、无应收。
+
+### 22.4 重点 2：客户预收（`contract_id=NULL`）跨合同核销强制审批（`G3`–`G18`、`H6b`/`H6c`、`K2`）
+
+- 认领 `CL_ADV` 600.00 以 `contract_id=NULL` 创建、幂等重放同 `claim_id` 且无重复；自审被拒 **409 `06_028_GUARD`**；主管核实 200 返回 `approved`、`action_code=sm0612-1-a01`、`row_version=2`、`history_id=sys_audit.id`，审计 `after.conclusion` 留痕，重放不增版本；缺/空 `conclusion` 422 `INVALID_FIELD`。
+- 预收认领核销客户应收：缺省 `approval_id` → **422 `06_008_APPROVAL`**；无效审批（动作 `reverse`、对象为另一认领、`source_version` 过期、`applicant_id` 非当前操作人、资源 `fin_adjustment`）**全部 422 `06_008_APPROVAL`**，且 `fin_allocation=0`、5 张无效审批均未消费；明细合计≠总额 422 `INVALID_FIELD` 且审批未消费。
+- 有效审批（`resource=fin_allocation`、`action=cross_contract`、`object_id=claim`、`source_version=claim.row_version`、申请人=操作人、复核人=财务主管）核销 600.00 → **200**、`remaining=0.00`；同幂等键重放返回同 `allocation_ids=[ALLOC1]`、`fin_allocation` 仍 1 行；`wf_instance.consumed_at` 非空且 `consumed_by=操作人账号`；认领 `allocated=600.00/frozen=0.00`；应收 AR1 `allocated=600.00/outstanding=400.00/status=partial`；`fin_allocation_line` 合计 600.00 且 1 行、`fin_ar_line.allocated` 同步 600.00；核销单保留 `approval_id/operator_id/reviewer_id`，`fin_refund` 相关认领 **0** 行。
+- 审批一次性：认领已核销完后再次核销 → **422 `06_008_AR_EXCESS`**；反核销恢复可用余额后用已消费审批再次核销 → **422 `06_008_APPROVAL`**，正向核销仍 1 行（另 1 行为负向冲回）。
+- 对照与边界：非空合同同合同核销免审批 200；非空合同跨合同应收缺审批 422 `06_008_APPROVAL`、凭有效审批 200；跨客户认领抵他客户应收 → **409 `06_008_SCOPE_MIXED`** 且应收/认领金额均未变（整批回滚）。
+
+### 22.5 重点 3：S1 六页实际权限/掩码/412/幂等/分页/反核销勾稽
+
+- **独立 API 探针 151/151 通过**（`probes/api-probe-results.json`）：覆盖期间/关账/重叠、收款账户初始化与启停、收款登记幂等与交易号防重、认领与核实、核销与反核销、调整延期、催收、分页/筛选、权限与跨主体隔离、并发防超占；关键明细见 22.2–22.4 与下表。
+- **真浏览器 UI 27/27 通过**（`probes/ui-results.json`）：`cashier` 真实加载 UI-06-01～06 六页均含财务管理页且无范围外可交互入口，除前端主动降级的 `org-employee`/`crm-customer`/`sys-entity` lookup 403 外**无财务端点 4xx/5xx**；`sales_a` UI-06-02 筛选 `partial` 后仅见本人客户 AR1（AR1 号 `AR-20261226-8D1F124B` 或当轮值），不见客户乙 AR3；直访 UI-06-03 被拦截到 `/403` 且零账户表；`auditor` 六页只读（无入账/取消/启停按钮、账户仍掩码）；`lead` 可见关账与启停按钮；UI-06-03 账户列表仅末 4 位（`•••• 1222`/`•••• 2109`/`•••• 6789`），完整账号不出现在 DOM；`TBD-79` 新建资金账户对话框提示、提交按钮禁用且写请求 0；收款资料关联页签展示真实 064 行与 `profile_id`；UI-06-06 台账展示正向核销 600 与反核销负向行 -200。
+- **权限/数据范围/隔离**：`sales_a` 仅见客户 A 应收/计划/收款，`sales_b` 仅见客户 B；销售乙读客户甲应收详情 404；审计可读本主体全部正向/负向核销；主体 1 的主管/审计/出纳对主体 2 的应收/核销/账户列表不可见、详情 404 隐藏、取消主体 2 计划 403/404 且状态未变；销售发起核销 403；猜测 `POST /staff/definitions/fin-bank-account` 返回 404/405 且零建档。
+- **字段掩码**：`fin_bank_account` 详情/列表默认 `account_ref=********6789`；临时增加显式 `field_modes={"fields":["account_ref"],"modes":["full"]}` allow 规则后主管可见完整账号，普通财务仍掩码；测试后已删除临时规则。审计/日志不泄露完整账号（探针响应与 UI DOM 均校验无明文）。
+- **游标分页与筛选**：60 条合成应收 + 原有 4 条共 64 条，`limit=20` 4 页（20/20/20/4）无重无漏；非法游标 400 `06_044_CURSOR`；`limit=0`、非法 `status`、非白名单筛选键均 422 `06_044_FILTER`；`status=partial` 精确命中 AR1。
+- **反核销与冲正勾稽**：反核销缺 If-Match 428/旧 412/无效审批 422 `06_009_APPROVAL`/超额 422 `06_009_REVERSAL_EXCESS`；有效 200 返回 `reversal_id`、`signed_amount=-200.00`，重放同 `reversal_id` 且仅 1 条负向行；负向核销行 `amount=-200.00 original_id=ALLOC1`，原单 `amount=600.00` 未被删改；负向分摊行合计 -200.00；认领 600→400、应收 AR1 allocated 900→700/outstanding 100→300、`fin_ar_line` 900→700；审批消费、审计 `fin_allocation.create/reverse`、`fin_claim.allocate` 各 1；复用审批 422 `06_009_APPROVAL`、累计超额 422 `06_009_REVERSAL_EXCESS`；全库勾稽 SQL（应收 allocated=Σ核销、outstanding=original+adjustment-allocated、认领 allocated=Σ核销、核销单 amount=Σ明细）**不一致数 0/0/0**，`fin_refund` 无记录。
+- **其他 S1 行为**：停用账户收款 422 `06_006_ACCOUNT`、关账期间收款 422 `06_006_PERIOD_LOCKED`、远未来到账 422、交易号重复 409 `06_006_TRADE_DUP`、认领超额 422、并发两笔 600 认领恰好一成一拒（200 + 422 `06_007_CLAIM_EXCESS`，DB 仅 1 行 600.00）、调整延期凭审批 200 更新 `due_on=2027-01-15`（无效动作审批 422 `06_003_EVIDENCE` 符合 PRODUCT §11.4 约定）、催收越权 403/本人 200 且不改应收状态金额。
+
+### 22.6 重点 4：迁移 `20261226000100_b4_finance.sql` 与初始化脚本
+
+- **两次幂等**：全新 `hope` 库执行 `hope-migrate migrate` 后 `_sqlx_migrations=16`，第二次执行 `rc=0` 且迁移记录/表数不变；结果 `tables=168`、`fin_*` 表 **25**、`iam_rule(fin_*)=185`、`fin_*` 通配规则 **0**、本批新增 `sys_file/sys_upload` 规则 **24**（3 角色 ×2 资源 ×4 动作）。
+- **账号分离**：`hope-migrate check-separation` 输出 `migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`（`account separation ok`）；运行账号执行 `CREATE TABLE qa_ddl_probe` 实测 `ERROR: permission denied for schema public`；`hope-api` 仅注入运行账号 `DATABASE_URL` 启动。
+- **回退与重建**：执行 `scripts/db/b4_finance_rollback.sql` 后：`tables=143`、`fin_*` 表 0、`fin_*` 规则 0、`sys_file/sys_upload` 三角色规则 0、`iam_rule` 总 923→714、`_sqlx_migrations=15`、`finance_lead` 角色 0；排除本批规则后的既有规则 md5 前后一致（`89693ac3685d141bb7c9f128f3cd451d`）；再 `migrate` 完整恢复 168/25/185/24/16/923 且 `check-separation` 再次通过。
+- **初始化脚本与 B4M6-13**：`scripts/db/b4_bank_account_init.sql` 普通建档成功且写 `fin_bank_account.init` 成功审计；重复编码被拒仅 1 行；同 `(account_ref, currency)` 异 `code` 被拒且写 `result=deny` 审计；带 `profile_id` 执行后 `fin_account_profile` 落库 1 行，`064` 列表与 `089` 详情经真实 API 可读（不存在 UUID 详情 404 非 500）；API 详情默认掩码 `********1222`；`POST /staff/definitions/fin-bank-account` 404/405 且零建档。
+
+### 22.7 重点 5：决策编号与待决策项
+
+- 全仓 `docs/`、`scripts/`、`migrations/` 检索：`D-015` **0** 处（旧号已清理）；`docs/PROJECT.md` 决策表 16 行（`D-001`～`D-014`、`D-018`、`D-019`）无重复 ID；`D-018`/`D-019` 各 1 条定义行，引用处（PROGRESS/NB-1/TECH/PRODUCT）未产生新定义；全仓定义无重号。
+- `TBD-77`～`TBD-92` 逐项在 `docs/PRODUCT.md`/`docs/TECH.md` 有登记（出现计数 7～21）；`B4-P0-1`～`B4-P0-4`（含 P0 卡 A 口径）均有据可查（计数 4～12）；`docs/PROJECT.md` B4 决策入口与 `docs/PRODUCT.md` §11.9 一致。
+
+### 22.8 重点 6：前端不伪造与范围边界
+
+- 静态：`apps/admin-web/src/views/finance`、`components/finance`、`layouts/AdminLayout.vue` 中无可交互的退款/开票/发票/对账/结算单/导出/回签/线下签署入口；`financeCatalog.ts` 仅注册 S1 六页；API 层无 `refund/invoice/statement/export` 调用；后端 `routes.rs` 仅挂载 S1 15 组接口，未挂载 API-06-010～020 及 031～039 等 S2/S3 路由。
+- 运行时：真浏览器对六页扫描可见 button/a/tab/menu 无范围外文案；六页全部网络请求无范围外端点；财务菜单 6 项（收款计划与用量、应收及催收、账期与资金账户、到账与银行流水导入、款项认领、核销分配与冲正）；受控下载/标准模板仅走真实文件或本地模板逻辑，未伪造业务导出。
+
+### 22.9 B4M6 S1 相关场景覆盖映射与证据边界
+
+- **独立黑盒/真 UI 直接实测**：B4M6-06（booked 取消 422、终态）、10（期间边界/关账/主体隔离）、12（调整审批与先反核销/代码，`06_003_EVIDENCE`）、13（初始化脚本/064/089/TBD-79/猜测路由）、14（账户启停与停用禁新流水）、16（交易号防重/期间/未来时间）、19（认领与回款口径）、20（并发超占/越权）、21（自审/`conclusion`/员工外键审计）、23（跨合同审批/同合同免批/一次性/`request_key` 重放）、24（defer 延期不改原到期）、26（混客户/超额/头行金额恒等）、30（反核销负向行/派生/不记退款）、43（游标/筛选错误码/分页/详情越权）、54（幂等回放优先旧 If-Match、`KEY_CONFLICT`）、55（`history_id=sys_audit.id`、无 `sys_state_history`）、56（跨主体硬隔离）、57（部分角色矩阵直接实测，其余见下）、58/53/59（文件守卫/首款/按量精度由已执行 Rust 集成测试覆盖，见下）。
+- **已执行测试套件覆盖（非仅 03/04 自述，本轮实际运行通过）**：`cargo test --workspace` 100/100 含 `b4_s1_plan_cancel_dispatch_preconditions_and_illegal_action`、`b4_s1_plan_usage_adjust_period_and_scope`、`b4_s1_bank_import_claim_allocate_reverse_and_file_guard` 与 `it_03_06_first_payment_gate_and_b4_fixture`（B4M6-53 首款读取 `fin_claim`）；admin-web 292 项单测含 financeRules/字段掩码/权限目录/审批消费逻辑。**证据边界**：02/03/04/05/07/08/09/11/15/17/18/22/25/53/58/59 中的导入预检 CSV、用量凭据、`SM0611/SM0615/SM0617/SM0621` 全尾码、文件下载守卫、多应收拆单尾差与 Worker 自动入账，本轮未逐条重复独立黑盒（由上述已执行集成/单测覆盖）；未发现相反证据，但结论不把它们表述为本轮独立探针逐项实测。
+
+### 22.10 非阻断观察、未测项与状态
+
+- **OBS-22-01（非阻断，lookup 降级噪声）**：财务角色打开六页时前端会请求 `org-employee`/`crm-customer`/`sys-entity` 联想接口并收到 403，页面按已登记策略回退为 ID 前缀并提示，不影响业务数据与权限隔离；浏览器控制台会有资源 403 噪声，属既有 `B4-S1-NB-3` 已登记适配，不是本轮阻断。
+- **OBS-22-02（非阻断，数值显示）**：列表金额按契约原值返回，`3000.00` 可能显示为 `3000`（`B4-S1-NB-2` 已登记），前端按 BigInt 分计算；本轮探针按数值语义断言，未发现精度丢失。
+- **OBS-22-03（非阻断，隐藏策略）**：无权/跨主体详情返回 404 隐藏、越权动作 403，与既有安全策略一致，不泄露他方对象存在性。
+- **未测项**：性能压测未做（按指令）；未做生产部署/高可用/备份恢复演练；`hope-worker` 进程未独立启动做真实轮询（Worker 自动入账/周期触发由 Rust 集成测试覆盖）；未对 89 个 API 逐一负向穷举；审批单以 SQL 合成夹具置入 `wf_instance`（审批流转本身属 B1/B3 已验收范围），核销/反核销的关键审批绑定、消费、复用与账务均经真实 API 验证。
+- **状态**：按指令将 `docs/PROGRESS.md` B4-S1 后端与前端两行由「待验收」转「已验收」（验收人 05，验收日期 2026-12-26，依据本节 §22），同步关闭 `B4-S1-FE-B01`，批次「财务与激励」仍为「进行中」（S2/S3 未开始）；未合并 main、未打 tag、未部署。证据归档 `/home/trae/b4-s1-reverify-evidence/`。
