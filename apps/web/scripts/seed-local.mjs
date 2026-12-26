@@ -623,11 +623,17 @@ if (custAccId) {
 } else {
   custAccId = sql(`INSERT INTO iam_account (realm, login, pwd_hash, state, created_at, updated_at) VALUES ('customer', 'cust_guard_demo', '${adminHash}', 'active', now(), now()) RETURNING id;`)
 }
+sql(`DELETE FROM iam_binding WHERE account_id = '${custAccId}';`)
+sql(`DELETE FROM iam_member_site WHERE member_id IN (SELECT id FROM iam_member WHERE account_id = '${custAccId}');`)
 sql(`DELETE FROM iam_member WHERE account_id = '${custAccId}';`)
-sql(`INSERT INTO iam_member (account_id, customer_id, state, approved_at, created_at, updated_at) VALUES ('${custAccId}', '${customerId}', 'active', now(), now(), now());`)
+const custMemberId = sql(`INSERT INTO iam_member (account_id, customer_id, state, approved_at, created_at, updated_at) VALUES ('${custAccId}', '${customerId}', 'active', now(), now(), now()) RETURNING id;`)
+sql(`INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by, created_at, updated_at) VALUES ('${custAccId}', '01900000-0000-7000-8000-000000000009', '${custMemberId}', now(), '${custAccId}', now(), now());`)
+sql(`INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ('${custMemberId}', '${siteA}', now()), ('${custMemberId}', '${siteB}', now());`)
 fixtures.push(
-  { table: 'iam_account', action: `created customer realm account cust_guard_demo (id=${custAccId}) reusing admin argon2 hash`, reason: '客户注册接口未在 B2 范围（TBD-05），仅用于验证客户域会话守卫' },
-  { table: 'iam_member', action: `linked account to customer ${customerId} state=active`, reason: '客户成员关系前置夹具（PRODUCT §1.3 允许并须标注）' },
+  { table: 'iam_account', action: `created customer realm account cust_guard_demo (id=${custAccId}) reusing admin argon2 hash`, reason: '客户注册接口未在 B2 范围（TBD-05），仅用于验证客户域会话守卫与客户中心合同/开票联调' },
+  { table: 'iam_member', action: `linked account to customer ${customerId} state=active (member=${custMemberId})`, reason: '客户成员关系前置夹具（PRODUCT §1.3 允许并须标注）' },
+  { table: 'iam_binding', action: `bound member ${custMemberId} to customer_member(0009)`, reason: '补齐客户成员基线门户读取规则（合同列表/详情）；D-023' },
+  { table: 'iam_member_site', action: `bound member ${custMemberId} to siteA=${siteA} siteB=${siteB}`, reason: '客户中心门户按站点准入前置（D-023）' },
 )
 
 const summary = {

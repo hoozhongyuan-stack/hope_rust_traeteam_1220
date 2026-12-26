@@ -993,6 +993,23 @@ pub async fn load_rules_in(
             ))
             OR ru.account_id = $1
             OR (ru.member_id IS NOT NULL AND ru.member_id = $2)
+            -- 生效客户成员从未建立 customer_member 绑定记录时（如本地种子客户），
+            -- 默认载入该基线角色规则；已有绑定行（含已撤销/过期）时不触发，不绕过撤权。
+            OR (
+                $2::uuid IS NOT NULL
+                AND ru.role_id = '01900000-0000-7000-8000-000000000009'
+                AND (SELECT realm FROM iam_account WHERE id = $1) = 'customer'
+                AND EXISTS (
+                    SELECT 1 FROM iam_member m0
+                    WHERE m0.id = $2 AND m0.account_id = $1 AND m0.state = 'active'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM iam_binding b0
+                    WHERE b0.account_id = $1
+                      AND b0.role_id = '01900000-0000-7000-8000-000000000009'
+                      AND (b0.member_id = $2 OR b0.member_id IS NULL)
+                )
+            )
           )
         "#,
     )

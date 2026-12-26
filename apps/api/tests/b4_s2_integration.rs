@@ -649,6 +649,53 @@ async fn create_customer_user(
     }
 }
 
+/// 复刻本地种子客户成员：只建客户账号与生效 iam_member，不建任何 iam_binding（验证基线兜底与迁移回填场景）。
+async fn create_seed_member(env: &TestEnv, customer_id: Uuid, label: &str) -> CustomerFixture {
+    let login = format!("{label}-{}", env.suffix);
+    let acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, pwd_hash, state) VALUES ('customer', $1, $2, 'active') RETURNING id",
+    )
+    .bind(&login)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed customer account");
+    let member: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_member (account_id, customer_id, state, approved_at) VALUES ($1, $2, 'active', $3) RETURNING id",
+    )
+    .bind(acc)
+    .bind(customer_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed customer member");
+    let sites: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM cms_site")
+        .fetch_all(&env.pool)
+        .await
+        .expect("sites");
+    for s in sites {
+        sqlx::query(
+            "INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ($1,$2,$3)",
+        )
+        .bind(member)
+        .bind(s)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .expect("seed member site");
+    }
+    let resp = Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "customer", "login": login, "password": "Admin#12345"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(resp.status, 200, "seed customer login: {}", resp.body);
+    CustomerFixture {
+        account_id: acc,
+        member_id: member,
+        cookie: resp.set_cookie_token(),
+    }
+}
+
 async fn seed_disclosure(env: &TestEnv, version_id: Uuid, member_id: Uuid, scope: Value) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO ct_disclosure (version_id, member_id, granted_by, scope, granted_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$5,$5) RETURNING id",
@@ -2340,6 +2387,237 @@ async fn b4_s2_invoice_red_restore_portal_and_limits() {
     .await;
     assert_eq!(cancel_guard.status, 409, "a06 guard: {}", cancel_guard.body);
     assert_eq!(cancel_guard.code(), "06_034_GUARD");
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b4_s2_portal_contract_invoice_fields_and_seed_member() {
+    let env = TestEnv::setup().await;
+    let cust_a = Uuid::new_v4();
+    let cust_b = Uuid::new_v4();
+    seed_customer(
+        &env,
+        cust_a,
+        "客户甲有限公司",
+        "91110000MA01SYNTH1X",
+        env.admin_employee_id,
+    )
+    .await;
+    seed_customer(
+        &env,
+        cust_b,
+        "客户乙有限公司",
+        "91110000MA01SYNTH2X",
+        env.admin_employee_id,
+    )
+    .await;
+    let (contract_full, version_full, line_full) = seed_contract(
+        &env,
+        cust_a,
+        env.admin_employee_id,
+        "11300.00",
+        json!([]),
+        json!([]),
+    )
+    .await;
+    let (contract_narrow, version_narrow, _) = seed_contract(
+        &env,
+        cust_a,
+        env.admin_employee_id,
+        "20000.00",
+        json!([]),
+        json!([]),
+    )
+    .await;
+    let (contract_none, _, _) = seed_contract(
+        &env,
+        cust_a,
+        env.admin_employee_id,
+        "8000.00",
+        json!([]),
+        json!([]),
+    )
+    .await;
+    let (contract_other, version_other, _) = seed_contract(
+        &env,
+        cust_b,
+        env.admin_employee_id,
+        "5000.00",
+        json!([]),
+        json!([]),
+    )
+    .await;
+
+    // 种子客户成员：无 iam_binding，按基线兜底可读合同门户
+    let seed_a = create_seed_member(&env, cust_a, "seed-a").await;
+    let seed_b = create_seed_member(&env, cust_b, "seed-b").await;
+    seed_disclosure(
+        &env,
+        version_full,
+        seed_a.member_id,
+        json!(["amount", "payment_nodes"]),
+    )
+    .await;
+    seed_disclosure(&env, version_narrow, seed_a.member_id, json!(["body"])).await;
+    seed_disclosure(&env, version_other, seed_b.member_id, json!(["amount"])).await;
+
+    // 1) 种子客户成员列表可读，含 entity_id 与开票所需标的 lines
+    let list_a = portal_get(&env, &seed_a.cookie, "/api/v1/portal/contracts?limit=50").await;
+    assert_eq!(list_a.status, 200, "seed member list: {}", list_a.body);
+    let items_a = list_a.data()["items"].as_array().expect("items");
+    assert_eq!(items_a.len(), 2, "list: {}", list_a.body);
+    let full_item = items_a
+        .iter()
+        .find(|x| x["id"] == contract_full.to_string())
+        .expect("full contract in list");
+    assert_eq!(full_item["entity_id"], env.entity_id.to_string());
+    let list_lines = full_item["lines"].as_array().expect("list lines");
+    assert_eq!(list_lines.len(), 1);
+    assert_eq!(list_lines[0]["line_id"], line_full.to_string());
+    assert_eq!(list_lines[0]["amount"], "11300.00");
+    assert_eq!(list_lines[0]["tax_rate"], "0.13000000");
+    let narrow_item = items_a
+        .iter()
+        .find(|x| x["id"] == contract_narrow.to_string())
+        .expect("narrow contract in list");
+    assert!(narrow_item.get("entity_id").is_none(), "{narrow_item}");
+    assert!(narrow_item.get("lines").is_none(), "{narrow_item}");
+
+    // 2) 详情披露 entity_id + 标的 lines，且不暴露内部字段
+    let full = portal_get(
+        &env,
+        &seed_a.cookie,
+        &format!("/api/v1/portal/contracts/{contract_full}"),
+    )
+    .await;
+    assert_eq!(full.status, 200, "seed member view: {}", full.body);
+    let v = full.data();
+    assert_eq!(v["title"], "服务合同");
+    assert_eq!(v["revision"], 1);
+    assert_eq!(v["entity_id"], env.entity_id.to_string());
+    assert_eq!(v["amount"], "11300.00");
+    let lines = v["lines"].as_array().expect("detail lines");
+    assert_eq!(lines.len(), 1);
+    let line = &lines[0];
+    assert_eq!(line["line_id"], line_full.to_string());
+    assert_eq!(line["line_no"], 1);
+    assert_eq!(line["title"], "固定服务");
+    assert_eq!(line["unit"], "次");
+    assert_eq!(line["qty"], "1.000000");
+    assert_eq!(line["unit_price"], "11300.000000");
+    assert_eq!(line["tax_rate"], "0.13000000");
+    assert_eq!(line["amount"], "11300.00");
+    assert_eq!(line["gift"], false);
+    for forbidden in [
+        "stable_key",
+        "quote_line_id",
+        "product_id",
+        "edition_id",
+        "pricing",
+        "work_scope",
+        "version_id",
+        "created_at",
+        "updated_at",
+        "row_version",
+        "due_on",
+    ] {
+        assert!(
+            line.get(forbidden).is_none(),
+            "line leaked {forbidden}: {line}"
+        );
+    }
+
+    // 3) 无金额披露（仅 body）时字段收敛；完全未披露则不可见（404）
+    let narrow = portal_get(
+        &env,
+        &seed_a.cookie,
+        &format!("/api/v1/portal/contracts/{contract_narrow}"),
+    )
+    .await;
+    assert_eq!(narrow.status, 200, "narrow view: {}", narrow.body);
+    assert_eq!(narrow.data()["title"], "服务合同");
+    assert_eq!(narrow.data()["revision"], 1);
+    for hidden in ["entity_id", "lines", "amount", "file_ids"] {
+        assert!(
+            narrow.data().get(hidden).is_none(),
+            "narrow leaked {hidden}: {}",
+            narrow.body
+        );
+    }
+    let none = portal_get(
+        &env,
+        &seed_a.cookie,
+        &format!("/api/v1/portal/contracts/{contract_none}"),
+    )
+    .await;
+    assert_eq!(none.status, 404, "undisclosed view: {}", none.body);
+
+    // 4) 跨客户：列表不泄露、详情 404
+    let list_b = portal_get(&env, &seed_b.cookie, "/api/v1/portal/contracts?limit=50").await;
+    assert_eq!(list_b.status, 200, "other customer list: {}", list_b.body);
+    let items_b = list_b.data()["items"].as_array().expect("b items");
+    assert_eq!(items_b.len(), 1);
+    assert_eq!(items_b[0]["id"], contract_other.to_string());
+    assert_eq!(items_b[0]["entity_id"], env.entity_id.to_string());
+    let b_cross = portal_get(
+        &env,
+        &seed_b.cookie,
+        &format!("/api/v1/portal/contracts/{contract_full}"),
+    )
+    .await;
+    assert_eq!(b_cross.status, 404, "cross view: {}", b_cross.body);
+    let a_cross = portal_get(
+        &env,
+        &seed_a.cookie,
+        &format!("/api/v1/portal/contracts/{contract_other}"),
+    )
+    .await;
+    assert_eq!(a_cross.status, 404, "cross view reverse: {}", a_cross.body);
+
+    // 5) 字段掩码：隐藏 entity_id/lines 时即使有金额披露也不返回
+    let masked = create_seed_member(&env, cust_a, "mask-a").await;
+    seed_disclosure(
+        &env,
+        version_full,
+        masked.member_id,
+        json!(["amount", "payment_nodes"]),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, scope_spec, field_modes, starts_at) VALUES ($1,'ct_contract','read','allow','all_authorized','{}'::jsonb,$2,$3)",
+    )
+    .bind(masked.account_id)
+    .bind(json!({"fields": ["entity_id", "lines"], "modes": ["hidden", "hidden"]}))
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .expect("account field rule");
+    let masked_view = portal_get(
+        &env,
+        &masked.cookie,
+        &format!("/api/v1/portal/contracts/{contract_full}"),
+    )
+    .await;
+    assert_eq!(masked_view.status, 200, "masked view: {}", masked_view.body);
+    assert_eq!(masked_view.data()["amount"], "11300.00");
+    assert!(masked_view.data().get("entity_id").is_none());
+    assert!(masked_view.data().get("lines").is_none());
+
+    // 6) 撤权不可绕过：已有撤销绑定记录时不触发基线兜底
+    let revoked = create_seed_member(&env, cust_a, "revoked-a").await;
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by, revoked_at, created_at, updated_at) VALUES ($1,'01900000-0000-7000-8000-000000000009',$2,$3,$4,$3,$3,$3)",
+    )
+    .bind(revoked.account_id)
+    .bind(revoked.member_id)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .expect("revoked binding");
+    let denied = portal_get(&env, &revoked.cookie, "/api/v1/portal/contracts").await;
+    assert_eq!(denied.status, 403, "revoked binding: {}", denied.body);
 
     env.cleanup().await;
 }
