@@ -1,0 +1,315 @@
+[
+  {
+    "id": "prep",
+    "status": "pass",
+    "durationMs": 703,
+    "detail": {
+      "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+      "targetArId": "01a2b039-5655-7449-a5fd-eae795a59c49",
+      "targetArNo": "AR-20261226-125746D7",
+      "targetContractId": "32000000-0000-4000-8000-000000000002",
+      "noA": "HT-2026-CXLA-451321",
+      "noB": "HT-2026-CXLB-451321",
+      "cxA": "4e559982-12df-42c4-8ede-8d06f65d947f",
+      "cxB": "2947b23d-5b29-4a7d-9f06-2a6879c9bf0d",
+      "note": "合成 ct_contract/ct_version/ct_line 为 SQL 夹具（透明披露）；fin_plan 由 UI 真实 API 创建"
+    }
+  },
+  {
+    "id": "a0_create_plans",
+    "status": "pass",
+    "durationMs": 4630,
+    "detail": {
+      "planACreated": {
+        "planId": "01a2b07f-d138-739c-ae7d-4663b41f0739",
+        "rowVersion": 1,
+        "httpStatus": 200,
+        "requestId": "53afb2bc-047d-446a-88d8-dcf07c252eaa"
+      },
+      "planBCreated": {
+        "planId": "01a2b07f-d862-766b-a86e-b4e94738384a",
+        "rowVersion": 1,
+        "httpStatus": 200,
+        "requestId": "e89b8e0b-e9c3-4871-86b3-c97b7e0cc147"
+      }
+    }
+  },
+  {
+    "id": "a1_guard_409_no_change",
+    "status": "pass",
+    "durationMs": 2799,
+    "detail": {
+      "requestId": "ab6f9c94-bcc3-480f-bdde-b3a691fcbea3",
+      "httpStatus": 409,
+      "code": "06_024_GUARD",
+      "message": "仅合同变更已生效或合同终止后可取消待触发计划",
+      "beforeRv": 1,
+      "afterRv": 1,
+      "afterStatus": "waiting",
+      "dialogStillOpen": true,
+      "reasonPreserved": true,
+      "screenshot": "cancel-01-guard-409-no-change.png"
+    }
+  },
+  {
+    "id": "a2_locked_v2_409",
+    "status": "pass",
+    "durationMs": 2405,
+    "detail": {
+      "v2Id": "858a5a1b-102a-499b-af2c-a42b0e7d0da5",
+      "v2State": "locked",
+      "requestId": "1fe955b4-43f2-45e8-b355-a9bea692ecdd",
+      "httpStatus": 409,
+      "code": "06_024_GUARD",
+      "message": "仅合同变更已生效或合同终止后可取消待触发计划",
+      "afterStatus": "waiting",
+      "afterRv": 1,
+      "screenshot": "cancel-02-locked-v2-409.png"
+    }
+  },
+  {
+    "id": "a5_cashier_403_forbidden",
+    "status": "pass",
+    "durationMs": 1501,
+    "detail": {
+      "actor": "fin_cashier（角色仅 finance：fin_plan:sm0602-1-a01 allow、无 sm0602-1-a02）",
+      "planId": "01a2b07f-d862-766b-a86e-b4e94738384a",
+      "planStatusBefore": "waiting",
+      "httpStatus": 403,
+      "code": "FORBIDDEN",
+      "message": "无权限访问该对象",
+      "requestId": "01a2b080-8106-7706-8ac6-0d0a4fd2dbf2",
+      "ifMatch": "\"1\"",
+      "idemKey": "c9fd2807-fcee-4abd-a178-307ff3d93efb",
+      "afterStatus": "waiting",
+      "afterRv": 1,
+      "uiCancelButtonCount": 0,
+      "screenshot": "cancel-06-cashier-no-cancel-permission.png"
+    }
+  },
+  {
+    "id": "a3_active_v2_200_refresh",
+    "status": "pass",
+    "durationMs": 4175,
+    "detail": {
+      "requestId": "ff1356b3-881c-4d9a-8ae1-39c7ff6e2888",
+      "httpStatus": 200,
+      "actionCode": "sm0602-1-a02",
+      "beforeStatus": "waiting",
+      "beforeRv": 1,
+      "afterStatus": "cancelled",
+      "afterRv": 2,
+      "responseData": {
+        "action_code": "sm0602-1-a02",
+        "history_id": "01a2b080-ca6e-7016-9cfa-5c790439ff8b",
+        "id": "01a2b07f-d138-739c-ae7d-4663b41f0739",
+        "row_version": 2,
+        "status": "cancelled"
+      },
+      "receivableCount": 0,
+      "auditRow": {
+        "id": "01a2b080-ca6e-7016-9cfa-5c790439ff8b",
+        "action": "fin_plan.action",
+        "object_type": "fin_plan",
+        "object_id": "01a2b07f-d138-739c-ae7d-4663b41f0739",
+        "result": "allow",
+        "account_id": "20000000-0000-4000-8000-000000000002",
+        "changes": {
+          "after": {
+            "reason": "合同补充协议 V2 已生效，按 API-06-024 取消原未触发预测计划",
+            "status": "cancelled",
+            "action_code": "sm0602-1-a02"
+          },
+          "before": {
+            "status": "waiting"
+          }
+        }
+      },
+      "listRefreshedToCancelled": true,
+      "cancelButtonGone": true,
+      "screenshots": [
+        "cancel-03a-detail-before-cancel-waiting.png",
+        "cancel-03-200-cancelled-list-refreshed.png",
+        "cancel-04-detail-drawer-cancelled.png"
+      ]
+    }
+  },
+  {
+    "id": "a4_booked_422_state",
+    "status": "pass",
+    "durationMs": 2754,
+    "detail": {
+      "bookedPlanId": "01a2b039-3f9d-7c58-8ed6-40adc721eb1f",
+      "httpStatus": 422,
+      "code": "06_024_STATE",
+      "message": "当前状态无适用边",
+      "requestId": "01a2b082-193b-739c-a31a-ea9419a26277",
+      "ifMatch": "\"2\"",
+      "idemKey": "41349673-269e-4222-8a8e-1b0df8cd55c6",
+      "afterStatus": "booked",
+      "afterRv": 2,
+      "uiCancelButtonCountOnBookedFilter": 0,
+      "screenshot": "cancel-05-booked-rows-no-cancel-btn.png"
+    }
+  },
+  {
+    "id": "b1_advance_ui_block_and_server_missing_422",
+    "status": "pass",
+    "durationMs": 3004,
+    "detail": {
+      "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+      "targetAr": {
+        "id": "01a2b039-5655-7449-a5fd-eae795a59c49",
+        "arNo": "AR-20261226-125746D7",
+        "contractId": "32000000-0000-4000-8000-000000000002"
+      },
+      "ui": {
+        "crossApprovalAlertVisible": true,
+        "crossAlertTitle": "本次属于跨合同抵扣，必须填写已批准的 cross_contract 审批单",
+        "approvalRequiredClass": true,
+        "fallbackCheckboxPresent": false,
+        "fallbackCheckboxCount": 0,
+        "formError": "跨合同抵扣（含客户预收抵任意合同）须填写已批准的 cross_contract 审批单号（approval_id，合法 UUID）",
+        "postRequestsSentOnBlockedClick": 0,
+        "confirmCardOpened": false,
+        "screenshots": [
+          "advance-01-missing-approval-ui-block-no-checkbox.png",
+          "advance-01b-approval-field-and-alert.png"
+        ]
+      },
+      "serverMissingApproval": {
+        "httpStatus": 422,
+        "code": "06_008_APPROVAL",
+        "message": "缺少复核审批单",
+        "requestId": "01a2b082-250e-774a-b482-da270fd35f20",
+        "ifMatch": "\"5\"",
+        "idemKey": "3328ea4b-1a54-4465-a71a-ef38b41f67c8",
+        "requestBodySent": {
+          "period_id": "01a2b038-92bd-7ec4-9e11-6c227d0513e0",
+          "amount": "500.00"
+        },
+        "claimAllocatedUnchanged": true
+      }
+    }
+  },
+  {
+    "id": "b2_advance_ui_422_and_valid_200",
+    "status": "pass",
+    "durationMs": 4850,
+    "detail": {
+      "claimId": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+      "claimContractId": null,
+      "ui422OnInvalidApproval": {
+        "httpStatus": 422,
+        "code": "06_008_APPROVAL",
+        "message": "复核审批单不存在",
+        "requestId": "000f5e4f-48f2-4a2f-9da6-81b32659b402",
+        "submittedApprovalId": "0c260ead-4675-486c-b164-82e9611106b1",
+        "alertTextFirstLines": [
+          "核销分配：06_008_APPROVAL（HTTP 422） — 复核审批单不存在",
+          "",
+          "跨合同抵扣（含客户预收 contract_id 为空核销到任意合同）必须提供有效 cross_contract 审批单。审批单校验未通过（缺失、绑定不符、版本变化或已消费均拒绝）：须为当前操作人申请、已批准未消费、非本人复核，且绑定 resource=fin_allocation、action=cross_contract、object_id=认领ID、source_version=认领当前 row_version。",
+          ""
+        ],
+        "amountDraftPreserved": "500.00",
+        "confirmCardClosed": true,
+        "screenshot": "advance-02-ui-422-approval-error.png"
+      },
+      "approvalFixture": {
+        "id": "01a2b083-8718-7455-aeb6-37ed5781ace7",
+        "resource": "fin_allocation",
+        "action": "cross_contract",
+        "object_id": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+        "source_version": 6,
+        "applicantAccount": "20000000-0000-4000-8000-000000000003",
+        "decidedBy": "20000000-0000-4000-8000-000000000002",
+        "via": "SQL 受控夹具（B5 审批中心页面顺延，界面已明示）"
+      },
+      "ui200Success": {
+        "httpStatus": 200,
+        "requestId": "fa42b3e1-5fb2-43c0-960d-aa0aafd4f001",
+        "responseData": {
+          "allocation_ids": [
+            "01a2b083-889c-7195-a6a4-ba3df8889ee0"
+          ],
+          "remaining": "8000.00"
+        },
+        "successBoxVisible": true,
+        "screenshots": [
+          "advance-03-confirm-card-with-approval.png",
+          "advance-04-advance-200-success.png",
+          "advance-05-ledger-row-with-allocation.png"
+        ]
+      },
+      "reconciliation": {
+        "claimBefore": {
+          "amount": 25000,
+          "allocated": 16500,
+          "available": "8500.00",
+          "rowVersion": 6,
+          "status": "approved"
+        },
+        "claimAfter": {
+          "amount": 25000,
+          "allocated": 17000,
+          "available": "8000.00",
+          "rowVersion": 7,
+          "status": "approved"
+        },
+        "targetArBefore": {
+          "id": "01a2b039-5655-7449-a5fd-eae795a59c49",
+          "arNo": "AR-20261226-125746D7",
+          "allocated": 500,
+          "outstanding": 49500,
+          "rowVersion": 5,
+          "status": "partial"
+        },
+        "targetArAfter": {
+          "id": "01a2b039-5655-7449-a5fd-eae795a59c49",
+          "arNo": "AR-20261226-125746D7",
+          "allocated": 1000,
+          "outstanding": 49000,
+          "rowVersion": 6,
+          "status": "partial"
+        },
+        "claimAllocatedDelta": "500.00",
+        "targetArOutstandingDelta": "-500.00",
+        "finAllocationRow": {
+          "id": "01a2b083-889c-7195-a6a4-ba3df8889ee0",
+          "allocation_no": "AL-20261226-161BDAC9",
+          "claim_id": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+          "ar_id": "01a2b039-5655-7449-a5fd-eae795a59c49",
+          "amount": "500.00",
+          "approval_id": "01a2b083-8718-7455-aeb6-37ed5781ace7",
+          "reviewer_id": "10000000-0000-4000-8000-000000000002",
+          "period_id": "01a2b038-92bd-7ec4-9e11-6c227d0513e0"
+        },
+        "wfInstanceConsumed": {
+          "id": "01a2b083-8718-7455-aeb6-37ed5781ace7",
+          "resource": "fin_allocation",
+          "action": "cross_contract",
+          "object_id": "01a2b045-5eac-7ebf-8cb8-531eca9cc383",
+          "source_version": 6,
+          "applicant_id": "20000000-0000-4000-8000-000000000003",
+          "decided_by": "20000000-0000-4000-8000-000000000002",
+          "state": "approved",
+          "consumed_at": "2026-12-26T12:02:19.925654+08:00",
+          "consumed_by": "20000000-0000-4000-8000-000000000003"
+        }
+      },
+      "negativeReuse": {
+        "missingApprovalAgain": {
+          "httpStatus": 422,
+          "code": "06_008_APPROVAL",
+          "requestId": "01a2b083-8bd1-70e4-a93e-99786082185e"
+        },
+        "consumedApprovalReuse": {
+          "httpStatus": 422,
+          "code": "06_008_APPROVAL",
+          "message": "审批期间原单已变更，需重新送审",
+          "requestId": "01a2b083-8be6-7048-8251-5a26c8c7e703"
+        }
+      }
+    }
+  }
+]

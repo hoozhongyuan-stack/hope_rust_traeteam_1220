@@ -18,6 +18,7 @@ hope-crm.workspace = true
 hope-contract.workspace = true
 hope-delivery.workspace = true
 hope-ticket.workspace = true
+hope-finance.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

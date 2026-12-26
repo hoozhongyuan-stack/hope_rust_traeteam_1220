@@ -1,0 +1,26 @@
+{
+  "anon": {
+    "status": 302,
+    "location": "/portal/login?return_path=/portal/bills",
+    "cacheControl": "no-store, private, max-age=0",
+    "xRobotsTag": "noindex, nofollow, noarchive",
+    "bytes": 125
+  },
+  "staffCookie": {
+    "status": 302,
+    "location": "/portal/login?return_path=/portal/bills",
+    "cacheControl": "no-store, private, max-age=0",
+    "xRobotsTag": "noindex, nofollow, noarchive"
+  },
+  "customer": {
+    "status": 200,
+    "cacheControl": "no-store, private, max-age=0",
+    "xRobotsTag": "noindex, nofollow, noarchive",
+    "bytes": 13022,
+    "hasShell": true,
+    "robotsMetaOk": true,
+    "leakedAmountProbes": [],
+    "hasBillCardMarkup": false
+  },
+  "note": "HTML 长度与判定结果已记录；未落盘含会话 Cookie 的响应原文，HTML 不含任何口令或令牌。"
+}

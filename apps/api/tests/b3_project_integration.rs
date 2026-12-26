@@ -1636,14 +1636,21 @@ async fn it_04_01_contract_bridge_project_lifecycle_ct06_triggers() {
     assert_eq!(launch_events.len(), 1, "第二项目上线成功后触发一次第2期");
     assert_eq!(launch_events[0]["amount"], "30000.00");
     assert_eq!(launch_events[0]["trigger_source"], "pm_deployment");
-    // 禁止直接写应收表（B4 归属）：确认未生成 fin_* 表（B4 尚未建）
+    // 禁止直接写应收记录（B4 归属）：B4 迁移已建 25 张 fin_* 表，但 B3 只写触发事实、不落任何应收记录
     let fin_tables: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'fin\\_%'",
     )
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(fin_tables, 0, "只写触发事实，不建应收表/记录");
+    assert_eq!(fin_tables, 25, "B4 迁移 0015 已建 25 张 fin_* 表");
+    let fin_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM fin_plan) + (SELECT COUNT(*) FROM fin_trigger) + (SELECT COUNT(*) FROM fin_receivable) + (SELECT COUNT(*) FROM fin_ar_line)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(fin_rows, 0, "只写触发事实，不建应收表/记录");
 
     // 10) 里程碑确认（凭据）写节点事实；撤销（审批）写调整事实
     let proof_m = seed_file(&env, "milestone").await;
@@ -3532,7 +3539,14 @@ async fn it_04_05_ct05_early_start_approval_and_facts() {
             .unwrap();
     assert_eq!(contract_state, "pending", "提前开工不确认合同成交/生效");
     let fin_tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'fin\\_%'").fetch_one(&env.pool).await.unwrap();
-    assert_eq!(fin_tables, 0);
+    assert_eq!(fin_tables, 25, "B4 迁移 0015 已建 25 张 fin_* 表");
+    let fin_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM fin_plan) + (SELECT COUNT(*) FROM fin_trigger) + (SELECT COUNT(*) FROM fin_receivable) + (SELECT COUNT(*) FROM fin_ar_line)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(fin_rows, 0, "提前开工只写事实，不建应收记录");
     env.cleanup().await;
 }
 
@@ -3912,7 +3926,14 @@ async fn it_04_07_s2_blockers_scope_offline_authz_pagination() {
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(fin_tables, 0, "只写事实不建 fin_* 应收");
+    assert_eq!(fin_tables, 25, "B4 迁移 0015 已建 25 张 fin_* 表");
+    let fin_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM fin_plan) + (SELECT COUNT(*) FROM fin_trigger) + (SELECT COUNT(*) FROM fin_receivable) + (SELECT COUNT(*) FROM fin_ar_line)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(fin_rows, 0, "只写事实不建 fin_* 应收");
     // 重复调用不新增节点/触发/通知/待办
     let repeat = submit_project_a05(&env, &pm.token, p, pm.account_id, "重复通过").await;
     assert_eq!(repeat.status, 422, "{}", repeat.body);

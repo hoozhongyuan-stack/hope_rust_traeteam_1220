@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>B4-S2 申请开票闭环真实 API 走查证据报告（UI-06-11 / API-06-012 / TBD-88 A）</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f6f8fb; color: #17253d; line-height: 1.6; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 28px 22px 64px; }
+  h1 { font-size: 25px; margin: 0 0 8px; }
+  h2 { font-size: 19px; margin: 30px 0 12px; }
+  h3 { font-size: 16px; margin: 0 0 8px; }
+  .muted { color: #5b6b80; font-size: 13px; }
+  .card { background: #fff; border: 1px solid #dde5ef; border-radius: 10px; padding: 20px 22px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
+  .hero { border-top: 4px solid #1d4ed8; }
+  .banner { background: #fff7e6; border: 1px solid #f3d08a; color: #7a4b00; border-radius: 8px; padding: 12px 16px; margin: 16px 0; font-size: 14px; }
+  .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin: 16px 0; }
+  .kpi { background: #f8fbff; border: 1px solid #dbe7fb; border-radius: 8px; padding: 14px 16px; }
+  .kpi strong { display: block; font-size: 24px; color: #14532d; }
+  .kpi span { font-size: 13px; color: #52637a; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge.ok { background: #dcfce7; color: #166534; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  th, td { border: 1px solid #e6ecf3; padding: 8px 10px; text-align: left; vertical-align: top; word-break: break-word; }
+  th { background: #f4f7fb; font-weight: 600; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow: auto; max-height: 520px; white-space: pre-wrap; word-break: break-all; }
+  td code { background: #f4f6fa; padding: 2px 4px; border-radius: 4px; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; margin-top: 14px; }
+  figure { margin: 0; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; background: #fafbfc; }
+  figure img { width: 100%; height: auto; display: block; }
+  figcaption { font-size: 12px; color: #5b6b80; padding: 6px 10px; border-top: 1px solid #e2e8f0; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: #1d4ed8; font-size: 13px; font-weight: 600; }
+  ul.gates li { margin-bottom: 4px; }
+  a { color: #1d4ed8; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="card hero">
+    <h1>B4-S2「申请开票」Tab 打开与闭环真实 API 走查证据报告</h1>
+    <p class="muted">页面：<code>UI-06-11</code> 客户中心发票页（<code>/portal/invoices</code>）｜接口：<code>API-06-012</code> 申请开票、<code>API-06-020</code> 已交付票据、<code>API-03-008/009</code> 门户合同列表/详情｜规则：<code>TBD-88 A</code> 四层财务准入、<code>D-023</code> 门户合同披露与 <code>field_modes</code>。</p>
+    <div class="grid4">
+      <div class="kpi"><strong>7 / 7</strong><span>浏览器走查场景通过（0 失败）</span></div>
+      <div class="kpi"><strong>62</strong><span>页面 DOM + HTTP + SQL 断言全部通过</span></div>
+      <div class="kpi"><strong>222 / 222</strong><span>apps/web 单元测试通过（22 文件，行覆盖 89.71%）</span></div>
+      <div class="kpi"><strong>0 次 Mock</strong><span>未使用 page.route 或模拟接口，全部命中真实后端</span></div>
+    </div>
+    <div class="banner">
+      <strong>真实性边界声明（区分模拟与实测、自测与独立验收）：</strong><br>
+      1. 页面上的所有开票申请（HTTP 200 成功、普通成员 HTTP 403 拒绝、超额 HTTP 409 拒绝）均由 Chrome 浏览器真实表单点击经 Nuxt BFF 调用真实 <code>hope-api</code> 产生；本报告未使用任何接口 Mock、未用 SQL 伪造申请单或审批结果，未删除任何财务凭据。<br>
+      2. <strong>SQL 仅用于两类用途</strong>：① 测试前置<strong>合成夹具</strong>准备（克隆种子合同生成 <code>C_APPLY</code> 含普通行与 <code>gift=true</code> 赠送行、<code>C_NARROW</code>，新增合成 admin 成员 <code>cust_a_narrow_admin</code>，及向成员授予指定合同/范围的 <code>ct_disclosure</code> 披露记录）；② 测试后只读 <code>SELECT</code> 核验落库结果。<br>
+      3. 本报告为 <strong>04 前端自测证据</strong>，不替代 05 独立验收。执行时间：2026-12-26T08:16:00.002Z ～ 2026-12-26T08:16:06.382Z。
+    </div>
+    <table>
+      <tbody>
+        <tr><th style="width:200px">前端分支 / 基线</th><td><code>b4/frontend-s2</code>，已合入后端 <code>b4/backend-s2</code> 提交 <code>750819c4d342682658d882f37344bc0b9906fa81</code>（merge 基线 <code>18d80320c364866099959e06fc208c8220816841</code>，含迁移 <code>20261226000300_b4_s2_portal_contract_grant.sql</code> / 0017）</td></tr>
+        <tr><th>运行环境</th><td><code>hope-api</code>：http://127.0.0.1:18791（以 <code>hope_runtime</code> 非 DDL 运行账号连接 PostgreSQL）；Nuxt 4 Nitro：http://localhost:13192（Node 24 最新构建产物）；127.0.0.1:55461/hope_b4s2 (PostgreSQL 18)；浏览器：Google Chrome (Playwright chromium, headless, --no-proxy-server)</td></tr>
+        <tr><th>附件原始记录</th><td><a href="apply-walkthrough-results.json">apply-walkthrough-results.json</a> ｜ <a href="apply-network-calls.jsonl">apply-network-calls.jsonl</a> ｜ <a href="apply-sql-fixtures.jsonl">apply-sql-fixtures.jsonl</a> ｜ 第一轮证据报告：<a href="report.html">report.html</a></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <h2>一、提交前质量门禁实测记录</h2>
+  <section class="card">
+    <ul class="gates">
+      <li><strong>文档与需求基线</strong>：<code>python3 scripts/ci/check_docs.py</code> 通过；(<code>docs/requirements</code>) <code>sha256sum -c SHA256SUMS.txt</code> 13 份需求校验全部 OK。</li>
+      <li><strong>apps/web typecheck</strong>：<code>pnpm typecheck</code>（nuxi typecheck）退出码 0，无 <code>@ts-ignore</code>。</li>
+      <li><strong>apps/web 单测</strong>：<code>pnpm test</code> 22 个测试文件 <strong>222 个用例全部通过</strong>；其中 <code>tests/unit/invoice-portal.test.ts</code> 29 个用例通过（新增 8 个覆盖 entity_id/lines 提取、赠送行拦截、跨合同混填拦截、TBD-88 A 403 申请上下文提示、BigInt 预估税额、窄披露回退）。全包行覆盖率 <strong>89.71%</strong>，<code>invoice-portal.ts</code> 行覆盖率 <strong>99.49%</strong>。</li>
+      <li><strong>apps/web 构建</strong>：<code>pnpm build</code> 退出码 0，Nitro 生产构建产物重启于 13192 端口进行走查。</li>
+      <li><strong>apps/admin-web 回归</strong>（后端合并后未改后台代码但做回归）：typecheck 0、40 文件 322 用例全过（行覆盖 99.63%）、build 0。</li>
+    </ul>
+  </section>
+
+  <h2>二、直连后端与 BFF 的普通成员准入探针（TBD-88 A）</h2>
+  <section class="card">
+    <table>
+      <thead><tr><th>探针</th><th>URL</th><th>HTTP</th><th>响应体</th><th>Cache-Control</th></tr></thead>
+      <tbody><tr><td>普通成员直连后端 API-06-012（TBD-88 A）</td><td><code>http://127.0.0.1:18791/api/v1/portal/invoice-requests</code></td><td><strong>403</strong></td><td><code>{&#x27;request_id&#x27;: &#x27;01a2b16b-cd04-7765-8420-23b4fbdcbac5&#x27;, &#x27;code&#x27;: &#x27;FORBIDDEN&#x27;, &#x27;message&#x27;: &#x27;未授予该客户财务权限&#x27;, &#x27;status&#x27;: &#x27;failed&#x27;, &#x27;data&#x27;: None}</code></td><td><code>no-store</code></td></tr><tr><td>普通成员经 Nuxt BFF 提交 API-06-012（403 透传不降级）</td><td><code>http://localhost:13192/api/portal/invoice-requests</code></td><td><strong>403</strong></td><td><code>{&#x27;code&#x27;: &#x27;FORBIDDEN&#x27;, &#x27;message&#x27;: &#x27;未授予该客户财务权限&#x27;, &#x27;data&#x27;: None, &#x27;request_id&#x27;: &#x27;37c7d3ae-0134-474c-b420-188dac0e28ce&#x27;}</code></td><td><code>no-store, private, max-age=0</code></td></tr></tbody>
+    </table>
+    <p class="muted">两路探针（含 CSRF + Idempotency-Key）均返回 403 <code>FORBIDDEN</code>「未授予该客户财务权限」，BFF 原样保留上游 <code>code/message</code> 与 <code>no-store</code>；SQL 核验两个探针 destination 的 <code>fin_bill_request</code> 落库数为 0。</p>
+  </section>
+
+  <h2>三、浏览器走查步骤明细与截图</h2>
+  
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-SSR · 登录态 SSR 仅输出静态壳，响应 no-store 且禁索引、不含合同明细</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / REQ-06 登录区 SSR 与缓存隔离</code> ｜ 执行时间：2026-12-26T08:16:02.691Z ～ 2026-12-26T08:16:02.735Z ｜ 断言通过：6/6</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>带门户会话 GET /portal/invoices?tab=apply 返回 200</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 200
+}</code></td></tr><tr class="ok-row"><td>2</td><td>Cache-Control 包含 no-store</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;cacheControl&amp;quot;: &amp;quot;no-store, private, max-age=0&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>3</td><td>SSR HTML 含 robots noindex,nofollow,noarchive</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>4</td><td>SSR HTML 仅包含静态壳 portal-invoices-ssr-shell</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>5</td><td>SSR HTML 不含任何 entity_id / line_id 私有值</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>未登录访问 /portal/invoices 服务端 302 跳转登录</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 302
+}</code></td></tr></tbody>
+      </table>
+      <div class="shots"></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;status&quot;: 200,
+  &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+  &quot;htmlLength&quot;: 8563,
+  &quot;unauthStatus&quot;: 302
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-ADMIN-GIFT · admin 申请 Tab 打开：自动取披露 entity_id，赠送行禁用且强制改值被拦截</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / API-06-012 / D-023</code> ｜ 执行时间：2026-12-26T08:16:02.917Z ～ 2026-12-26T08:16:03.504Z ｜ 断言通过：8/8</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>entity_id 由披露合同列表自动提取填充（非手输）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;expected&amp;quot;: &amp;quot;01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e&amp;quot;,
+  &amp;quot;actual&amp;quot;: &amp;quot;01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>2</td><td>admin 不显示“暂无可开票主体”降级提示</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>3</td><td>admin 申请表单正常渲染</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>4</td><td>赠送行 option disabled=true 且 data-gift=true</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;giftDisabled&amp;quot;: true,
+  &amp;quot;giftDataAttr&amp;quot;: &amp;quot;true&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>5</td><td>赠送行选项文案标明“赠送标的”</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;giftText&amp;quot;: &amp;quot;第 3 项 · 门户闭环-赠送培训礼包（01910000…） · 赠送标的（不可开票）&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>6</td><td>强行将 select 值改为赠送 line_id 后，组件立即清空选中值</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;actual&amp;quot;: &amp;quot;&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>7</td><td>显示明确赠送标的不可开票提示</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;clientErrText&amp;quot;: &amp;quot;所选标的为赠送标的，赠送行不可开票（已禁用选择）。&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>8</td><td>赠送行拦截全程未发出任何 012 POST 请求</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr></tbody>
+      </table>
+      <div class="shots"><figure><a href="apply-01-admin-gift-option-disabled.png" target="_blank"><img src="apply-01-admin-gift-option-disabled.png" alt="evidence/b4-s2/apply-01-admin-gift-option-disabled.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-01-admin-gift-option-disabled.png</figcaption></figure><figure><a href="apply-02-admin-gift-forced-change-blocked.png" target="_blank"><img src="apply-02-admin-gift-forced-change-blocked.png" alt="evidence/b4-s2/apply-02-admin-gift-forced-change-blocked.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-02-admin-gift-forced-change-blocked.png</figcaption></figure></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;giftOptionLabel&quot;: &quot;第 3 项 · 门户闭环-赠送培训礼包（01910000…） · 赠送标的（不可开票）&quot;
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-ADMIN-SUCCESS · admin 真实提交 012 成功落库（fin_bill_request pending + fin_bill_item reserved）</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / API-06-012 / TBD-88 A / CT-06</code> ｜ 执行时间：2026-12-26T08:16:03.504Z ～ 2026-12-26T08:16:03.905Z ｜ 断言通过：12/12</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>税号输入自动去空格并转大写</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;actual&amp;quot;: &amp;quot;91310000TEST0001XX&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>2</td><td>选中标的自动带出披露 tax_rate</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;taxRate&amp;quot;: &amp;quot;0.13000000&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>3</td><td>预估含税合计按十进制字符串正确显示 1,000.00</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;grossText&amp;quot;: &amp;quot;申请含税合计（Σ amount）：¥ 1,000.00&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>4</td><td>预估税额 115.04 与不含税 884.96 精确匹配</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;taxText&amp;quot;: &amp;quot;预估税额 ¥115.04 / 预估不含税 ¥884.96（仅参考，最终未税额与税额以实际开具票面 013 为准）&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>5</td><td>admin 填写完成后提交按钮为可点击启用态</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>012 接口真实返回 HTTP 200 且 code=OK</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 200,
+  &amp;quot;code&amp;quot;: &amp;quot;OK&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>7</td><td>返回真实 request_id</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;requestId&amp;quot;: &amp;quot;01a2b16b-d44d-71de-b487-68180cc0ece4&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>8</td><td>浏览器提交 012 顶层严格 6 个契约字段（不含 contract_id/basis_kind 等）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;topKeys&amp;quot;: [
+    &amp;quot;buyer_name&amp;quot;,
+    &amp;quot;destination&amp;quot;,
+    &amp;quot;entity_id&amp;quot;,
+    &amp;quot;invoice_kind&amp;quot;,
+    &amp;quot;items&amp;quot;,
+    &amp;quot;tax_no&amp;quot;
+  ]
+}</code></td></tr><tr class="ok-row"><td>9</td><td>items[] 仅含 line_id/amount/tax_rate，line_id 取自披露 lines[].line_id</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;item&amp;quot;: {
+    &amp;quot;line_id&amp;quot;: &amp;quot;01910000-0000-7000-8000-00000000081a&amp;quot;,
+    &amp;quot;amount&amp;quot;: &amp;quot;1000.00&amp;quot;,
+    &amp;quot;tax_rate&amp;quot;: &amp;quot;0.13000000&amp;quot;
+  }
+}</code></td></tr><tr class="ok-row"><td>10</td><td>页面展示成功回执且 request_id 与服务端一致</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;domReqId&amp;quot;: &amp;quot;01a2b16b-d44d-71de-b487-68180cc0ece4&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>11</td><td>成功提交后不残留错误提示</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>12</td><td>SQL 核验：状态 pending、申请人 admin、主体/客户一致、明细 line_id 与 reserved=1000.00 精确落库</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;dbRow&amp;quot;: &amp;quot;pending|01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e|01910000-0000-7000-8000-000000000301|1000.00|01910000-0000-7000-8000-000000000401|1000.00|1000.00|01910000-0000-7000-8000-00000000081a|effective&amp;quot;
+}</code></td></tr></tbody>
+      </table>
+      <div class="shots"><figure><a href="apply-03-admin-apply-success.png" target="_blank"><img src="apply-03-admin-apply-success.png" alt="evidence/b4-s2/apply-03-admin-apply-success.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-03-admin-apply-success.png</figcaption></figure></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;httpStatus&quot;: 200,
+  &quot;response&quot;: {
+    &quot;request_id&quot;: &quot;4c12c217-3b30-48ba-a83f-c8836dff3543&quot;,
+    &quot;code&quot;: &quot;OK&quot;,
+    &quot;message&quot;: &quot;成功&quot;,
+    &quot;status&quot;: &quot;success&quot;,
+    &quot;data&quot;: {
+      &quot;request_id&quot;: &quot;01a2b16b-d44d-71de-b487-68180cc0ece4&quot;,
+      &quot;reserved&quot;: &quot;1000.00&quot;
+    }
+  },
+  &quot;sqlRow&quot;: &quot;pending|01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e|01910000-0000-7000-8000-000000000301|1000.00|01910000-0000-7000-8000-000000000401|1000.00|1000.00|01910000-0000-7000-8000-00000000081a|effective&quot;,
+  &quot;destination&quot;: &quot;portal-apply-admin-72960005@example.com&quot;
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-ADMIN-409-RETRY · admin 超额提交返回真实 409 并展示可用/申请额度，表单保留且修正金额后可继续提交成功</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / API-06-012（06_012_INVOICE_LIMIT）</code> ｜ 执行时间：2026-12-26T08:16:03.905Z ～ 2026-12-26T08:16:04.703Z ｜ 断言通过：8/8</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>超额提交真实返回 HTTP 409 06_012_INVOICE_LIMIT</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 409,
+  &amp;quot;code&amp;quot;: &amp;quot;06_012_INVOICE_LIMIT&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>2</td><td>错误视图 kind=limit</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;errKind&amp;quot;: &amp;quot;limit&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>3</td><td>额度不足明细精确展示 line_id、available 与 requested</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;liLineId&amp;quot;: &amp;quot;01910000-0000-7000-8000-00000000081b&amp;quot;,
+  &amp;quot;liAvail&amp;quot;: &amp;quot;5400.00&amp;quot;,
+  &amp;quot;expectedAvail&amp;quot;: &amp;quot;5400.00&amp;quot;,
+  &amp;quot;liReq&amp;quot;: &amp;quot;99999999.00&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>4</td><td>409 后表单行与金额保留不清空，便于用户修正</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>5</td><td>409 不触发无主体或无权限伪装</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>409 超额申请未产生 fin_bill_request 记录（未超占额度）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;count&amp;quot;: &amp;quot;0&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>7</td><td>修正金额后重新提交返回 HTTP 200 成功</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 200,
+  &amp;quot;code&amp;quot;: &amp;quot;OK&amp;quot;,
+  &amp;quot;body&amp;quot;: {
+    &amp;quot;request_id&amp;quot;: &amp;quot;9de4877e-3f42-4e35-aa66-d33bbe1ff739&amp;quot;,
+    &amp;quot;code&amp;quot;: &amp;quot;OK&amp;quot;,
+    &amp;quot;message&amp;quot;: &amp;quot;成功&amp;quot;,
+    &amp;quot;status&amp;quot;: &amp;quot;success&amp;quot;,
+    &amp;quot;data&amp;quot;: {
+      &amp;quot;request_id&amp;quot;: &amp;quot;01a2b16b-d796-7173-b24d-26d92ba9013f&amp;quot;,
+      &amp;quot;reserved&amp;quot;: &amp;quot;200.00&amp;quot;
+    }
+  }
+}</code></td></tr><tr class="ok-row"><td>8</td><td>修正后 200.00 申请落库 pending 且占用额度 200.00</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;row2&amp;quot;: &amp;quot;pending|200.00|200.00|01910000-0000-7000-8000-00000000081b&amp;quot;
+}</code></td></tr></tbody>
+      </table>
+      <div class="shots"><figure><a href="apply-04-admin-limit-409.png" target="_blank"><img src="apply-04-admin-limit-409.png" alt="evidence/b4-s2/apply-04-admin-limit-409.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-04-admin-limit-409.png</figcaption></figure><figure><a href="apply-05-admin-limit-retry-success.png" target="_blank"><img src="apply-05-admin-limit-retry-success.png" alt="evidence/b4-s2/apply-05-admin-limit-retry-success.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-05-admin-limit-retry-success.png</figcaption></figure></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;availableBefore&quot;: &quot;5400.00&quot;,
+  &quot;http409&quot;: {
+    &quot;status&quot;: 409,
+    &quot;body&quot;: {
+      &quot;code&quot;: &quot;06_012_INVOICE_LIMIT&quot;,
+      &quot;message&quot;: &quot;开票额度不足&quot;,
+      &quot;data&quot;: null,
+      &quot;errors&quot;: [
+        {
+          &quot;field&quot;: &quot;items.line_id&quot;,
+          &quot;row&quot;: 1,
+          &quot;code&quot;: &quot;06_012_INVOICE_LIMIT&quot;,
+          &quot;message&quot;: &quot;line_id=01910000-0000-7000-8000-00000000081b available=5400.00 requested=99999999.00&quot;
+        }
+      ],
+      &quot;request_id&quot;: &quot;6b607a66-976f-478c-b9f4-301ee8443872&quot;
+    }
+  },
+  &quot;retryHttp&quot;: {
+    &quot;status&quot;: 200,
+    &quot;body&quot;: {
+      &quot;request_id&quot;: &quot;9de4877e-3f42-4e35-aa66-d33bbe1ff739&quot;,
+      &quot;code&quot;: &quot;OK&quot;,
+      &quot;message&quot;: &quot;成功&quot;,
+      &quot;status&quot;: &quot;success&quot;,
+      &quot;data&quot;: {
+        &quot;request_id&quot;: &quot;01a2b16b-d796-7173-b24d-26d92ba9013f&quot;,
+        &quot;reserved&quot;: &quot;200.00&quot;
+      }
+    }
+  }
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-PLAIN-403 · 普通成员（member_role=member）真实 403：明确无权限提示，绝不伪装成无主体/未披露降级</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / API-06-012 / TBD-88 A</code> ｜ 执行时间：2026-12-26T08:16:04.705Z ～ 2026-12-26T08:16:05.668Z ｜ 断言通过：15/15</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>直连后端探针：普通成员提交 012 返回 403 FORBIDDEN「未授予该客户财务权限」</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 403,
+  &amp;quot;body&amp;quot;: {
+    &amp;quot;request_id&amp;quot;: &amp;quot;01a2b16b-cd04-7765-8420-23b4fbdcbac5&amp;quot;,
+    &amp;quot;code&amp;quot;: &amp;quot;FORBIDDEN&amp;quot;,
+    &amp;quot;message&amp;quot;: &amp;quot;未授予该客户财务权限&amp;quot;,
+    &amp;quot;status&amp;quot;: &amp;quot;failed&amp;quot;,
+    &amp;quot;data&amp;quot;: null
+  }
+}</code></td></tr><tr class="ok-row"><td>2</td><td>BFF 探针：Nuxt BFF 原样透传上游 403 与原因（不改写为降级或 200）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 403,
+  &amp;quot;body&amp;quot;: {
+    &amp;quot;code&amp;quot;: &amp;quot;FORBIDDEN&amp;quot;,
+    &amp;quot;message&amp;quot;: &amp;quot;未授予该客户财务权限&amp;quot;,
+    &amp;quot;data&amp;quot;: null,
+    &amp;quot;request_id&amp;quot;: &amp;quot;37c7d3ae-0134-474c-b420-188dac0e28ce&amp;quot;
+  }
+}</code></td></tr><tr class="ok-row"><td>3</td><td>直连与 BFF 探针均被拒绝，SQL 核验落库条数为 0</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;count&amp;quot;: &amp;quot;0&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>4</td><td>普通成员有金额披露时同样可见主体 entity_id（与普通成员可读合同一致）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;entityVal&amp;quot;: &amp;quot;01a2b0e5-e2ab-7b5f-acdf-cf5faaea2f6e&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>5</td><td>普通成员不出现“暂无可开票主体”降级伪装</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>普通成员填好真实披露标的后提交按钮可点击（不由前端伪造权限，交由后端裁决）</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>7</td><td>提交前不误报无权限</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>8</td><td>浏览器内普通成员提交 012 真实返回 HTTP 403 FORBIDDEN</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;status&amp;quot;: 403,
+  &amp;quot;code&amp;quot;: &amp;quot;FORBIDDEN&amp;quot;,
+  &amp;quot;message&amp;quot;: &amp;quot;未授予该客户财务权限&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>9</td><td>页面展示醒目“无权限提示：当前账号无开票申请权限”横幅</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;bannerText&amp;quot;: &amp;quot;无权限提示：当前账号无开票申请权限&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>10</td><td>提示说明后端原因（未授予该客户财务权限）、TBD-88 A 规则与 fin_bill_request:portal_create 授权路径</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;errText&amp;quot;: &amp;quot;无权限提示：当前账号无开票申请权限当前账号无开票申请权限未授予该客户财务权限按客户财务四层准入（TBD-88 A），普通成员（member_role=member）须由企业管理员授予 fin_bill_request:portal_create 权限后方可申请开票；企业管理员（admin）默认具备申请资格。本次未占用任何额度，也不会伪装成合同主体或明细降级。&amp;quot;
+}</code></td></tr><tr class="ok-row"><td>11</td><td>403 后绝不伪装成“暂无可开票主体”降级</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>12</td><td>403 后绝不伪装成“未获得明细查看授权”降级</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>13</td><td>403 后绝不显示虚假成功</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>14</td><td>403 后表单保留已填内容供参考，不静默重置</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>15</td><td>SQL 核验普通成员浏览器提交后未占用任何额度（落库 0 条）</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;count&amp;quot;: &amp;quot;0&amp;quot;
+}</code></td></tr></tbody>
+      </table>
+      <div class="shots"><figure><a href="apply-06-plain-before-submit.png" target="_blank"><img src="apply-06-plain-before-submit.png" alt="evidence/b4-s2/apply-06-plain-before-submit.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-06-plain-before-submit.png</figcaption></figure><figure><a href="apply-07-plain-403-forbidden-no-degrade.png" target="_blank"><img src="apply-07-plain-403-forbidden-no-degrade.png" alt="evidence/b4-s2/apply-07-plain-403-forbidden-no-degrade.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-07-plain-403-forbidden-no-degrade.png</figcaption></figure></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;browserHttp&quot;: {
+    &quot;status&quot;: 403,
+    &quot;body&quot;: {
+      &quot;code&quot;: &quot;FORBIDDEN&quot;,
+      &quot;message&quot;: &quot;未授予该客户财务权限&quot;,
+      &quot;data&quot;: null,
+      &quot;request_id&quot;: &quot;8dd5ce67-f437-4f51-a751-492ccf13fe04&quot;
+    }
+  },
+  &quot;destination&quot;: &quot;portal-apply-plain-72960005@example.com&quot;
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-NARROW-DEGRADE · 收窄披露（仅标题/版本）时保持降级禁用，不泄露 entity_id/lines、不显示无权限误判</h3>
+      <p class="muted">需求/契约依据：<code>UI-06-11 / D-023 field_modes 与披露范围</code> ｜ 执行时间：2026-12-26T08:16:05.670Z ～ 2026-12-26T08:16:06.236Z ｜ 断言通过：7/7</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>显示“暂无可开票合同主体”披露范围提示</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>2</td><td>降级态提交按钮存在且 disabled=true</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;submitCount&amp;quot;: 1,
+  &amp;quot;submitDisabled&amp;quot;: true
+}</code></td></tr><tr class="ok-row"><td>3</td><td>降级态不渲染申请表单（不存在手输 entity_id 或 line_id 的输入框）</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>4</td><td>披露收窄不显示 403 无权限错误（区分“未披露”与“财务准入拒绝”）</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>5</td><td>申请区 DOM 不含 entity_id 值、未披露标的 line_id 或其他合同编号</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>浏览器真实请求 /api/portal/contracts 返回 200</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>7</td><td>门户合同列表响应仅 1 条窄披露合同且不含 entity_id / lines 键</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;keys&amp;quot;: [
+    &amp;quot;contract_no&amp;quot;,
+    &amp;quot;id&amp;quot;,
+    &amp;quot;title&amp;quot;
+  ]
+}</code></td></tr></tbody>
+      </table>
+      <div class="shots"><figure><a href="apply-08-narrow-disclosure-degraded-disabled.png" target="_blank"><img src="apply-08-narrow-disclosure-degraded-disabled.png" alt="evidence/b4-s2/apply-08-narrow-disclosure-degraded-disabled.png" loading="lazy"></a><figcaption>evidence/b4-s2/apply-08-narrow-disclosure-degraded-disabled.png</figcaption></figure></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;contractsListItems&quot;: [
+    {
+      &quot;contract_no&quot;: &quot;HT-B4S2-NARROW-A&quot;,
+      &quot;id&quot;: &quot;01910000-0000-7000-8000-00000000060b&quot;,
+      &quot;title&quot;: &quot;华东云智-仅标题版本窄披露合同&quot;
+    }
+  ]
+}</pre></details>
+    </section>
+    <section class="card step-card">
+      <h3><span class="badge ok">PASS</span> AP-SECURITY · 门户全程未调用员工端接口、BFF 响应均带 no-store、网络与 DOM 不含 CSRF/会话令牌泄露</h3>
+      <p class="muted">需求/契约依据：<code>AGENTS §5 / UI-06-11</code> ｜ 执行时间：2026-12-26T08:16:06.237Z ～ 2026-12-26T08:16:06.239Z ｜ 断言通过：6/6</p>
+      <table>
+        <thead><tr><th style="width:48px">#</th><th>断言项</th><th style="width:72px">结果</th><th style="width:36%">实测值/期望值摘要</th></tr></thead>
+        <tbody><tr class="ok-row"><td>1</td><td>全部浏览器上下文 0 次调用员工端 /staff/ 接口</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;staffCount&amp;quot;: 0
+}</code></td></tr><tr class="ok-row"><td>2</td><td>所有带 Cache-Control 的 /api/portal/* 响应均含 no-store</td><td><span class="badge ok">通过</span></td><td><code>{
+  &amp;quot;checked&amp;quot;: 26,
+  &amp;quot;bad&amp;quot;: 0
+}</code></td></tr><tr class="ok-row"><td>3</td><td>浏览器真实产生 admin 200 成功请求</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>4</td><td>浏览器真实产生普通成员 403 拒绝请求</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>5</td><td>浏览器真实产生 admin 409 超额拒绝请求</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr><tr class="ok-row"><td>6</td><td>020 已交付票据响应不泄露 net/tax/approval_id/entity_id 字段</td><td><span class="badge ok">通过</span></td><td><code></code></td></tr></tbody>
+      </table>
+      <div class="shots"></div>
+      <details><summary>查看本步骤完整实测证据 JSON</summary><pre>{
+  &quot;applyPostSummary&quot;: [
+    {
+      &quot;seq&quot;: 11,
+      &quot;persona&quot;: &quot;cust_a_admin&quot;,
+      &quot;status&quot;: 200,
+      &quot;code&quot;: &quot;OK&quot;
+    },
+    {
+      &quot;seq&quot;: 12,
+      &quot;persona&quot;: &quot;cust_a_admin&quot;,
+      &quot;status&quot;: 409,
+      &quot;code&quot;: &quot;06_012_INVOICE_LIMIT&quot;
+    },
+    {
+      &quot;seq&quot;: 13,
+      &quot;persona&quot;: &quot;cust_a_admin&quot;,
+      &quot;status&quot;: 200,
+      &quot;code&quot;: &quot;OK&quot;
+    },
+    {
+      &quot;seq&quot;: 22,
+      &quot;persona&quot;: &quot;cust_a_plain&quot;,
+      &quot;status&quot;: 403,
+      &quot;code&quot;: &quot;FORBIDDEN&quot;
+    }
+  ]
+}</pre></details>
+    </section>
+
+  <h2>四、H5 窄视口（390 CSS px）适配检查</h2>
+  <section class="card">
+    <p>视口宽度 <code>390</code> CSS px 下实测 <code>window.innerWidth=390</code>、<code>document.documentElement.scrollWidth=390</code>，<strong>无横向溢出（True）</strong>。修复点：为表单网格项补 <code>min-width: 0</code>、为 <code>select/input</code> 补 <code>width: 100%; min-width: 0</code>，避免长标的选项文本把网格轨道撑宽。</p>
+    <div class="shots" style="max-width:460px">
+      <figure><a href="apply-09-h5-admin-apply-form.png" target="_blank"><img src="apply-09-h5-admin-apply-form.png" alt="H5 窄视口截图"></a><figcaption>evidence/b4-s2/apply-09-h5-admin-apply-form.png</figcaption></figure>
+    </div>
+  </section>
+
+  <h2>五、安全与隔离核验汇总</h2>
+  <section class="card">
+    <ul class="gates">
+      <li>浏览器全部上下文（admin、普通成员、窄披露 admin）<strong>0 次请求员工端 <code>/staff/</code> 接口</strong>。</li>
+      <li>登录区页面 SSR 仅输出静态壳（<code>portal-invoices-ssr-shell</code>），SSR HTML 不含 <code>entity_id</code>、<code>line_id</code> 私有值；响应 <code>Cache-Control</code> 含 <code>no-store</code>，带 <code>robots: noindex,nofollow,noarchive</code>；未登录访问由服务端 302 拦截。</li>
+      <li>所有带 <code>Cache-Control</code> 的 <code>/api/portal/*</code> 浏览器响应均为 <code>no-store</code>。</li>
+      <li><code>API-06-020</code> 已交付票据 BFF 响应严格白名单 6 字段，不泄露 <code>net/tax/approval_id/entity_id</code>。</li>
+      <li>网络日志与证据文件不记录 Cookie、CSRF Token 或会话凭据（<code>/csrf</code>、<code>/auth/</code> 响应体已脱敏剔除）。</li>
+      <li>普通成员 403 后未产生任何 <code>fin_bill_request</code> 落库（SQL count=0），页面显示「无权限提示：当前账号无开票申请权限」+ 后端原文「未授予该客户财务权限」+ TBD-88 A 授权指引（<code>fin_bill_request:portal_create</code>），不显示「暂无主体」「无明细授权」降级或成功伪装。</li>
+    </ul>
+  </section>
+</div>
+</body>
+</html>

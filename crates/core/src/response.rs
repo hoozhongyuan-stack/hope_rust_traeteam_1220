@@ -1,4 +1,5 @@
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::{ApiError, FieldError};
 
@@ -22,6 +23,8 @@ pub struct ErrorEnvelope {
     pub data: Option<()>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<FieldError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,5 +81,6 @@ pub fn error_envelope(request_id: impl Into<String>, err: &ApiError) -> ErrorEnv
         status: "failed",
         data: None,
         errors: err.errors.clone(),
+        details: err.details.as_deref().cloned(),
     }
 }

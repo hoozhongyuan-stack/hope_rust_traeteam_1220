@@ -1,0 +1,1271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex,nofollow,noarchive" />
+<title>B4-S2 退款与开票 真实 API 走查证据报告（UI-06-07 / UI-06-08 / UI-06-11）</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; background: #f6f8fb; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.65; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 28px 24px 64px; }
+  header.hero { background: linear-gradient(135deg, #0f3d91, #1d4ed8); color: #fff; border-radius: 14px; padding: 28px 32px; margin-bottom: 24px; }
+  header.hero h1 { margin: 0 0 8px; font-size: 26px; }
+  header.hero p { margin: 6px 0 0; opacity: .95; }
+  .hero-badges { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 10px; }
+  .hero-badges span { background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.35); padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  section { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 22px 26px; margin-bottom: 22px; }
+  h2 { margin: 0 0 14px; font-size: 20px; color: #1e3a8a; border-bottom: 2px solid #e0e7ff; padding-bottom: 8px; }
+  h3 { margin: 0; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 8px 0 12px; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 600; }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; word-break: break-all; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .badge.pass { background: #dcfce7; color: #166534; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(540px, 1fr)); gap: 18px; }
+  .gal-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; background: #fbfdff; }
+  .gal-item h4 { margin: 0 0 8px; font-size: 14px; }
+  .gal-item img { width: 100%; max-height: 480px; object-fit: contain; background: #f8fafc; border: 1px solid #eef2f7; border-radius: 6px; cursor: zoom-in; }
+  .gal-item a { font-size: 12px; color: #2563eb; }
+  .step-card { border: 1px solid #e2e8f0; border-left: 4px solid #16a34a; border-radius: 10px; padding: 14px 18px; margin-bottom: 14px; background: #fff; }
+  .step-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .step-id { background: #1d4ed8; color: #fff; font-weight: 700; border-radius: 6px; padding: 2px 10px; font-size: 13px; }
+  .step-meta { color: #475569; font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 18px; margin: 6px 0; }
+  .shot-links { margin: 6px 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .shot-links a { font-size: 12px; background: #eff6ff; color: #1d4ed8; padding: 3px 8px; border-radius: 5px; text-decoration: none; border: 1px solid #dbeafe; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 12px; max-height: 480px; overflow-y: auto; }
+  ul.tight li { margin-bottom: 8px; }
+  .note { color: #64748b; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <h1>B4-S2「退款与开票」真实 API 浏览器走查证据报告</h1>
+    <p>需求依据：PRODUCT.md §11 · TECH.md §19 · REQ-06 ｜ 页面：UI-06-07（/finance/refunds）、UI-06-08（/finance/invoices）、UI-06-11（/portal/invoices）</p>
+    <div class="hero-badges">
+      <span>22 / 22 步骤全部 PASS</span>
+      <span>0 处 page.route mock（全真实 hope-api + PostgreSQL 18）</span>
+      <span>862 条浏览器内 API 请求留痕</span>
+      <span>67 张截图全部归档</span>
+      <span>分支 b4/frontend-s2</span>
+    </div>
+  </header>
+
+  <section>
+    <h2>一、结论与版本锚点</h2>
+    <p>结论：退款（申请冻结、自审守卫、审批单绑定、<code>result=unknown</code> 同 attempt 核实/异 attempt 409 防重付、三类缺要素 422 字段标红、取消解冻、失败重办、审计展示）、开票（申请池审批/驳回/撤销释放预留、正票开具价税校验、未开齐守卫、红冲额度校验、<code>sm0619-1-a08</code> 作废红票恢复原票占用、交付与门户联动）、客户中心发票页（SSR 壳与隐私头、契约 6 字段、BigInt 含税合计、跨客户/跨合同/普通成员越权不泄露）均已在本机隔离 PostgreSQL 18 + 真实 hope-api 上实测通过。</p>
+    <table>
+      <tr><th>项</th><th>值</th></tr>
+      <tr><td>作业分支</td><td><code>b4/frontend-s2</code>（基线 origin/b4/backend-s2 <code>d1c329f</code>）</td></tr>
+      <tr><td>被测后端基线提交</td><td><code>d1c329fbfb28741b57f149ed6db311947343b97b</code>（hope-api 二进制直接编译自该提交，未修改 Rust 代码）</td></tr>
+      <tr><td>前端源码提交</td><td>admin-web <code>f2c80eb</code>；web <code>2bb83bc</code>（证据提交为包含本文件的最新提交，走查时执行的就是这两份源码）</td></tr>
+      <tr><td>生成报告前 HEAD（源码 HEAD）</td><td><code>2bb83bc24686723f6c8d2b3b1f17e6611416acd7</code>（短哈希 <code>2bb83bc</code>）</td></tr>
+      <tr><td>运行环境</td><td>Node 24.24.0、Chrome（/opt/google/chrome/chrome，Playwright 驱动、隔离 BrowserContext）、PostgreSQL 18（库 hope_b4s2，运行账号 hope_runtime 无 DDL 权限）、Nitro 生产构建产物端口 13192、admin-web Vite 端口 15192、hope-api 端口 18791</td></tr>
+      <tr><td>未执行事项</td><td>未合并 main、未打 tag、未部署、未触生产；未做 S3 对账/账单页；未做导出、附件上传/下载、线下回签</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>二、派工指定四条必测关键链路核对</h2>
+    <table>
+      <tr><th>必测链路</th><th>结论</th><th>步骤</th><th>实测证据摘要</th></tr>
+      <tr><td><strong>退款防重付（同 attempt 幂等、unknown 锁定提示、终态不可再付）</strong></td><td><span class="badge pass">PASS</span></td><td><code>r04</code> <code>r05</code> <code>r07</code></td><td>result=unknown 后 refund 进入 checking、banner 提示核实完成前禁止重付；同 attempt unknown→unknown 返回原 payment_id 且 fin_refund_payment 仅 1 行；核实成功转 success 后另起 attempt=2 再付被服务端 409 拒绝。</td></tr>
+<tr><td><strong>异 attempt 拒绝（真实 409 与专属横幅）</strong></td><td><span class="badge pass">PASS</span></td><td><code>r06</code></td><td>解锁 attempt 改为 99 提交返回 HTTP 409 06_011_PAYMENT_BUSY，页面显示 unknown-lock-409-banner 与 fin-error-alert，一键恢复 attempt=1，库中付款行数仍为 1。</td></tr>
+<tr><td><strong>红冲恢复原票占用</strong></td><td><span class="badge pass">PASS</span></td><td><code>inv07</code> <code>inv08</code> <code>p02</code> <code>p03</code></td><td>部分红冲 5000（-4424.78/-575.22/-5000.00）后原票 partial、对照表已冲 5000/剩余 7000；sm0619-1-a08 作废红票后红票变 void（gross 仍为 -5000.00、void_at 非空），原票恢复 valid（row_version 3→4），对照表占用归零；门户同步经历 有效(合计20000) → 部分红冲+红票负值(合计15000) → 作废红票隐藏且原票恢复有效(合计20000)。</td></tr>
+<tr><td><strong>门户越权不泄露</strong></td><td><span class="badge pass">PASS</span></td><td><code>p01</code> <code>p04</code></td><td>客户 B 登录只见 INV-B4S2-B001，DOM 不含客户 A 发票号、id、binding_id；客户 A 指定客户 B contract_id 触发 422 06_020_BUYER，UI 与 HTTP（直连后端和 BFF）均无 A 票据信息且带 no-store；普通成员 cust_a_plain 服务端与 BFF 均 403，UI 显示 forbidden 错误且 0 张卡片；员工 Cookie / 无 Cookie 分别被 BFF 403 / 401 拒绝，员工或匿名访问 SSR 页面 302 跳登录。</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>三、提交前质量门禁（本地真实执行）</h2>
+    <table>
+      <tr><th>工作区</th><th>typecheck</th><th>单元测试</th><th>覆盖率</th><th>build / CI 文档</th></tr>
+      <tr><td>apps/admin-web</td><td>通过（vue-tsc 退出码 0）</td><td>40 个测试文件 / 322 个用例全部通过</td><td>整体 lines 99.63%（branches 92.18%、funcs 99.67%），apiFinanceS2.ts lines 100%（门槛 ≥80%）</td><td>pnpm build 通过（退出码 0）</td></tr>
+      <tr><td>apps/web</td><td>通过（nuxi typecheck 退出码 0）</td><td>22 个测试文件 / 215 个用例全部通过</td><td>整体 lines 89.46%（branches 81.71%、funcs 89.47%）（门槛 ≥80%）</td><td>pnpm build 通过（退出码 0），走查使用最新构建重启 Nitro 实测</td></tr>
+      <tr><td>文档与基线</td><td colspan="3">python3 scripts/ci/check_docs.py 通过；docs/requirements SHA256SUMS.txt 全部 OK（13 份需求原文未改动）</td><td>S1 MODULE6_PAGES / FIN_RESOURCE_SPECS 条目未改</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>四、核心证据截图画廊（点击看原图）</h2>
+    <p class="note">以下精选 14 张关键画面内嵌展示；全部 67 张原始 PNG 均存放于本目录，并在第五节对应步骤卡片中逐一列出链接。</p>
+    <div class="gallery">
+      
+      <div class="gal-item">
+        <h4>[r01] 退款申请后认领冻结（BigInt 可用 97000.00）</h4>
+        <a href="r01b-refund-pending-frozen-freeze-panel.png" target="_blank" rel="noopener"><img src="r01b-refund-pending-frozen-freeze-panel.png" alt="退款申请后认领冻结（BigInt 可用 97000.00）" /></a>
+        <div><a href="r01b-refund-pending-frozen-freeze-panel.png" target="_blank" rel="noopener">r01b-refund-pending-frozen-freeze-panel.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[r02] 申请人自审被真实拒绝 409 06_027_GUARD（且审计留痕 deny）</h4>
+        <a href="r02b-self-approve-409-06_027_GUARD-alert.png" target="_blank" rel="noopener"><img src="r02b-self-approve-409-06_027_GUARD-alert.png" alt="申请人自审被真实拒绝 409 06_027_GUARD（且审计留痕 deny）" /></a>
+        <div><a href="r02b-self-approve-409-06_027_GUARD-alert.png" target="_blank" rel="noopener">r02b-self-approve-409-06_027_GUARD-alert.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[r06] 异 attempt 改号 99 触发真实 409 06_011_PAYMENT_BUSY 防重付横幅与错误码</h4>
+        <a href="r06a-other-attempt-409-lock-banner-and-error.png" target="_blank" rel="noopener"><img src="r06a-other-attempt-409-lock-banner-and-error.png" alt="异 attempt 改号 99 触发真实 409 06_011_PAYMENT_BUSY 防重付横幅与错误码" /></a>
+        <div><a href="r06a-other-attempt-409-lock-banner-and-error.png" target="_blank" rel="noopener">r06a-other-attempt-409-lock-banner-and-error.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[r07] 缺 paid_at 要素 422 06_011_PAYMENT_PROOF 字段级标红</h4>
+        <a href="r07a-422-missing-paid-at-field-is-error.png" target="_blank" rel="noopener"><img src="r07a-422-missing-paid-at-field-is-error.png" alt="缺 paid_at 要素 422 06_011_PAYMENT_PROOF 字段级标红" /></a>
+        <div><a href="r07a-422-missing-paid-at-field-is-error.png" target="_blank" rel="noopener">r07a-422-missing-paid-at-field-is-error.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[r07] 核实成功退款变「已退款」、冻结归零转实退、可用余额 BigInt 计算</h4>
+        <a href="r07d-verify-success-refunded-freeze-settled.png" target="_blank" rel="noopener"><img src="r07d-verify-success-refunded-freeze-settled.png" alt="核实成功退款变「已退款」、冻结归零转实退、可用余额 BigInt 计算" /></a>
+        <div><a href="r07d-verify-success-refunded-freeze-settled.png" target="_blank" rel="noopener">r07d-verify-success-refunded-freeze-settled.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[inv02] 价税不等触发真实 409 06_013_TAX_SUM 提示与预检差异</h4>
+        <a href="inv02b-tax-sum-409-error-precheck-server-issues.png" target="_blank" rel="noopener"><img src="inv02b-tax-sum-409-error-precheck-server-issues.png" alt="价税不等触发真实 409 06_013_TAX_SUM 提示与预检差异" /></a>
+        <div><a href="inv02b-tax-sum-409-error-precheck-server-issues.png" target="_blank" rel="noopener">inv02b-tax-sum-409-error-precheck-server-issues.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[inv03] 未开齐提前确认 a02 触发真实 409 06_032_GUARD</h4>
+        <a href="inv03a-a02-early-confirm-409-06_032_GUARD.png" target="_blank" rel="noopener"><img src="inv03a-a02-early-confirm-409-06_032_GUARD.png" alt="未开齐提前确认 a02 触发真实 409 06_032_GUARD" /></a>
+        <div><a href="inv03a-a02-early-confirm-409-06_032_GUARD.png" target="_blank" rel="noopener">inv03a-a02-early-confirm-409-06_032_GUARD.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[inv07] 红冲超额触发真实 422 06_013_RED_EXCESS 错误与预检提示</h4>
+        <a href="inv07d-red-excess-422-server-error-precheck.png" target="_blank" rel="noopener"><img src="inv07d-red-excess-422-server-error-precheck.png" alt="红冲超额触发真实 422 06_013_RED_EXCESS 错误与预检提示" /></a>
+        <div><a href="inv07d-red-excess-422-server-error-precheck.png" target="_blank" rel="noopener">inv07d-red-excess-422-server-error-precheck.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[inv08] 作废红票恢复原票占用成功（partial→valid、row_version 对照）</h4>
+        <a href="inv08c-red-restore-result-alert-closeup.png" target="_blank" rel="noopener"><img src="inv08c-red-restore-result-alert-closeup.png" alt="作废红票恢复原票占用成功（partial→valid、row_version 对照）" /></a>
+        <div><a href="inv08c-red-restore-result-alert-closeup.png" target="_blank" rel="noopener">inv08c-red-restore-result-alert-closeup.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[inv08] 作废后红票 void 而原票恢复有效、票据表真实刷新</h4>
+        <a href="inv08e-invoice-table-after-void-red-void-orig-valid.png" target="_blank" rel="noopener"><img src="inv08e-invoice-table-after-void-red-void-orig-valid.png" alt="作废后红票 void 而原票恢复有效、票据表真实刷新" /></a>
+        <div><a href="inv08e-invoice-table-after-void-red-void-orig-valid.png" target="_blank" rel="noopener">inv08e-invoice-table-after-void-red-void-orig-valid.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[p03] 门户作废红票隐藏、原票恢复有效、含税合计恢复 20000.00</h4>
+        <a href="p03-portal-after-void-restore-closed-loop.png" target="_blank" rel="noopener"><img src="p03-portal-after-void-restore-closed-loop.png" alt="门户作废红票隐藏、原票恢复有效、含税合计恢复 20000.00" /></a>
+        <div><a href="p03-portal-after-void-restore-closed-loop.png" target="_blank" rel="noopener">p03-portal-after-void-restore-closed-loop.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[p01] 客户 A 指定客户 B 合同 422 06_020_BUYER 页面 forbidden 不泄露</h4>
+        <a href="p01b-portal-cust-a-other-contract-422-forbidden-ui.png" target="_blank" rel="noopener"><img src="p01b-portal-cust-a-other-contract-422-forbidden-ui.png" alt="客户 A 指定客户 B 合同 422 06_020_BUYER 页面 forbidden 不泄露" /></a>
+        <div><a href="p01b-portal-cust-a-other-contract-422-forbidden-ui.png" target="_blank" rel="noopener">p01b-portal-cust-a-other-contract-422-forbidden-ui.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[p04] 客户 B 门户仅见自己的 INV-B4S2-B001（跨客户完全隔离）</h4>
+        <a href="p04a-portal-cust-b-isolated-own-invoice-only.png" target="_blank" rel="noopener"><img src="p04a-portal-cust-b-isolated-own-invoice-only.png" alt="客户 B 门户仅见自己的 INV-B4S2-B001（跨客户完全隔离）" /></a>
+        <div><a href="p04a-portal-cust-b-isolated-own-invoice-only.png" target="_blank" rel="noopener">p04a-portal-cust-b-isolated-own-invoice-only.png</a></div>
+      </div>
+
+      <div class="gal-item">
+        <h4>[p04] 客户 A 普通成员无 iam_rule：403 错误视图、0 张卡片不泄露</h4>
+        <a href="p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png" target="_blank" rel="noopener"><img src="p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png" alt="客户 A 普通成员无 iam_rule：403 错误视图、0 张卡片不泄露" /></a>
+        <div><a href="p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png" target="_blank" rel="noopener">p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>五、22 个走查步骤明细与全部截图索引</h2>
+    
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r01</span>
+      <h3>后台申请退款（BigInt 分冻结与可用余额计算）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：5838 ms</span>
+      <span>需求/契约：UI-06-07 · REQ-06 · API-06-010 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r01a-refund-apply-dialog-filled.png" target="_blank" rel="noopener">r01a-refund-apply-dialog-filled.png</a> <a href="r01b-refund-pending-frozen-freeze-panel.png" target="_blank" rel="noopener">r01b-refund-pending-frozen-freeze-panel.png</a> <a href="r01c-refund-freeze-panel-closeup.png" target="_blank" rel="noopener">r01c-refund-freeze-panel-closeup.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r01&quot;,
+  &quot;title&quot;: &quot;后台申请退款（BigInt 分冻结与可用余额计算）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;REQ-06&quot;,
+    &quot;API-06-010&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:06.091Z&quot;,
+  &quot;durationMs&quot;: 5838,
+  &quot;shots&quot;: [
+    &quot;r01a-refund-apply-dialog-filled.png&quot;,
+    &quot;r01b-refund-pending-frozen-freeze-panel.png&quot;,
+    &quot;r01c-refund-freeze-panel-closeup.png&quot;
+  ],
+  &quot;createdRefundId&quot;: &quot;01a2b121-c1e2-75b1-8c2a-abf400238c57&quot;,
+  &quot;claimFrozen&quot;: &quot;3000.00&quot;,
+  &quot;claimAvailable&quot;: &quot;97000.00&quot;,
+  &quot;freezeSummary&quot;: &quot;预收冻结与解冻勾稽（fin_claim.frozen / refunded）\n预收冻结占用中：本单在 待批准 状态下占用认领冻结额；取消并解冻（a06/a07/a08）释放。\n本单当前占用认领冻结额（本单口径）\n¥3,000.00\n认领单当前：总额 ¥100,000.00 · 已核销 ¥0.00 · 已退 ¥0.00 · 冻结中 ¥3,000.00 · 剩余可用（BigInt 分精确计算） 97000.00\n勾稽关系：剩余可用 = 认领总额 − 已核销 allocated − 已退 refunded − 冻结 frozen（单位：元）&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r02</span>
+      <h3>退款自审守卫（申请人本人批准 → 真实 409 06_027_GUARD 且不消费审批）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：3211 ms</span>
+      <span>需求/契约：UI-06-07 · REQ-06 · STATE sm0615-1 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r02a-self-approve-before-submit.png" target="_blank" rel="noopener">r02a-self-approve-before-submit.png</a> <a href="r02b-self-approve-409-06_027_GUARD-alert.png" target="_blank" rel="noopener">r02b-self-approve-409-06_027_GUARD-alert.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r02&quot;,
+  &quot;title&quot;: &quot;退款自审守卫（申请人本人批准 → 真实 409 06_027_GUARD 且不消费审批）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;REQ-06&quot;,
+    &quot;STATE sm0615-1&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:11.930Z&quot;,
+  &quot;durationMs&quot;: 3211,
+  &quot;shots&quot;: [
+    &quot;r02a-self-approve-before-submit.png&quot;,
+    &quot;r02b-self-approve-409-06_027_GUARD-alert.png&quot;
+  ],
+  &quot;httpStatus&quot;: 409,
+  &quot;code&quot;: &quot;06_027_GUARD&quot;,
+  &quot;message&quot;: &quot;退款申请人不得自审或自行批准&quot;,
+  &quot;requestId&quot;: &quot;2a4fa905-a7eb-4a17-8b72-b34668cfa89d&quot;,
+  &quot;alertText&quot;: &quot;动作执行失败：06_027_GUARD（HTTP 409） — 退款申请人不得自审或自行批准\n\n请求编号（request_id）：2a4fa905-a7eb-4a17-8b72-b34668cfa89d&quot;,
+  &quot;approvalConsumed&quot;: false
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r03</span>
+      <h3>退款审批 a01（角色按钮隔离、缺审批号客户端拦截、审批单绑定与 row_version 乐观锁）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_lead</span>
+      <span>耗时：10488 ms</span>
+      <span>需求/契约：UI-06-07 · REQ-06 · STATE sm0615-1-a01 · API-06-011 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r03a-lead-ready-pending-rbac-no-create-no-pay.png" target="_blank" rel="noopener">r03a-lead-ready-pending-rbac-no-create-no-pay.png</a> <a href="r03b-lead-missing-approval-client-blocked.png" target="_blank" rel="noopener">r03b-lead-missing-approval-client-blocked.png</a> <a href="r03c-lead-approval-binding-preview.png" target="_blank" rel="noopener">r03c-lead-approval-binding-preview.png</a> <a href="r03d-lead-approved-ready-approval-id-bound.png" target="_blank" rel="noopener">r03d-lead-approved-ready-approval-id-bound.png</a> <a href="r03e-lead-audit-403-notice-embedded-trail.png" target="_blank" rel="noopener">r03e-lead-audit-403-notice-embedded-trail.png</a> <a href="r03f-cashier-no-a01-has-pay-btn.png" target="_blank" rel="noopener">r03f-cashier-no-a01-has-pay-btn.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r03&quot;,
+  &quot;title&quot;: &quot;退款审批 a01（角色按钮隔离、缺审批号客户端拦截、审批单绑定与 row_version 乐观锁）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;REQ-06&quot;,
+    &quot;STATE sm0615-1-a01&quot;,
+    &quot;API-06-011&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_lead&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:15.142Z&quot;,
+  &quot;durationMs&quot;: 10488,
+  &quot;shots&quot;: [
+    &quot;r03a-lead-ready-pending-rbac-no-create-no-pay.png&quot;,
+    &quot;r03b-lead-missing-approval-client-blocked.png&quot;,
+    &quot;r03c-lead-approval-binding-preview.png&quot;,
+    &quot;r03d-lead-approved-ready-approval-id-bound.png&quot;,
+    &quot;r03e-lead-audit-403-notice-embedded-trail.png&quot;,
+    &quot;r03f-cashier-no-a01-has-pay-btn.png&quot;
+  ],
+  &quot;httpStatus&quot;: 200,
+  &quot;code&quot;: &quot;OK&quot;,
+  &quot;approvalId&quot;: &quot;01a2b121-eaa4-7682-8d2d-f2653bdfea3f&quot;,
+  &quot;dbRow&quot;: &quot;ready|01a2b121-eaa4-7682-8d2d-f2653bdfea3f|2&quot;,
+  &quot;clientBlockWithoutApproval&quot;: true,
+  &quot;cashierHasA01&quot;: false,
+  &quot;cashierHasPayBtn&quot;: true
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r04</span>
+      <h3>登记付款 result=unknown（进入付款核查、refund_unknown_banner 防重付横幅与冻结保持）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：3345 ms</span>
+      <span>需求/契约：UI-06-07 · API-06-011 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r04a-payment-register-unknown-form.png" target="_blank" rel="noopener">r04a-payment-register-unknown-form.png</a> <a href="r04b-unknown-banner-checking-freeze-detail.png" target="_blank" rel="noopener">r04b-unknown-banner-checking-freeze-detail.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r04&quot;,
+  &quot;title&quot;: &quot;登记付款 result=unknown（进入付款核查、refund_unknown_banner 防重付横幅与冻结保持）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;API-06-011&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:25.631Z&quot;,
+  &quot;durationMs&quot;: 3345,
+  &quot;shots&quot;: [
+    &quot;r04a-payment-register-unknown-form.png&quot;,
+    &quot;r04b-unknown-banner-checking-freeze-detail.png&quot;
+  ],
+  &quot;httpStatus&quot;: 200,
+  &quot;bannerText&quot;: &quot;存在未决付款尝试（attempt=1）：原流水核实完成前不能再次付款\n\n原流水核实完成前不能再次付款（当前 attempt=1，流水标识 TX-UNK-B4S2-0001，尝试状态 结果未知（防重付锁定））。请使用同一 attempt 提交核实结果；改用新 attempt 将被服务端拒绝（HTTP 409）。&quot;,
+  &quot;claimFrozenAndRefunded&quot;: &quot;3000.00|0.00&quot;,
+  &quot;paymentId&quot;: &quot;01a2b122-09ad-7257-8839-4a4882488953&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r05</span>
+      <h3>同 attempt 幂等核实（unknown→unknown 返回同一 payment_id 不新增行 + 核实弹窗 attempt 只读锁定）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：2582 ms</span>
+      <span>需求/契约：UI-06-07 · API-06-011 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r05a-verify-dialog-attempt-locked-notice.png" target="_blank" rel="noopener">r05a-verify-dialog-attempt-locked-notice.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r05&quot;,
+  &quot;title&quot;: &quot;同 attempt 幂等核实（unknown→unknown 返回同一 payment_id 不新增行 + 核实弹窗 attempt 只读锁定）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;API-06-011&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:28.977Z&quot;,
+  &quot;durationMs&quot;: 2582,
+  &quot;shots&quot;: [
+    &quot;r05a-verify-dialog-attempt-locked-notice.png&quot;
+  ],
+  &quot;apiReplayStatus&quot;: 200,
+  &quot;replayPaymentId&quot;: &quot;01a2b122-09ad-7257-8839-4a4882488953&quot;,
+  &quot;originalPaymentId&quot;: &quot;01a2b122-09ad-7257-8839-4a4882488953&quot;,
+  &quot;paymentRowsCount&quot;: &quot;1&quot;,
+  &quot;attemptReadonly&quot;: true,
+  &quot;noticeText&quot;: &quot;原流水核实完成前不能再次付款（当前 attempt=1，流水标识 TX-UNK-B4S2-0001，尝试状态 结果未知（防重付锁定））。请使用同一 attempt 提交核实结果；改用新 attempt 将被服务端拒绝（HTTP 409）。&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r06</span>
+      <h3>异 attempt 防重付拒绝（解锁改号 → 真实 409 06_011_PAYMENT_BUSY → unknown-lock-409-banner → 一键恢复原 attempt）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：2781 ms</span>
+      <span>需求/契约：UI-06-07 · API-06-011 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r06a-other-attempt-409-lock-banner-and-error.png" target="_blank" rel="noopener">r06a-other-attempt-409-lock-banner-and-error.png</a> <a href="r06b-unknown-lock-409-banner-closeup.png" target="_blank" rel="noopener">r06b-unknown-lock-409-banner-closeup.png</a> <a href="r06c-restored-attempt-1-banner-dismissed.png" target="_blank" rel="noopener">r06c-restored-attempt-1-banner-dismissed.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r06&quot;,
+  &quot;title&quot;: &quot;异 attempt 防重付拒绝（解锁改号 → 真实 409 06_011_PAYMENT_BUSY → unknown-lock-409-banner → 一键恢复原 attempt）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;API-06-011&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:31.559Z&quot;,
+  &quot;durationMs&quot;: 2781,
+  &quot;shots&quot;: [
+    &quot;r06a-other-attempt-409-lock-banner-and-error.png&quot;,
+    &quot;r06b-unknown-lock-409-banner-closeup.png&quot;,
+    &quot;r06c-restored-attempt-1-banner-dismissed.png&quot;
+  ],
+  &quot;httpStatus&quot;: 409,
+  &quot;code&quot;: &quot;06_011_PAYMENT_BUSY&quot;,
+  &quot;message&quot;: &quot;已有未决付款尝试，禁止重付&quot;,
+  &quot;requestId&quot;: &quot;c0ede989-2315-4ab0-afab-06f7dfbdddad&quot;,
+  &quot;lockBannerText&quot;: &quot;异 attempt 重付已被服务端拒绝（HTTP 409）\n\n恢复原流水 attempt=1 并核实&quot;,
+  &quot;serverErrorAlertText&quot;: &quot;付款登记返回：06_011_PAYMENT_BUSY（HTTP 409） — 已有未决付款尝试，禁止重付\n\n请求编号（request_id）：c0ede989-2315-4ab0-afab-06f7dfbdddad&quot;,
+  &quot;restoredAttempt&quot;: &quot;1&quot;,
+  &quot;dbAfterReject&quot;: &quot;checking|1&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r07</span>
+      <h3>缺要素 422 字段级标红（paid_at / proof_id / period_id 逐项真实 422）→ 补齐核实成功转 refunded → 终态再付 409</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：4469 ms</span>
+      <span>需求/契约：UI-06-07 · API-06-011 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r07a-422-missing-paid-at-field-is-error.png" target="_blank" rel="noopener">r07a-422-missing-paid-at-field-is-error.png</a> <a href="r07b-422-missing-proof-field-is-error.png" target="_blank" rel="noopener">r07b-422-missing-proof-field-is-error.png</a> <a href="r07c-422-missing-period-field-is-error.png" target="_blank" rel="noopener">r07c-422-missing-period-field-is-error.png</a> <a href="r07d-verify-success-refunded-freeze-settled.png" target="_blank" rel="noopener">r07d-verify-success-refunded-freeze-settled.png</a> <a href="r07e-audit-table-real-rows-fin-dual.png" target="_blank" rel="noopener">r07e-audit-table-real-rows-fin-dual.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r07&quot;,
+  &quot;title&quot;: &quot;缺要素 422 字段级标红（paid_at / proof_id / period_id 逐项真实 422）→ 补齐核实成功转 refunded → 终态再付 409&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;API-06-011&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:34.341Z&quot;,
+  &quot;durationMs&quot;: 4469,
+  &quot;shots&quot;: [
+    &quot;r07a-422-missing-paid-at-field-is-error.png&quot;,
+    &quot;r07b-422-missing-proof-field-is-error.png&quot;,
+    &quot;r07c-422-missing-period-field-is-error.png&quot;,
+    &quot;r07d-verify-success-refunded-freeze-settled.png&quot;,
+    &quot;r07e-audit-table-real-rows-fin-dual.png&quot;
+  ],
+  &quot;missingField422Cases&quot;: [
+    {
+      &quot;missingField&quot;: &quot;paid_at&quot;,
+      &quot;httpStatus&quot;: 422,
+      &quot;code&quot;: &quot;06_011_PAYMENT_PROOF&quot;,
+      &quot;message&quot;: &quot;成功付款须提供实际支付时间&quot;,
+      &quot;fieldErrorText&quot;: &quot;成功付款须提供实际支付时间&quot;,
+      &quot;isErrorClass&quot;: true
+    },
+    {
+      &quot;missingField&quot;: &quot;proof_id&quot;,
+      &quot;httpStatus&quot;: 422,
+      &quot;code&quot;: &quot;06_011_PAYMENT_PROOF&quot;,
+      &quot;message&quot;: &quot;成功付款须提供实际支付时间&quot;,
+      &quot;fieldErrorText&quot;: &quot;成功付款须提供付款凭据&quot;,
+      &quot;isErrorClass&quot;: true
+    },
+    {
+      &quot;missingField&quot;: &quot;period_id&quot;,
+      &quot;httpStatus&quot;: 422,
+      &quot;code&quot;: &quot;06_011_PAYMENT_PROOF&quot;,
+      &quot;message&quot;: &quot;成功付款须提供实际支付时间&quot;,
+      &quot;fieldErrorText&quot;: &quot;成功付款须提供开放记账期间&quot;,
+      &quot;isErrorClass&quot;: true
+    }
+  ],
+  &quot;finalStatus&quot;: &quot;success&quot;,
+  &quot;claimFrozenRefundedAmount&quot;: &quot;0.00|3000.00|100000.00&quot;,
+  &quot;auditRowsCount&quot;: 4,
+  &quot;terminalRepayAttempt2&quot;: {
+    &quot;httpStatus&quot;: 409,
+    &quot;code&quot;: &quot;06_011_PAYMENT_BUSY&quot;,
+    &quot;message&quot;: &quot;已有成功付款，禁止再次支付&quot;
+  }
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r08</span>
+      <h3>取消并解冻（a06 释放 frozen）与失败重办（failed 禁止付款 + a04 prior 原审批恢复 ready）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual / fin_lead</span>
+      <span>耗时：20468 ms</span>
+      <span>需求/契约：UI-06-07 · API-06-011 · STATE sm0615-1-a06/a04 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="r08b-cancel-a06-unfreeze-panel-before-submit.png" target="_blank" rel="noopener">r08b-cancel-a06-unfreeze-panel-before-submit.png</a> <a href="r08c-cancel-unfreeze-freeze-panel-released.png" target="_blank" rel="noopener">r08c-cancel-unfreeze-freeze-panel-released.png</a> <a href="r08d-cancel-a06-cancelled-detail.png" target="_blank" rel="noopener">r08d-cancel-a06-cancelled-detail.png</a> <a href="r08f-failed-payment-blocked-must-retry-a04.png" target="_blank" rel="noopener">r08f-failed-payment-blocked-must-retry-a04.png</a> <a href="r08g-a04-prior-approval-autofill.png" target="_blank" rel="noopener">r08g-a04-prior-approval-autofill.png</a> <a href="r08h-a04-restored-ready-failed-row-kept.png" target="_blank" rel="noopener">r08h-a04-restored-ready-failed-row-kept.png</a> <a href="r08a-cancel-apply-dialog.png" target="_blank" rel="noopener">r08a-cancel-apply-dialog.png</a> <a href="r08e-fail-apply-dialog.png" target="_blank" rel="noopener">r08e-fail-apply-dialog.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r08&quot;,
+  &quot;title&quot;: &quot;取消并解冻（a06 释放 frozen）与失败重办（failed 禁止付款 + a04 prior 原审批恢复 ready）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;API-06-011&quot;,
+    &quot;STATE sm0615-1-a06/a04&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual / fin_lead&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:38.812Z&quot;,
+  &quot;durationMs&quot;: 20468,
+  &quot;shots&quot;: [
+    &quot;r08b-cancel-a06-unfreeze-panel-before-submit.png&quot;,
+    &quot;r08c-cancel-unfreeze-freeze-panel-released.png&quot;,
+    &quot;r08d-cancel-a06-cancelled-detail.png&quot;,
+    &quot;r08f-failed-payment-blocked-must-retry-a04.png&quot;,
+    &quot;r08g-a04-prior-approval-autofill.png&quot;,
+    &quot;r08h-a04-restored-ready-failed-row-kept.png&quot;,
+    &quot;r08a-cancel-apply-dialog.png&quot;,
+    &quot;r08e-fail-apply-dialog.png&quot;
+  ],
+  &quot;cancelFlow&quot;: {
+    &quot;refundId&quot;: &quot;01a2b122-3d7a-740f-8597-e7519d9cb65b&quot;,
+    &quot;frozenBefore&quot;: &quot;2500.00&quot;,
+    &quot;unfreezeText&quot;: &quot;¥2500.00&quot;,
+    &quot;frozenAfterCancel&quot;: &quot;0.00|0.00&quot;
+  },
+  &quot;retryFlow&quot;: {
+    &quot;refundId&quot;: &quot;01a2b122-5775-71f1-92d3-5bcee2e37f94&quot;,
+    &quot;originalApprovalId&quot;: &quot;01a2b122-5e81-740f-9533-b32dfcb23950&quot;,
+    &quot;priorAutofillValue&quot;: &quot;01a2b122-5e81-740f-9533-b32dfcb23950&quot;,
+    &quot;failedPaymentBlockedText&quot;: &quot;退款当前为「付款失败」（failed），须先执行「重办」（sm0615-1-a04，failed→ready）恢复待支付后再登记新尝试。&quot;,
+    &quot;failedRowsPreserved&quot;: &quot;1&quot;
+  }
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">r09</span>
+      <h3>仅申请权限角色（sales_a）访问 /finance/refunds：菜单隐藏 + 路由 403 页 + 服务端列表 API 403 三重拦截</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：sales_a</span>
+      <span>耗时：1642 ms</span>
+      <span>需求/契约：UI-06-07 · TECH §19.1 · TECH §19.3 · 专项操作权限矩阵</span>
+    </div>
+    <div class="shot-links"><a href="r09-sales-a-route-403-guard-page.png" target="_blank" rel="noopener">r09-sales-a-route-403-guard-page.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;r09&quot;,
+  &quot;title&quot;: &quot;仅申请权限角色（sales_a）访问 /finance/refunds：菜单隐藏 + 路由 403 页 + 服务端列表 API 403 三重拦截&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-07&quot;,
+    &quot;TECH §19.1&quot;,
+    &quot;TECH §19.3&quot;,
+    &quot;专项操作权限矩阵&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;sales_a&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:55:59.281Z&quot;,
+  &quot;durationMs&quot;: 1642,
+  &quot;shots&quot;: [
+    &quot;r09-sales-a-route-403-guard-page.png&quot;
+  ],
+  &quot;finalUrl&quot;: &quot;http://localhost:15192/403?from=/finance/refunds&quot;,
+  &quot;refundMenuEntryCountInSidebar&quot;: 0,
+  &quot;listTableRendered&quot;: false,
+  &quot;salesHasRefundCreatePerm&quot;: true,
+  &quot;directRefundListApiCall&quot;: {
+    &quot;status&quot;: 403,
+    &quot;code&quot;: &quot;FORBIDDEN&quot;,
+    &quot;message&quot;: &quot;无列表访问权限&quot;
+  }
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv01</span>
+      <h3>开票申请池（员工不代客创建、角色动作隔离、伪造审批 422 拒绝、a01 批准绑定 approval_id）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_cashier / fin_lead</span>
+      <span>耗时：12778 ms</span>
+      <span>需求/契约：UI-06-08 · REQ-06 · API-06-012 · API-06-014 · STATE sm0617-1-a01 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv01a-cashier-apply-pool-source-notice.png" target="_blank" rel="noopener">inv01a-cashier-apply-pool-source-notice.png</a> <a href="inv01b-cashier-pending-no-a01-no-register-yet.png" target="_blank" rel="noopener">inv01b-cashier-pending-no-a01-no-register-yet.png</a> <a href="inv01c-fake-approval-422-rejected.png" target="_blank" rel="noopener">inv01c-fake-approval-422-rejected.png</a> <a href="inv01d-lead-a01-approval-filled.png" target="_blank" rel="noopener">inv01d-lead-a01-approval-filled.png</a> <a href="inv01e-lead-a01-ready-approval-bound-no-register-btn.png" target="_blank" rel="noopener">inv01e-lead-a01-ready-approval-bound-no-register-btn.png</a> <a href="inv01f-cashier-ready-has-positive-register-no-a01.png" target="_blank" rel="noopener">inv01f-cashier-ready-has-positive-register-no-a01.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv01&quot;,
+  &quot;title&quot;: &quot;开票申请池（员工不代客创建、角色动作隔离、伪造审批 422 拒绝、a01 批准绑定 approval_id）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;REQ-06&quot;,
+    &quot;API-06-012&quot;,
+    &quot;API-06-014&quot;,
+    &quot;STATE sm0617-1-a01&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_cashier / fin_lead&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:03.820Z&quot;,
+  &quot;durationMs&quot;: 12778,
+  &quot;shots&quot;: [
+    &quot;inv01a-cashier-apply-pool-source-notice.png&quot;,
+    &quot;inv01b-cashier-pending-no-a01-no-register-yet.png&quot;,
+    &quot;inv01c-fake-approval-422-rejected.png&quot;,
+    &quot;inv01d-lead-a01-approval-filled.png&quot;,
+    &quot;inv01e-lead-a01-ready-approval-bound-no-register-btn.png&quot;,
+    &quot;inv01f-cashier-ready-has-positive-register-no-a01.png&quot;
+  ],
+  &quot;sourceNoticeText&quot;: &quot;申请来源说明（TBD-82 A）\n\n开票申请由客户在客户中心提交（API-06-012，自动占用预留额度 reserved）；员工端不提供代客开票创建入口。本页用于审核（a01 批准 / a04 驳回）、撤销（a05/a06 释放占用）及后续作业。&quot;,
+  &quot;fakeApproval&quot;: {
+    &quot;httpStatus&quot;: 422,
+    &quot;code&quot;: &quot;06_034_EVIDENCE&quot;,
+    &quot;message&quot;: &quot;复核审批单不存在&quot;
+  },
+  &quot;approvalId&quot;: &quot;01a2b122-b567-7951-aa57-46714ffc647a&quot;,
+  &quot;dbRow&quot;: &quot;ready|01a2b122-b567-7951-aa57-46714ffc647a&quot;,
+  &quot;cashierSeesPositiveRegisterWhenReady&quot;: true
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv02</span>
+      <h3>正票开具与价税校验（故意价税不等触发真实 409 06_013_TAX_SUM → 修正后开具 12000 部分正票）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：4823 ms</span>
+      <span>需求/契约：UI-06-08 · API-06-013 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv02a-before-submit-tax-mismatch-precheck.png" target="_blank" rel="noopener">inv02a-before-submit-tax-mismatch-precheck.png</a> <a href="inv02b-tax-sum-409-error-precheck-server-issues.png" target="_blank" rel="noopener">inv02b-tax-sum-409-error-precheck-server-issues.png</a> <a href="inv02c-bill-items-unissued-diff-8000.png" target="_blank" rel="noopener">inv02c-bill-items-unissued-diff-8000.png</a> <a href="inv02d-invoice-table-first-positive-12000.png" target="_blank" rel="noopener">inv02d-invoice-table-first-positive-12000.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv02&quot;,
+  &quot;title&quot;: &quot;正票开具与价税校验（故意价税不等触发真实 409 06_013_TAX_SUM → 修正后开具 12000 部分正票）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;API-06-013&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:16.599Z&quot;,
+  &quot;durationMs&quot;: 4823,
+  &quot;shots&quot;: [
+    &quot;inv02a-before-submit-tax-mismatch-precheck.png&quot;,
+    &quot;inv02b-tax-sum-409-error-precheck-server-issues.png&quot;,
+    &quot;inv02c-bill-items-unissued-diff-8000.png&quot;,
+    &quot;inv02d-invoice-table-first-positive-12000.png&quot;
+  ],
+  &quot;initialSplit&quot;: {
+    &quot;net&quot;: &quot;10619.47&quot;,
+    &quot;tax&quot;: &quot;1380.53&quot;,
+    &quot;gross&quot;: &quot;12000.00&quot;
+  },
+  &quot;taxSum409&quot;: {
+    &quot;httpStatus&quot;: 409,
+    &quot;code&quot;: &quot;06_013_TAX_SUM&quot;,
+    &quot;message&quot;: &quot;价税合计不等于 net+tax&quot;
+  },
+  &quot;registeredInvoiceId&quot;: &quot;01a2b122-d5b5-7543-a03c-debd16794e12&quot;,
+  &quot;itemReservedAfter12000&quot;: &quot;8000.00&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv03</span>
+      <h3>未开齐守卫（a02 提前确认开齐 → 真实 409 06_032_GUARD）→ 补开第二张正票 8000 未开差额归零</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：6854 ms</span>
+      <span>需求/契约：UI-06-08 · STATE sm0617-1-a02 · API-06-013 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv03a-a02-early-confirm-409-06_032_GUARD.png" target="_blank" rel="noopener">inv03a-a02-early-confirm-409-06_032_GUARD.png</a> <a href="inv03b-both-positive-invoices-issued-diff-zero.png" target="_blank" rel="noopener">inv03b-both-positive-invoices-issued-diff-zero.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv03&quot;,
+  &quot;title&quot;: &quot;未开齐守卫（a02 提前确认开齐 → 真实 409 06_032_GUARD）→ 补开第二张正票 8000 未开差额归零&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;STATE sm0617-1-a02&quot;,
+    &quot;API-06-013&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:21.423Z&quot;,
+  &quot;durationMs&quot;: 6854,
+  &quot;shots&quot;: [
+    &quot;inv03a-a02-early-confirm-409-06_032_GUARD.png&quot;,
+    &quot;inv03b-both-positive-invoices-issued-diff-zero.png&quot;
+  ],
+  &quot;earlyA02&quot;: {
+    &quot;httpStatus&quot;: 409,
+    &quot;code&quot;: &quot;06_032_GUARD&quot;,
+    &quot;message&quot;: &quot;已登记有效正票未开齐申请金额&quot;
+  },
+  &quot;priorApprovalAutofill&quot;: &quot;01a2b122-b567-7951-aa57-46714ffc647a&quot;,
+  &quot;secondInvoiceId&quot;: &quot;01a2b122-eea5-75d1-8d44-48a2b518ffba&quot;,
+  &quot;itemReservedAfterFull&quot;: &quot;0.00&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv04</span>
+      <h3>确认开齐 a02（issued）与交付 a03（delivered，写 delivered_at/delivery）及「开具作业」Tab 展示</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_dual</span>
+      <span>耗时：6020 ms</span>
+      <span>需求/契约：UI-06-08 · STATE sm0617-1-a02/a03 · API-06-032 · API-06-033 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv04a-a02-issued-status.png" target="_blank" rel="noopener">inv04a-a02-issued-status.png</a> <a href="inv04b-a03-delivered-invoices-table.png" target="_blank" rel="noopener">inv04b-a03-delivered-invoices-table.png</a> <a href="inv04c-issuing-tab-scope-notice-delivered-row.png" target="_blank" rel="noopener">inv04c-issuing-tab-scope-notice-delivered-row.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv04&quot;,
+  &quot;title&quot;: &quot;确认开齐 a02（issued）与交付 a03（delivered，写 delivered_at/delivery）及「开具作业」Tab 展示&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;STATE sm0617-1-a02/a03&quot;,
+    &quot;API-06-032&quot;,
+    &quot;API-06-033&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:28.278Z&quot;,
+  &quot;durationMs&quot;: 6020,
+  &quot;shots&quot;: [
+    &quot;inv04a-a02-issued-status.png&quot;,
+    &quot;inv04b-a03-delivered-invoices-table.png&quot;,
+    &quot;inv04c-issuing-tab-scope-notice-delivered-row.png&quot;
+  ],
+  &quot;sqlCheck&quot;: &quot;delivered|2&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv05</span>
+      <h3>客户 B 开票闭环（申请 CUST_B_REQ → a01 批准 → 正票 INV-B4S2-B001 3000 → a02 → a03 交付），为客户 B 门户备真实票据</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_lead / fin_dual</span>
+      <span>耗时：11407 ms</span>
+      <span>需求/契约：UI-06-08 · API-06-012 · API-06-013 · API-06-020 · UI-06-11</span>
+    </div>
+    <div class="shot-links"><a href="inv05a-cust-b-request-delivered.png" target="_blank" rel="noopener">inv05a-cust-b-request-delivered.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv05&quot;,
+  &quot;title&quot;: &quot;客户 B 开票闭环（申请 CUST_B_REQ → a01 批准 → 正票 INV-B4S2-B001 3000 → a02 → a03 交付），为客户 B 门户备真实票据&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;API-06-012&quot;,
+    &quot;API-06-013&quot;,
+    &quot;API-06-020&quot;,
+    &quot;UI-06-11&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_lead / fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:34.299Z&quot;,
+  &quot;durationMs&quot;: 11407,
+  &quot;shots&quot;: [
+    &quot;inv05a-cust-b-request-delivered.png&quot;
+  ],
+  &quot;invoiceId&quot;: &quot;01a2b123-217c-7647-bc81-fee3c921c390&quot;,
+  &quot;custB020Items&quot;: [
+    {
+      &quot;binding_id&quot;: null,
+      &quot;file_id&quot;: &quot;01910000-0000-7000-8000-000000000914&quot;,
+      &quot;gross&quot;: &quot;3000.00&quot;,
+      &quot;id&quot;: &quot;01a2b123-217c-7647-bc81-fee3c921c390&quot;,
+      &quot;invoice_no&quot;: &quot;INV-B4S2-B001&quot;,
+      &quot;status&quot;: &quot;valid&quot;
+    }
+  ]
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv06</span>
+      <h3>申请驳回 a04 与撤销 a05 释放预留额度（reserved 归零释放回标的可开票占用）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_lead</span>
+      <span>耗时：7066 ms</span>
+      <span>需求/契约：UI-06-08 · STATE sm0617-1-a04/a05 · API-06-014 · TECH §19.3 · TECH §19.6</span>
+    </div>
+    <div class="shot-links"><a href="inv06a-a04-rejected-reserved-zero.png" target="_blank" rel="noopener">inv06a-a04-rejected-reserved-zero.png</a> <a href="inv06b-a05-cancelled-reserved-zero.png" target="_blank" rel="noopener">inv06b-a05-cancelled-reserved-zero.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv06&quot;,
+  &quot;title&quot;: &quot;申请驳回 a04 与撤销 a05 释放预留额度（reserved 归零释放回标的可开票占用）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;STATE sm0617-1-a04/a05&quot;,
+    &quot;API-06-014&quot;,
+    &quot;TECH §19.3&quot;,
+    &quot;TECH §19.6&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_lead&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:45.707Z&quot;,
+  &quot;durationMs&quot;: 7066,
+  &quot;shots&quot;: [
+    &quot;inv06a-a04-rejected-reserved-zero.png&quot;,
+    &quot;inv06b-a05-cancelled-reserved-zero.png&quot;
+  ],
+  &quot;rejectReservedBeforeAfter&quot;: [
+    &quot;1500.00&quot;,
+    &quot;0.00&quot;
+  ],
+  &quot;withdrawReservedBeforeAfter&quot;: [
+    &quot;1200.00&quot;,
+    &quot;0.00&quot;
+  ]
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">p01</span>
+      <h3>客户门户 UI-06-11（SSR 壳不含票据数据、no-store/noindex、契约 6 字段、BigInt 含税合计、指定他人合同 422 不泄露、申请 Tab 降级）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：cust_a_admin</span>
+      <span>耗时：2148 ms</span>
+      <span>需求/契约：UI-06-11 · PRODUCT §11.3.3 · API-06-020 · TECH §19.4 · TECH §19.6</span>
+    </div>
+    <div class="shot-links"><a href="p01a-portal-cust-a-valid-invoices-six-fields-summary.png" target="_blank" rel="noopener">p01a-portal-cust-a-valid-invoices-six-fields-summary.png</a> <a href="p01b-portal-cust-a-other-contract-422-forbidden-ui.png" target="_blank" rel="noopener">p01b-portal-cust-a-other-contract-422-forbidden-ui.png</a> <a href="p01c-portal-apply-tab-no-entity-degraded-submit-disabled.png" target="_blank" rel="noopener">p01c-portal-apply-tab-no-entity-degraded-submit-disabled.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;p01&quot;,
+  &quot;title&quot;: &quot;客户门户 UI-06-11（SSR 壳不含票据数据、no-store/noindex、契约 6 字段、BigInt 含税合计、指定他人合同 422 不泄露、申请 Tab 降级）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-11&quot;,
+    &quot;PRODUCT §11.3.3&quot;,
+    &quot;API-06-020&quot;,
+    &quot;TECH §19.4&quot;,
+    &quot;TECH §19.6&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;cust_a_admin&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:52.774Z&quot;,
+  &quot;durationMs&quot;: 2148,
+  &quot;shots&quot;: [
+    &quot;p01a-portal-cust-a-valid-invoices-six-fields-summary.png&quot;,
+    &quot;p01b-portal-cust-a-other-contract-422-forbidden-ui.png&quot;,
+    &quot;p01c-portal-apply-tab-no-entity-degraded-submit-disabled.png&quot;
+  ],
+  &quot;ssrEvidence&quot;: {
+    &quot;status&quot;: 200,
+    &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+    &quot;xRobotsTag&quot;: &quot;noindex, nofollow, noarchive&quot;,
+    &quot;pragma&quot;: &quot;no-cache&quot;,
+    &quot;metaRobotsNoindexNoarchive&quot;: true,
+    &quot;hasSsrShell&quot;: true,
+    &quot;hasInvoiceCards&quot;: false,
+    &quot;leaksInvoiceNos&quot;: false
+  },
+  &quot;anonymousSsr&quot;: {
+    &quot;status&quot;: 302,
+    &quot;location&quot;: &quot;/portal/login?return_path=/portal/invoices&quot;
+  },
+  &quot;staffCookieSsr&quot;: {
+    &quot;status&quot;: 302,
+    &quot;location&quot;: &quot;/portal/login?return_path=/portal/invoices&quot;
+  },
+  &quot;bffItemKeys&quot;: [
+    [
+      &quot;id&quot;,
+      &quot;invoice_no&quot;,
+      &quot;gross&quot;,
+      &quot;status&quot;,
+      &quot;file_id&quot;,
+      &quot;binding_id&quot;
+    ],
+    [
+      &quot;id&quot;,
+      &quot;invoice_no&quot;,
+      &quot;gross&quot;,
+      &quot;status&quot;,
+      &quot;file_id&quot;,
+      &quot;binding_id&quot;
+    ]
+  ],
+  &quot;grossSummary&quot;: &quot;当前已加载 2 张票据含税合计：¥ 20000.00（仅当前已加载页范围）&quot;,
+  &quot;crossContract422Ui&quot;: {
+    &quot;errorKind&quot;: &quot;forbidden&quot;,
+    &quot;text&quot;: &quot;无权查看指定合同的票据\n\n服务端未返回其他购方的票据信息（非当前购方或超出披露范围）。\n\n06_020_BUYER · HTTP 422&quot;
+  },
+  &quot;applyTab&quot;: {
+    &quot;noEntityHintVisible&quot;: true,
+    &quot;submitDisabled&quot;: true,
+    &quot;applyErrorKind&quot;: &quot;forbidden&quot;,
+    &quot;contractsApiCalls&quot;: [
+      {
+        &quot;status&quot;: 403,
+        &quot;code&quot;: &quot;FORBIDDEN&quot;
+      }
+    ],
+    &quot;staffApiCalls&quot;: 0
+  }
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv07</span>
+      <h3>红冲权限隔离与价税/额度校验（出纳无作废按钮 → 超额红冲 422 06_013_RED_EXCESS → 部分红冲 5000 原票变 partial）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_cashier / fin_dual</span>
+      <span>耗时：6658 ms</span>
+      <span>需求/契约：UI-06-08 · API-06-013 · SM0619-1-a08 · REQ-06 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv07a-cashier-has-red-flush-no-void-btn.png" target="_blank" rel="noopener">inv07a-cashier-has-red-flush-no-void-btn.png</a> <a href="inv07b-red-flush-dialog-original-compare-prefill.png" target="_blank" rel="noopener">inv07b-red-flush-dialog-original-compare-prefill.png</a> <a href="inv07c-red-excess-client-quota-warning.png" target="_blank" rel="noopener">inv07c-red-excess-client-quota-warning.png</a> <a href="inv07d-red-excess-422-server-error-precheck.png" target="_blank" rel="noopener">inv07d-red-excess-422-server-error-precheck.png</a> <a href="inv07e-invoice-table-original-partial-red-valid.png" target="_blank" rel="noopener">inv07e-invoice-table-original-partial-red-valid.png</a> <a href="inv07f-original-compare-after-red-partial.png" target="_blank" rel="noopener">inv07f-original-compare-after-red-partial.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv07&quot;,
+  &quot;title&quot;: &quot;红冲权限隔离与价税/额度校验（出纳无作废按钮 → 超额红冲 422 06_013_RED_EXCESS → 部分红冲 5000 原票变 partial）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;API-06-013&quot;,
+    &quot;SM0619-1-a08&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_cashier / fin_dual&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:56:54.923Z&quot;,
+  &quot;durationMs&quot;: 6658,
+  &quot;shots&quot;: [
+    &quot;inv07a-cashier-has-red-flush-no-void-btn.png&quot;,
+    &quot;inv07b-red-flush-dialog-original-compare-prefill.png&quot;,
+    &quot;inv07c-red-excess-client-quota-warning.png&quot;,
+    &quot;inv07d-red-excess-422-server-error-precheck.png&quot;,
+    &quot;inv07e-invoice-table-original-partial-red-valid.png&quot;,
+    &quot;inv07f-original-compare-after-red-partial.png&quot;
+  ],
+  &quot;redExcess422&quot;: {
+    &quot;httpStatus&quot;: 422,
+    &quot;code&quot;: &quot;06_013_RED_EXCESS&quot;,
+    &quot;message&quot;: &quot;红冲累计金额超过原票明细可冲余额&quot;
+  },
+  &quot;partialRedSplit&quot;: {
+    &quot;net&quot;: &quot;-4424.78&quot;,
+    &quot;tax&quot;: &quot;-575.22&quot;,
+    &quot;gross&quot;: &quot;-5000.00&quot;
+  },
+  &quot;redInvoiceId&quot;: &quot;01a2b123-6ecf-714d-8078-98bef6bc97ff&quot;,
+  &quot;dbCheck&quot;: &quot;partial|12000.00|valid|-5000.00|01a2b122-d5b5-7543-a03c-debd16794e12|delivered&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">p02</span>
+      <h3>门户联动红冲状态（原票「部分红冲」、负值红票标红并标「红冲金额」、BigInt 含税合计自动扣减为 15000.00）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：cust_a_admin</span>
+      <span>耗时：307 ms</span>
+      <span>需求/契约：UI-06-11 · PRODUCT §11.3.3 · API-06-020 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="p02-portal-after-red-partial-negative-red-sum-15000.png" target="_blank" rel="noopener">p02-portal-after-red-partial-negative-red-sum-15000.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;p02&quot;,
+  &quot;title&quot;: &quot;门户联动红冲状态（原票「部分红冲」、负值红票标红并标「红冲金额」、BigInt 含税合计自动扣减为 15000.00）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-11&quot;,
+    &quot;PRODUCT §11.3.3&quot;,
+    &quot;API-06-020&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;cust_a_admin&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:57:01.582Z&quot;,
+  &quot;durationMs&quot;: 307,
+  &quot;shots&quot;: [
+    &quot;p02-portal-after-red-partial-negative-red-sum-15000.png&quot;
+  ],
+  &quot;sumText&quot;: &quot;当前已加载 3 张票据含税合计：¥ 15000.00（仅当前已加载页范围）&quot;,
+  &quot;redBadgeText&quot;: &quot;红冲金额（负值票）&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv08</span>
+      <h3>红冲恢复原票占用（sm0619-1-a08 作废红票 → 原票 partial→valid、row_version 对照、红票 void 但原票面不改）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：fin_lead</span>
+      <span>耗时：3980 ms</span>
+      <span>需求/契约：UI-06-08 · SM0619-1-a08 · REQ-06 · PRODUCT §11.3.2 · TECH §19.3</span>
+    </div>
+    <div class="shot-links"><a href="inv08a-before-void-compare-used-5000.png" target="_blank" rel="noopener">inv08a-before-void-compare-used-5000.png</a> <a href="inv08b-void-dialog-impact-and-reason.png" target="_blank" rel="noopener">inv08b-void-dialog-impact-and-reason.png</a> <a href="inv08c-red-restore-result-alert-closeup.png" target="_blank" rel="noopener">inv08c-red-restore-result-alert-closeup.png</a> <a href="inv08d-after-void-compare-restored.png" target="_blank" rel="noopener">inv08d-after-void-compare-restored.png</a> <a href="inv08e-invoice-table-after-void-red-void-orig-valid.png" target="_blank" rel="noopener">inv08e-invoice-table-after-void-red-void-orig-valid.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv08&quot;,
+  &quot;title&quot;: &quot;红冲恢复原票占用（sm0619-1-a08 作废红票 → 原票 partial→valid、row_version 对照、红票 void 但原票面不改）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-08&quot;,
+    &quot;SM0619-1-a08&quot;,
+    &quot;REQ-06&quot;,
+    &quot;PRODUCT §11.3.2&quot;,
+    &quot;TECH §19.3&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;fin_lead&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:57:01.890Z&quot;,
+  &quot;durationMs&quot;: 3980,
+  &quot;shots&quot;: [
+    &quot;inv08a-before-void-compare-used-5000.png&quot;,
+    &quot;inv08b-void-dialog-impact-and-reason.png&quot;,
+    &quot;inv08c-red-restore-result-alert-closeup.png&quot;,
+    &quot;inv08d-after-void-compare-restored.png&quot;,
+    &quot;inv08e-invoice-table-after-void-red-void-orig-valid.png&quot;
+  ],
+  &quot;respStatus&quot;: 200,
+  &quot;alertText&quot;: &quot;红冲恢复原票占用成功：红票 RED-B4S2-001 已作废，原票 INV-B4S2-0001 状态恢复 partial → valid\n\n服务端返回前后对照：原票 row_version 由 3 变为 4（状态 部分红冲 → 有效），红票状态为 void（不再出现在客户中心 020 列表）。&quot;,
+  &quot;origBefore&quot;: &quot;partial|3|12000.00&quot;,
+  &quot;origAfter&quot;: &quot;valid|4|12000.00&quot;,
+  &quot;redBefore&quot;: &quot;valid|1|-5000.00&quot;,
+  &quot;redAfter&quot;: &quot;void|true|-5000.00&quot;,
+  &quot;compareAfterText&quot;: &quot;item_id\n\t\n原票 gross\n\t\n有效红票累计冲销\n\t\n剩余可红冲（net/tax/gross）\n01a2b100…\n\t\n12000.00\n\t\n0.00\n\t\n10619.47 / 1380.53 / 12000.00&quot;
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">p03</span>
+      <h3>门户闭环验证作废恢复：作废红票从门户消失、原票恢复「有效」、含税合计恢复 20000.00</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：cust_a_admin</span>
+      <span>耗时：292 ms</span>
+      <span>需求/契约：UI-06-11 · API-06-020 · SM0619-1-a08 · TECH §19.6</span>
+    </div>
+    <div class="shot-links"><a href="p03-portal-after-void-restore-closed-loop.png" target="_blank" rel="noopener">p03-portal-after-void-restore-closed-loop.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;p03&quot;,
+  &quot;title&quot;: &quot;门户闭环验证作废恢复：作废红票从门户消失、原票恢复「有效」、含税合计恢复 20000.00&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-11&quot;,
+    &quot;API-06-020&quot;,
+    &quot;SM0619-1-a08&quot;,
+    &quot;TECH §19.6&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;cust_a_admin&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:57:05.872Z&quot;,
+  &quot;durationMs&quot;: 292,
+  &quot;shots&quot;: [
+    &quot;p03-portal-after-void-restore-closed-loop.png&quot;
+  ],
+  &quot;sumText&quot;: &quot;当前已加载 2 张票据含税合计：¥ 20000.00（仅当前已加载页范围）&quot;,
+  &quot;voidRedTicketAbsent&quot;: true
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">inv09</span>
+      <h3>Nuxt BFF 申请开票接口（012）真实联调：vat_special 正式 Body 200 创建、缺 CSRF 403、额度不足 409 06_012_INVOICE_LIMIT、跨购方 422 06_020_BUYER</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：cust_a_admin / cust_b_admin（BFF 转发真实 API）</span>
+      <span>耗时：1029 ms</span>
+      <span>需求/契约：API-06-012 · UI-06-11 · TBD-87 A · TECH §19.3 · TECH §19.7.2 D-021</span>
+    </div>
+    <div class="shot-links"></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;inv09&quot;,
+  &quot;title&quot;: &quot;Nuxt BFF 申请开票接口（012）真实联调：vat_special 正式 Body 200 创建、缺 CSRF 403、额度不足 409 06_012_INVOICE_LIMIT、跨购方 422 06_020_BUYER&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;API-06-012&quot;,
+    &quot;UI-06-11&quot;,
+    &quot;TBD-87 A&quot;,
+    &quot;TECH §19.3&quot;,
+    &quot;TECH §19.7.2 D-021&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;cust_a_admin / cust_b_admin（BFF 转发真实 API）&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:57:06.165Z&quot;,
+  &quot;durationMs&quot;: 1029,
+  &quot;csrfMissing&quot;: {
+    &quot;httpStatus&quot;: 403,
+    &quot;code&quot;: &quot;CSRF_REQUIRED&quot;
+  },
+  &quot;bffApplyVatSpecial200&quot;: {
+    &quot;httpStatus&quot;: 200,
+    &quot;requestId&quot;: &quot;01a2b123-8c47-71f9-9137-5dd814edf377&quot;,
+    &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+    &quot;code&quot;: &quot;OK&quot;
+  },
+  &quot;idempotentReplaySameRequestId&quot;: true,
+  &quot;limitInsufficient409&quot;: {
+    &quot;httpStatus&quot;: 409,
+    &quot;code&quot;: &quot;06_012_INVOICE_LIMIT&quot;,
+    &quot;errors&quot;: [
+      {
+        &quot;field&quot;: &quot;items.line_id&quot;,
+        &quot;row&quot;: 1,
+        &quot;code&quot;: &quot;06_012_INVOICE_LIMIT&quot;,
+        &quot;message&quot;: &quot;line_id=01910000-0000-7000-8000-000000000802 available=0.00 requested=100.00&quot;
+      }
+    ],
+    &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;
+  },
+  &quot;crossBuyer012&quot;: {
+    &quot;httpStatus&quot;: 422,
+    &quot;code&quot;: &quot;06_012_BUYER_MISMATCH&quot;,
+    &quot;message&quot;: &quot;购方抬头与客户档案不一致&quot;
+  }
+}</pre></details>
+  </article>
+
+  <article class="step-card passed">
+    <div class="step-head">
+      <span class="step-id">p04</span>
+      <h3>门户隔离与无权限不泄露总验收（客户 B 各自只见自己、跨购方 contract_id 直打后端/BFF 均 422 无泄露、员工/无 Cookie 拒绝、普通成员 403 无卡片）</h3>
+      <span class="badge pass">PASS</span>
+    </div>
+    <div class="step-meta">
+      <span>角色/身份：cust_a_admin / cust_b_admin / cust_a_plain / fin_dual / anonymous</span>
+      <span>耗时：3394 ms</span>
+      <span>需求/契约：UI-06-11 · API-06-020 · REQ-06 · TECH §19.6 · AGENTS §5</span>
+    </div>
+    <div class="shot-links"><a href="p04a-portal-cust-b-isolated-own-invoice-only.png" target="_blank" rel="noopener">p04a-portal-cust-b-isolated-own-invoice-only.png</a> <a href="p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png" target="_blank" rel="noopener">p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png</a></div>
+    <details><summary>查看该步骤完整实测断言与返回字段（JSON）</summary><pre>{
+  &quot;id&quot;: &quot;p04&quot;,
+  &quot;title&quot;: &quot;门户隔离与无权限不泄露总验收（客户 B 各自只见自己、跨购方 contract_id 直打后端/BFF 均 422 无泄露、员工/无 Cookie 拒绝、普通成员 403 无卡片）&quot;,
+  &quot;requirementRefs&quot;: [
+    &quot;UI-06-11&quot;,
+    &quot;API-06-020&quot;,
+    &quot;REQ-06&quot;,
+    &quot;TECH §19.6&quot;,
+    &quot;AGENTS §5&quot;
+  ],
+  &quot;permissionsActor&quot;: &quot;cust_a_admin / cust_b_admin / cust_a_plain / fin_dual / anonymous&quot;,
+  &quot;status&quot;: &quot;passed&quot;,
+  &quot;startedAt&quot;: &quot;2026-12-26T06:57:07.195Z&quot;,
+  &quot;durationMs&quot;: 3394,
+  &quot;shots&quot;: [
+    &quot;p04a-portal-cust-b-isolated-own-invoice-only.png&quot;,
+    &quot;p04b-portal-cust-a-plain-member-403-forbidden-empty-safe.png&quot;
+  ],
+  &quot;notLeakedStringsForCustB&quot;: [
+    &quot;INV-B4S2-0001&quot;,
+    &quot;INV-B4S2-0002&quot;,
+    &quot;RED-B4S2-001&quot;,
+    &quot;01a2b100-eed4-7198-9e46-221c85adf776&quot;,
+    &quot;01a2b122-d5b5-7543-a03c-debd16794e12&quot;,
+    &quot;01a2b122-eea5-75d1-8d44-48a2b518ffba&quot;,
+    &quot;01a2b123-6ecf-714d-8078-98bef6bc97ff&quot;
+  ],
+  &quot;custBCardsCount&quot;: 1,
+  &quot;bffMatrix&quot;: {
+    &quot;custA&quot;: {
+      &quot;status&quot;: 200,
+      &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+      &quot;count&quot;: 2
+    },
+    &quot;custB&quot;: {
+      &quot;status&quot;: 200,
+      &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;,
+      &quot;count&quot;: 1
+    },
+    &quot;staffCookie&quot;: {
+      &quot;status&quot;: 403,
+      &quot;code&quot;: &quot;PORTAL_FORBIDDEN&quot;
+    },
+    &quot;anonymous&quot;: {
+      &quot;status&quot;: 401,
+      &quot;code&quot;: &quot;PORTAL_LOGIN_REQUIRED&quot;
+    }
+  },
+  &quot;crossBuyerContractA1ByCustB&quot;: {
+    &quot;backendDirect&quot;: {
+      &quot;status&quot;: 422,
+      &quot;code&quot;: &quot;06_020_BUYER&quot;,
+      &quot;cacheControl&quot;: &quot;no-store&quot;
+    },
+    &quot;viaNuxtBff&quot;: {
+      &quot;status&quot;: 422,
+      &quot;code&quot;: &quot;06_020_BUYER&quot;,
+      &quot;cacheControl&quot;: &quot;no-store, private, max-age=0&quot;
+    },
+    &quot;noCustomerAInvoiceDataInBody&quot;: true
+  },
+  &quot;plainMemberCustAPlain&quot;: {
+    &quot;backendStatus&quot;: 403,
+    &quot;bffStatus&quot;: 403,
+    &quot;uiErrorKind&quot;: &quot;forbidden&quot;,
+    &quot;uiErrorTitlePresent&quot;: true,
+    &quot;cardsRendered&quot;: 0
+  }
+}</pre></details>
+  </article>
+  </section>
+
+  <section>
+    <h2>六、真实 API 错误响应矩阵（浏览器内捕获的 4xx）</h2>
+    <p class="note">下列错误全部由真实后端（经 Vite 代理 / Nuxt BFF）返回，非前端伪造；另有 HTTP 直连测试的 <code>403 CSRF_REQUIRED</code>、<code>401 PORTAL_LOGIN_REQUIRED</code>、<code>403 PORTAL_FORBIDDEN</code> 与 <code>422 06_020_BUYER</code> 记录在 p01 / inv09 / p04 步骤结果中。浏览器内成功（2xx）付款接口调用 4 次。</p>
+    <table>
+      <tr><th>HTTP</th><th>业务错误码</th><th>次数</th><th>典型 message</th><th>抽样请求与 request_id</th></tr>
+      <tr><td>403</td><td><code>FORBIDDEN</code></td><td>33</td><td>无列表访问权限<br/>无权限访问该对象<br/>未授予该客户财务权限</td><td><code>fin_dual GET /api/v1/staff/records/org-head</code><br/><span class="note">request_id: 332ddc75-1251-48a3-a05e-57e6799f021d</span><br/><br/><code>fin_lead GET /api/v1/staff/records/sys-audit?object_type=fin_refund&amp;object_id=01a2b121-c1e2-75b1-8c2a-abf400238c57&amp;limit=50</code><br/><span class="note">request_id: c54ee2ae-b93c-42d8-aaa5-0ba6e1af5d02</span></td></tr>
+<tr><td>422</td><td><code>06_011_PAYMENT_PROOF</code></td><td>3</td><td>成功付款须提供实际支付时间</td><td><code>fin_dual POST /api/v1/staff/refunds/01a2b121-c1e2-75b1-8c2a-abf400238c57/payments</code><br/><span class="note">request_id: 29e60ce1-1508-4d11-8441-bb6a878862c3</span><br/><br/><code>fin_dual POST /api/v1/staff/refunds/01a2b121-c1e2-75b1-8c2a-abf400238c57/payments</code><br/><span class="note">request_id: 6fcdeca3-b001-4b18-8993-21f90f786cde</span></td></tr>
+<tr><td>409</td><td><code>06_011_PAYMENT_BUSY</code></td><td>2</td><td>已有未决付款尝试，禁止重付<br/>已有成功付款，禁止再次支付</td><td><code>fin_dual POST /api/v1/staff/refunds/01a2b121-c1e2-75b1-8c2a-abf400238c57/payments</code><br/><span class="note">request_id: c0ede989-2315-4ab0-afab-06f7dfbdddad</span><br/><br/><code>fin_dual POST /api/v1/staff/refunds/01a2b121-c1e2-75b1-8c2a-abf400238c57/payments</code><br/><span class="note">request_id: 01a2b122-31f1-7307-b892-9cb985c1b11f</span></td></tr>
+<tr><td>409</td><td><code>06_027_GUARD</code></td><td>1</td><td>退款申请人不得自审或自行批准</td><td><code>fin_dual POST /api/v1/staff/actions/fin-refund/01a2b121-c1e2-75b1-8c2a-abf400238c57/sm0615-1-a01</code><br/><span class="note">request_id: 2a4fa905-a7eb-4a17-8b72-b34668cfa89d</span></td></tr>
+<tr><td>422</td><td><code>06_034_EVIDENCE</code></td><td>1</td><td>复核审批单不存在</td><td><code>fin_lead POST /api/v1/staff/actions/fin-bill-request/01a2b100-eed4-7198-9e46-221c85adf776/sm0617-1-a01</code><br/><span class="note">request_id: f361a48b-cbaa-46c6-be81-9b3ef8436320</span></td></tr>
+<tr><td>409</td><td><code>06_013_TAX_SUM</code></td><td>1</td><td>价税合计不等于 net+tax</td><td><code>fin_dual POST /api/v1/staff/invoice-requests/01a2b100-eed4-7198-9e46-221c85adf776/invoices</code><br/><span class="note">request_id: 2119ab6a-a476-4878-a635-03fabe96f537</span></td></tr>
+<tr><td>409</td><td><code>06_032_GUARD</code></td><td>1</td><td>已登记有效正票未开齐申请金额</td><td><code>fin_dual POST /api/v1/staff/actions/fin-bill-request/01a2b100-eed4-7198-9e46-221c85adf776/sm0617-1-a02</code><br/><span class="note">request_id: 85112498-1b3a-4fea-a84f-e663d1e9f98c</span></td></tr>
+<tr><td>422</td><td><code>06_020_BUYER</code></td><td>1</td><td>非当前购方</td><td><code>cust_a_admin GET /api/portal/invoices?limit=10&amp;contract_id=01910000-0000-7000-8000-000000000603</code><br/><span class="note">request_id: 7f7ad3b8-5356-44c9-baa8-a8b442b2264c</span></td></tr>
+<tr><td>422</td><td><code>06_013_RED_EXCESS</code></td><td>1</td><td>红冲累计金额超过原票明细可冲余额</td><td><code>fin_dual POST /api/v1/staff/invoice-requests/01a2b100-eed4-7198-9e46-221c85adf776/invoices</code><br/><span class="note">request_id: 130bd355-43ea-46be-afd8-7b6361234aab</span></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>七、实测与夹具透明区分</h2>
+    <ul class="tight">
+      <li><strong>真实 API + 浏览器实测：</strong>所有页面操作均由 Chrome（Playwright，headless 新上下文）通过真实 UI 点击与表单输入完成，调用 Vite 代理 / Nuxt BFF 到真实 hope-api（编译自 origin/b4/backend-s2 d1c329f，运行账号 hope_runtime 无 DDL 权限）与真实 PostgreSQL 18 实例（127.0.0.1:55461/hope_b4s2）。未注册任何 page.route 拦截或 mock（0 处）。</li>
+      <li><strong>登录与账号：</strong>员工财务与门户客户账号均为隔离库内合成账号，统一合成口令（通过后端真实 POST /api/v1/auth/sessions 验证）。后台页面通过 /login 真实 UI 登录；门户页面通过后端真实登录接口签发会话 Cookie 后注入浏览器上下文（B3 门户登录页本身为占位页）。</li>
+      <li><strong>SQL 夹具范围（仅限非前端职责的外部前置条件）：</strong>仅使用 SQL 做了两类非前端职责的环境准备：① 插入 7 条 wf_instance 审批实例夹具（state=approved、consumed_at=NULL，模拟 B5 审批中心顺延后的审批结果，后续 approve 消费、乐观锁 source_version 校验、decided_by 权限与自审守卫均由真实后端逐条执行，自审/伪造审批拒绝时审批未被消费）；② 预置各操作人本人名下 ready 状态的 sys_file 凭据 UUID（模块 15 文件中心顺延，前端不开放附件上传）。全部 SQL 写入逐条记录在 sql-fixtures.jsonl。</li>
+      <li><strong>012 申请数据准备：</strong>4 笔初始 pending 开票申请（主链路 20000 元、驳回演示 1500 元、撤销演示 1200 元、客户 B 3000 元）由种子脚本通过真实后端 POST /api/v1/portal/invoice-requests（012）以客户 Cookie + CSRF 创建；走查中 inv09 又通过 Nuxt BFF 012 真实创建 vat_special 申请 666.66 元并验证幂等重放。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>八、契约偏差、范围边界与联调修正记录（如实上报）</h2>
+    <table>
+      <tr><th>事项</th><th>说明与处理</th></tr>
+      <tr><td><strong>异 attempt 防重付错误码（D-020）</strong></td><td>后端实际返回 HTTP 409、code = 06_011_PAYMENT_BUSY（文案「已有未决付款尝试，禁止重付」），而非旧称 06_011_UNKNOWN_LOCKED。前端 isUnknownLockConflict 识别 06_011_PAYMENT_BUSY 并联动专属 unknown-lock-409-banner 与「恢复原流水 attempt」按钮（r06 实测通过）。</td></tr>
+<tr><td><strong>后端无独立 refund freeze/unfreeze 路由</strong></td><td>认领预收冻结与解冻由业务动作驱动：申请 API-06-010 冻结（fin_claim.frozen += amount）、核实成功转实退（frozen 扣减并计入 refunded）、取消动作 sm0615-1-a06/a07/a08 解冻释放。页面冻结面板实时展示冻结中 / 已退 / BigInt 可用余额勾稽（r01、r07、r08 实测）。</td></tr>
+<tr><td><strong>发票 original_id 字段与对照计算</strong></td><td>通用记录接口 fin_invoice 详情输出未暴露完整原票字段时，前端按明细 item_id 关联聚合非作废红票行，并以当前选中正票（select-orig-btn-*）为基准展示原票对照表；作废红票恢复原票后以 selectedOriginal 前后状态与 row_version 给出对照（inv07、inv08 实测）。</td></tr>
+<tr><td><strong>012 申请入参正式契约修正（联调发现并修复）</strong></td><td>对照 PRODUCT §11.3.3 / TBD-87 A 复核时发现初版门户表单曾用票种值 special/general 并附带 basis_kind，且 BFF 列表未透传 contract_id。已在提交前修正为正式 vat_special/vat_normal、Body 严格 6 键不含 basis_kind（服务端按合同条款解析）、tax_no 去空格转大写、tax_rate 限 8 位小数、BFF 与页面支持 contract_id 透传与筛选；先红后绿补单测并重建实测通过（inv09、p01）。</td></tr>
+<tr><td><strong>后台 fin_invoice_kind / kind 标签展示修正</strong></td><td>后端票种码为 vat_special/vat_normal，票据正红标识为 kind=positive/red。已拆分 invoice_kind（vat_special/vat_normal 中文标签）与 invoice_side（正票/红票）两个状态元数据并提供 finInvoiceKindLabel，避免把 positive 当票种或把 vat_special 原码裸露（inv01、inv02 截图验证）。</td></tr>
+<tr><td><strong>认领下拉冻结字段回填修正</strong></td><td>listS2Lookup 走通用列表摘要（不含 frozen/allocated/refunded 明细字段），直接展示会出现冻结金额空缺。已在退款申请弹窗加载认领下拉后拉取认领详情并以 BigInt 分计算金额/冻结/可用余额（r01 实测）。</td></tr>
+<tr><td><strong>门户申请开票 Tab 对 B3 合同列表的降级</strong></td><td>B3 门户合同列表接口 GET /api/v1/portal/contracts（API-03-008）对当前种子客户成员返回 403（未授予合同列表规则），且申请页严格需要 B3 披露的 entity_id 与标的 lines。页面按 PRODUCT §11.3.3 展示降级提示、禁用提交按钮，全程不调用员工 /staff/ 接口、不伪造 entity_id（p01 实测）。012 申请创建能力由真实 API 与 Nuxt BFF 直连实测通过（inv09）。</td></tr>
+<tr><td><strong>范围外顺延（严格按派工边界）</strong></td><td>未实现 S3 对账页与客户中心账单页；不提供导出、附件上传/下载、线下回签入口（proof_id / file_id / evidence_ids 仅文本录入或展示 UUID，file_id 仅显示归档标识文本，比 PRODUCT 中“下载按钮禁用”更严格地不放置下载按钮）。游标失效自动恢复在后台两页为 loadList 捕获 400 自动重置重试、门户 shouldRetryWithoutCursor 由单测覆盖；后端 020 游标 400（06_020_CURSOR）已在准备阶段实测，浏览器 UI 无手工输入游标入口故未伪造页面点击。</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>九、原始产物清单与复现说明</h2>
+    <ul class="tight">
+      <li><code>walkthrough-results.json</code>：22 步完整结果、断言字段、HTTP 响应与每张截图清单。</li>
+      <li><code>network-calls.jsonl</code>：862 条浏览器内 <code>/api/</code> 请求记录（含 method、URL、actor、If-Match、Idempotency-Key、HTTP 状态、错误码、request_id，写操作与错误响应体；口令字段已脱敏）。</li>
+      <li><code>sql-fixtures.jsonl</code>：7 条 SQL 审批夹具插入记录（逐条 SQL 语句与返回 UUID）。</li>
+      <li><code>scripts/</code>：本次实际执行的 Playwright 走查脚本（<code>lib.mjs</code>、<code>refund-flow.mjs</code>、<code>invoice-flow.mjs</code>）。</li>
+    </ul>
+    <p class="note">复现要点：隔离 PostgreSQL 18 完成基线迁移与合成种子（含 4 笔真实 012 创建的 pending 申请），启动编译自 <code>d1c329f</code> 的 hope-api；admin-web 以 <code>VITE_API_PROXY_TARGET</code> 指向后端启动 dev，apps/web 执行 <code>pnpm build</code> 后以 <code>NUXT_API_BASE_URL</code> 启动 Nitro；浏览器访问 <code>http://localhost:15192</code> 与 <code>http://localhost:13192</code>（避免 Secure Cookie 在 127.0.0.1 域差异），用 Node 24 依次运行 <code>scripts/refund-flow.mjs all</code> 与 <code>scripts/invoice-flow.mjs all</code>（注意开票与门户步骤声明顺序 p01 在 inv07 前、p02 在 inv07 与 inv08 之间、禁止调换红冲与门户前后顺序）。</p>
+  </section>
+</div>
+</body>
+</html>

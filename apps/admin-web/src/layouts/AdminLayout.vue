@@ -8,6 +8,9 @@ import { MODULE1_PAGES, MODULE2_PAGES } from '@/lib/b2Catalog'
 import { MODULE3_PAGES } from '@/lib/b3Catalog'
 import { MODULE4_PAGES } from '@/lib/projectCatalog'
 import { TICKET_STAFF_PAGES } from '@/lib/ticketCatalog'
+import { MODULE6_PAGES } from '@/lib/financeCatalog'
+import { MODULE6_S2_PAGES } from '@/lib/financeS2Catalog'
+import { MODULE6_S3_PAGES } from '@/lib/financeS3Catalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -114,6 +117,17 @@ const MENU_GROUPS: MenuGroup[] = [
       path: p.path,
       perm: p.permission,
       anyPerms: p.anyPermissions,
+      staffOnly: true,
+    })),
+  },
+  {
+    title: '财务管理',
+    items: [...MODULE6_PAGES, ...MODULE6_S2_PAGES, ...MODULE6_S3_PAGES].map((p) => ({
+      title: p.title,
+      uiCode: p.uiCode,
+      path: p.path,
+      perm: p.permission,
+      anyPerms: p.anyPermissions && p.anyPermissions.length ? p.anyPermissions : undefined,
       staffOnly: true,
     })),
   },

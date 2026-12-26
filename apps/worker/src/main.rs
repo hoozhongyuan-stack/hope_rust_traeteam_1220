@@ -54,6 +54,25 @@ async fn main() {
                         tracing::error!(error = %e, "crm reclaim failed");
                     }
                 }
+                match hope_finance::worker::run_finance_worker(&pool, now).await {
+                    Ok(summary) => {
+                        if summary.events_processed
+                            + summary.receivables_booked
+                            + summary.overdue_todos
+                            > 0
+                        {
+                            tracing::info!(
+                                events = summary.events_processed,
+                                booked = summary.receivables_booked,
+                                overdue = summary.overdue_todos,
+                                "finance worker applied"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "finance worker failed");
+                    }
+                }
                 match hope_ticket::worker::run_ticket_worker(&pool, now).await {
                     Ok(closed) => {
                         if closed > 0 {

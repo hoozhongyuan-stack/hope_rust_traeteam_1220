@@ -1,4 +1,5 @@
 use serde::Serialize;
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FieldError {
@@ -15,6 +16,8 @@ pub struct ApiError {
     pub code: String,
     pub message: String,
     pub errors: Vec<FieldError>,
+    /// 结构化补充信息（仅放当前调用者有权可见的最小定位数据，不放敏感内容；Box 控制错误枚举体积）。
+    pub details: Option<Box<Value>>,
 }
 
 pub type AppResult<T> = Result<T, ApiError>;
@@ -26,7 +29,13 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             errors: Vec::new(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(Box::new(details));
+        self
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -73,6 +82,7 @@ impl ApiError {
                 code: "INVALID_FIELD".into(),
                 message: message.into(),
             }],
+            details: None,
         }
     }
 

@@ -1,0 +1,22 @@
+{
+  "principle": "客户/员工/合同/应收源单与 iam_rule 字段权限规则为 SQL 合成夹具；财务期间创建走真实定义 API；对账单生成（014）、定版（035）、门户异议（017）、门户确认（018）、异议接办（038）、异议答复（039）均通过真实 HTTP API 或真实浏览器 UI 完成；SQL 复核仅为 SELECT 计数/状态只读查询。",
+  "seedFixtureSqlCount": 117,
+  "readOnlySqlCount": 3,
+  "screenshots": [
+    "r2-01-portal-multichain-a1v1-higher-targets-a1v2.png",
+    "r2-02-portal-multichain-a2v1-switched-to-a2v3.png",
+    "r2-03-portal-h5-multichain-exact-higher-btn.png",
+    "r2-04-portal-h5-multichain-switched-a1v2.png",
+    "r2-05-portal-old-rev-409-stays-current-exact-target-btn.png",
+    "r2-06-portal-old-rev-manual-switch-to-a1v2.png",
+    "r2-07-portal-cross-customer-hidden-422.png",
+    "r2-08-portal-dispute-017-submitted.png",
+    "r2-09-admin-finops-087-reason-full-without-audit.png",
+    "r2-10-admin-finops-087-reason-and-decision-full-after-039.png",
+    "r2-11-admin-auditor-087-full.png",
+    "r2-12-admin-auditor-audit-tab-available.png",
+    "r2-13-admin-087-masked-marked-not-original.png",
+    "r2-14-admin-087-hidden-key-omitted.png",
+    "r2-15-portal-8-12-field-contract-note.png"
+  ]
+}

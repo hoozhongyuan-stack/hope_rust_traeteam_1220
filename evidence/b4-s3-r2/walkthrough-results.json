@@ -1,0 +1,778 @@
+{
+  "batch": "B4-S3-R2",
+  "mergeBackendCommit": "9a7630d",
+  "startedAt": "2026-12-26T12:41:41.077Z",
+  "finishedAt": "2026-12-26T12:45:14.516Z",
+  "apiBase": "http://127.0.0.1:19381",
+  "adminBase": "http://127.0.0.1:15184",
+  "webBase": "http://127.0.0.1:3000",
+  "pageRouteMockCount": 0,
+  "totals": {
+    "assertions": 99,
+    "passed": 99,
+    "failed": 0
+  },
+  "scenarios": [
+    {
+      "id": "00-prep",
+      "passed": 26,
+      "total": 26,
+      "note": "00-prep"
+    },
+    {
+      "id": "01-multichain",
+      "passed": 12,
+      "total": 12,
+      "note": "01-multichain"
+    },
+    {
+      "id": "02-old-rev-409",
+      "passed": 21,
+      "total": 21,
+      "note": "02-old-rev-409"
+    },
+    {
+      "id": "03-087-dispute",
+      "passed": 26,
+      "total": 26,
+      "note": "03-087-dispute"
+    },
+    {
+      "id": "04-ssr-security",
+      "passed": 14,
+      "total": 14,
+      "note": "04-ssr-security"
+    }
+  ],
+  "chainIds": {
+    "a1v1Id": "575cf9ae-1a82-49a6-ab4a-4cebb9646213",
+    "a1v2Id": "e4603aa2-4fd0-4db3-a75e-60b2429b4a29",
+    "a2v1Id": "cf81e4ca-8fe2-4b79-909d-18e0bce93259",
+    "a2v2Id": "bcaa964f-bb67-44b9-8026-157bf8dfb6a2",
+    "a2v3Id": "16c8388d-dd4f-4b2f-8817-6315fc15272e",
+    "a3v1Id": "4c185435-4270-4c47-b9de-e6d963029d0b",
+    "a4v1Id": "aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2",
+    "b1v1Id": "2ee1d181-6d60-45b0-91d9-85d6114e57d3",
+    "a1Chain": "575cf9ae-1a82-49a6-ab4a-4cebb9646213",
+    "a2Chain": "cf81e4ca-8fe2-4b79-909d-18e0bce93259",
+    "a1No": "ST-20261226-3BC0CB3E",
+    "a2No": "ST-20261226-D893786A",
+    "a1ClosingV1": "50000.00",
+    "a1ClosingV2": "50000.00",
+    "a2ClosingV3": "60000.00"
+  },
+  "disputeId": "01a2b25f-19d9-7a7f-aa38-64c73a6c2b90",
+  "assertions": [
+    {
+      "seq": 1,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A1 V1 草稿 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 2,
+      "scenario": "00-prep",
+      "name": "085 读取账单 575cf9ae 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 3,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A1 V1 -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 4,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A2 V1 草稿 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 5,
+      "scenario": "00-prep",
+      "name": "085 读取账单 cf81e4ca 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 6,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A2 V1 -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 7,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A1（previous_id 替代草稿） 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 8,
+      "scenario": "00-prep",
+      "name": "085 读取账单 e4603aa2 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 9,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A1 V2（previous_id=A1V1） -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 10,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A2（previous_id 替代草稿） 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 11,
+      "scenario": "00-prep",
+      "name": "085 读取账单 bcaa964f 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 12,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A2 V2 -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 13,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A2（previous_id 替代草稿） 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 14,
+      "scenario": "00-prep",
+      "name": "085 读取账单 16c8388d 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 15,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A2 V3（同主体另一链 revision=3，最新发布） -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 16,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A3 V1 草稿 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 17,
+      "scenario": "00-prep",
+      "name": "085 读取账单 4c185435 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 18,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A3 V1（异议与 087 测试） -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 19,
+      "scenario": "00-prep",
+      "name": "真实 API-06-014 生成 A4 V1 草稿 成功",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 20,
+      "scenario": "00-prep",
+      "name": "085 读取账单 aeeca1b8 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 21,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 链 A4 V1（无更高版本的 409 details 自指探针） -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 22,
+      "scenario": "00-prep",
+      "name": "客户乙 B1 V1 014 生成成功",
+      "pass": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "seq": 23,
+      "scenario": "00-prep",
+      "name": "085 读取账单 2ee1d181 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200 code=OK"
+    },
+    {
+      "seq": 24,
+      "scenario": "00-prep",
+      "name": "真实 API-06-035 定版发布 客户乙 B1 V1 -> published",
+      "pass": true,
+      "detail": "HTTP 200 code=OK msg=成功"
+    },
+    {
+      "seq": 25,
+      "scenario": "00-prep",
+      "name": "015 真实返回 200 且所有项严格 8 字段（含 statement_no 与 chain_key）",
+      "pass": true,
+      "detail": "items=7"
+    },
+    {
+      "seq": 26,
+      "scenario": "00-prep",
+      "name": "同链 V1/V2 chain_key 与 statement_no 一致；跨链 chain_key 不同；链 A2 最新版 revision=3 高于链 A1 V2 的 revision=2",
+      "pass": true,
+      "detail": "A1 chain=575cf9ae-1a82-49a6-ab4a-4cebb9646213 no=ST-20261226-3BC0CB3E; A2 chain=cf81e4ca-8fe2-4b79-909d-18e0bce93259 rev3=3"
+    },
+    {
+      "seq": 27,
+      "scenario": "01-multichain",
+      "name": "BFF 015 返回 200、Cache-Control: no-store 且每项严格 8 字段（含 chain_key/statement_no，无 customer_id）",
+      "pass": true,
+      "detail": "status=200 cc=no-store, private, max-age=0"
+    },
+    {
+      "seq": 28,
+      "scenario": "01-multichain",
+      "name": "构造更强误判诱饵：同主体另一链 A2 存在 revision=3 的公开版（高于链 A1 V2 的 revision=2），记录列表相对位置供核验",
+      "pass": true,
+      "detail": "idx A2V3=2, A1V2=4（revision 3 > 2，同 entity_id）"
+    },
+    {
+      "seq": 29,
+      "scenario": "01-multichain",
+      "name": "选中链 A1 V1 时「更高版本」提示显示本链单号（A1 statement_no）",
+      "pass": true,
+      "detail": "单号 ST-20261226-3BC0CB3E | 同版本链（chain_key 精确匹配）已存在更高版本 V2（单号 ST-20261226-3BC0CB3E · 待确认）。如准备确认，请先切换核对最新版本。 切换到 V2"
+    },
+    {
+      "seq": 30,
+      "scenario": "01-multichain",
+      "name": "「切换到新版」按钮精确指向同 chain_key 的链 A1 V2（data-target-id=A1V2，而非同主体更高 revision=3 的链 A2 V3）",
+      "pass": true,
+      "detail": "target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29 chain=575cf9ae-1a82-49a6-ab4a-4cebb9646213"
+    },
+    {
+      "seq": 31,
+      "scenario": "01-multichain",
+      "name": "点击「切换到新版」后切到链 A1 V2（URL id=A1V2、确认按钮为确认 V2 版本账单）",
+      "pass": true,
+      "detail": "closing=¥50,000.00"
+    },
+    {
+      "seq": 32,
+      "scenario": "01-multichain",
+      "name": "切到 A1 V2 后本链无更高公开版，不再显示切换提示（链 A2 V3 不会被当作 A1 的更高版）",
+      "pass": true,
+      "detail": "higher-notice count=0"
+    },
+    {
+      "seq": 33,
+      "scenario": "01-multichain",
+      "name": "切到链 A2 V1 时切换按钮指向本链最高公开版 V3（data-target-id=A2V3、chain_key=链A2）",
+      "pass": true,
+      "detail": "target=16c8388d-dd4f-4b2f-8817-6315fc15272e"
+    },
+    {
+      "seq": 34,
+      "scenario": "01-multichain",
+      "name": "切到链 A2 V3 后金额与单号均属于链 A2",
+      "pass": true,
+      "detail": "单号 ST-20261226-D893786A ¥60,000.00"
+    },
+    {
+      "seq": 35,
+      "scenario": "01-multichain",
+      "name": "H5 390px 下链 A1 V1 的更高版本按钮同样指向 A1 V2（chain_key 精确）",
+      "pass": true,
+      "detail": "target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29"
+    },
+    {
+      "seq": 36,
+      "scenario": "01-multichain",
+      "name": "H5 390px 切换后无横向溢出且选中 A1 V2",
+      "pass": true,
+      "detail": "overflow=false"
+    },
+    {
+      "seq": 37,
+      "scenario": "01-multichain",
+      "name": "场景 1：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 38,
+      "scenario": "01-multichain",
+      "name": "场景 1：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 39,
+      "scenario": "02-old-rev-409",
+      "name": "纯 UI 确认前停留在链 A1 V1（URL id=A1V1、确认按钮文案含 V1）",
+      "pass": true,
+      "detail": "http://127.0.0.1:3000/portal/bills?id=575cf9ae-1a82-49a6-ab4a-4cebb9646213"
+    },
+    {
+      "seq": 40,
+      "scenario": "02-old-rev-409",
+      "name": "真实浏览器确认旧版收到 HTTP 409 + code=06_018_OLD_REVISION + data=null（固定 409 口径）",
+      "pass": true,
+      "detail": "HTTP 409 body={\"code\":\"06_018_OLD_REVISION\",\"message\":\"对账单已更新版本，请查看新版本后重新确认\",\"data\":null,\"status\":\"failed\",\"request_id\":\"defe9739-75f8-4af0-b99b-165a12581688\",\"details\":{\"chain_key\":\"575cf9ae-1a82-49a6-ab4a-4cebb9646213\",\"statement_no\":\"ST-20261226-3BC0CB3E\",\"latest_revision\":2,\"latest_statement_id\":\"e4603aa2-4fd0-4db3-a75e-60b2429b4a29\",\"revision\":2,\"statement_id\":\"e4603aa2-4fd0-4db3-a75e-60b2429b4a29\"}}"
+    },
+    {
+      "seq": 41,
+      "scenario": "02-old-rev-409",
+      "name": "409 响应顶层 details 含本链最新 chain_key/statement_no/latest_revision/latest_statement_id 及别名，且由 BFF 白名单裁剪（无多余内部键）",
+      "pass": true,
+      "detail": "details={\"chain_key\":\"575cf9ae-1a82-49a6-ab4a-4cebb9646213\",\"statement_no\":\"ST-20261226-3BC0CB3E\",\"latest_revision\":2,\"latest_statement_id\":\"e4603aa2-4fd0-4db3-a75e-60b2429b4a29\",\"revision\":2,\"statement_id\":\"e4603aa2-4fd0-4db3-a75e-60b2429b4a29\"}"
+    },
+    {
+      "seq": 42,
+      "scenario": "02-old-rev-409",
+      "name": "UI 显示旧版确认拒绝横幅且标注 HTTP 409 与 06_018_OLD_REVISION",
+      "pass": true,
+      "detail": "attrs=409"
+    },
+    {
+      "seq": 43,
+      "scenario": "02-old-rev-409",
+      "name": "409 后页面不自动跳走：仍选中链 A1 V1、确认按钮仍为确认 V1、勾选被重置为 false",
+      "pass": true,
+      "detail": "urlId=575cf9ae-1a82-49a6-ab4a-4cebb9646213 btn=确认 V1 版本账单 ack=false"
+    },
+    {
+      "seq": 44,
+      "scenario": "02-old-rev-409",
+      "name": "details/chain_key 精确匹配提供手动切换按钮：data-target-id=链 A1 V2（不是同主体 revision=3 的链 A2 V3）",
+      "pass": true,
+      "detail": "target=e4603aa2-4fd0-4db3-a75e-60b2429b4a29"
+    },
+    {
+      "seq": 45,
+      "scenario": "02-old-rev-409",
+      "name": "页面无任何自动确认：仅此一次 POST confirm，且 URL 未变前未发生第二次确认请求",
+      "pass": true,
+      "detail": "confirm posts on V1=1, V2=0"
+    },
+    {
+      "seq": 46,
+      "scenario": "02-old-rev-409",
+      "name": "手动点击精确切换按钮后切到链 A1 V2（URL id=A1V2、按钮确认 V2），仍不自动确认",
+      "pass": true,
+      "detail": "closing=¥50,000.00"
+    },
+    {
+      "seq": 47,
+      "scenario": "02-old-rev-409",
+      "name": "SQL 只读核验：A1 V1 与 V2 的 confirm 凭据数均为 0（旧版确认未生效、未代客确认）",
+      "pass": true,
+      "detail": "count=0"
+    },
+    {
+      "seq": 48,
+      "scenario": "02-old-rev-409",
+      "name": "016 详情真实返回 12 字段（含 statement_no/chain_key，仍不含 status/customer_id）",
+      "pass": true,
+      "detail": "keys=accrued,adjusted,advance,allocated,chain_key,closing,lines,opening,overdue,revision,row_version,statement_no"
+    },
+    {
+      "seq": 49,
+      "scenario": "02-old-rev-409",
+      "name": "真实 BFF 触发 409 OLD_REVISION 且 details 自指当前版本自身（无更高版本可跳时后端回退当前 ID）",
+      "pass": true,
+      "detail": "HTTP 409 details={\"chain_key\":\"aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2\",\"statement_no\":\"ST-20261226-EC2AECC3\",\"latest_revision\":1,\"latest_statement_id\":\"aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2\",\"revision\":1,\"statement_id\":\"aeeca1b8-ac48-447c-9b1f-7d1024bcf1d2\"}"
+    },
+    {
+      "seq": 50,
+      "scenario": "02-old-rev-409",
+      "name": "真实 BFF：过期 If-Match 返回 HTTP 412 STALE_VERSION（不落入 409 旧版提示）",
+      "pass": true,
+      "detail": "HTTP 412 code=STALE_VERSION"
+    },
+    {
+      "seq": 51,
+      "scenario": "02-old-rev-409",
+      "name": "真实 BFF：缺失 If-Match 被 BFF 以 HTTP 428 VERSION_REQUIRED 拒绝",
+      "pass": true,
+      "detail": "HTTP 428"
+    },
+    {
+      "seq": 52,
+      "scenario": "02-old-rev-409",
+      "name": "真实 API：仅查账客户成员 pa_plain 确认返回 HTTP 403 FORBIDDEN（与 409 完全分离）",
+      "pass": true,
+      "detail": "HTTP 403 code=FORBIDDEN"
+    },
+    {
+      "seq": 53,
+      "scenario": "02-old-rev-409",
+      "name": "跨客户 pb_admin 对 016/018 均返回 422 06_016_STATEMENT_HIDDEN 且 data=null（不泄露 statement_no/chain_key/details）",
+      "pass": true,
+      "detail": "016=422/06_016_STATEMENT_HIDDEN 018=422/06_016_STATEMENT_HIDDEN"
+    },
+    {
+      "seq": 54,
+      "scenario": "02-old-rev-409",
+      "name": "pb_admin 深链客户甲账单 UI 显示统一隐藏提示，页面不含客户甲单号与 A1 V2 金额",
+      "pass": true,
+      "detail": "该账单当前不可查看（06_016_STATEMENT_HIDDEN）\n\n该对账单不存在、尚未发布（草稿），或不在当前登录企业的授权范围内。为保护数据安全，跨客户"
+    },
+    {
+      "seq": 55,
+      "scenario": "02-old-rev-409",
+      "name": "pb_admin 自身列表仅见客户乙 B1，不见客户甲任何账单",
+      "pass": true,
+      "detail": "B 客户卡片数=1（仅 B1）"
+    },
+    {
+      "seq": 56,
+      "scenario": "02-old-rev-409",
+      "name": "场景 2：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 57,
+      "scenario": "02-old-rev-409",
+      "name": "场景 2：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 58,
+      "scenario": "02-old-rev-409",
+      "name": "场景 2：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 59,
+      "scenario": "02-old-rev-409",
+      "name": "场景 2：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 60,
+      "scenario": "03-087-dispute",
+      "name": "客户通过真实 UI（017 BFF）提交文字异议成功，父账单转异议处理中",
+      "pass": true,
+      "detail": "dispute success banner visible"
+    },
+    {
+      "seq": 61,
+      "scenario": "03-087-dispute",
+      "name": "062 按 line_id 筛选返回该笔新异议（status=open、amount=1200）",
+      "pass": true,
+      "detail": "items=1"
+    },
+    {
+      "seq": 62,
+      "scenario": "03-087-dispute",
+      "name": "062 列表行本身不含 reason/decision（异议文案仅由 087 详情提供）",
+      "pass": true,
+      "detail": "062 keys=amount,applicant_id,id,line_id,row_version,status,updated_at"
+    },
+    {
+      "seq": 63,
+      "scenario": "03-087-dispute",
+      "name": "真实 API：存在未处理异议时确认返回固定 HTTP 409 06_018_DISPUTE_OPEN，且不携带 details",
+      "pass": true,
+      "detail": "HTTP 409 code=06_018_DISPUTE_OPEN hasDetails=false"
+    },
+    {
+      "seq": 64,
+      "scenario": "03-087-dispute",
+      "name": "fin_ops（无审计权限）异议卡直接展示 087 reason 全文：data-field-mode=full、data-is-original=true、文本逐字相等",
+      "pass": true,
+      "detail": "异议原因 reason：\n全文\n087原文R2-客户要求核对十一月服务里程碑交付范围与报价差异"
+    },
+    {
+      "seq": 65,
+      "scenario": "03-087-dispute",
+      "name": "未答复前 decision 为 NULL：如实显示「暂无结论」（mode=empty），不编造结论",
+      "pass": true,
+      "detail": "处理结论 decision：\n暂无结论\n尚未形成处理结论（087 decision 为空；异议尚未答复或结论字段为空）。"
+    },
+    {
+      "seq": 66,
+      "scenario": "03-087-dispute",
+      "name": "浏览器真实网络证据：向 087 GET /api/v1/staff/records/fin-dispute/{id} 发起请求且 200，且无任何针对 fin_dispute 的 sys-audit 请求",
+      "pass": true,
+      "detail": "087 calls=1 sys-audit(fin_dispute)=0"
+    },
+    {
+      "seq": 67,
+      "scenario": "03-087-dispute",
+      "name": "直接 API 087 返回 data.reason 原文一致，且响应不附 field_modes 元数据字段（前端据键省略/掩码形态/全文判定并显式标注）",
+      "pass": true,
+      "detail": "087 keys=amount,applicant_id,created_at,decision,id,line_id,owner_id,proof_id,reason,resolved_at,row_version,status,updated_at"
+    },
+    {
+      "seq": 68,
+      "scenario": "03-087-dispute",
+      "name": "038 异议接办通过真实 UI 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "seq": 69,
+      "scenario": "03-087-dispute",
+      "name": "039 异议答复通过真实 UI 成功（200）",
+      "pass": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "seq": 70,
+      "scenario": "03-087-dispute",
+      "name": "039 答复完成后异议卡 decision 直接展示 087 全文（data-field-mode=full、data-is-original=true、逐字包含 DECISION_TEXT）",
+      "pass": true,
+      "detail": "处理结论 decision：\n全文\n087结论R2-经核对合同版本与里程碑确认单，原对账计价口径无误，差异系预收列示理解偏差"
+    },
+    {
+      "seq": 71,
+      "scenario": "03-087-dispute",
+      "name": "已答复异议卡 reason 仍为 087 完整原文（未变成掩码）",
+      "pass": true,
+      "detail": "reason full ok"
+    },
+    {
+      "seq": 72,
+      "scenario": "03-087-dispute",
+      "name": "aud_viewer 异议卡 reason/decision 同样直接来自 087 全文",
+      "pass": true,
+      "detail": "auditor 087 full ok"
+    },
+    {
+      "seq": 73,
+      "scenario": "03-087-dispute",
+      "name": "aud_viewer 有权限时审计区仍可正常展示（审计 tab 显示 sys-audit 审计表格或空态，且无 403 拒绝提示）",
+      "pass": true,
+      "detail": "审计与操作留痕（sys-audit）\n刷新留痕\n单据内嵌留痕字段（接口契约列）\nissued_at（发布时间）\t2026-12-26 20:36:07\nconfirm_by（确认截止）\t2027-01-02\nreviewer_id（最后确认账号）\t2ca9ad7b-a36f-4d"
+    },
+    {
+      "seq": 74,
+      "scenario": "03-087-dispute",
+      "name": "直接 API 087（masked 账号）：服务端将 reason/decision 转为首字+***（\"0***\"）",
+      "pass": true,
+      "detail": "HTTP 200 reason=0*** decision=0*** msg=成功"
+    },
+    {
+      "seq": 75,
+      "scenario": "03-087-dispute",
+      "name": "masked 账号异议卡 reason/decision 均标 data-field-mode=masked、data-is-original=false 并明示「非完整原文」",
+      "pass": true,
+      "detail": "reason=异议原因 reason：\n已掩码\n已按字段权限掩码（masked，以下仅为掩码值而非完整原文）：0***"
+    },
+    {
+      "seq": 76,
+      "scenario": "03-087-dispute",
+      "name": "masked 账号整张异议卡文本不包含 reason 或 decision 完整原文（掩码绝不被当成原文展示）",
+      "pass": true,
+      "detail": "card has no full original text"
+    },
+    {
+      "seq": 77,
+      "scenario": "03-087-dispute",
+      "name": "直接 API 087（hidden 账号）：服务端在响应 JSON 中直接省略 reason 与 decision 键",
+      "pass": true,
+      "detail": "HTTP 200 keys=amount,applicant_id,created_at,id,line_id,owner_id,proof_id,resolved_at,row_version,status,updated_at"
+    },
+    {
+      "seq": 78,
+      "scenario": "03-087-dispute",
+      "name": "hidden 账号异议卡 reason/decision 均标 data-field-mode=hidden、data-is-original=false 并说明权限省略（非空原文、非 ***）",
+      "pass": true,
+      "detail": "reason=异议原因 reason：\n权限省略\n当前账号按服务端字段权限（field_modes=hidden）未获返回该字段，087 响应已省略此键，非空文本原文。"
+    },
+    {
+      "seq": 79,
+      "scenario": "03-087-dispute",
+      "name": "无权限员工 sales_user 访问 /finance/statements 被路由守卫拒绝（403 页或权限拒绝提示），且页面不含异议原文",
+      "pass": true,
+      "detail": "url=http://127.0.0.1:15184/403?from=/finance/statements"
+    },
+    {
+      "seq": 80,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 81,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 82,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 83,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 84,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 85,
+      "scenario": "03-087-dispute",
+      "name": "场景 3：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 86,
+      "scenario": "04-ssr-security",
+      "name": "无 Cookie 请求 /portal/bills：302 跳登录且带 Cache-Control: no-store 与 X-Robots-Tag: noindex",
+      "pass": true,
+      "detail": "status=302 cc=no-store, private, max-age=0 robots=noindex, nofollow, noarchive"
+    },
+    {
+      "seq": 87,
+      "scenario": "04-ssr-security",
+      "name": "带客户 Cookie 请求 /portal/bills SSR：200、no-store、noindex，HTML 含 UI-06-10 壳且不含任何账单金额、statement_no 或异议原文",
+      "pass": true,
+      "detail": "status=200 cc=no-store, private, max-age=0 htmlLen=13029"
+    },
+    {
+      "seq": 88,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 89,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 90,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 91,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 92,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 93,
+      "scenario": "04-ssr-security",
+      "name": "收尾：全程零 page.route Mock（监听数=0）",
+      "pass": true,
+      "detail": "listeners(route)=0"
+    },
+    {
+      "seq": 94,
+      "scenario": "04-ssr-security",
+      "name": "证据脱敏扫描通过：无口令、会话 token、CSRF、bcrypt 哈希或 64 位十六进制密钥材料",
+      "pass": true,
+      "detail": "[]"
+    },
+    {
+      "seq": 95,
+      "scenario": "04-ssr-security",
+      "name": "SQL 只读复核：A1 V1/V2/A4 V1 的 confirm 凭据数均为 0（旧版 409 与切换全程零代客确认）",
+      "pass": true,
+      "detail": "counts=0,0,resolved|true"
+    },
+    {
+      "seq": 96,
+      "scenario": "04-ssr-security",
+      "name": "SQL 只读复核：087 异议记录在后端真实落库为 resolved 且 decision 非空",
+      "pass": true,
+      "detail": "resolved|true"
+    },
+    {
+      "seq": 97,
+      "scenario": "04-ssr-security",
+      "name": "门户顶部说明文案已同步 8 字段 / 12 字段契约（不再残留旧 6/10 字段表述）",
+      "pass": true,
+      "detail": "8/12 文案核验通过"
+    },
+    {
+      "seq": 98,
+      "scenario": "04-ssr-security",
+      "name": "链 A1 V2 详情头部展示单号 statement_no 且与 015 列表一致",
+      "pass": true,
+      "detail": "单号 ST-20261226-3BC0CB3E"
+    },
+    {
+      "seq": 99,
+      "scenario": "04-ssr-security",
+      "name": "补拍页面全程零 page.route 监听",
+      "pass": true,
+      "detail": "route listeners=0"
+    }
+  ],
+  "executionNote": "场景 00–02 于首轮完整脚本执行通过；场景 03 首轮因脚本漏点击「提交对账异议」展开按钮超时中断，修正脚本按钮点击后于同一数据库与同一前端构建上以断点续跑执行场景 03–04 通过；说明文案 6/10→8/12 修正后重跑 web typecheck/单测/build 并重启生产 Nuxt 补拍核验。所有场景均针对同一 9a7630d 后端与收紧后的前端实现，无任何 page.route Mock。",
+  "screenshots": [
+    "r2-01-portal-multichain-a1v1-higher-targets-a1v2.png",
+    "r2-02-portal-multichain-a2v1-switched-to-a2v3.png",
+    "r2-03-portal-h5-multichain-exact-higher-btn.png",
+    "r2-04-portal-h5-multichain-switched-a1v2.png",
+    "r2-05-portal-old-rev-409-stays-current-exact-target-btn.png",
+    "r2-06-portal-old-rev-manual-switch-to-a1v2.png",
+    "r2-07-portal-cross-customer-hidden-422.png",
+    "r2-08-portal-dispute-017-submitted.png",
+    "r2-09-admin-finops-087-reason-full-without-audit.png",
+    "r2-10-admin-finops-087-reason-and-decision-full-after-039.png",
+    "r2-11-admin-auditor-087-full.png",
+    "r2-12-admin-auditor-audit-tab-available.png",
+    "r2-13-admin-087-masked-marked-not-original.png",
+    "r2-14-admin-087-hidden-key-omitted.png",
+    "r2-15-portal-8-12-field-contract-note.png"
+  ]
+}

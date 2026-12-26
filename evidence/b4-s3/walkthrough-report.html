@@ -1,0 +1,2004 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>B4-S3 对账与账单中心真实 API 走查证据报告</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:28px;background:#f6f8fa;color:#1f2328;line-height:1.6}
+.wrap{max-width:1280px;margin:0 auto}
+h1{margin-top:0} h2{margin-top:32px;border-bottom:2px solid #d0d7de;padding-bottom:6px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:16px 0}
+.card{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:14px}
+.card b{display:block;font-size:26px}
+table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}
+th,td{border:1px solid #d0d7de;padding:7px 9px;text-align:left;vertical-align:top}
+th{background:#eef2f6;position:sticky;top:0}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.badge.ok{background:#dafbe1;color:#116329}.badge.bad{background:#ffebe9;color:#cf222e}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.small{font-size:12px}.muted{color:#57606a}
+.note{background:#fff8c5;border:1px solid #d4a72c66;border-radius:8px;padding:12px 16px;margin:14px 0}
+.info{background:#ddf4ff;border:1px solid #54aeff66;border-radius:8px;padding:12px 16px;margin:14px 0}
+figure{margin:16px 0;background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:10px}
+figcaption{font-weight:600;margin-bottom:8px;font-family:monospace}
+img{max-width:100%;height:auto;display:block;border:1px solid #eaeef2}
+table-wrap{overflow-x:auto}
+</style>
+</head>
+<body><div class="wrap">
+<h1>B4-S3「对账与账单中心」真实 API 与浏览器走查证据</h1>
+<p class="muted">分支 <code>b4/frontend-s3</code> · 基线提交 <code>903471a5fa928fe0b1b5ab065150ba5f2d7679ed</code> · 04 多端前端工程师自测证据（不替代 05 独立验收） · 需求/契约：UI-06-09、UI-06-10；API-06-014～018、035～039、060～063、085～088；SM0621-1、SM0623-1</p>
+
+<div class="cards">
+  <div class="card"><span>场景通过</span><b>11 / 11</b></div>
+  <div class="card"><span>断言通过</span><b>202 / 202</b></div>
+  <div class="card"><span>page.route Mock</span><b>0（全程禁用）</b></div>
+  <div class="card"><span>门户直连后端绕过 BFF</span><b>0 次</b></div>
+</div>
+
+<div class="info"><b>真实环境与运行拓扑</b><br>
+hope-api（Rust release/debug 真实二进制）：<code>http://127.0.0.1:19381</code>（数据库账号 <code>hope_runtime</code> 无 DDL 权限）<br>
+PostgreSQL：<code>127.0.0.1:55491/hope_b4s3_ui</code>（PostgreSQL 18 实际实例）<br>
+admin-web（Vite，/api 同源代理至 hope-api）：<code>http://127.0.0.1:15184</code><br>
+Nuxt 生产构建（.output/server，NUXT_API_BASE_URL 指向 hope-api）：<code>http://127.0.0.1:3000</code><br>
+门户浏览器仅访问 Nuxt 同源 <code>/api/portal/...</code>（BFF 再携带 hope_session 私有转发至后端）；后台浏览器经 Vite 同源 <code>/api</code> 代理访问真实 hope-api。Playwright 使用真实 Chrome（<code>/opt/google/chrome/chrome</code>），未注册任何路由拦截。</div>
+
+<h2>1. 场景汇总</h2>
+<table><thead><tr><th>ID</th><th>场景说明</th><th>结果</th><th>断言通过</th><th>备注/耗时</th></tr></thead><tbody><tr><td><code>adminA1</code></td><td>S1 后台 A1 生成草稿（014）、草稿客户不可见、If-Match 412 对照卡与禁止自动重提（UI-06-09 / 060/085/061）</td><td><span class="badge ok">PASS</span></td><td>27/27</td><td>6783 ms</td></tr>
+<tr><td><code>portalDispute</code></td><td>S2 客户 H5 勾稽核对、逐行披露范围与提交文字异议（UI-06-10 / 015/016/017，无 proof_id，幂等重放）</td><td><span class="badge ok">PASS</span></td><td>17/17</td><td>2306 ms</td></tr>
+<tr><td><code>adminResolve</code></td><td>S3 后台异议接办（038）、答复（039）、父账单版本不变核验与 036 解决恢复发布（SM0623-1 / SM0621-1）</td><td><span class="badge ok">PASS</span></td><td>17/17</td><td>6274 ms</td></tr>
+<tr><td><code>replaceStep1LockProof</code></td><td>S3b 独立干净合同完整三步替代向导：第③步硬门禁锁定横幅与 0 按钮、015 草稿不可见、解锁与全流程</td><td><span class="badge ok">PASS</span></td><td>11/11</td><td>5247 ms</td></tr>
+<tr><td><code>replaceNoGap</code></td><td>S4 替代无双空窗：先发布新版再替代旧版、第③步硬门禁、窗口期 06_018_OLD_REVISION、037 终态与更高版本提示</td><td><span class="badge ok">PASS</span></td><td>30/30</td><td>5643 ms</td></tr>
+<tr><td><code>portalConfirm</code></td><td>S5 客户在线确认新版 V2（018）、body 仅 revision、If-Match+幂等重放不重复记账、V1 replaced 只读</td><td><span class="badge ok">PASS</span></td><td>16/16</td><td>1468 ms</td></tr>
+<tr><td><code>disputeOpenUi</code></td><td>S6 纯 UI 真实触发 409 06_018_DISPUTE_OPEN；BFF CSRF/If-Match/路径/realm 守卫；pa_norule 全 403 不伪装空态</td><td><span class="badge ok">PASS</span></td><td>23/23</td><td>3048 ms</td></tr>
+<tr><td><code>plainMemberAndA2</code></td><td>S7 只读成员 pa_plain 查账 200、确认 403、异议 403 且表单保留；A2 经 412/428 探针后正常确认</td><td><span class="badge ok">PASS</span></td><td>16/16</td><td>3412 ms</td></tr>
+<tr><td><code>crossCustomer</code></td><td>S8 跨客户不泄露：客户乙仅见本企业账单、深链隐藏 06_016_STATEMENT_HIDDEN、直连 422、06_015 范围提示、/documents 404</td><td><span class="badge ok">PASS</span></td><td>19/19</td><td>1491 ms</td></tr>
+<tr><td><code>adminRoles</code></td><td>S9 审计员只读与 sys-audit 补充 reason/decision、审计表留痕；销售菜单裁剪、路由 /403 与直连 API 拒绝、跨 realm 拒绝</td><td><span class="badge ok">PASS</span></td><td>18/18</td><td>3882 ms</td></tr>
+<tr><td><code>ssrAndHeaders</code></td><td>S10 SSR 壳 + 私有取数、未登录 302、员工 Cookie 拦截、no-store 与 noindex（DB 有真实金额时 HTML 零泄露）</td><td><span class="badge ok">PASS</span></td><td>6/6</td><td>30 ms</td></tr></tbody></table>
+
+<div class="note"><b>实测契约差异与边界如实披露（以 b4/backend-s3 实现为准）</b>
+<ol>
+<li><b><code>06_018_OLD_REVISION</code> 与 <code>06_018_DISPUTE_OPEN</code> 实测 HTTP 状态码均为 409</b>（由 <code>ApiError::guard</code> 返回），并非派工文字提及的 422。前端 <code>bill-portal.ts</code> 按精确 <code>code</code> 优先匹配，兼容 HTTP 409 与 422，两者均在页面给出专属明确提示（<code>bill-old-revision-alert</code> / <code>bill-dispute-open-alert</code>）且不自动替客户确认。</li>
+<li><b>015 与 016 字段白名单精简</b>：015 每项严格 6 字段（<code>id, revision, entity_id, currency, closing, status</code>），016 严格 10 字段（无 <code>statement_no</code>、<code>starts_on/ends_on</code>、<code>status</code>、主体名称），016 明细行严格 5 字段。因此门户卡片仅展示 <code>V{revision}</code> + 015 状态 + closing + 主体短 UUID，不编造未返回字段；016 状态取自 015 摘要。</li>
+<li><b>087 不返回 <code>reason</code>/<code>decision</code> 原文</b>（<code>detail_cols</code> 未含这两列）：后台通过 <code>sys-audit</code>（<code>fin_dispute.create</code> 与 <code>sm0623-1-a02</code> 的 <code>changes.after</code>）尽力补充。<code>aud_viewer</code>（有审计权限）实测可显示真实结论；<code>fin_ops</code> 无 <code>sys_audit</code> 权限（403）时页面展示诚实降级说明与 <code>audit-403-notice</code>，绝不伪造文本或用空列表冒充无审计。</li>
+<li><b>确认窗口期行为</b>：只要同一 <code>statement_no</code> 已存在更高 published/disputed/confirmed 版本（即使旧版尚未执行 037 转 replaced），后端即拒绝确认旧版（409 <code>06_018_OLD_REVISION</code>，且该判断在 If-Match 之前）。这正是「先发布新版再替代旧版」不会造成客户误确认旧版的机制保证。</li>
+<li><b>成员角色 member_role 不由 /auth/me 下发</b>：只读成员 <code>pa_plain</code> 的页面在 <code>published</code> 账单上先渲染确认区，提交后服务端返回 403 FORBIDDEN，前端随即移除确认按钮并持久展示 <code>bill-confirm-denied</code> 只读说明；异议 403 保留全部表单输入。</li>
+<li><b>范围外功能零入口</b>：导出、附件上传/下载（017 不带 <code>proof_id</code>）、线下回签、员工代客确认均未实现（连禁用占位按钮也不放），已断言可交互按钮/链接文本与 <code>input[type=file]</code>=0；API-06-019 <code>/documents</code> 实测维持 HTTP 404（TBD-89）。</li>
+</ol></div>
+
+<h2>2. SQL 夹具与真实 API 边界披露</h2>
+<div class="note">
+<ul>
+<li>初始合成主数据/权限/财务源单（员工与客户账号、角色与 <code>iam_rule</code>、<code>ct_disclosure</code>、客户与合同、11 月应收/调整审批/到账核销/预收/发票原单）由 SQL 种子脚本写入隔离库；其中财务期间 <code>fin_period</code> 由 <code>finance_lead</code> 走真实 API 创建。</li>
+<li>本走查脚本仅执行 <b>1 组 SQL 业务夹具写入</b>（见 <code>sql-fixtures.jsonl</code>）：补录一笔 <code>AR-S3-A1-SUP</code>（12,000.00 元）漏记应收源单，用于触发 V1 替代 V2 的真实金额变化。其余任何对账单、异议、替代、确认记录的创建与状态流转 <b>100% 经真实 HTTP API（014/035～039/017/018）或浏览器 UI 完成</b>。</li>
+<li>其余 SQL 全部为 <code>SELECT</code> 只读核验（凭据条数、状态与 <code>row_version</code> 复核，见 <code>sql-readonly-verify.jsonl</code>）。完整边界说明见 <code>fixture-boundary.json</code>。证据文件不含口令哈希、会话令牌或 CSRF 值。</li>
+</ul></div>
+<div class="note"><b>执行备注</b><ul><li>场景 replaceNoGap 于 A1 链分两次调用完成：第 1 次调用已完成步骤①（生成 V2 草稿）并实测步骤①锁定的全部 DOM/API 断言通过，步骤② 035 发布 V2 亦返回 HTTP 200；仅因测试脚本对 testid 直接落在 &lt;textarea&gt; 上的元素多写了后代定位而中断。第 2 次调用在“V2 已 published、V1 仍 published”的真实窗口期续跑，完成窗口期旧版 409 拒绝、客户侧更高版本提示与步骤③替代。此外独立场景 replaceStep1LockProof 在干净合同 HT-B4S3-LOCK 上一次性连续跑通三步向导（含锁定横幅截图 10b、解锁截图 10c）。</li><li>实测发现契约边界（015 无 statement_no 字段所致）：门户 findHigherPublishedBill 与 06_018_OLD_REVISION 回退定位按“同 entity_id + 更高 revision”匹配。当同一签约主体下多个合同同时存在 V2 时，某链 V1 上点击“切换到 V2”可能切到同主体另一合同链的 V2（实测切到 ¥8,000.00 的另一链 V2）。界面文案如实表述为“同一主体下已存在更高版本”，且切换后仍需客户手动勾选、手动点击确认（绝不自动确认），无越权确认风险；建议后续批次与 03 协商在 015 增加 statement_no 或在详情补充关联版本组标识。</li><li>本证据为 04 自测真实 API/浏览器走查（按依赖顺序分批调用 e2e-b4-s3.mjs 步骤过滤参数执行，零 page.route Mock，全部业务断言在真实运行时产生）。如需在全新干净库一次性复现：准备干净 A1/B1 等合同初始夹具后运行 node apps/admin-web/scripts/e2e-b4-s3.mjs（不带过滤参数按 ORDER 顺序执行全部 11 个场景；其中 adminA1 含“前置条件：A1 合同尚未生成任何对账单”保护断言，避免对已建单合同重复建单触发 06_014_GUARD）。replaceStep1LockProof 每次会复用已有 HT-B4S3-LOCK 账单（已完成替代后不可再重复打开向导），全新库一次性全流程复现时状态干净。</li></ul></div>
+
+<h2>3. 关键 HTTP 写请求与拒绝响应证据（脱敏，节选 108 条；全量见 network-calls.jsonl）</h2>
+<div style="overflow-x:auto"><table><thead><tr><th>角色</th><th>Method / URL</th><th>HTTP</th><th>code</th><th>If-Match</th><th>Idem-Key</th><th>request_id</th><th>message</th></tr></thead><tbody><tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-baf8f…</td>
+    <td class="mono small">efd9c028</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">539df9ce</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-6d75d…</td>
+    <td class="mono small">c880a13f</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">1a02fc33</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">5d0a2a54…</td>
+    <td class="mono small">bf73b783</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">e92f425e</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">40d51f73</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">b0ff36b5</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">d82b6f9a</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>paAdmin</td>
+    <td class="mono">GET /api/v1/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a</td>
+    <td>422</td>
+    <td class="mono">06_016_STATEMENT_HIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">376408ef</td>
+    <td>账单不可见</td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b209-fe92-751b-8482-b5a62a5b9c2a/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">9f672dcf…</td>
+    <td class="mono small">625b585c</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b209-fe92-751b-8482-b5a62a5b9c2a/sm0621-1-a01</td>
+    <td>412</td>
+    <td class="mono">STALE_VERSION</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">acea0fbd…</td>
+    <td class="mono small">b72b23fa</td>
+    <td>原版本失效，请重新读取后提交</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">fcad3466</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">b1bc718a</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">75548cbb</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>pa_admin(H5)</td>
+    <td class="mono">POST /api/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a/disputes</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">34af61ba…</td>
+    <td class="mono small">8bb1fa8a</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_admin(H5)</td>
+    <td class="mono">POST /api/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a/disputes</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">34af61ba…</td>
+    <td class="mono small">3ead65e4</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-8b1cd…</td>
+    <td class="mono small">97d0fe57</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">3839176f</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">9c855521</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">0ed33c16</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-dispute/01a2b20a-318d-7c0d-bd2d-1527e782e234/sm0623-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">98e31ea5…</td>
+    <td class="mono small">0c631346</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">5926ff46</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">8035cb5e</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-dispute/01a2b20a-318d-7c0d-bd2d-1527e782e234/sm0623-1-a02</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;2&quot;</td>
+    <td class="mono">fafc6462…</td>
+    <td class="mono small">1b59b739</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">d1a29a9c</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">50d14e10</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b209-fe92-751b-8482-b5a62a5b9c2a/sm0621-1-a03</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;3&quot;</td>
+    <td class="mono">8d496bca…</td>
+    <td class="mono small">21eb5f1d</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">579fd4d4</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">9b7f0d24</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-251bf…</td>
+    <td class="mono small">8a651aec</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">06db59d6</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">0d9658d1</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">b3372477</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">9bbbc243…</td>
+    <td class="mono small">980c4ba9</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b20a-9e28-7526-8e92-b54aa54f497a/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">84aae4d4…</td>
+    <td class="mono small">08e79929</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono"></td>
+    <td class="mono">ab4e8806…</td>
+    <td class="mono small">097038f5</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b212-199a-7eec-b5ca-af373231998b/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">84e55378…</td>
+    <td class="mono small">18172668</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-4c302…</td>
+    <td class="mono small">04728a93</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">d905549a</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">e020dfd2</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b212-199a-7eec-b5ca-af3…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">6d55c9be</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">72c845de…</td>
+    <td class="mono small">f649105e</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b212-23a6-79b7-b7e8-d2529521e7d3/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">e6d5ab5a…</td>
+    <td class="mono small">93c8289d</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b212-199a-7eec-b5ca-af373231998b/sm0621-1-a05</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;2&quot;</td>
+    <td class="mono">6dfc40a0…</td>
+    <td class="mono small">e92f7ec6</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-b433a…</td>
+    <td class="mono small">c8e3ec82</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">c9aa3921</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">e34b7dfd</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">c35f4265</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>paAdmin</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a/confirm</td>
+    <td>409</td>
+    <td class="mono">06_018_OLD_REVISION</td>
+    <td class="mono">&quot;4&quot;</td>
+    <td class="mono">be7c16f7…</td>
+    <td class="mono small">c8918670</td>
+    <td>对账单已更新版本，请查看新版本后重新确认</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-a7dc2…</td>
+    <td class="mono small">be13c707</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">dba14824</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">3f0b5614</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b209-fe92-751b-8482-b5a…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">a4c72f08</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>paAdmin</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a/confirm</td>
+    <td>409</td>
+    <td class="mono">06_018_OLD_REVISION</td>
+    <td class="mono">&quot;4&quot;</td>
+    <td class="mono">2af7728a…</td>
+    <td class="mono small">5c982cef</td>
+    <td>对账单已更新版本，请查看新版本后重新确认</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b209-fe92-751b-8482-b5a62a5b9c2a/sm0621-1-a05</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;4&quot;</td>
+    <td class="mono">4230229e…</td>
+    <td class="mono small">f7dfff1c</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">414b9fd1</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b20a-9e28-7526-8e92-b54…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">c63851b8</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/org-employee?limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">3d1760e7</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">4e37dd6b</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_dispute&amp;limit=100</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">13e0b08b</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>fin_ops</td>
+    <td class="mono">GET /api/v1/staff/records/sys-audit?object_type=fin_statement&amp;object_id=01a2b20a-9e28-7526-8e92-b54…</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">4b98376b</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>pa_admin(PC)</td>
+    <td class="mono">POST /api/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/confirm</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">80968dd9…</td>
+    <td class="mono small">22a6ed7f</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_admin(PC)</td>
+    <td class="mono">POST /api/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/confirm</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">80968dd9…</td>
+    <td class="mono small">1ab84d83</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_admin(PC)</td>
+    <td class="mono">POST /api/portal/statements/01a2b209-fe92-751b-8482-b5a62a5b9c2a/confirm</td>
+    <td>409</td>
+    <td class="mono">06_018_OLD_REVISION</td>
+    <td class="mono">99</td>
+    <td class="mono">ed3f31bd…</td>
+    <td class="mono small">72ec57ca</td>
+    <td>对账单已更新版本，请查看新版本后重新确认</td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono"></td>
+    <td class="mono">928f4c53…</td>
+    <td class="mono small">4f3ca935</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b213-77e4-7147-b6ef-9c9f0f98167d/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">a408a6a4…</td>
+    <td class="mono small">7b44de18</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_admin(C1)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-77e4-7147-b6ef-9c9f0f98167d/confirm</td>
+    <td>412</td>
+    <td class="mono">STALE_VERSION</td>
+    <td class="mono">99</td>
+    <td class="mono">3b8cea8e…</td>
+    <td class="mono small">5475d0bb</td>
+    <td>原版本失效，请重新读取后提交</td>
+  </tr>
+<tr>
+    <td>pa_admin(C1)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-77e4-7147-b6ef-9c9f0f98167d/confirm</td>
+    <td>428</td>
+    <td class="mono">VERSION_REQUIRED</td>
+    <td class="mono"></td>
+    <td class="mono">c59da58f…</td>
+    <td class="mono small"></td>
+    <td>缺少合法的原版本号 If-Match（目标 row_version 正整数）</td>
+  </tr>
+<tr>
+    <td>pa_admin(C1)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-77e4-7147-b6ef-9c9f0f98167d/confirm</td>
+    <td>403</td>
+    <td class="mono">CSRF_REQUIRED</td>
+    <td class="mono">2</td>
+    <td class="mono">e23ba8b2…</td>
+    <td class="mono small"></td>
+    <td>缺少防伪令牌 X-CSRF-Token，请刷新后重试</td>
+  </tr>
+<tr>
+    <td>pa_admin(C1)</td>
+    <td class="mono">GET /api/portal/statements/not-a-uuid</td>
+    <td>400</td>
+    <td class="mono">BAD_REQUEST</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small"></td>
+    <td>账单 id 须为合法 UUID</td>
+  </tr>
+<tr>
+    <td>staff-on-bff</td>
+    <td class="mono">GET /api/portal/statements</td>
+    <td>403</td>
+    <td class="mono">PORTAL_FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small"></td>
+    <td>仅客户成员会话可访问客户中心账单接口</td>
+  </tr>
+<tr>
+    <td>anon-bff</td>
+    <td class="mono">GET /api/portal/statements</td>
+    <td>401</td>
+    <td class="mono">PORTAL_LOGIN_REQUIRED</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small"></td>
+    <td>请先登录客户账号后查看账单</td>
+  </tr>
+<tr>
+    <td>pa_admin(C2)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-77e4-7147-b6ef-9c9f0f98167d/disputes</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">c62c08d2…</td>
+    <td class="mono small">19dbae4d</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_admin(C1)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-77e4-7147-b6ef-9c9f0f98167d/confirm</td>
+    <td>409</td>
+    <td class="mono">06_018_DISPUTE_OPEN</td>
+    <td class="mono">3</td>
+    <td class="mono">7ee2117a…</td>
+    <td class="mono small">a327fb1a</td>
+    <td>存在未决异议，暂不可确认</td>
+  </tr>
+<tr>
+    <td>pa_norule(PC)</td>
+    <td class="mono">GET /api/portal/statements?limit=20</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">585bf5fc</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>paNoRule</td>
+    <td class="mono">GET /api/v1/portal/statements</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">f05d165e</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>paNoRule</td>
+    <td class="mono">GET /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">19088789</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>paNoRule</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/disputes</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">0701268b…</td>
+    <td class="mono small">b65788aa</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>paNoRule</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/confirm</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">d658fcfb…</td>
+    <td class="mono small">e72deaec</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono"></td>
+    <td class="mono">e872676b…</td>
+    <td class="mono small">94fb5673</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b213-83b3-7742-ac57-163d60ea62ad/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">6a7e7975…</td>
+    <td class="mono small">64a5114e</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono"></td>
+    <td class="mono">8d64246b…</td>
+    <td class="mono small">ccbc9c5a</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b213-8439-77d5-ba13-bc446b2e79fb/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">0dd060a9…</td>
+    <td class="mono small">316ff2f6</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pa_plain(PC)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-83b3-7742-ac57-163d60ea62ad/confirm</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">2</td>
+    <td class="mono">a089d44d…</td>
+    <td class="mono small">8d2fbd5d</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>pa_plain(PC)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-83b3-7742-ac57-163d60ea62ad/disputes</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">2</td>
+    <td class="mono">81b04fd0…</td>
+    <td class="mono small">0f79f30f</td>
+    <td>未授予该客户财务权限</td>
+  </tr>
+<tr>
+    <td>pa_admin(A2-probe)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-8439-77d5-ba13-bc446b2e79fb/confirm</td>
+    <td>428</td>
+    <td class="mono">VERSION_REQUIRED</td>
+    <td class="mono"></td>
+    <td class="mono">99a4eacf…</td>
+    <td class="mono small"></td>
+    <td>缺少合法的原版本号 If-Match（目标 row_version 正整数）</td>
+  </tr>
+<tr>
+    <td>pa_admin(A2-probe)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-8439-77d5-ba13-bc446b2e79fb/confirm</td>
+    <td>412</td>
+    <td class="mono">STALE_VERSION</td>
+    <td class="mono">99</td>
+    <td class="mono">011e3f00…</td>
+    <td class="mono small">77252adf</td>
+    <td>原版本失效，请重新读取后提交</td>
+  </tr>
+<tr>
+    <td>pa_admin(A2-probe)</td>
+    <td class="mono">POST /api/portal/statements/01a2b213-8439-77d5-ba13-bc446b2e79fb/confirm</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">2</td>
+    <td class="mono">793a6721…</td>
+    <td class="mono small">bfebd309</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono"></td>
+    <td class="mono">eab496e5…</td>
+    <td class="mono small">fb52e805</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b213-90fa-7886-bdf1-9df62f0d0481/sm0621-1-a01</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">c5b29a7c…</td>
+    <td class="mono small">6e5f004a</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pb_admin(PC)</td>
+    <td class="mono">GET /api/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a</td>
+    <td>422</td>
+    <td class="mono">06_016_STATEMENT_HIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">86c3926a</td>
+    <td>账单不可见</td>
+  </tr>
+<tr>
+    <td>pbAdmin</td>
+    <td class="mono">GET /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a</td>
+    <td>422</td>
+    <td class="mono">06_016_STATEMENT_HIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">b9f699a6</td>
+    <td>账单不可见</td>
+  </tr>
+<tr>
+    <td>pbAdmin</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/confirm</td>
+    <td>422</td>
+    <td class="mono">06_016_STATEMENT_HIDDEN</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">86377b2b…</td>
+    <td class="mono small">1ba792ac</td>
+    <td>账单不可见</td>
+  </tr>
+<tr>
+    <td>pbAdmin</td>
+    <td class="mono">POST /api/v1/portal/statements/01a2b20a-9e28-7526-8e92-b54aa54f497a/disputes</td>
+    <td>422</td>
+    <td class="mono">06_016_STATEMENT_HIDDEN</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">e064c66d…</td>
+    <td class="mono small">4e6b8d37</td>
+    <td>账单不可见</td>
+  </tr>
+<tr>
+    <td>pbAdmin</td>
+    <td class="mono">GET /api/v1/portal/statements?entity_id=0677907f-3562-4415-b25f-57f909b53377</td>
+    <td>422</td>
+    <td class="mono">06_015_STATEMENT_SCOPE</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">b97bdc44</td>
+    <td>超出授权法人</td>
+  </tr>
+<tr>
+    <td>pbAdmin</td>
+    <td class="mono">GET /api/v1/portal/statements/01a2b213-90fa-7886-bdf1-9df62f0d0481/documents</td>
+    <td>404</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">a484f698</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>pb_admin(PC)</td>
+    <td class="mono">GET /api/portal/statements?limit=20&amp;entity_id=0677907f-3562-4415-b25f-57f909b53377</td>
+    <td>422</td>
+    <td class="mono">06_015_STATEMENT_SCOPE</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">56cab988</td>
+    <td>超出授权法人</td>
+  </tr>
+<tr>
+    <td>aud_viewer</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-93564…</td>
+    <td class="mono small">1c8675e4</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>aud_viewer</td>
+    <td class="mono">GET /api/v1/staff/records/org-head</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">ea5f3ce7</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>audViewer</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b20a-9e28-7526-8e92-b54aa54f497a/sm0621-1-a01</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">&quot;2&quot;</td>
+    <td class="mono">22ed2092…</td>
+    <td class="mono small">b550326e</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>sales_user</td>
+    <td class="mono">POST /api/v1/auth/sessions</td>
+    <td>200</td>
+    <td class="mono">OK</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">b1-929c6…</td>
+    <td class="mono small">7c5840d6</td>
+    <td></td>
+  </tr>
+<tr>
+    <td>salesUser</td>
+    <td class="mono">GET /api/v1/staff/records/fin-statement</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">184d8e53</td>
+    <td>无列表访问权限</td>
+  </tr>
+<tr>
+    <td>salesUser</td>
+    <td class="mono">GET /api/v1/staff/records/fin-statement/01a2b209-fe92-751b-8482-b5a62a5b9c2a</td>
+    <td>404</td>
+    <td class="mono">06_085_HIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">f8d64935</td>
+    <td>记录不存在或不可见</td>
+  </tr>
+<tr>
+    <td>salesUser</td>
+    <td class="mono">POST /api/v1/staff/statements</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono">5cfe5318…</td>
+    <td class="mono small">bd5a2c36</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>salesUser</td>
+    <td class="mono">POST /api/v1/staff/actions/fin-statement/01a2b20a-9e28-7526-8e92-b54aa54f497a/sm0621-1-a01</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono">&quot;1&quot;</td>
+    <td class="mono">ee508e1a…</td>
+    <td class="mono small">48e4e655</td>
+    <td>无权限访问该对象</td>
+  </tr>
+<tr>
+    <td>salesUser</td>
+    <td class="mono">GET /api/v1/portal/statements</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">d0aeea29</td>
+    <td>客户会话专属接口</td>
+  </tr>
+<tr>
+    <td>finOps</td>
+    <td class="mono">GET /api/v1/portal/statements</td>
+    <td>403</td>
+    <td class="mono">FORBIDDEN</td>
+    <td class="mono"></td>
+    <td class="mono"></td>
+    <td class="mono small">2a75c84a</td>
+    <td>客户会话专属接口</td>
+  </tr></tbody></table></div>
+
+<h2>4. 全部断言明细（202/202 通过）</h2>
+<div style="overflow-x:auto"><table><thead><tr><th>#</th><th>场景</th><th>断言</th><th>结果</th><th>实测值/说明</th></tr></thead><tbody><tr class="">
+    <td>1</td><td class="mono">adminA1</td><td>后台对账页（初始） 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 5 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>2</td><td class="mono">adminA1</td><td>后台对账页（初始） 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>3</td><td class="mono">adminA1</td><td>后台对账页（初始） 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>4</td><td class="mono">adminA1</td><td>前置条件：A1 合同尚未生成任何对账单（干净初始状态）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">existing=none</td></tr>
+<tr class="">
+    <td>5</td><td class="mono">adminA1</td><td>创建弹窗起止日期输入正确</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">2026-11-01 ~ 2026-11-30</td></tr>
+<tr class="">
+    <td>6</td><td class="mono">adminA1</td><td>UI-06-09 通过 API-06-014 成功生成 A1 V1 草稿</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>7</td><td class="mono">adminA1</td><td>后台详情期末未收 closing = ¥38,000.00（20,000+50,000−2,000−30,000）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">¥38,000.00</td></tr>
+<tr class="">
+    <td>8</td><td class="mono">adminA1</td><td>预收 advance = ¥8,000.00 单列展示不混入未收等式</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">¥8,000.00</td></tr>
+<tr class="">
+    <td>9</td><td class="mono">adminA1</td><td>账务等式平衡标识显示正确</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">期初未收 ¥20,000.00 + 本期新增 ¥50,000.00 + 调整 -¥2,000.00 − 净核销 ¥30,000.00 = 期末未收 ¥38,000.00 ✓ 等式平衡（closing = opening + accrued + adjusted − allocat</td></tr>
+<tr class="">
+    <td>10</td><td class="mono">adminA1</td><td>draft 状态显示「定版」按钮（035）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>11</td><td class="mono">adminA1</td><td>draft 状态不显示「替代」按钮（服务端状态机约束）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>12</td><td class="mono">adminA1</td><td>草稿未发布前客户 015 列表不包含该单</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">items=0</td></tr>
+<tr class="">
+    <td>13</td><td class="mono">adminA1</td><td>草稿客户 016 详情返回 422 06_016_STATEMENT_HIDDEN 且 data=null（不泄露草稿存在）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 422 code=06_016_STATEMENT_HIDDEN</td></tr>
+<tr class="">
+    <td>14</td><td class="mono">adminA1</td><td>已勾选定版确认复选框</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>15</td><td class="mono">adminA1</td><td>并发会话通过真实 035 接口以 If-Match=1 先行定版成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 status=published</td></tr>
+<tr class="">
+    <td>16</td><td class="mono">adminA1</td><td>412 时展示本地基线与服务端最新双栏对照卡</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">If-Match 412 版本冲突对照 本地编辑基线与当前服务端最新数据对照（未经确认不会覆盖提交） 本地快照 / 本次填写 本地基线 row_version 1 本地记录状态 草稿（draft） 本地期末未收 ¥38,000.00 本地版本序号 1 本次填写 reason UI 弹窗内填写定版发布原因：核对 11 月账期明细与勾稽等式无误（并发 412 演练） 服务端最新（已重新读取） 服务端 </td></tr>
+<tr class="">
+    <td>17</td><td class="mono">adminA1</td><td>保留本地填写并更新基线后，确认勾选被重置为未勾选</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">ack=false</td></tr>
+<tr class="">
+    <td>18</td><td class="mono">adminA1</td><td>提示明确说明不会自动重发、须手动重新确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已按您的明确选择保留本次表单内容，并将 If-Match 基线更新为服务端最新 row_version=2。请核对最新状态并重新勾选确认后手动提交；系统不会自动重发。</td></tr>
+<tr class="">
+    <td>19</td><td class="mono">adminA1</td><td>点击 conflict-keep-local 后新增业务写 POST 数为 0（绝不自动重提）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">posts=0</td></tr>
+<tr class="">
+    <td>20</td><td class="mono">adminA1</td><td>keepLocal 后重新手动勾选确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>21</td><td class="mono">adminA1</td><td>更新基线后手动重提被前端最新状态门控拦截（draft→published 已完成，不重复执行 035）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">当前最新状态（published）不允许执行「定版发布」，请刷新详情核对最新状态后再操作。</td></tr>
+<tr class="">
+    <td>22</td><td class="mono">adminA1</td><td>keepLocal 后再次点击提交新增业务写 POST 数仍为 0</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">posts=0</td></tr>
+<tr class="">
+    <td>23</td><td class="mono">adminA1</td><td>数据库中 A1 V1 的 publish 凭据恰为 1 条（未重复记账/重复发布）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">publish count=1</td></tr>
+<tr class="">
+    <td>24</td><td class="mono">adminA1</td><td>刷新详情后 A1 V1 已为 published：定版按钮消失、替代按钮出现</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>25</td><td class="mono">adminA1</td><td>后台对账页（V1 published） 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 16 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>26</td><td class="mono">adminA1</td><td>后台对账页（V1 published） 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>27</td><td class="mono">adminA1</td><td>后台对账页（V1 published） 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>28</td><td class="mono">portalDispute</td><td>已从上一步取得 A1 V1 ID</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">v1Id=01a2b209-fe92-751b-8482-b5a62a5b9c2a</td></tr>
+<tr class="">
+    <td>29</td><td class="mono">portalDispute</td><td>UI-06-10 H5 详情勾稽指标与契约金额一致（预收/逾期并行指标单列）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;opening&quot;:&quot;¥20,000.00&quot;,&quot;adjusted&quot;:&quot;-¥2,000.00&quot;,&quot;closing&quot;:&quot;¥38,000.00&quot;,&quot;advance&quot;:&quot;¥8,000.00&quot;,&quot;overdue&quot;:&quot;¥38,000.00&quot;}</td></tr>
+<tr class="">
+    <td>30</td><td class="mono">portalDispute</td><td>客户侧金额勾稽一致性提示正确</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>31</td><td class="mono">portalDispute</td><td>逐单披露范围说明对客户可见</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>32</td><td class="mono">portalDispute</td><td>确认区展示法律边界文案（不等同于付款或验收）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>33</td><td class="mono">portalDispute</td><td>客户中心账单页（详情加载后） 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 11 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>34</td><td class="mono">portalDispute</td><td>客户中心账单页（详情加载后） 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>35</td><td class="mono">portalDispute</td><td>客户中心账单页（详情加载后） 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>36</td><td class="mono">portalDispute</td><td>异议表单自动关联所选明细行 line_id</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>37</td><td class="mono">portalDispute</td><td>API-06-017 通过 Nuxt BFF 提交文字异议成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>38</td><td class="mono">portalDispute</td><td>017 BFF 请求体严格为 {line_id, amount, reason} 三字段，绝不携带 proof_id</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;line_id&quot;:&quot;01a2b209-fe93-7cf6-825c-ded46310d192&quot;,&quot;amount&quot;:&quot;5000.00&quot;,&quot;reason&quot;:&quot;客户甲核对发现该期部分服务里程碑确认单尚未签署完毕，申请核对并核减本期应收 5000.00 元（UI-06-10 真实异议走查）&quot;}</td></tr>
+<tr class="">
+    <td>39</td><td class="mono">portalDispute</td><td>017 写请求携带 If-Match 与 Idempotency-Key</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">ifMatch=2 idem=true</td></tr>
+<tr class="">
+    <td>40</td><td class="mono">portalDispute</td><td>017 BFF 响应带 Cache-Control: no-store 与 X-Robots-Tag: noindex</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">no-store, private, max-age=0 | noindex, nofollow, noarchive</td></tr>
+<tr class="">
+    <td>41</td><td class="mono">portalDispute</td><td>提交异议后父账单转为 disputed，确认按钮不再渲染（显示异议处理中阻断提示）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>42</td><td class="mono">portalDispute</td><td>017 同 Idempotency-Key 同参重放返回 200 与同一 dispute_id（幂等重放）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK dispute_id=01a2b20a-318d-7c0d-bd2d-1527e782e234</td></tr>
+<tr class="">
+    <td>43</td><td class="mono">portalDispute</td><td>SQL 只读核验：该明细行异议落库记录仍为 1 条（未重复建异议）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">count=1</td></tr>
+<tr class="">
+    <td>44</td><td class="mono">portalDispute</td><td>门户浏览器全程仅请求 Nuxt 同源 /api（0 次直连后端 19381 绕过 BFF）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">directHits=0</td></tr>
+<tr class="">
+    <td>45</td><td class="mono">adminResolve</td><td>已取得 v1Id 与 disputeId</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">01a2b209-fe92-751b-8482-b5a62a5b9c2a 01a2b20a-318d-7c0d-bd2d-1527e782e234</td></tr>
+<tr class="">
+    <td>46</td><td class="mono">adminResolve</td><td>异议卡展示真实信息或诚实降级说明（087 无 reason 字段时不伪造原文）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">待处理（open） ¥5,000.00 关联明细：AR-S3-A1-MAIN（应收明细） 定位 处理人：待接办 申请人：01a2b1f1… · 提出于 2026-12-26 19:09:02 异议原因 reason：（087 未返回且未能从 sys_audit 获取） dispute id=01a2b20a-318d-7c0d-bd2d-1527e782e234 · row_version=1 接</td></tr>
+<tr class="">
+    <td>47</td><td class="mono">adminResolve</td><td>fin_ops 无 sys_audit 读权限时异议卡明确提示未能获取 reason（诚实降级）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>48</td><td class="mono">adminResolve</td><td>接办弹窗已勾选确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>49</td><td class="mono">adminResolve</td><td>API-06-038 异议接办成功（open→processing）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 ifMatch=&quot;1&quot;</td></tr>
+<tr class="">
+    <td>50</td><td class="mono">adminResolve</td><td>038 接办 If-Match 使用异议自身 row_version=1</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">&quot;1&quot;</td></tr>
+<tr class="">
+    <td>51</td><td class="mono">adminResolve</td><td>接办异议后父账单仍为 disputed 且 row_version 仍为 3（未越权改动父账单）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;status&quot;:&quot;disputed&quot;,&quot;row_version&quot;:3}</td></tr>
+<tr class="">
+    <td>52</td><td class="mono">adminResolve</td><td>异议自身状态变 processing、row_version 变 2</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;status&quot;:&quot;processing&quot;,&quot;row_version&quot;:2}</td></tr>
+<tr class="">
+    <td>53</td><td class="mono">adminResolve</td><td>答复弹窗已勾选确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>54</td><td class="mono">adminResolve</td><td>API-06-039 异议答复成功（processing→resolved）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 ifMatch=&quot;2&quot;</td></tr>
+<tr class="">
+    <td>55</td><td class="mono">adminResolve</td><td>039 答复 If-Match 使用异议接办后的 row_version=2</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">&quot;2&quot;</td></tr>
+<tr class="">
+    <td>56</td><td class="mono">adminResolve</td><td>039 答复完毕后父账单仍为 disputed 且 row_version 仍为 3（需显式 036 恢复发布）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;status&quot;:&quot;disputed&quot;,&quot;row_version&quot;:3}</td></tr>
+<tr class="">
+    <td>57</td><td class="mono">adminResolve</td><td>036 弹窗已勾选确认（故意留空 conclusion 验证本地拦截）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>58</td><td class="mono">adminResolve</td><td>036 缺 conclusion 时前端本地校验拦截并给出明确提示</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">处理结论 conclusion 必填且长度须为 1～1000 字</td></tr>
+<tr class="">
+    <td>59</td><td class="mono">adminResolve</td><td>036 前端本地校验失败时发送的业务 POST 数为 0</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">posts=0</td></tr>
+<tr class="">
+    <td>60</td><td class="mono">adminResolve</td><td>API-06-036 解决异议恢复发布成功（disputed→published）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 ifMatch=&quot;3&quot;</td></tr>
+<tr class="">
+    <td>61</td><td class="mono">adminResolve</td><td>036 后 V1 恢复 published、row_version=4、冻结 closing 快照未改写（仍 38000）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;status&quot;:&quot;published&quot;,&quot;row_version&quot;:4,&quot;closing&quot;:&quot;38000.00&quot;}</td></tr>
+<tr class="">
+    <td>62</td><td class="mono">replaceNoGap</td><td>已取得 V1 ID</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">v1Id=01a2b209-fe92-751b-8482-b5a62a5b9c2a</td></tr>
+<tr class="">
+    <td>63</td><td class="mono">replaceNoGap</td><td>补录源单后 V1 冻结快照 closing 仍为 ¥38,000.00（原版本快照不被源单改写）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>64</td><td class="mono">replaceNoGap</td><td>替代向导初始未生成新版时步骤③按钮不渲染（硬门禁）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>65</td><td class="mono">replaceNoGap</td><td>步骤①生成唯一关联替代草稿 V2（previous_id 指向 V1，revision=2）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">[{&quot;entity_id&quot;:&quot;01a2b1ad-3b0a-7e53-bc27-c231dcbb999c&quot;,&quot;id&quot;:&quot;01a2b20a-9e28-7526-8e92-b54aa54f497a&quot;,&quot;previous_id&quot;:&quot;01a2b209-fe92-751b-8482-b5a62a5b9c2a&quot;,&quot;revision&quot;:2,&quot;row_version&quot;:1,&quot;statement_no&quot;:&quot;ST-20261226-2E9F9BDF&quot;,&quot;status&quot;:&quot;draft&quot;,&quot;updated_at&quot;:&quot;2026-12-26T11:09:29.995879+00:00&quot;}]</td></tr>
+<tr class="">
+    <td>66</td><td class="mono">replaceNoGap</td><td>步骤①后 V2 仍为 draft：步骤③仍显示锁定提示（必须先发布新版再替代旧版）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>67</td><td class="mono">replaceNoGap</td><td>步骤①后 V2 未发布时步骤③执行按钮数量为 0（DOM 级不渲染）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>68</td><td class="mono">replaceNoGap</td><td>替代草稿 V2 纳入补录应收后 closing=50,000.00</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">（row_version=1） 期末未收 closing ¥50,000.00 等式校验 平衡 issued_at — confirm_b</td></tr>
+<tr class="">
+    <td>69</td><td class="mono">replaceNoGap</td><td>步骤①后客户 015 中 V1 仍为 published 可见（无旧版提前下架空窗）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;closing&quot;:&quot;38000.00&quot;,&quot;currency&quot;:&quot;CNY&quot;,&quot;entity_id&quot;:&quot;01a2b1ad-3b0a-7e53-bc27-c231dcbb999c&quot;,&quot;id&quot;:&quot;01a2b209-fe92-751b-8482-b5a62a5b9c2a&quot;,&quot;revision&quot;:1,&quot;status&quot;:&quot;published&quot;}</td></tr>
+<tr class="">
+    <td>70</td><td class="mono">replaceNoGap</td><td>步骤①后 V2 draft 对客户 015 不可见</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">found=false</td></tr>
+<tr class="">
+    <td>71</td><td class="mono">replaceNoGap</td><td>015 列表每项严格 6 字段白名单</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">closing,currency,entity_id,id,revision,status</td></tr>
+<tr class="">
+    <td>72</td><td class="mono">replaceNoGap</td><td>步骤②勾选知悉发布后客户立即可见</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>73</td><td class="mono">replaceNoGap</td><td>步骤② API-06-035 定版发布 V2 成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>74</td><td class="mono">replaceStep1LockProof</td><td>门禁验证合同 V1 通过真实 API-06-014 创建</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>75</td><td class="mono">replaceStep1LockProof</td><td>门禁验证合同 V1 通过真实 API-06-035 发布</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>76</td><td class="mono">replaceStep1LockProof</td><td>硬门禁验证链：初始步骤③按钮数量为 0</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>77</td><td class="mono">replaceStep1LockProof</td><td>步骤①生成替代草稿后：步骤③显示“硬门禁未满足：新版尚未发布，步骤③已锁定”横幅</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>78</td><td class="mono">replaceStep1LockProof</td><td>步骤①生成草稿后：步骤③执行按钮数量为 0（DOM 级不渲染，非仅 disabled）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>79</td><td class="mono">replaceStep1LockProof</td><td>门禁验证链步骤①后客户 015 仍见 V1 published</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>80</td><td class="mono">replaceStep1LockProof</td><td>门禁验证链步骤①后 V2 draft 对客户 015 不可见（无双空窗证据 1）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>81</td><td class="mono">replaceStep1LockProof</td><td>门禁验证链步骤②勾选确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>82</td><td class="mono">replaceStep1LockProof</td><td>步骤②发布 V2 完成后步骤③锁定横幅消失、执行按钮解锁</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>83</td><td class="mono">replaceStep1LockProof</td><td>门禁验证链步骤③勾选确认</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>84</td><td class="mono">replaceStep1LockProof</td><td>门禁验证链全流程三步在同一会话连续完成（replace-all-done）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>85</td><td class="mono">replaceNoGap</td><td>向导中断重开后自动恢复关联新版 V2 并带入对应步骤（中断恢复能力）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已找到关联新版 V2（当前状态 已发布），已自动带入对应步骤，可直接继续未完成环节。</td></tr>
+<tr class="">
+    <td>86</td><td class="mono">replaceNoGap</td><td>V2 发布后步骤③执行按钮解锁可用</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>87</td><td class="mono">replaceNoGap</td><td>无双空窗核验：步骤②后步骤③前窗口内 V1 与 V2 均为 published 对客户可见（不存在 0 个可见已发布版）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;v1&quot;:&quot;published&quot;,&quot;v2&quot;:&quot;published&quot;}</td></tr>
+<tr class="">
+    <td>88</td><td class="mono">replaceNoGap</td><td>窗口期 V2 closing=50000、V1 closing=38000 并存可查</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>89</td><td class="mono">replaceNoGap</td><td>窗口期确认旧版 V1 被真实拒绝：HTTP 409 code=06_018_OLD_REVISION（注意实测 HTTP 为 409，前端按 code 兼容 409/422）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 409 code=06_018_OLD_REVISION msg=对账单已更新版本，请查看新版本后重新确认</td></tr>
+<tr class="">
+    <td>90</td><td class="mono">replaceNoGap</td><td>窗口期旧版确认被拒后 V1 无任何 confirm 凭据落库</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">confirm count=0</td></tr>
+<tr class="">
+    <td>91</td><td class="mono">replaceNoGap</td><td>客户门户选中 V1 时提示存在更高版本并提供切换按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>92</td><td class="mono">replaceNoGap</td><td>客户门户选中 V1 时提示同一主体下存在更高版本并提供切换按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>93</td><td class="mono">replaceNoGap</td><td>更高版本提示文案如实限定为“同一主体下”（因 015 契约无 statement_no 字段）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">同一主体下已存在更高版本 V2（待确认）。如准备确认，请先核对最新版本。 切换到 V2</td></tr>
+<tr class="">
+    <td>94</td><td class="mono">replaceNoGap</td><td>点击切换按钮后实际离开 V1 切到同主体更高 revision 版本卡片（选中卡金额与详情金额一致）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">switchedTo=¥8,000.00</td></tr>
+<tr class="">
+    <td>95</td><td class="mono">replaceNoGap</td><td>切换金额格式化正常无异常</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>96</td><td class="mono">replaceNoGap</td><td>点击 A1 V2 自身卡片精确展示 A1 新版 closing=¥50,000.00</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>97</td><td class="mono">replaceNoGap</td><td>步骤③勾选确认旧版进入 replaced 终态不可撤销</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>98</td><td class="mono">replaceNoGap</td><td>步骤③ API-06-037（sm0621-1-a05）替代旧版成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>99</td><td class="mono">replaceNoGap</td><td>V1 replaced 终态下不再显示「替代」操作按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>100</td><td class="mono">replaceNoGap</td><td>被替代后 V1 历史快照 closing 仍为 ¥38,000.00（不改写历史）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>101</td><td class="mono">replaceNoGap</td><td>063 操作凭据时间线展示 V2 的 publish 定版凭据</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>102</td><td class="mono">replaceNoGap</td><td>fin_ops 无 sys_audit 权限时展示 audit-403-notice 而非伪造空审计表</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>103</td><td class="mono">portalConfirm</td><td>已取得 v1Id 与 v2Id</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">01a2b209-fe92-751b-8482-b5a62a5b9c2a 01a2b20a-9e28-7526-8e92-b54aa54f497a</td></tr>
+<tr class="">
+    <td>104</td><td class="mono">portalConfirm</td><td>未勾选确认知悉复选框前确认按钮禁用（防误触）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>105</td><td class="mono">portalConfirm</td><td>勾选确认复选框后确认按钮启用</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>106</td><td class="mono">portalConfirm</td><td>API-06-018 客户在线确认 V2 成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>107</td><td class="mono">portalConfirm</td><td>确认请求体严格仅含 {revision: 2} 一个字段（无 status/force/代确认标记等越权字段）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">{&quot;revision&quot;:2}</td></tr>
+<tr class="">
+    <td>108</td><td class="mono">portalConfirm</td><td>确认请求携带 If-Match 当前 row_version 与 Idempotency-Key</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">ifMatch=2</td></tr>
+<tr class="">
+    <td>109</td><td class="mono">portalConfirm</td><td>018 confirm BFF 响应带 no-store 与 noindex 头</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">no-store, private, max-age=0 | noindex, nofollow, noarchive</td></tr>
+<tr class="">
+    <td>110</td><td class="mono">portalConfirm</td><td>确认成功后状态转 confirmed 并展示已完成提示（按钮不再渲染）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>111</td><td class="mono">portalConfirm</td><td>018 同幂等键同参重放返回 200 与同一 action_id</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 action_id=01a2b213-52ad-7944-932f-180bf6844761</td></tr>
+<tr class="">
+    <td>112</td><td class="mono">portalConfirm</td><td>SQL 只读核验：V2 的 confirm 凭据恰为 1 条（未重复确认）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">count=1</td></tr>
+<tr class="">
+    <td>113</td><td class="mono">portalConfirm</td><td>SQL 只读核验：V2 确认审计事件 sm0621-1-a04 恰为 1 条</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">audit=1</td></tr>
+<tr class="">
+    <td>114</td><td class="mono">portalConfirm</td><td>已替代 V1 即使 If-Match 伪造为 99 仍返回 409 06_018_OLD_REVISION（旧版检查在 If-Match 前）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 409 code=06_018_OLD_REVISION</td></tr>
+<tr class="">
+    <td>115</td><td class="mono">portalConfirm</td><td>门户选中已替代 V1 时不提供确认按钮（bill-confirm-replaced-state）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>116</td><td class="mono">portalConfirm</td><td>客户中心账单页（确认与替代历史态） 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 8 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>117</td><td class="mono">portalConfirm</td><td>客户中心账单页（确认与替代历史态） 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>118</td><td class="mono">portalConfirm</td><td>客户中心账单页（确认与替代历史态） 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>119</td><td class="mono">disputeOpenUi</td><td>真实 API-06-014 生成 A3 V1 草稿成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>120</td><td class="mono">disputeOpenUi</td><td>真实 API-06-035 定版发布 A3 V1 成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>121</td><td class="mono">disputeOpenUi</td><td>BFF 透传服务端过期 If-Match 拒绝：HTTP 412 STALE_VERSION</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 412 code=STALE_VERSION</td></tr>
+<tr class="">
+    <td>122</td><td class="mono">disputeOpenUi</td><td>BFF 拦截缺失 If-Match：HTTP 428 VERSION_REQUIRED</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 428 code=VERSION_REQUIRED</td></tr>
+<tr class="">
+    <td>123</td><td class="mono">disputeOpenUi</td><td>BFF 拦截缺失 X-CSRF-Token：HTTP 403 CSRF_REQUIRED</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=CSRF_REQUIRED</td></tr>
+<tr class="">
+    <td>124</td><td class="mono">disputeOpenUi</td><td>BFF 拒绝非 UUID 账单路径参数：HTTP 400 BAD_REQUEST（防路径穿越）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 400 code=BAD_REQUEST</td></tr>
+<tr class="">
+    <td>125</td><td class="mono">disputeOpenUi</td><td>BFF 错误响应同样带 Cache-Control: no-store 与 X-Robots-Tag: noindex</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">no-store, private, max-age=0 | noindex, nofollow, noarchive</td></tr>
+<tr class="">
+    <td>126</td><td class="mono">disputeOpenUi</td><td>全部守卫/412 探针均未产生任何确认凭据</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">confirm count=0</td></tr>
+<tr class="">
+    <td>127</td><td class="mono">disputeOpenUi</td><td>员工会话 Cookie 访问客户中心账单 BFF 被拒绝：HTTP 403 PORTAL_FORBIDDEN（跨 realm 隔离）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=PORTAL_FORBIDDEN</td></tr>
+<tr class="">
+    <td>128</td><td class="mono">disputeOpenUi</td><td>匿名无 Cookie 访问账单 BFF 返回 401 PORTAL_LOGIN_REQUIRED</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 401 code=PORTAL_LOGIN_REQUIRED</td></tr>
+<tr class="">
+    <td>129</td><td class="mono">disputeOpenUi</td><td>C2 会话通过 UI 提交异议成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>130</td><td class="mono">disputeOpenUi</td><td>C1 列表至少有另一张账单卡可用于切换触发 selectBill</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">cards=5</td></tr>
+<tr class="">
+    <td>131</td><td class="mono">disputeOpenUi</td><td>已在 C1 切换至其他账单卡片</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>132</td><td class="mono">disputeOpenUi</td><td>构造出真实竞态前置：C1 本地摘要仍为 published 显示确认框，而详情 row_version 已为最新 3（服务端已 disputed 且有 open 异议）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>133</td><td class="mono">disputeOpenUi</td><td>纯 UI 点击确认触发真实服务端 409 06_018_DISPUTE_OPEN（If-Match=3 通过后命中未决异议守卫；HTTP 实测为 409）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 409 code=06_018_DISPUTE_OPEN ifMatch=3</td></tr>
+<tr class="">
+    <td>134</td><td class="mono">disputeOpenUi</td><td>页面明确展示 bill-dispute-open-alert（data-code=06_018_DISPUTE_OPEN）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>135</td><td class="mono">disputeOpenUi</td><td>重读最新状态后账单转为异议处理中阻断态，确认按钮移除且绝不自动重提</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>136</td><td class="mono">disputeOpenUi</td><td>pa_norule 无权限展示专属 403 无权限态而非“暂无账单”空态</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>137</td><td class="mono">disputeOpenUi</td><td>pa_norule 列表错误块 data-kind=forbidden（HTTP 403）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>138</td><td class="mono">disputeOpenUi</td><td>pa_norule 直连后端 GET portal/statements 返回 403 且 data=null 无任何金额泄露</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=FORBIDDEN data=null</td></tr>
+<tr class="">
+    <td>139</td><td class="mono">disputeOpenUi</td><td>pa_norule 直连后端 GET statements/01a2b20a-9e28-7526-8e92-b54aa54f497a 返回 403 且 data=null 无任何金额泄露</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=FORBIDDEN data=null</td></tr>
+<tr class="">
+    <td>140</td><td class="mono">disputeOpenUi</td><td>pa_norule 直连后端 POST 01a2b20a-9e28-7526-8e92-b54aa54f497a/disputes 返回 403 且 data=null 无任何金额泄露</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=FORBIDDEN data=null</td></tr>
+<tr class="">
+    <td>141</td><td class="mono">disputeOpenUi</td><td>pa_norule 直连后端 POST 01a2b20a-9e28-7526-8e92-b54aa54f497a/confirm 返回 403 且 data=null 无任何金额泄露</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=FORBIDDEN data=null</td></tr>
+<tr class="">
+    <td>142</td><td class="mono">plainMemberAndA2</td><td>真实 API-06-014 生成 A4 V1 草稿成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>143</td><td class="mono">plainMemberAndA2</td><td>真实 API-06-035 定版发布 A4 V1 成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>144</td><td class="mono">plainMemberAndA2</td><td>真实 API-06-014 生成 A2 V1 草稿成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>145</td><td class="mono">plainMemberAndA2</td><td>真实 API-06-035 定版发布 A2 V1 成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>146</td><td class="mono">plainMemberAndA2</td><td>只读成员 pa_plain 具备查账权：A4 V1 详情正常加载（closing=¥40,000.00）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>147</td><td class="mono">plainMemberAndA2</td><td>pa_plain 点击在线确认被真实服务端拒绝：HTTP 403 FORBIDDEN（逐对象鉴权，前端按钮非唯一防线）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403</td></tr>
+<tr class="">
+    <td>148</td><td class="mono">plainMemberAndA2</td><td>收到 403 后确认按钮移除并展示 bill-confirm-denied 只读说明</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>149</td><td class="mono">plainMemberAndA2</td><td>pa_plain 提交异议被服务端真实拒绝：HTTP 403</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403</td></tr>
+<tr class="">
+    <td>150</td><td class="mono">plainMemberAndA2</td><td>异议错误横幅 data-kind=forbidden 明确展示无权限</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>151</td><td class="mono">plainMemberAndA2</td><td>403 后异议表单原因输入完整保留（不清空用户输入）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>152</td><td class="mono">plainMemberAndA2</td><td>SQL 只读核验：pa_plain 两次 403 均未落库任何异议或确认记录</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">disputes=0 confirms=0</td></tr>
+<tr class="">
+    <td>153</td><td class="mono">plainMemberAndA2</td><td>A2 V1 closing 展示为 ¥24,000.00（10,000+30,000−1,000−15,000）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>154</td><td class="mono">plainMemberAndA2</td><td>BFF 缺 If-Match 返回 428（未触达确认执行）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 428 code=VERSION_REQUIRED</td></tr>
+<tr class="">
+    <td>155</td><td class="mono">plainMemberAndA2</td><td>过期 If-Match=99 由后端返回 412（经 BFF 透传）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 412 code=STALE_VERSION</td></tr>
+<tr class="">
+    <td>156</td><td class="mono">plainMemberAndA2</td><td>探针后 A2 row_version 未变化（仍为发布后的 2）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">a2rv=2</td></tr>
+<tr class="">
+    <td>157</td><td class="mono">plainMemberAndA2</td><td>A2 V1 在通过 412/428 探针后正常确认成功（HTTP 200）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>158</td><td class="mono">crossCustomer</td><td>真实 API-06-014 生成 B1 V1 草稿成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200 code=OK</td></tr>
+<tr class="">
+    <td>159</td><td class="mono">crossCustomer</td><td>真实 API-06-035 定版发布 B1 V1 成功</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 200</td></tr>
+<tr class="">
+    <td>160</td><td class="mono">crossCustomer</td><td>客户乙 pb_admin 左侧列表仅有本企业 1 张账单卡（不多不少）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">cards=1</td></tr>
+<tr class="">
+    <td>161</td><td class="mono">crossCustomer</td><td>客户乙仅见本企业 B1 closing=¥66,600.00</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>162</td><td class="mono">crossCustomer</td><td>客户乙页面 DOM/渲染 HTML 不含任何客户甲账单 ID 或金额</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">ids= amts=</td></tr>
+<tr class="">
+    <td>163</td><td class="mono">crossCustomer</td><td>客户乙账单页 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 9 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>164</td><td class="mono">crossCustomer</td><td>客户乙账单页 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>165</td><td class="mono">crossCustomer</td><td>客户乙账单页 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>166</td><td class="mono">crossCustomer</td><td>跨客户深链详情错误 data-kind=hidden（隐藏对象是否存在）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>167</td><td class="mono">crossCustomer</td><td>跨客户详情提示含 06_016_STATEMENT_HIDDEN 且不泄露原账单状态或金额</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">该账单当前不可查看（06_016_STATEMENT_HIDDEN） 该对账单不存在、尚未发布（草稿），或不在当前登录企业的授权范围内。为保护数据安全，跨客户、越权与未发布对象不做区分展示，也不返回任何金额信息。 错误码：06_016_STATEMENT_HIDDEN · HTTP 422</td></tr>
+<tr class="">
+    <td>168</td><td class="mono">crossCustomer</td><td>跨客户深链失败后左侧列表仍仅展示客户乙自身的 1 张卡</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>169</td><td class="mono">crossCustomer</td><td>客户乙 token 直连后端 016 读客户甲账单：422 06_016_STATEMENT_HIDDEN 且 data=null</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 422 code=06_016_STATEMENT_HIDDEN</td></tr>
+<tr class="">
+    <td>170</td><td class="mono">crossCustomer</td><td>客户乙 token 直连后端确认客户甲账单：422 06_016_STATEMENT_HIDDEN（归属校验先于 If-Match 与状态）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 422 code=06_016_STATEMENT_HIDDEN</td></tr>
+<tr class="">
+    <td>171</td><td class="mono">crossCustomer</td><td>客户乙 token 直连后端对客户甲账单提异议：422 06_016_STATEMENT_HIDDEN 且不落库</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 422 code=06_016_STATEMENT_HIDDEN</td></tr>
+<tr class="">
+    <td>172</td><td class="mono">crossCustomer</td><td>跨客户确认探针后客户甲 confirm 凭据仍只有此前客户甲自己确认的 1 条</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">count=1</td></tr>
+<tr class="">
+    <td>173</td><td class="mono">crossCustomer</td><td>非本客户合同主体 entity_id 筛选返回 422 06_015_STATEMENT_SCOPE</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 422 code=06_015_STATEMENT_SCOPE</td></tr>
+<tr class="">
+    <td>174</td><td class="mono">crossCustomer</td><td>范围外附件清单接口 API-06-019 /documents 维持 404（TBD-89 未开放）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 404</td></tr>
+<tr class="">
+    <td>175</td><td class="mono">crossCustomer</td><td>触发 06_015_STATEMENT_SCOPE 后前端自动清空越界 entity_id 筛选</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>176</td><td class="mono">crossCustomer</td><td>清空越界筛选后重新加载并恢复客户乙自身 1 张卡</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>177</td><td class="mono">adminRoles</td><td>审计员不渲染「生成对账单」按钮（按钮级权限裁剪）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>178</td><td class="mono">adminRoles</td><td>审计员不渲染「定版」按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>179</td><td class="mono">adminRoles</td><td>审计员不渲染「替代」按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>180</td><td class="mono">adminRoles</td><td>审计员不渲染「解决」按钮</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>181</td><td class="mono">adminRoles</td><td>审计员具备 sys_audit 权限时可经审计记录补充展示异议结论 decision（非占位降级）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已解决（resolved） ¥5,000.00 关联明细：AR-S3-A1-MAIN（应收明细） 定位 处理人：对账财务经办-林（01a2b1f0…） 申请人：01a2b1f1… · 提出于 2026-12-26 19:09:02 异议原因 reason：异议答复：已完成合同、交付记录与银行核销核对 处理结论 decision：CONC-B4S3-A1-DECISION-已核对服务里程碑原单，本次 5000.00 异议维持原冻结金额不改原单，后续补充漏记应收通过替代新版体现。 解决时间：2026-12-26 19:</td></tr>
+<tr class="">
+    <td>182</td><td class="mono">adminRoles</td><td>审计员 sys_audit 审计表真实加载并展示 sm0621 系列动作记录</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">时间 动作 结果 操作者 / 追踪标识 变更内容（changes） 2026-12-26 19:19:00 fin_statement.portal_confirm deny 01a2b1f1-07fc-7fa9-9aa9-6f222558dd36 trace: 72ec57ca-52ec-4c50-b099-07bfbc6e8718 {&quot;allowed&quot;:</td></tr>
+<tr class="">
+    <td>183</td><td class="mono">adminRoles</td><td>审计员审计面板不显示 403 提示</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>184</td><td class="mono">adminRoles</td><td>063 凭据时间线展示 V1 的多次受控流转凭据（publish、resolve 等）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">items=3</td></tr>
+<tr class="">
+    <td>185</td><td class="mono">adminRoles</td><td>后台对账页（审计员视角） 无导出/附件/线下回签/代客确认等范围外按钮或链接入口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">已检查 22 个可交互按钮/链接</td></tr>
+<tr class="">
+    <td>186</td><td class="mono">adminRoles</td><td>后台对账页（审计员视角） 页面无任何 file 上传控件</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">input[type=file]=0</td></tr>
+<tr class="">
+    <td>187</td><td class="mono">adminRoles</td><td>后台对账页（审计员视角） 全程零 page.route Mock</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">listeners(route)=0</td></tr>
+<tr class="">
+    <td>188</td><td class="mono">adminRoles</td><td>审计员直连后端 060 读 200、035 写 403（服务端权限边界复核）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">read=200 write=403</td></tr>
+<tr class="">
+    <td>189</td><td class="mono">adminRoles</td><td>销售侧栏菜单不含「对账版本与异议办理」（但菜单隐藏不作为唯一防线）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">menuItems=31</td></tr>
+<tr class="">
+    <td>190</td><td class="mono">adminRoles</td><td>销售直接访问 /finance/statements 被路由守卫重定向至 /403</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">url=http://127.0.0.1:15184/403?from=/finance/statements</td></tr>
+<tr class="">
+    <td>191</td><td class="mono">adminRoles</td><td>销售直连 060 列表接口返回 403 FORBIDDEN</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 403 code=FORBIDDEN</td></tr>
+<tr class="">
+    <td>192</td><td class="mono">adminRoles</td><td>销售直连 085 详情接口返回 403/404 且 data=null 不泄露账单金额或存在性</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">HTTP 404 code=06_085_HIDDEN</td></tr>
+<tr class="">
+    <td>193</td><td class="mono">adminRoles</td><td>销售直连 014 生成与 035 定版动作均返回 403</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">014=403 035=403</td></tr>
+<tr class="">
+    <td>194</td><td class="mono">adminRoles</td><td>员工会话（销售/财务）直连客户中心 015 均返回 403（客户专属 realm 隔离）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">sales=403 finOps=403</td></tr>
+<tr class="">
+    <td>195</td><td class="mono">ssrAndHeaders</td><td>未登录访问 /portal/bills SSR 返回 302 重定向至客户中心登录页</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">status=302 location=/portal/login?return_path=/portal/bills</td></tr>
+<tr class="">
+    <td>196</td><td class="mono">ssrAndHeaders</td><td>未登录 302 响应仍带 Cache-Control: no-store 与 X-Robots-Tag: noindex</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">no-store, private, max-age=0 | noindex, nofollow, noarchive</td></tr>
+<tr class="">
+    <td>197</td><td class="mono">ssrAndHeaders</td><td>携带员工 hope_session Cookie 访问客户账单 SSR 同样被守卫重定向（realm=staff 非 customer），不输出账务 HTML</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">status=302 location=/portal/login?return_path=/portal/bills</td></tr>
+<tr class="">
+    <td>198</td><td class="mono">ssrAndHeaders</td><td>客户登录态 SSR 返回 200 壳，带 Cache-Control: no-store（私有禁共享缓存）与 X-Robots-Tag: noindex</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">no-store, private, max-age=0 | noindex, nofollow, noarchive</td></tr>
+<tr class="">
+    <td>199</td><td class="mono">ssrAndHeaders</td><td>SSR HTML &lt;head&gt; 含 robots meta noindex, nofollow, noarchive</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">OK</td></tr>
+<tr class="">
+    <td>200</td><td class="mono">ssrAndHeaders</td><td>数据库已有多张真实金额账单时，SSR 首屏 HTML 仅含加载壳与静态说明、0 金额与 0 账单卡片（金额与明细仅浏览器私有拉取）</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">hasShell=true leaked= cards=false</td></tr>
+<tr class="">
+    <td>201</td><td class="mono">global</td><td>全局核验（跨全部运行进程汇总 network.jsonl）：浏览器未请求任何账单 /documents 附件接口</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">BROWSER_API 中 /documents 请求数=0</td></tr>
+<tr class="">
+    <td>202</td><td class="mono">global</td><td>全局核验（跨全部运行进程汇总 network.jsonl）：所有浏览器 API 请求均走前端同源（Vite 15184 或 Nuxt 3000），0 次直连 hope-api 19381</td>
+    <td><span class="badge ok">通过</span></td>
+    <td class="small muted">origin 含 :19381 的 BROWSER_API 记录=0</td></tr></tbody></table></div>
+
+<h2>5. 浏览器实测截图（31 张）</h2>
+<figure><figcaption>01-admin-a1-draft-created.png</figcaption><a href="01-admin-a1-draft-created.png" target="_blank"><img src="01-admin-a1-draft-created.png" loading="lazy" alt="01-admin-a1-draft-created.png"></a></figure>
+<figure><figcaption>02-admin-412-if-match-conflict-card.png</figcaption><a href="02-admin-412-if-match-conflict-card.png" target="_blank"><img src="02-admin-412-if-match-conflict-card.png" loading="lazy" alt="02-admin-412-if-match-conflict-card.png"></a></figure>
+<figure><figcaption>03-admin-412-keep-local-no-auto-resubmit.png</figcaption><a href="03-admin-412-keep-local-no-auto-resubmit.png" target="_blank"><img src="03-admin-412-keep-local-no-auto-resubmit.png" loading="lazy" alt="03-admin-412-keep-local-no-auto-resubmit.png"></a></figure>
+<figure><figcaption>04-admin-a1-published-after-412.png</figcaption><a href="04-admin-a1-published-after-412.png" target="_blank"><img src="04-admin-a1-published-after-412.png" loading="lazy" alt="04-admin-a1-published-after-412.png"></a></figure>
+<figure><figcaption>05-portal-h5-a1-published-before-dispute.png</figcaption><a href="05-portal-h5-a1-published-before-dispute.png" target="_blank"><img src="05-portal-h5-a1-published-before-dispute.png" loading="lazy" alt="05-portal-h5-a1-published-before-dispute.png"></a></figure>
+<figure><figcaption>06-portal-h5-a1-disputed-blocked-confirm.png</figcaption><a href="06-portal-h5-a1-disputed-blocked-confirm.png" target="_blank"><img src="06-portal-h5-a1-disputed-blocked-confirm.png" loading="lazy" alt="06-portal-h5-a1-disputed-blocked-confirm.png"></a></figure>
+<figure><figcaption>07-admin-dispute-open-finance-honest-degrade.png</figcaption><a href="07-admin-dispute-open-finance-honest-degrade.png" target="_blank"><img src="07-admin-dispute-open-finance-honest-degrade.png" loading="lazy" alt="07-admin-dispute-open-finance-honest-degrade.png"></a></figure>
+<figure><figcaption>08-admin-036-conclusion-required-local-block.png</figcaption><a href="08-admin-036-conclusion-required-local-block.png" target="_blank"><img src="08-admin-036-conclusion-required-local-block.png" loading="lazy" alt="08-admin-036-conclusion-required-local-block.png"></a></figure>
+<figure><figcaption>09-admin-036-republished-v1.png</figcaption><a href="09-admin-036-republished-v1.png" target="_blank"><img src="09-admin-036-republished-v1.png" loading="lazy" alt="09-admin-036-republished-v1.png"></a></figure>
+<figure><figcaption>10b-admin-replace-step3-locked-banner-visible.png</figcaption><a href="10b-admin-replace-step3-locked-banner-visible.png" target="_blank"><img src="10b-admin-replace-step3-locked-banner-visible.png" loading="lazy" alt="10b-admin-replace-step3-locked-banner-visible.png"></a></figure>
+<figure><figcaption>10c-admin-replace-step2-done-step3-unlocked.png</figcaption><a href="10c-admin-replace-step2-done-step3-unlocked.png" target="_blank"><img src="10c-admin-replace-step2-done-step3-unlocked.png" loading="lazy" alt="10c-admin-replace-step2-done-step3-unlocked.png"></a></figure>
+<figure><figcaption>11-admin-replace-window-v2-published-step3-unlocked.png</figcaption><a href="11-admin-replace-window-v2-published-step3-unlocked.png" target="_blank"><img src="11-admin-replace-window-v2-published-step3-unlocked.png" loading="lazy" alt="11-admin-replace-window-v2-published-step3-unlocked.png"></a></figure>
+<figure><figcaption>12-portal-h5-window-old-has-higher-version-notice.png</figcaption><a href="12-portal-h5-window-old-has-higher-version-notice.png" target="_blank"><img src="12-portal-h5-window-old-has-higher-version-notice.png" loading="lazy" alt="12-portal-h5-window-old-has-higher-version-notice.png"></a></figure>
+<figure><figcaption>13-portal-h5-window-switched-to-a1-v2.png</figcaption><a href="13-portal-h5-window-switched-to-a1-v2.png" target="_blank"><img src="13-portal-h5-window-switched-to-a1-v2.png" loading="lazy" alt="13-portal-h5-window-switched-to-a1-v2.png"></a></figure>
+<figure><figcaption>14-admin-replace-all-done.png</figcaption><a href="14-admin-replace-all-done.png" target="_blank"><img src="14-admin-replace-all-done.png" loading="lazy" alt="14-admin-replace-all-done.png"></a></figure>
+<figure><figcaption>15-admin-v1-replaced-history-and-higher-banners.png</figcaption><a href="15-admin-v1-replaced-history-and-higher-banners.png" target="_blank"><img src="15-admin-v1-replaced-history-and-higher-banners.png" loading="lazy" alt="15-admin-v1-replaced-history-and-higher-banners.png"></a></figure>
+<figure><figcaption>16-admin-v2-publish-receipts-and-audit-403-notice.png</figcaption><a href="16-admin-v2-publish-receipts-and-audit-403-notice.png" target="_blank"><img src="16-admin-v2-publish-receipts-and-audit-403-notice.png" loading="lazy" alt="16-admin-v2-publish-receipts-and-audit-403-notice.png"></a></figure>
+<figure><figcaption>17-portal-pc-confirm-v2-success.png</figcaption><a href="17-portal-pc-confirm-v2-success.png" target="_blank"><img src="17-portal-pc-confirm-v2-success.png" loading="lazy" alt="17-portal-pc-confirm-v2-success.png"></a></figure>
+<figure><figcaption>18-portal-h5-confirm-v2-success.png</figcaption><a href="18-portal-h5-confirm-v2-success.png" target="_blank"><img src="18-portal-h5-confirm-v2-success.png" loading="lazy" alt="18-portal-h5-confirm-v2-success.png"></a></figure>
+<figure><figcaption>19-portal-v1-replaced-readonly-notice.png</figcaption><a href="19-portal-v1-replaced-readonly-notice.png" target="_blank"><img src="19-portal-v1-replaced-readonly-notice.png" loading="lazy" alt="19-portal-v1-replaced-readonly-notice.png"></a></figure>
+<figure><figcaption>20-portal-confirm-dispute-open-409-ui.png</figcaption><a href="20-portal-confirm-dispute-open-409-ui.png" target="_blank"><img src="20-portal-confirm-dispute-open-409-ui.png" loading="lazy" alt="20-portal-confirm-dispute-open-409-ui.png"></a></figure>
+<figure><figcaption>21-portal-norule-403-forbidden-not-empty.png</figcaption><a href="21-portal-norule-403-forbidden-not-empty.png" target="_blank"><img src="21-portal-norule-403-forbidden-not-empty.png" loading="lazy" alt="21-portal-norule-403-forbidden-not-empty.png"></a></figure>
+<figure><figcaption>22-portal-plain-member-confirm-403-denied.png</figcaption><a href="22-portal-plain-member-confirm-403-denied.png" target="_blank"><img src="22-portal-plain-member-confirm-403-denied.png" loading="lazy" alt="22-portal-plain-member-confirm-403-denied.png"></a></figure>
+<figure><figcaption>23-portal-plain-member-dispute-403-retained.png</figcaption><a href="23-portal-plain-member-dispute-403-retained.png" target="_blank"><img src="23-portal-plain-member-dispute-403-retained.png" loading="lazy" alt="23-portal-plain-member-dispute-403-retained.png"></a></figure>
+<figure><figcaption>24-portal-a2-confirm-after-412-428-probes-success.png</figcaption><a href="24-portal-a2-confirm-after-412-428-probes-success.png" target="_blank"><img src="24-portal-a2-confirm-after-412-428-probes-success.png" loading="lazy" alt="24-portal-a2-confirm-after-412-428-probes-success.png"></a></figure>
+<figure><figcaption>25-portal-customer-b-only-own-bills.png</figcaption><a href="25-portal-customer-b-only-own-bills.png" target="_blank"><img src="25-portal-customer-b-only-own-bills.png" loading="lazy" alt="25-portal-customer-b-only-own-bills.png"></a></figure>
+<figure><figcaption>26-portal-cross-customer-deeplink-hidden.png</figcaption><a href="26-portal-cross-customer-deeplink-hidden.png" target="_blank"><img src="26-portal-cross-customer-deeplink-hidden.png" loading="lazy" alt="26-portal-cross-customer-deeplink-hidden.png"></a></figure>
+<figure><figcaption>27-portal-scope-filter-06_015-notice.png</figcaption><a href="27-portal-scope-filter-06_015-notice.png" target="_blank"><img src="27-portal-scope-filter-06_015-notice.png" loading="lazy" alt="27-portal-scope-filter-06_015-notice.png"></a></figure>
+<figure><figcaption>28-admin-auditor-dispute-decision-from-audit.png</figcaption><a href="28-admin-auditor-dispute-decision-from-audit.png" target="_blank"><img src="28-admin-auditor-dispute-decision-from-audit.png" loading="lazy" alt="28-admin-auditor-dispute-decision-from-audit.png"></a></figure>
+<figure><figcaption>29-admin-auditor-audit-table-and-receipts.png</figcaption><a href="29-admin-auditor-audit-table-and-receipts.png" target="_blank"><img src="29-admin-auditor-audit-table-and-receipts.png" loading="lazy" alt="29-admin-auditor-audit-table-and-receipts.png"></a></figure>
+<figure><figcaption>30-admin-sales-403-route-guard.png</figcaption><a href="30-admin-sales-403-route-guard.png" target="_blank"><img src="30-admin-sales-403-route-guard.png" loading="lazy" alt="30-admin-sales-403-route-guard.png"></a></figure>
+</div></body></html>

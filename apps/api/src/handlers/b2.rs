@@ -2278,8 +2278,21 @@ pub async fn download_file(
     Path(file_id): Path<Uuid>,
 ) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
-    authorize_existing(&state, &req_id, &principal, "sys_file", file_id, "content").await?;
     let now = state.now();
+    // TBD-90 A / B4-A-18：被 fin_* 凭据引用的私密文件先过跨模块归属守卫；
+    // 未被财务引用的文件保持原 sys_file:content 规则判定。
+    let fin_guard = hope_finance::files::guard_fin_file_download(
+        &state.pool,
+        &req_id,
+        &principal,
+        file_id,
+        now,
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    if !fin_guard {
+        authorize_existing(&state, &req_id, &principal, "sys_file", file_id, "content").await?;
+    }
     let (bytes, media_type, name) =
         hope_crm::files::download_file(&state.pool, &req_id, &principal, file_id, now)
             .await

@@ -3,7 +3,8 @@ use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
-    auth, b2, b2_ops, b3, iam, project, public, records, settings, sites, ticket,
+    auth, b2, b2_ops, b3, finance, finance_s2, finance_s3, iam, project, public, records, settings,
+    sites, ticket,
 };
 use crate::middleware::request_context;
 use crate::state::AppState;
@@ -784,6 +785,114 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/ratings/{id}/callback",
             post(ticket::rating_callback),
+        )
+        // 模块 06 财务批次 S1（B4）：计划/用量/调整/催收、期间与账户、流水导入/到账/认领/核销/反核销
+        .route("/api/v1/staff/receivable-plans", post(finance::create_plan))
+        .route("/api/v1/staff/usages", post(finance::create_usage))
+        .route(
+            "/api/v1/staff/receivable-lines/{id}/adjustments",
+            post(finance::adjust_receivable),
+        )
+        .route(
+            "/api/v1/staff/receivables/{id}/contacts",
+            post(finance::create_dunning),
+        )
+        .route(
+            "/api/v1/staff/receipt-imports",
+            post(finance::precheck_import),
+        )
+        .route("/api/v1/staff/receipts", post(finance::create_receipt))
+        .route(
+            "/api/v1/staff/receipts/{id}/claims",
+            post(finance::create_claim),
+        )
+        .route(
+            "/api/v1/staff/claims/{id}/allocations",
+            post(finance::allocate_claim),
+        )
+        .route(
+            "/api/v1/staff/allocations/{id}/reversals",
+            post(finance::reverse_allocation),
+        )
+        .route(
+            "/api/v1/staff/definitions/fin-period",
+            post(finance::create_period),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-period/{id}/{action}",
+            post(finance::transition_period),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-plan/{id}/{action}",
+            post(finance::transition_plan),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-bank-account/{id}/{action}",
+            post(finance::transition_bank_account),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-import/{id}/{action}",
+            post(finance::transition_import),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-claim/{id}/{action}",
+            post(finance::transition_claim),
+        )
+        // 模块 06 财务批次 S2（B4）：退款与开票
+        .route("/api/v1/staff/refunds", post(finance_s2::create_refund))
+        .route(
+            "/api/v1/staff/refunds/{id}/payments",
+            post(finance_s2::register_refund_payment),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-refund/{id}/{action}",
+            post(finance_s2::transition_refund),
+        )
+        .route(
+            "/api/v1/staff/invoice-requests/{id}/invoices",
+            post(finance_s2::register_invoice),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-bill-request/{id}/{action}",
+            post(finance_s2::transition_bill_request),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-invoice/{id}/{action}",
+            post(finance_s2::transition_invoice),
+        )
+        .route(
+            "/api/v1/portal/invoice-requests",
+            post(finance_s2::portal_apply_invoice),
+        )
+        .route("/api/v1/portal/invoices", get(finance_s2::portal_invoices))
+        // 模块 06 财务批次 S3（B4）：对账与账单中心（API-06-019 凭据清单按 TBD-89 维持 404）
+        .route(
+            "/api/v1/staff/statements",
+            post(finance_s3::create_statement),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-statement/{id}/{action}",
+            post(finance_s3::transition_statement),
+        )
+        .route(
+            "/api/v1/staff/actions/fin-dispute/{id}/{action}",
+            post(finance_s3::transition_dispute),
+        )
+        .route(
+            "/api/v1/portal/statements",
+            get(finance_s3::portal_statements),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}",
+            get(finance_s3::portal_statement_detail),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}/disputes",
+            post(finance_s3::portal_create_dispute),
+        )
+        .route(
+            "/api/v1/portal/statements/{id}/confirm",
+            post(finance_s3::portal_confirm_statement),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(
