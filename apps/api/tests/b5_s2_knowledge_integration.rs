@@ -1326,6 +1326,13 @@ async fn kb_s2_attachment_worker_tbd100_and_public_download() {
     .unwrap();
     assert_eq!(atts.len(), 2);
     assert!(atts.iter().all(|a| a.2 == "parsed"));
+    let chunks_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM kb_chunk WHERE revision_id=$1 AND index_state='pending'",
+    )
+    .bind(rev_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     let chunks_ready: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM kb_chunk WHERE revision_id=$1 AND index_state='ready'",
     )
@@ -1333,7 +1340,8 @@ async fn kb_s2_attachment_worker_tbd100_and_public_download() {
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(chunks_ready, 2, "每文件一段分块且索引就绪");
+    assert_eq!(chunks_pending, 2, "解析后未核实分块保持 pending");
+    assert_eq!(chunks_ready, 0, "未核实前分块不得置 ready");
     // 核实前检索 0 召回（草稿且附件未核实）
     let pre = Req::new(
         Method::GET,
@@ -1373,6 +1381,22 @@ async fn kb_s2_attachment_worker_tbd100_and_public_download() {
         .await;
         assert_eq!(ok.status, 200, "{}", ok.body);
     }
+    let chunks_ready: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM kb_chunk WHERE revision_id=$1 AND index_state='ready'",
+    )
+    .bind(rev_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let chunks_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM kb_chunk WHERE revision_id=$1 AND index_state='pending'",
+    )
+    .bind(rev_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(chunks_ready, 2, "核实通过后分块由 pending 进入 ready");
+    assert_eq!(chunks_pending, 0);
     let submit = Req::new(
         Method::POST,
         format!("/api/v1/staff/knowledge/revisions/{rev_id}/submit"),
@@ -1529,6 +1553,22 @@ async fn kb_s2_attachment_worker_tbd100_and_public_download() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or(""),
         b1.len().to_string()
+    );
+    // 070 元数据文件大小与 blob 实际长度不一致时，Content-Length 取实际流长度且不 panic
+    sqlx::query("UPDATE sys_file SET byte_size = 999999 WHERE id = $1")
+        .bind(fid2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let url2 = format!("/api/v1/public/knowledge/revisions/{rev_id}/attachment?file_id={fid2}");
+    let (st2, h2, b2) = raw_get(&env.app, &url2, &env.host).await;
+    assert_eq!(st2, 200);
+    assert_eq!(b2, "第二份手册 secure-file-beta 内容".as_bytes());
+    assert_eq!(
+        h2.get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        b2.len().to_string()
     );
     // 限频：同一 key 60 秒 20 次，第 21 次 429
     for i in 1..20 {
@@ -2217,9 +2257,22 @@ async fn kb_s2_policy_isolation_index_order_feedback_favorites_editor() {
     assert_eq!(det.status, 200, "{}", det.body);
     assert_eq!(det.data()["content"], "内容有误 feedback-secret-99");
     assert_eq!(det.data()["reply"], Value::Null);
-    // 列表不含正文
-    let list = Req::new(Method::GET, "/api/v1/staff/records/kb-feedback")
+    // 列表对象级范围：他人空间反馈对 kb_editor 不可见；空间负责人可见且列表不含正文
+    let hidden_list = Req::new(Method::GET, "/api/v1/staff/records/kb-feedback")
         .bearer(&editor1.token)
+        .send(&env.app)
+        .await;
+    assert_eq!(hidden_list.status, 200, "{}", hidden_list.body);
+    assert!(
+        !hidden_list.data()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == fb_id.to_string()),
+        "他人空间反馈不应出现在 kb_editor 列表"
+    );
+    let list = Req::new(Method::GET, "/api/v1/staff/records/kb-feedback")
+        .bearer(&admin.token)
         .send(&env.app)
         .await;
     assert_eq!(list.status, 200, "{}", list.body);
@@ -3665,6 +3718,17 @@ async fn kb_s2_scope_links_import_ticket_and_review_worker() {
     .await;
     assert_eq!(removed.status, 200, "{}", removed.body);
     assert_eq!(removed.data()["state"], "removed");
+    let review_result: Option<String> =
+        sqlx::query_scalar("SELECT result FROM kb_review WHERE id=$1")
+            .bind(review_c)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        review_result.as_deref(),
+        Some("复核下架"),
+        "036 result 存复核意见（reason），不违背 kb_review.result=复核意见契约"
+    );
     let pub_c_state: String = sqlx::query_scalar(
         "SELECT state FROM kb_publication WHERE revision_id=$1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -3802,6 +3866,593 @@ async fn kb_s2_space_record_route_055_json_envelope_and_021_patch() {
     assert_eq!(re_read.status, 200, "{}", re_read.body);
     assert_eq!(re_read.data()["name"], "空间详情（已改名）");
     assert_eq!(re_read.data()["row_version"], rv + 1);
+
+    env.cleanup().await;
+}
+
+async fn mk_entry_for(
+    env: &Env,
+    actor: &Staff,
+    space_id: Uuid,
+    title: &str,
+    body: &str,
+) -> (Uuid, Uuid) {
+    let r = create_entry(
+        env,
+        actor,
+        json!({
+            "space_id": space_id,
+            "kind": "doc",
+            "owner_id": actor.employee_id,
+            "title": title,
+            "body": body
+        }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "create entry {title}: {}", r.body);
+    (
+        r.data()["entry_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+        r.data()["revision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+}
+
+async fn approve_revision_for(env: &Env, author: &Staff, reviewer: &Staff, revision_id: Uuid) {
+    let rv = row_version(env, "kb_revision", revision_id).await;
+    let sub = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/revisions/{revision_id}/submit"),
+    )
+    .bearer(&author.token)
+    .idem()
+    .if_match(rv)
+    .body(json!({"external": false, "human_checked": true}))
+    .send(&env.app)
+    .await;
+    assert_eq!(sub.status, 200, "submit {revision_id}: {}", sub.body);
+    let rv = row_version(env, "kb_revision", revision_id).await;
+    let approve = action(
+        env,
+        reviewer,
+        "kb-revision",
+        revision_id,
+        "sm1104-1-a04",
+        rv,
+        json!({"reason": "核准"}),
+    )
+    .await;
+    assert_eq!(
+        approve.status, 200,
+        "approve {revision_id}: {}",
+        approve.body
+    );
+}
+
+async fn activate_entry_for(env: &Env, actor: &Staff, entry_id: Uuid) {
+    let rv = row_version(env, "kb_entry", entry_id).await;
+    let act = action(
+        env,
+        actor,
+        "kb-entry",
+        entry_id,
+        "sm1103-1-a01",
+        rv,
+        json!({"reason": "启用"}),
+    )
+    .await;
+    assert_eq!(act.status, 200, "activate {entry_id}: {}", act.body);
+}
+
+async fn list_records_get(env: &Env, token: &str, path: &str) -> Resp {
+    Req::new(Method::GET, path)
+        .bearer(token)
+        .send(&env.app)
+        .await
+}
+
+#[tokio::test]
+async fn kb_s2_remediation_row_scope_links_011_and_observations() {
+    let env = Env::setup().await;
+    let owner = create_staff(&env, "kbowner", "kb_admin").await;
+    let editor = create_staff(&env, "kbeditorx", "kb_editor").await;
+    let deny_staff = create_staff(&env, "kbdeny", "kb_admin").await;
+    let reviewer = create_staff(&env, "kbreviewerx", "kb_reviewer").await;
+    let maintainer = create_staff(&env, "kbmaintainerx", "kb_maintainer").await;
+    let handler = create_staff(&env, "kbhandler", "kb_admin").await;
+
+    let mk_space = |code: &str, name: &str, visibility: &str| {
+        let code = code.to_string();
+        let name = name.to_string();
+        let visibility = visibility.to_string();
+        let owner = owner.clone();
+        let env = &env;
+        async move {
+            let r = create_space(
+                env,
+                &owner,
+                json!({
+                    "code": format!("{code}-{}", env.suffix),
+                    "name": name,
+                    "kind": "internal",
+                    "owner_id": owner.employee_id,
+                    "visibility": visibility
+                }),
+            )
+            .await;
+            assert_eq!(r.status, 200, "create space {name}: {}", r.body);
+            r.data()["space_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap()
+        }
+    };
+
+    // 私有空间、受限空间、内部可见空间
+    let priv_space = mk_space("PRIV", "私有空间", "private").await;
+    let res_space = mk_space("RES", "受限空间", "restricted").await;
+    let vis_space = mk_space("VIS", "内部空间", "internal").await;
+
+    let (priv_e, priv_r) =
+        mk_entry_for(&env, &owner, priv_space, "私有资料", "私有正文 secret").await;
+    approve_revision_for(&env, &owner, &reviewer, priv_r).await;
+    activate_entry_for(&env, &owner, priv_e).await;
+
+    let (res_e, res_r) = mk_entry_for(&env, &owner, res_space, "受限资料", "受限正文").await;
+    approve_revision_for(&env, &owner, &reviewer, res_r).await;
+    activate_entry_for(&env, &owner, res_e).await;
+
+    let (vis_e, vis_r) =
+        mk_entry_for(&env, &owner, vis_space, "可见目标条目", "可见目标正文").await;
+    approve_revision_for(&env, &owner, &reviewer, vis_r).await;
+    activate_entry_for(&env, &owner, vis_e).await;
+
+    // 来源条目：创建新修订并在正文加入无权目标与可读目标互链
+    let (src_e, src_r1) = mk_entry_for(&env, &owner, vis_space, "内部报销流程", "初始正文").await;
+    approve_revision_for(&env, &owner, &reviewer, src_r1).await;
+    activate_entry_for(&env, &owner, src_e).await;
+    let body_ref = format!(
+        "<p>依赖 <a href=\"/kb/{priv_e}\">[[kb:{priv_e}]]</a> 与 <a href=\"/kb/{vis_e}\">[[kb:{vis_e}]]</a></p>"
+    );
+    let rv_entry = row_version(&env, "kb_entry", src_e).await;
+    let new_rev = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/entries/{src_e}/revisions"),
+    )
+    .bearer(&owner.token)
+    .idem()
+    .if_match(rv_entry)
+    .body(json!({
+        "source_id": src_r1,
+        "title": "内部报销流程含链接",
+        "body": body_ref,
+        "change_note": "加链接",
+        "scope": {"generic": true}
+    }))
+    .send(&env.app)
+    .await;
+    assert_eq!(new_rev.status, 200, "{}", new_rev.body);
+    let src_r2: Uuid = new_rev.data()["revision_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    approve_revision_for(&env, &owner, &reviewer, src_r2).await;
+
+    // 受限空间显式 deny deny_staff（即使其拥有 kb_admin 角色权限点）
+    let deny_policy = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/spaces/{res_space}/policies"),
+    )
+    .bearer(&owner.token)
+    .idem()
+    .if_match(row_version(&env, "kb_space", res_space).await)
+    .body(json!({
+        "subject_kind": "account",
+        "subject_id": deny_staff.account_id,
+        "actions": ["read", "search"],
+        "effect": "deny",
+        "starts_at": "2026-01-01T00:00:00Z"
+    }))
+    .send(&env.app)
+    .await;
+    assert_eq!(deny_policy.status, 200, "{}", deny_policy.body);
+
+    // 1) 021 非空间 owner 的 kb_editor 改名被拒 4xx
+    let patch_other = Req::new(
+        Method::PATCH,
+        format!("/api/v1/staff/records/kb-space/{priv_space}"),
+    )
+    .bearer(&editor.token)
+    .idem()
+    .if_match(row_version(&env, "kb_space", priv_space).await)
+    .body(json!({"name": "编辑越权改名"}))
+    .send(&env.app)
+    .await;
+    assert!(
+        (400..500).contains(&patch_other.status),
+        "021 unauthorized: {} {}",
+        patch_other.status,
+        patch_other.body
+    );
+    assert_eq!(patch_other.body["code"], "11_021_HIDDEN");
+    // 022 他人空间停用同样拒绝
+    let act_other = action(
+        &env,
+        &editor,
+        "kb-space",
+        priv_space,
+        "sm1101-1-a01",
+        row_version(&env, "kb_space", priv_space).await,
+        json!({"reason": "越权停用"}),
+    )
+    .await;
+    assert_eq!(act_other.status, 404, "{}", act_other.body);
+    assert_eq!(act_other.body["code"], "11_022_HIDDEN");
+    // 002/003 非管理范围创建目录/策略被拒
+    let folder_other = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/spaces/{priv_space}/folders"),
+    )
+    .bearer(&editor.token)
+    .idem()
+    .if_match(row_version(&env, "kb_space", priv_space).await)
+    .body(json!({"title": "越权目录", "sort": 0, "parent_id": null}))
+    .send(&env.app)
+    .await;
+    assert_eq!(folder_other.status, 403, "{}", folder_other.body);
+
+    // 2) 055 非管理员读他人私有空间 → 404 11_055_HIDDEN
+    let r55 = list_records_get(
+        &env,
+        &editor.token,
+        &format!("/api/v1/staff/records/kb-space/{priv_space}"),
+    )
+    .await;
+    assert_eq!(r55.status, 404, "{}", r55.body);
+    assert_eq!(r55.body["code"], "11_055_HIDDEN");
+
+    // 3) 058 非管理员读他人私有修订 → 404 11_058_HIDDEN
+    let r58 = list_records_get(
+        &env,
+        &editor.token,
+        &format!("/api/v1/staff/records/kb-revision/{priv_r}"),
+    )
+    .await;
+    assert_eq!(r58.status, 404, "{}", r58.body);
+    assert_eq!(r58.body["code"], "11_058_HIDDEN");
+
+    // 4) 041 kb_editor 列表不含他人私有空间
+    let r41 = list_records_get(
+        &env,
+        &editor.token,
+        "/api/v1/staff/records/kb-space?limit=100",
+    )
+    .await;
+    assert_eq!(r41.status, 200, "{}", r41.body);
+    let spaces = r41.data()["items"].as_array().unwrap();
+    assert!(
+        spaces.iter().all(|x| x["id"] != priv_space.to_string()),
+        "041 泄露私有空间: {}",
+        r41.body
+    );
+
+    // 5) 显式 deny 优先：kb_admin 角色 + 空间 deny → 058/055/041 隐藏
+    let deny58 = list_records_get(
+        &env,
+        &deny_staff.token,
+        &format!("/api/v1/staff/records/kb-revision/{res_r}"),
+    )
+    .await;
+    assert_eq!(deny58.status, 404, "{}", deny58.body);
+    assert_eq!(deny58.body["code"], "11_058_HIDDEN");
+    let deny55 = list_records_get(
+        &env,
+        &deny_staff.token,
+        &format!("/api/v1/staff/records/kb-space/{res_space}"),
+    )
+    .await;
+    assert_eq!(deny55.status, 404, "{}", deny55.body);
+    assert_eq!(deny55.body["code"], "11_055_HIDDEN");
+    let deny41 = list_records_get(
+        &env,
+        &deny_staff.token,
+        "/api/v1/staff/records/kb-space?limit=100",
+    )
+    .await;
+    assert_eq!(deny41.status, 200, "{}", deny41.body);
+    assert!(
+        deny41.data()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != res_space.to_string()),
+        "041 应排除显式 deny 空间: {}",
+        deny41.body
+    );
+
+    // 6) 049 复核人仅见 owner_id=本人；空间 owner 名下的复核记录不可见
+    let own_review = Uuid::now_v7();
+    let other_review = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO kb_review (id, revision_id, owner_id, due_on, remind_on, state, created_at, updated_at, row_version) VALUES ($1,$2,$3,'2026-06-02','2026-05-03','pending',$4,$4,1)",
+    )
+    .bind(own_review)
+    .bind(vis_r)
+    .bind(reviewer.employee_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO kb_review (id, revision_id, owner_id, due_on, remind_on, state, created_at, updated_at, row_version) VALUES ($1,$2,$3,'2026-06-01','2026-05-02','pending',$4,$4,1)",
+    )
+    .bind(other_review)
+    .bind(vis_r)
+    .bind(owner.employee_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let r49 = list_records_get(
+        &env,
+        &reviewer.token,
+        "/api/v1/staff/records/kb-review?limit=100",
+    )
+    .await;
+    assert_eq!(r49.status, 200, "{}", r49.body);
+    let reviews = r49.data()["items"].as_array().unwrap();
+    assert!(
+        reviews
+            .iter()
+            .all(|x| x["owner_id"] == reviewer.employee_id.to_string()),
+        "049 泄露他人复核记录: {}",
+        r49.body
+    );
+    assert!(reviews.iter().any(|x| x["id"] == own_review.to_string()));
+    assert!(reviews.iter().all(|x| x["id"] != other_review.to_string()));
+
+    // 7) 053 维护人仅见本人使用记录（未管空间）；067 详情同样隐藏
+    let usage_own = Uuid::now_v7();
+    let usage_other = Uuid::now_v7();
+    for (id, account, action_name) in [
+        (usage_own, maintainer.account_id, "read"),
+        (usage_other, owner.account_id, "read"),
+    ] {
+        sqlx::query(
+            "INSERT INTO kb_usage (id, account_id, space_id, revision_id, action, valid, created_at, updated_at, row_version) VALUES ($1,$2,$3,$4,$5,true,$6,$6,1)",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(vis_space)
+        .bind(vis_r)
+        .bind(action_name)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    let r53 = list_records_get(
+        &env,
+        &maintainer.token,
+        "/api/v1/staff/records/kb-usage?limit=100",
+    )
+    .await;
+    assert_eq!(r53.status, 200, "{}", r53.body);
+    let usages = r53.data()["items"].as_array().unwrap();
+    assert!(
+        usages
+            .iter()
+            .all(|x| x["account_id"] == maintainer.account_id.to_string()),
+        "053 维护人看到他人记录: {}",
+        r53.body
+    );
+    assert!(usages.iter().any(|x| x["id"] == usage_own.to_string()));
+    assert!(usages.iter().all(|x| x["id"] != usage_other.to_string()));
+    let u_hidden = list_records_get(
+        &env,
+        &maintainer.token,
+        &format!("/api/v1/staff/records/kb-usage/{usage_other}"),
+    )
+    .await;
+    assert_eq!(u_hidden.status, 404, "{}", u_hidden.body);
+    assert_eq!(u_hidden.body["code"], "11_067_HIDDEN");
+    let u_own = list_records_get(
+        &env,
+        &maintainer.token,
+        &format!("/api/v1/staff/records/kb-usage/{usage_own}"),
+    )
+    .await;
+    assert_eq!(u_own.status, 200, "{}", u_own.body);
+
+    // 8) 054 kb_editor 仅见 0 条他人空间反馈；空间 owner 可见且列表不含正文
+    let fb_other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO kb_feedback (id, usage_id, revision_id, kind, helpful, content, state, due_at, created_at, updated_at, row_version) VALUES ($1,$2,$3,'correction',false,'他人空间反馈 fb-secret', 'open', $4, $5, $5, 1)",
+    )
+    .bind(fb_other)
+    .bind(usage_other)
+    .bind(vis_r)
+    .bind(env.now + chrono::Duration::days(3))
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let r54 = list_records_get(
+        &env,
+        &editor.token,
+        "/api/v1/staff/records/kb-feedback?limit=100",
+    )
+    .await;
+    assert_eq!(r54.status, 200, "{}", r54.body);
+    assert!(
+        r54.data()["items"].as_array().unwrap().is_empty(),
+        "054 kb_editor 应仅见 0 条: {}",
+        r54.body
+    );
+    let r54_owner = list_records_get(
+        &env,
+        &owner.token,
+        "/api/v1/staff/records/kb-feedback?limit=100",
+    )
+    .await;
+    assert_eq!(r54_owner.status, 200, "{}", r54_owner.body);
+    let fb_items = r54_owner.data()["items"].as_array().unwrap();
+    let found_fb = fb_items
+        .iter()
+        .find(|x| x["id"] == fb_other.to_string())
+        .expect("空间 owner 可见反馈");
+    assert!(found_fb.get("content").is_none() && found_fb.get("reply").is_none());
+    let fb_hidden = list_records_get(
+        &env,
+        &editor.token,
+        &format!("/api/v1/staff/records/kb-feedback/{fb_other}"),
+    )
+    .await;
+    assert_eq!(fb_hidden.status, 404, "{}", fb_hidden.body);
+    assert_eq!(fb_hidden.body["code"], "11_068_HIDDEN");
+
+    // 051/065 互链无权目标脱敏：不泄露标题，target_available=false
+    let links_resp = list_records_get(
+        &env,
+        &deny_staff.token,
+        &format!("/api/v1/staff/records/kb-link?revision_id={src_r2}"),
+    )
+    .await;
+    assert_eq!(links_resp.status, 200, "{}", links_resp.body);
+    let links_text = serde_json::to_string(links_resp.data()).unwrap();
+    assert!(
+        !links_text.contains("私有资料"),
+        "051 泄露标题: {links_text}"
+    );
+    let links = links_resp.data()["items"].as_array().unwrap();
+    let sec_link = links
+        .iter()
+        .find(|l| l["target_id"] == priv_e.to_string())
+        .expect("无权目标链接记录应返回脱敏占位");
+    assert_eq!(sec_link["target_available"], false);
+    assert!(sec_link["target_title"].is_null());
+    let vis_link = links
+        .iter()
+        .find(|l| l["target_id"] == vis_e.to_string())
+        .expect("可读目标链接");
+    assert_eq!(vis_link["target_title"], "可见目标条目");
+    assert_eq!(vis_link["target_available"], true);
+
+    let sec_link_id = sec_link["id"].as_str().unwrap().to_string();
+    let r65 = list_records_get(
+        &env,
+        &deny_staff.token,
+        &format!("/api/v1/staff/records/kb-link/{sec_link_id}"),
+    )
+    .await;
+    assert_eq!(r65.status, 200, "{}", r65.body);
+    let txt65 = serde_json::to_string(&r65.body).unwrap();
+    assert!(!txt65.contains("私有资料"), "065 泄露标题: {txt65}");
+    assert_eq!(r65.data()["target_available"], false);
+    assert!(r65.data()["target_title"].is_null());
+
+    // 下架可读目标后 target_available=false 且不展示标题
+    let archive = action(
+        &env,
+        &owner,
+        "kb-entry",
+        vis_e,
+        "sm1103-1-a02",
+        row_version(&env, "kb_entry", vis_e).await,
+        json!({"reason": "归档测试目标"}),
+    )
+    .await;
+    assert_eq!(archive.status, 200, "{}", archive.body);
+    let links_after = list_records_get(
+        &env,
+        &deny_staff.token,
+        &format!("/api/v1/staff/records/kb-link?revision_id={src_r2}"),
+    )
+    .await;
+    let links2 = links_after.data()["items"].as_array().unwrap();
+    let vis_link2 = links2
+        .iter()
+        .find(|l| l["target_id"] == vis_e.to_string())
+        .unwrap();
+    assert_eq!(vis_link2["target_available"], false);
+    assert!(vis_link2["target_title"].is_null());
+
+    // 011 办结校验：草稿修订拒绝并给出可读业务码；已核准修订成功
+    let fb_create = Req::new(Method::POST, "/api/v1/staff/knowledge/feedback")
+        .bearer(&owner.token)
+        .idem()
+        .body(
+            json!({"usage_id": usage_other.to_string(), "helpful": false, "detail": "待办结反馈"}),
+        )
+        .send(&env.app)
+        .await;
+    assert_eq!(fb_create.status, 200, "{}", fb_create.body);
+    let fb_resolve_id: Uuid = fb_create.data()["feedback_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let claim = action(
+        &env,
+        &handler,
+        "kb-feedback",
+        fb_resolve_id,
+        "sm1116-1-a01",
+        row_version(&env, "kb_feedback", fb_resolve_id).await,
+        json!({"reason": "认领反馈"}),
+    )
+    .await;
+    assert_eq!(claim.status, 200, "{}", claim.body);
+    let (_, draft_rev) = mk_entry_for(&env, &owner, vis_space, "草稿条目", "草稿正文").await;
+    let draft_resolve = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/feedback/{fb_resolve_id}/resolve"),
+    )
+    .bearer(&handler.token)
+    .idem()
+    .if_match(row_version(&env, "kb_feedback", fb_resolve_id).await)
+    .body(json!({"reply": "按草稿回复", "revision_id": draft_rev}))
+    .send(&env.app)
+    .await;
+    assert_eq!(draft_resolve.status, 422, "{}", draft_resolve.body);
+    assert_eq!(draft_resolve.body["code"], "11_011_REVISION_NOT_APPROVED");
+    let (fb_state, fb_reply): (String, Option<String>) =
+        sqlx::query_as("SELECT state, reply FROM kb_feedback WHERE id=$1")
+            .bind(fb_resolve_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(fb_state, "processing");
+    assert!(fb_reply.is_none());
+
+    let approved_resolve = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/knowledge/feedback/{fb_resolve_id}/resolve"),
+    )
+    .bearer(&handler.token)
+    .idem()
+    .if_match(row_version(&env, "kb_feedback", fb_resolve_id).await)
+    .body(json!({"reply": "已关联核准版本", "revision_id": vis_r}))
+    .send(&env.app)
+    .await;
+    assert_eq!(approved_resolve.status, 200, "{}", approved_resolve.body);
+    assert_eq!(approved_resolve.data()["state"], "closed");
+    let (fb_state2, resolved_rev): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT state, resolved_revision_id FROM kb_feedback WHERE id=$1")
+            .bind(fb_resolve_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(fb_state2, "closed");
+    assert_eq!(resolved_rev, Some(vis_r));
 
     env.cleanup().await;
 }

@@ -218,16 +218,7 @@ async fn parse_attachments(pool: &PgPool, now: DateTime<Utc>) -> AppResult<(usiz
             }
         }
     }
-    // 索引构建：pending -> ready（SM1112-1 A01）；仅处理来源修订单未删除的记录
-    sqlx::query(
-        "UPDATE kb_chunk c SET index_state='ready', updated_at=$1, row_version=c.row_version+1
-         WHERE c.index_state='pending'
-           AND EXISTS (SELECT 1 FROM kb_revision r JOIN kb_entry e ON e.id=r.entry_id WHERE r.id=c.revision_id AND e.state <> 'deleted')",
-    )
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
+    // 解析完成后分块保持 pending；仅在 031 核实通过（来源有效）后由 action_attachment 置 ready
     tx.commit().await.map_err(db)?;
     Ok((parsed_n, failed_n))
 }

@@ -161,6 +161,549 @@ fn get_state(
     }
 }
 
+fn json_uuid(v: &Value, key: &str) -> Option<Uuid> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+async fn staff_membership(
+    pool: &PgPool,
+    principal: &Principal,
+    now: DateTime<Utc>,
+) -> AppResult<Membership> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    access::load_membership(&mut conn, principal, now).await
+}
+
+#[derive(Debug, Clone)]
+struct SpaceInfo {
+    id: Uuid,
+    owner_id: Uuid,
+    visibility: String,
+    active: bool,
+}
+
+async fn load_space_info(pool: &PgPool, space_id: Uuid) -> AppResult<Option<SpaceInfo>> {
+    let row = sqlx::query("SELECT id, owner_id, visibility, active FROM kb_space WHERE id = $1")
+        .bind(space_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(access::db_err)?;
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(SpaceInfo {
+        id: row.try_get("id").map_err(access::db_err)?,
+        owner_id: row.try_get("owner_id").map_err(access::db_err)?,
+        visibility: row.try_get("visibility").map_err(access::db_err)?,
+        active: row.try_get("active").map_err(access::db_err)?,
+    }))
+}
+
+/// 对象级空间范围：显式 deny 优先；空间负责人、对象关系、显式策略授权及
+/// 可读可见性（public/internal 等）范围内可见。private/restricted 仅授权对象可见。
+async fn space_visible_with(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    space: &SpaceInfo,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    let read_decision =
+        access::space_policy_decision(&mut conn, m, space.id, &["read", "search"], now).await?;
+    if read_decision == Some(false) {
+        return Ok(false);
+    }
+    if read_decision == Some(true) {
+        return Ok(true);
+    }
+    let manage_decision = access::space_policy_decision(
+        &mut conn,
+        m,
+        space.id,
+        &["admin", "write", "review", "publish"],
+        now,
+    )
+    .await?;
+    if manage_decision == Some(true) {
+        return Ok(true);
+    }
+    if principal.employee_id == Some(space.owner_id) {
+        return Ok(true);
+    }
+    let emp = principal.employee_id;
+    let acc = principal.account_id;
+    let has_relation: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM kb_entry e
+             WHERE e.space_id = $1 AND $2::uuid IS NOT NULL AND e.owner_id = $2
+            UNION ALL
+            SELECT 1 FROM kb_revision r JOIN kb_entry e ON e.id = r.entry_id
+             WHERE e.space_id = $1 AND (r.author_id = $3 OR r.editor_id = $3)
+            UNION ALL
+            SELECT 1 FROM kb_review rv
+              JOIN kb_revision r ON r.id = rv.revision_id
+              JOIN kb_entry e ON e.id = r.entry_id
+             WHERE e.space_id = $1 AND $2::uuid IS NOT NULL AND rv.owner_id = $2
+            UNION ALL
+            SELECT 1 FROM kb_import_item
+             WHERE space_id = $1 AND $2::uuid IS NOT NULL AND uploader_id = $2
+            UNION ALL
+            SELECT 1 FROM kb_feedback f
+              LEFT JOIN kb_usage u ON u.id = f.usage_id
+              LEFT JOIN kb_revision r ON r.id = f.revision_id
+              JOIN kb_entry e ON e.id = r.entry_id
+             WHERE e.space_id = $1
+               AND (($2::uuid IS NOT NULL AND f.owner_id = $2) OR u.account_id = $3)
+            UNION ALL
+            SELECT 1 FROM kb_usage u2
+             WHERE u2.space_id = $1 AND u2.account_id = $3
+        )",
+    )
+    .bind(space.id)
+    .bind(emp)
+    .bind(acc)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(access::db_err)?;
+    if has_relation {
+        return Ok(true);
+    }
+    // 子级/目录级显式 allow 也纳入已授权空间范围；空间级 deny 已在上方优先处理
+    let policies: Vec<(String, Uuid, Value, String)> = sqlx::query_as(
+        "SELECT subject_kind, subject_id, actions, effect FROM kb_access
+         WHERE space_id = $1 AND (entry_id IS NOT NULL OR folder_id IS NOT NULL)
+           AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)",
+    )
+    .bind(space.id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(access::db_err)?;
+    for (kind, subject_id, actions, effect) in policies {
+        if effect != "allow" || !m.subject_matches(&kind, subject_id) {
+            continue;
+        }
+        if ["read", "search", "admin", "write", "review", "publish"]
+            .iter()
+            .any(|a| access::actions_match(&actions, a))
+        {
+            return Ok(true);
+        }
+    }
+    if !space.active {
+        return Ok(false);
+    }
+    Ok(matches!(
+        space.visibility.as_str(),
+        "public" | "all" | "all_staff" | "internal"
+    ))
+}
+
+async fn space_visible_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    space_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let Some(space) = load_space_info(pool, space_id).await? else {
+        return Ok(false);
+    };
+    space_visible_with(pool, principal, m, &space, now).await
+}
+
+/// 空间管理/维护范围：负责人或显式 admin/write 策略授权；deny 优先。
+async fn space_managed_with(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    space: &SpaceInfo,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    let read_decision =
+        access::space_policy_decision(&mut conn, m, space.id, &["read", "search"], now).await?;
+    if read_decision == Some(false) {
+        return Ok(false);
+    }
+    let manage_decision =
+        access::space_policy_decision(&mut conn, m, space.id, &["admin", "write"], now).await?;
+    if manage_decision == Some(false) {
+        return Ok(false);
+    }
+    if manage_decision == Some(true) {
+        return Ok(true);
+    }
+    Ok(principal.employee_id == Some(space.owner_id))
+}
+
+async fn space_managed_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    space_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let Some(space) = load_space_info(pool, space_id).await? else {
+        return Ok(false);
+    };
+    space_managed_with(pool, principal, m, &space, now).await
+}
+
+async fn entry_record_visible_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    entry_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let row = sqlx::query("SELECT space_id, folder_id FROM kb_entry WHERE id = $1")
+        .bind(entry_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let space_id: Uuid = row.try_get("space_id").map_err(access::db_err)?;
+    let folder_id: Option<Uuid> = row.try_get("folder_id").unwrap_or(None);
+    let Some(space) = load_space_info(pool, space_id).await? else {
+        return Ok(false);
+    };
+    if !space_visible_with(pool, principal, m, &space, now).await? {
+        return Ok(false);
+    }
+    let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    let decision = access::policy_decision_actions(
+        &mut conn,
+        m,
+        space_id,
+        folder_id,
+        entry_id,
+        &["read", "search"],
+        now,
+    )
+    .await?;
+    Ok(decision != Some(false))
+}
+
+async fn revision_record_readable(
+    pool: &PgPool,
+    principal: &Principal,
+    rev: &RevRow,
+    m: &Membership,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let (read_decision, manage_decision) = {
+        let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+        let rd = access::policy_decision_actions(
+            &mut conn,
+            m,
+            rev.space_id,
+            rev.folder_id,
+            rev.entry_id,
+            &["read", "search"],
+            now,
+        )
+        .await?;
+        if rd == Some(false) {
+            return Ok(false);
+        }
+        let md = access::policy_decision_actions(
+            &mut conn,
+            m,
+            rev.space_id,
+            rev.folder_id,
+            rev.entry_id,
+            &["admin", "write", "review", "publish"],
+            now,
+        )
+        .await?;
+        (rd, md)
+    };
+    if read_decision == Some(true) || manage_decision == Some(true) {
+        return Ok(true);
+    }
+    if principal.employee_id == Some(rev.space_owner_id)
+        || principal.employee_id == Some(rev.entry_owner_id)
+        || principal.account_id == rev.author_id
+        || rev.editor_id == Some(principal.account_id)
+    {
+        return Ok(true);
+    }
+    let emp = principal.employee_id;
+    let assigned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM kb_review
+             WHERE revision_id = $1 AND $2::uuid IS NOT NULL AND owner_id = $2
+            UNION ALL
+            SELECT 1 FROM wf_task t JOIN wf_step s ON s.id = t.step_id
+             WHERE $2::uuid IS NOT NULL AND t.assignee_id = $2 AND s.instance_id = $3
+        )",
+    )
+    .bind(rev.revision_id)
+    .bind(emp)
+    .bind(rev.approval_id)
+    .fetch_one(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if assigned {
+        return Ok(true);
+    }
+    if rev.state == "approved" {
+        return staff_revision_readable(pool, principal, rev, m, now).await;
+    }
+    Ok(false)
+}
+
+async fn revision_record_readable_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    revision_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let Some(rev) = load_rev_row(pool, revision_id).await? else {
+        return Ok(false);
+    };
+    revision_record_readable(pool, principal, &rev, m, now).await
+}
+
+async fn review_visible_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    review_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let row = sqlx::query(
+        "SELECT rv.owner_id, e.space_id
+         FROM kb_review rv
+         JOIN kb_revision r ON r.id = rv.revision_id
+         JOIN kb_entry e ON e.id = r.entry_id
+         WHERE rv.id = $1",
+    )
+    .bind(review_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let owner: Uuid = row.try_get("owner_id").map_err(access::db_err)?;
+    if principal.employee_id == Some(owner) {
+        return Ok(true);
+    }
+    let space_id: Uuid = row.try_get("space_id").map_err(access::db_err)?;
+    let (read_decision, review_decision) = {
+        let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+        let rd =
+            access::space_policy_decision(&mut conn, m, space_id, &["read", "search"], now).await?;
+        let rv = access::space_policy_decision(&mut conn, m, space_id, &["review"], now).await?;
+        (rd, rv)
+    };
+    if read_decision == Some(false) {
+        return Ok(false);
+    }
+    if review_decision == Some(true) {
+        return Ok(true);
+    }
+    space_managed_by_id(pool, principal, m, space_id, now).await
+}
+
+async fn feedback_visible_with(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    feedback_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let row = sqlx::query(
+        "SELECT f.owner_id, u.account_id AS usage_account, e.space_id
+         FROM kb_feedback f
+         LEFT JOIN kb_usage u ON u.id = f.usage_id
+         LEFT JOIN kb_revision r ON r.id = f.revision_id
+         LEFT JOIN kb_entry e ON e.id = r.entry_id
+         WHERE f.id = $1",
+    )
+    .bind(feedback_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let owner: Option<Uuid> = row.try_get("owner_id").unwrap_or(None);
+    let usage_account: Option<Uuid> = row.try_get("usage_account").unwrap_or(None);
+    let space_id: Option<Uuid> = row.try_get("space_id").unwrap_or(None);
+    if owner.is_some() && owner == principal.employee_id {
+        return Ok(true);
+    }
+    if usage_account.is_some() && usage_account == Some(principal.account_id) {
+        return Ok(true);
+    }
+    if let Some(space_id) = space_id {
+        return space_managed_by_id(pool, principal, m, space_id, now).await;
+    }
+    Ok(false)
+}
+
+async fn favorite_visible_with(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    favorite_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let row = sqlx::query(
+        "SELECT f.account_id, e.space_id
+         FROM kb_favorite f
+         LEFT JOIN kb_entry e ON e.id = f.entry_id
+         WHERE f.id = $1",
+    )
+    .bind(favorite_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let account_id: Option<Uuid> = row.try_get("account_id").unwrap_or(None);
+    if account_id == Some(principal.account_id) {
+        return Ok(true);
+    }
+    let space_id: Option<Uuid> = row.try_get("space_id").unwrap_or(None);
+    if let Some(space_id) = space_id {
+        return space_managed_by_id(pool, principal, m, space_id, now).await;
+    }
+    Ok(false)
+}
+
+async fn usage_visible_fields(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    account_id: Option<Uuid>,
+    space_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    if account_id == Some(principal.account_id) {
+        return Ok(true);
+    }
+    if let Some(space_id) = space_id {
+        return space_managed_by_id(pool, principal, m, space_id, now).await;
+    }
+    Ok(false)
+}
+
+async fn import_visible_by_id(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    import_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let row = sqlx::query("SELECT space_id, uploader_id FROM kb_import_item WHERE id = $1")
+        .bind(import_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?;
+    let Some(row) = row else { return Ok(false) };
+    let space_id: Uuid = row.try_get("space_id").map_err(access::db_err)?;
+    let uploader_id: Option<Uuid> = row.try_get("uploader_id").unwrap_or(None);
+    if uploader_id.is_some() && uploader_id == principal.employee_id {
+        return Ok(true);
+    }
+    space_managed_by_id(pool, principal, m, space_id, now).await
+}
+
+async fn link_target_fields(
+    pool: &PgPool,
+    principal: &Principal,
+    target_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<(Value, bool)> {
+    match staff_entry_visible(pool, principal, target_id, now).await? {
+        Some((_, title)) => Ok((json!(title), true)),
+        None => Ok((Value::Null, false)),
+    }
+}
+
+async fn filter_scoped_rows(
+    pool: &PgPool,
+    principal: &Principal,
+    m: &Membership,
+    resource: &str,
+    rows: Vec<Value>,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<Value>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let keep = match resource {
+            "kb-space" => match json_uuid(&row, "id") {
+                Some(id) => space_visible_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-folder" | "kb-access" => match json_uuid(&row, "space_id") {
+                Some(id) => space_visible_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-entry" => match json_uuid(&row, "id") {
+                Some(id) => entry_record_visible_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-revision" => match json_uuid(&row, "id") {
+                Some(id) => revision_record_readable_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-attachment" | "kb-scope" | "kb-publication" => {
+                match json_uuid(&row, "revision_id") {
+                    Some(id) => revision_record_readable_by_id(pool, principal, m, id, now).await?,
+                    None => false,
+                }
+            }
+            "kb-review" => match json_uuid(&row, "id") {
+                Some(id) => review_visible_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-import-item" => match json_uuid(&row, "id") {
+                Some(id) => import_visible_by_id(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-link" => {
+                let visible = match json_uuid(&row, "revision_id") {
+                    Some(id) => revision_record_readable_by_id(pool, principal, m, id, now).await?,
+                    None => false,
+                };
+                if visible {
+                    let (title, available) = match json_uuid(&row, "target_id") {
+                        Some(target_id) => {
+                            link_target_fields(pool, principal, target_id, now).await?
+                        }
+                        None => (Value::Null, false),
+                    };
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("target_title".into(), title);
+                        obj.insert("target_available".into(), json!(available));
+                    }
+                }
+                visible
+            }
+            "kb-favorite" => match json_uuid(&row, "id") {
+                Some(id) => favorite_visible_with(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            "kb-usage" => {
+                let account = json_uuid(&row, "account_id");
+                let space = json_uuid(&row, "space_id");
+                usage_visible_fields(pool, principal, m, account, space, now).await?
+            }
+            "kb-feedback" => match json_uuid(&row, "id") {
+                Some(id) => feedback_visible_with(pool, principal, m, id, now).await?,
+                None => false,
+            },
+            _ => false,
+        };
+        if keep {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 pub async fn list_records(
     pool: &PgPool,
     req_id: &str,
@@ -172,6 +715,13 @@ pub async fn list_records(
     let (list_perm, _, prefix) = permissions(resource).ok_or_else(ApiError::not_found)?;
     authorize_kb(pool, req_id, principal, list_perm, now).await?;
     let code = format!("{prefix}_FILTER");
+    let m = staff_membership(pool, principal, now).await?;
+    let scope = ListScope {
+        pool,
+        principal,
+        m: &m,
+        now,
+    };
     let limit = parse_limit(params, &code)?;
     let offset = decode_cursor(params.get("cursor"), &format!("{prefix}_CURSOR"))?;
     let base_allowed = ["cursor", "limit"];
@@ -195,7 +745,7 @@ pub async fn list_records(
             if let Some(v) = active {
                 qb.push(" AND active = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-space", qb, offset, limit, prefix).await
         }
         "kb-folder" => {
             let mut allowed = base_allowed.to_vec();
@@ -212,7 +762,7 @@ pub async fn list_records(
             if let Some(v) = parent {
                 qb.push(" AND parent_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-folder", qb, offset, limit, prefix).await
         }
         "kb-entry" => {
             let mut allowed = base_allowed.to_vec();
@@ -233,7 +783,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND e.state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-entry", qb, offset, limit, prefix).await
         }
         "kb-revision" => {
             let mut allowed = base_allowed.to_vec();
@@ -254,7 +804,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-revision", qb, offset, limit, prefix).await
         }
         "kb-attachment" => {
             let mut allowed = base_allowed.to_vec();
@@ -275,7 +825,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND parse_state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-attachment", qb, offset, limit, prefix).await
         }
         "kb-scope" => {
             let mut allowed = base_allowed.to_vec();
@@ -292,7 +842,7 @@ pub async fn list_records(
             if let Some(v) = product {
                 qb.push(" AND product_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-scope", qb, offset, limit, prefix).await
         }
         "kb-access" => {
             let mut allowed = base_allowed.to_vec();
@@ -309,7 +859,7 @@ pub async fn list_records(
             if let Some(v) = folder {
                 qb.push(" AND folder_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-access", qb, offset, limit, prefix).await
         }
         "kb-publication" => {
             let mut allowed = base_allowed.to_vec();
@@ -330,7 +880,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-publication", qb, offset, limit, prefix).await
         }
         "kb-review" => {
             let mut allowed = base_allowed.to_vec();
@@ -351,7 +901,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-review", qb, offset, limit, prefix).await
         }
         "kb-import-item" => {
             let mut allowed = base_allowed.to_vec();
@@ -372,7 +922,7 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-import-item", qb, offset, limit, prefix).await
         }
         "kb-link" => {
             let mut allowed = base_allowed.to_vec();
@@ -381,7 +931,7 @@ pub async fn list_records(
             let revision = get_uuid(params, "revision_id", &code)?;
             let target = get_uuid(params, "target_id", &code)?;
             let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT jsonb_build_object('id',l.id,'revision_id',l.revision_id,'target_id',l.target_id,'anchor',l.anchor,'target_title',(SELECT r.title FROM kb_revision r WHERE r.entry_id = l.target_id ORDER BY r.revision DESC LIMIT 1),'target_available',(EXISTS (SELECT 1 FROM kb_entry te WHERE te.id = l.target_id AND te.state = 'active')),'updated_at',l.updated_at,'row_version',l.row_version) FROM kb_link l WHERE TRUE",
+                "SELECT jsonb_build_object('id',l.id,'revision_id',l.revision_id,'target_id',l.target_id,'anchor',l.anchor,'updated_at',l.updated_at,'row_version',l.row_version) FROM kb_link l WHERE TRUE",
             );
             if let Some(v) = revision {
                 qb.push(" AND l.revision_id = ").push_bind(v);
@@ -389,7 +939,7 @@ pub async fn list_records(
             if let Some(v) = target {
                 qb.push(" AND l.target_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-link", qb, offset, limit, prefix).await
         }
         "kb-favorite" => {
             let mut allowed = base_allowed.to_vec();
@@ -406,7 +956,7 @@ pub async fn list_records(
             if let Some(v) = entry {
                 qb.push(" AND entry_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-favorite", qb, offset, limit, prefix).await
         }
         "kb-usage" => {
             let mut allowed = base_allowed.to_vec();
@@ -423,7 +973,7 @@ pub async fn list_records(
             if let Some(v) = space {
                 qb.push(" AND space_id = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-usage", qb, offset, limit, prefix).await
         }
         "kb-feedback" => {
             let mut allowed = base_allowed.to_vec();
@@ -444,37 +994,68 @@ pub async fn list_records(
             if let Some(v) = state {
                 qb.push(" AND state = ").push_bind(v);
             }
-            list_pg(pool, qb, offset, limit, &format!("{prefix}_CURSOR")).await
+            finish_list(&scope, "kb-feedback", qb, offset, limit, prefix).await
         }
         _ => Err(ApiError::not_found()),
     }
 }
 
-async fn list_pg(
+async fn list_all(
     pool: &PgPool,
-    qb: QueryBuilder<'_, Postgres>,
-    offset: usize,
-    limit: i64,
+    mut qb: QueryBuilder<'_, Postgres>,
     cursor_code: &str,
-) -> AppResult<(Vec<Value>, bool, Option<String>, Option<i64>)> {
-    let mut qb = qb;
-    qb.push(" ORDER BY updated_at DESC, id DESC LIMIT ")
-        .push_bind(limit + 1)
-        .push(" OFFSET ")
-        .push_bind(offset as i64);
-    let rows: Vec<Value> = qb
-        .build_query_scalar()
+) -> AppResult<Vec<Value>> {
+    qb.push(" ORDER BY updated_at DESC, id DESC");
+    qb.build_query_scalar()
         .fetch_all(pool)
         .await
-        .map_err(|_| err(400, cursor_code, "列表查询失败"))?;
-    let has_more = rows.len() as i64 > limit;
-    let items: Vec<Value> = rows.into_iter().take(limit as usize).collect();
+        .map_err(|_| err(400, cursor_code, "列表查询失败"))
+}
+
+fn paginate_items(
+    items: Vec<Value>,
+    offset: usize,
+    limit: i64,
+) -> (Vec<Value>, bool, Option<String>, Option<i64>) {
+    let total = items.len();
+    let start = offset.min(total);
+    let end = (start + limit as usize).min(total);
+    let page = items[start..end].to_vec();
+    let has_more = end < total;
     let next_cursor = if has_more {
-        Some(encode_cursor(offset + limit as usize))
+        Some(encode_cursor(end))
     } else {
         None
     };
-    Ok((items, has_more, next_cursor, None))
+    (page, has_more, next_cursor, None)
+}
+
+struct ListScope<'a> {
+    pool: &'a PgPool,
+    principal: &'a Principal,
+    m: &'a Membership,
+    now: DateTime<Utc>,
+}
+
+async fn finish_list(
+    scope: &ListScope<'_>,
+    resource: &str,
+    qb: QueryBuilder<'_, Postgres>,
+    offset: usize,
+    limit: i64,
+    prefix: &str,
+) -> AppResult<(Vec<Value>, bool, Option<String>, Option<i64>)> {
+    let rows = list_all(scope.pool, qb, &format!("{prefix}_CURSOR")).await?;
+    let rows = filter_scoped_rows(
+        scope.pool,
+        scope.principal,
+        scope.m,
+        resource,
+        rows,
+        scope.now,
+    )
+    .await?;
+    Ok(paginate_items(rows, offset, limit))
 }
 
 pub async fn get_record(
@@ -491,100 +1072,241 @@ pub async fn get_record(
         "{}_HIDDEN",
         detail_perm.trim_start_matches("api.").replace('.', "_")
     );
+    let hidden_err = || err(404, &hidden, "目标不存在或不可见");
+    let m = staff_membership(pool, principal, now).await?;
     match resource {
-        "kb-space" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, code, name, kind, owner_id, visibility, review_template_id, review_days, remind_days, active, created_at, updated_at, row_version FROM kb_space WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-folder" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, space_id, parent_id, title, sort, created_at, updated_at, row_version FROM kb_folder WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-entry" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT e.id, e.space_id, e.folder_id, e.code, e.kind, e.owner_id, e.ticket_id, e.state, e.deleted_at, e.created_at, e.updated_at, e.row_version, (SELECT r.title FROM kb_revision r WHERE r.entry_id = e.id ORDER BY r.revision DESC LIMIT 1) AS title FROM kb_entry e WHERE e.id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-revision" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, entry_id, revision, title, author_id, editor_id, ai_generated, approval_id, external, human_checked, state, created_at, updated_at, row_version FROM kb_revision WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-attachment" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, revision_id, file_id, title, sort, parse_state, verified_by, created_at, updated_at, row_version FROM kb_attachment WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-scope" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, revision_id, generic, product_id, edition_id, min_release_id, max_release_id, environment, module, version_label, created_at, updated_at, row_version FROM kb_scope WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-access" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, space_id, folder_id, entry_id, subject_kind, subject_id, effect, actions, starts_at, ends_at, created_at, updated_at, row_version FROM kb_access WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-publication" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, entry_id, revision_id, target_key, site_id, customer_id, project_id, asset_id, right_id, state, starts_at, ends_at, published_at, revoked_at, created_at, updated_at, row_version FROM kb_publication WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-review" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, revision_id, owner_id, to_char(due_on,'YYYY-MM-DD') AS due_on, to_char(remind_on,'YYYY-MM-DD') AS remind_on, state, result, completed_at, created_at, updated_at, row_version FROM kb_review WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-import-item" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, batch_no, seq, space_id, file_id, uploader_id, state, revision_id, reason, created_at, updated_at, row_version FROM kb_import_item WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-link" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT l.id, l.revision_id, l.target_id, l.anchor, l.created_at, l.updated_at, l.row_version, (SELECT r.title FROM kb_revision r WHERE r.entry_id = l.target_id ORDER BY r.revision DESC LIMIT 1) AS target_title, (EXISTS (SELECT 1 FROM kb_entry te WHERE te.id = l.target_id AND te.state = 'active')) AS target_available FROM kb_link l WHERE l.id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-favorite" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, account_id, entry_id, created_at, updated_at, row_version FROM kb_favorite WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
-        "kb-usage" => fetch_json(
-            pool,
-            "SELECT to_jsonb(x) FROM (SELECT id, account_id, space_id, revision_id, site_id, action, hit_count, valid, created_at, updated_at, row_version FROM kb_usage WHERE id = $1) x",
-            id,
-            &hidden,
-        )
-        .await,
+        "kb-space" => {
+            if !space_visible_by_id(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, code, name, kind, owner_id, visibility, review_template_id, review_days, remind_days, active, created_at, updated_at, row_version FROM kb_space WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-folder" => {
+            let space_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT space_id FROM kb_folder WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let visible = match space_id {
+                Some(sid) => space_visible_by_id(pool, principal, &m, sid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, space_id, parent_id, title, sort, created_at, updated_at, row_version FROM kb_folder WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-entry" => {
+            if !entry_record_visible_by_id(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT e.id, e.space_id, e.folder_id, e.code, e.kind, e.owner_id, e.ticket_id, e.state, e.deleted_at, e.created_at, e.updated_at, e.row_version, (SELECT r.title FROM kb_revision r WHERE r.entry_id = e.id ORDER BY r.revision DESC LIMIT 1) AS title FROM kb_entry e WHERE e.id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-revision" => {
+            if !revision_record_readable_by_id(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, entry_id, revision, title, author_id, editor_id, ai_generated, approval_id, external, human_checked, state, created_at, updated_at, row_version FROM kb_revision WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-attachment" => {
+            let revision_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT revision_id FROM kb_attachment WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let visible = match revision_id {
+                Some(rid) => revision_record_readable_by_id(pool, principal, &m, rid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, revision_id, file_id, title, sort, parse_state, verified_by, created_at, updated_at, row_version FROM kb_attachment WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-scope" => {
+            let revision_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT revision_id FROM kb_scope WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let visible = match revision_id {
+                Some(rid) => revision_record_readable_by_id(pool, principal, &m, rid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, revision_id, generic, product_id, edition_id, min_release_id, max_release_id, environment, module, version_label, created_at, updated_at, row_version FROM kb_scope WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-access" => {
+            let space_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT space_id FROM kb_access WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let visible = match space_id {
+                Some(sid) => space_visible_by_id(pool, principal, &m, sid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, space_id, folder_id, entry_id, subject_kind, subject_id, effect, actions, starts_at, ends_at, created_at, updated_at, row_version FROM kb_access WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-publication" => {
+            let revision_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT revision_id FROM kb_publication WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let visible = match revision_id {
+                Some(rid) => revision_record_readable_by_id(pool, principal, &m, rid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, entry_id, revision_id, target_key, site_id, customer_id, project_id, asset_id, right_id, state, starts_at, ends_at, published_at, revoked_at, created_at, updated_at, row_version FROM kb_publication WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-review" => {
+            if !review_visible_by_id(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, revision_id, owner_id, to_char(due_on,'YYYY-MM-DD') AS due_on, to_char(remind_on,'YYYY-MM-DD') AS remind_on, state, result, completed_at, created_at, updated_at, row_version FROM kb_review WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-import-item" => {
+            if !import_visible_by_id(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, batch_no, seq, space_id, file_id, uploader_id, state, revision_id, reason, created_at, updated_at, row_version FROM kb_import_item WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-link" => {
+            let mut row = fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, revision_id, target_id, anchor, created_at, updated_at, row_version FROM kb_link WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await?;
+            let visible = match json_uuid(&row, "revision_id") {
+                Some(rid) => revision_record_readable_by_id(pool, principal, &m, rid, now).await?,
+                None => false,
+            };
+            if !visible {
+                return Err(hidden_err());
+            }
+            let (title, available) = match json_uuid(&row, "target_id") {
+                Some(target_id) => link_target_fields(pool, principal, target_id, now).await?,
+                None => (Value::Null, false),
+            };
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("target_title".into(), title);
+                obj.insert("target_available".into(), json!(available));
+            }
+            Ok(row)
+        }
+        "kb-favorite" => {
+            if !favorite_visible_with(pool, principal, &m, id, now).await? {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, account_id, entry_id, created_at, updated_at, row_version FROM kb_favorite WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
+        "kb-usage" => {
+            let row: Option<(Option<Uuid>, Option<Uuid>)> =
+                sqlx::query_as("SELECT account_id, space_id FROM kb_usage WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(ApiError::internal)?;
+            let Some((account_id, space_id)) = row else {
+                return Err(hidden_err());
+            };
+            let visible =
+                usage_visible_fields(pool, principal, &m, account_id, space_id, now).await?;
+            if !visible {
+                return Err(hidden_err());
+            }
+            fetch_json(
+                pool,
+                "SELECT to_jsonb(x) FROM (SELECT id, account_id, space_id, revision_id, site_id, action, hit_count, valid, created_at, updated_at, row_version FROM kb_usage WHERE id = $1) x",
+                id,
+                &hidden,
+            )
+            .await
+        }
         "kb-feedback" => {
-            if !feedback_detail_visible(pool, principal, id).await? {
+            if !feedback_visible_with(pool, principal, &m, id, now).await? {
                 return Err(err(404, "11_068_HIDDEN", "反馈不存在或不可见"));
             }
             fetch_json(
@@ -606,33 +1328,6 @@ async fn fetch_json(pool: &PgPool, sql: &str, id: Uuid, code: &str) -> AppResult
         .await
         .map_err(ApiError::internal)?;
     row.ok_or_else(|| err(404, code, "目标不存在或不可见"))
-}
-
-async fn feedback_detail_visible(
-    pool: &PgPool,
-    principal: &Principal,
-    feedback_id: Uuid,
-) -> AppResult<bool> {
-    let row = sqlx::query(
-        "SELECT f.owner_id, f.state, u.account_id AS usage_account, s.owner_id AS space_owner
-         FROM kb_feedback f
-         LEFT JOIN kb_usage u ON u.id = f.usage_id
-         LEFT JOIN kb_revision r ON r.id = f.revision_id
-         LEFT JOIN kb_entry e ON e.id = r.entry_id
-         LEFT JOIN kb_space s ON s.id = e.space_id
-         WHERE f.id = $1",
-    )
-    .bind(feedback_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(ApiError::internal)?;
-    let Some(row) = row else { return Ok(false) };
-    let owner: Option<Uuid> = row.try_get("owner_id").unwrap_or(None);
-    let usage_account: Option<Uuid> = row.try_get("usage_account").unwrap_or(None);
-    let space_owner: Option<Uuid> = row.try_get("space_owner").unwrap_or(None);
-    Ok(owner.is_some() && owner == principal.employee_id
-        || space_owner.is_some() && space_owner == principal.employee_id
-        || usage_account.is_some() && usage_account == Some(principal.account_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,7 +2185,7 @@ pub async fn load_public_attachment(
         return Ok(None);
     };
     Ok(Some(PublicAttachment {
-        byte_size: row.try_get("byte_size").unwrap_or(content.len() as i64),
+        byte_size: content.len() as i64,
         content,
         media_type: row
             .try_get("media_type")

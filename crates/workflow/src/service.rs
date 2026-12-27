@@ -11,6 +11,8 @@ use uuid::Uuid;
 use crate::defs;
 
 type FinalizeRow = (String, Uuid, i64, String, Value, String, String, Uuid);
+type WfNode = (Uuid, String, String, Option<String>, Value);
+type WfNodeRow = (Uuid, String, String, Option<String>, Option<Value>);
 type ExecutionInstRow = (
     String,
     Uuid,
@@ -475,6 +477,11 @@ pub async fn create_version(
             .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let assignee_spec = if n.assignees.is_null() {
+            json!({})
+        } else {
+            n.assignees.clone()
+        };
         let nid: Uuid = sqlx::query_scalar(
             "INSERT INTO wf_node (version_id, code, name, kind, vote_mode, assignee_spec, field_modes, deadline_days, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$9) RETURNING id",
         )
@@ -483,7 +490,7 @@ pub async fn create_version(
         .bind(node_name)
         .bind(kind)
         .bind(vote_mode)
-        .bind(&n.assignees)
+        .bind(&assignee_spec)
         .bind(&field_modes)
         .bind(&days)
         .bind(ctx.now)
@@ -711,7 +718,7 @@ fn validate_graph(nodes: &[NodeReq], edges: &[EdgeReq]) -> AppResult<()> {
 
 async fn resolve_candidates(
     tx: &mut Transaction<'_, Postgres>,
-    node: &(Uuid, String, String, Option<String>, Value),
+    node: &WfNode,
     applicant_employee: Option<Uuid>,
     now: DateTime<Utc>,
     resource: &str,
@@ -788,7 +795,7 @@ async fn insert_task_for_candidate(
     ctx: &WriteCtx<'_>,
     instance_id: Uuid,
     step_id: Uuid,
-    node: &(Uuid, String, String, Option<String>, Value),
+    node: &WfNode,
     assignee: Uuid,
     delegation_id: Option<Uuid>,
 ) -> AppResult<Uuid> {
@@ -826,7 +833,7 @@ async fn insert_tasks_for_step(
     ctx: &WriteCtx<'_>,
     instance_id: Uuid,
     step_id: Uuid,
-    node: &(Uuid, String, String, Option<String>, Value),
+    node: &WfNode,
     candidates: Vec<(Uuid, Option<Uuid>)>,
 ) -> AppResult<Vec<Uuid>> {
     let mut ids = Vec::new();
@@ -848,14 +855,23 @@ async fn dispatch_node(
     round_no: i32,
     applicant_employee: Option<Uuid>,
 ) -> AppResult<Option<Uuid>> {
-    let node: Option<(Uuid, String, String, Option<String>, Value)> = sqlx::query_as(
+    let row: Option<WfNodeRow> = sqlx::query_as(
         "SELECT id, code, kind, vote_mode, assignee_spec FROM wf_node WHERE id = $1",
     )
     .bind(node_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let Some(node) = node else { return Ok(None) };
+    let Some((nid, code, kind, vote_mode, spec)) = row else {
+        return Ok(None);
+    };
+    let node: WfNode = (
+        nid,
+        code,
+        kind,
+        vote_mode,
+        spec.unwrap_or_else(|| json!({})),
+    );
     let resource: String = sqlx::query_scalar("SELECT resource FROM wf_instance WHERE id = $1")
         .bind(instance_id)
         .fetch_one(&mut **tx)
@@ -922,16 +938,16 @@ async fn dispatch_node(
     Ok(Some(step_id))
 }
 
-async fn node_by_id(
-    tx: &mut Transaction<'_, Postgres>,
-    node_id: Uuid,
-) -> AppResult<(Uuid, String, String, Option<String>, Value)> {
-    sqlx::query_as("SELECT id, code, kind, vote_mode, assignee_spec FROM wf_node WHERE id = $1")
-        .bind(node_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(ApiError::not_found)
+async fn node_by_id(tx: &mut Transaction<'_, Postgres>, node_id: Uuid) -> AppResult<WfNode> {
+    let row: Option<WfNodeRow> = sqlx::query_as(
+        "SELECT id, code, kind, vote_mode, assignee_spec FROM wf_node WHERE id = $1",
+    )
+    .bind(node_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let (id, code, kind, vote_mode, spec) = row.ok_or_else(ApiError::not_found)?;
+    Ok((id, code, kind, vote_mode, spec.unwrap_or_else(|| json!({}))))
 }
 
 fn condition_matches(cond: &Value, snapshot: &Value) -> bool {
@@ -1064,13 +1080,19 @@ pub async fn simulate(
         Some(a) => employee_of_account(tx, a).await?,
         None => None,
     };
-    let nodes: Vec<(Uuid, String, String, Option<String>, Value)> = sqlx::query_as(
+    let raw_nodes: Vec<WfNodeRow> = sqlx::query_as(
         "SELECT id, code, kind, vote_mode, assignee_spec FROM wf_node WHERE version_id = $1 ORDER BY created_at, id",
     )
     .bind(version_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let nodes: Vec<WfNode> = raw_nodes
+        .into_iter()
+        .map(|(id, code, kind, vote_mode, spec)| {
+            (id, code, kind, vote_mode, spec.unwrap_or_else(|| json!({})))
+        })
+        .collect();
     let Some(start) = nodes.iter().find(|n| n.2 == "start") else {
         return Err(err(422, "10_002_GRAPH_INVALID", "缺少开始节点"));
     };
@@ -1273,13 +1295,17 @@ pub async fn preview(
     else {
         return Err(err(422, "10_005_NO_TEMPLATE", "无匹配的已发布流程版本"));
     };
-    let nodes: Vec<(String, String, Value)> = sqlx::query_as(
+    let raw_nodes: Vec<(String, String, Option<Value>)> = sqlx::query_as(
         "SELECT code, kind, assignee_spec FROM wf_node WHERE version_id = $1 ORDER BY created_at, id",
     )
     .bind(version_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    let nodes: Vec<(String, String, Value)> = raw_nodes
+        .into_iter()
+        .map(|(code, kind, spec)| (code, kind, spec.unwrap_or_else(|| json!({}))))
+        .collect();
     let path: Vec<Value> = nodes
         .iter()
         .filter(|n| matches!(n.1.as_str(), "approve" | "handle"))
@@ -1369,13 +1395,14 @@ async fn finalize_approved(
     .await
     .map_err(ApiError::internal)?;
     // 抄送节点：审批通过后为 cc 节点配置人员生成抄送记录
-    let cc_nodes: Vec<(Value,)> =
+    let cc_nodes: Vec<(Option<Value>,)> =
         sqlx::query_as("SELECT assignee_spec FROM wf_node WHERE version_id = $1 AND kind = 'cc'")
             .bind(version_id)
             .fetch_all(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
     for (spec_val,) in cc_nodes {
+        let Some(spec_val) = spec_val else { continue };
         for emp in spec_val
             .get("employee_ids")
             .and_then(Value::as_array)
