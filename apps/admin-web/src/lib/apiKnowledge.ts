@@ -156,37 +156,10 @@ export async function listKbSpaces(filters: { owner_id?: string; review_template
   return listKbRecords('kb-space', filters, page)
 }
 
+// REQ-11 / API-11-055：空间单条详情直连 055（返回 visibility/review_days/remind_days/row_version 等完整字段）；
+// 404 code=11_055_HIDDEN 按不可见处理，403/5xx 原样抛出，不再回退 041 列表。
 export async function getKbSpace(id: string): Promise<KbDetail> {
-  const pathId = requirePathId(id, '空间 ID')
-  try {
-    return await getKbRecord('kb-space', pathId)
-  } catch (err) {
-    // b5/backend-s2 b574414 已知后端缺陷：/records/kb-space/{id} 特化路由错挂通用 get_record（需 Path 两参数）恒返回纯文本 500。
-    // http.ts 对纯文本（非 JSON 业务信封）错误统一给出 code='HTTP_ERROR'；业务错误 JSON 500 必带真实业务 code。
-    // 仅命中「500 + HTTP_ERROR（纯文本框架层响应）」时显式降级读取 041 已授权列表中同一空间对象；403/404/业务码 500 一律原样抛出，不吞错。
-    const e = err as { status?: number; message?: string; requestId?: string; code?: string } | null
-    const isKnown055RouteDefect = Number(e?.status) === 500 && e?.code === 'HTTP_ERROR'
-    if (!isKnown055RouteDefect) throw err
-    let cursor: string | null = null
-    for (let pageNo = 0; pageNo < 20; pageNo += 1) {
-      const page = await listKbSpaces({}, { limit: 100, cursor })
-      const found = page.items.find((row) => String(row.id) === pathId)
-      if (found) {
-        return {
-          data: {
-            ...found,
-            _detailFallback: true,
-            _detailFallbackReason: `HTTP 500 纯文本框架响应（非业务 JSON 信封，对应 Axum Path 参数提取失败）`,
-            _detailFallbackRequestId: e?.requestId || '',
-            _detailFallbackCode: e?.code || '',
-          },
-        }
-      }
-      if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) break
-      cursor = page.nextCursor
-    }
-    throw err
-  }
+  return getKbRecord('kb-space', requirePathId(id, '空间 ID'))
 }
 
 // ---------- 通用记录 041~068 ----------

@@ -429,7 +429,12 @@ describe('REQ-11 错误码可读映射、审核双轨 409、068 非故障、撤�
     expect(v.hint).toContain('非系统故障')
     expect(v.hint).toContain('提交人')
     expect(v.hint).not.toContain('故障报障')
-    expect(describeKbError(err(404, '11_055_HIDDEN')).isHiddenInfo).toBe(true)
+    const s055 = describeKbError(err(404, '11_055_HIDDEN'))
+    expect(s055.isHiddenInfo).toBe(true)
+    expect(s055.severity).toBe('info')
+    expect(s055.actionKind).toBe('clear-hidden')
+    expect(s055.title).toContain('11_055_HIDDEN')
+    expect(s055.hint).toContain('非系统故障')
     expect(describeKbError(err(404, '11_072_VERSION_HIDDEN')).actionKind).toBe('clear-hidden')
   })
 

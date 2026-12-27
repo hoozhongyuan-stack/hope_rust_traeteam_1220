@@ -115,26 +115,57 @@ describe('UI-11-01 知识空间页挂载测试', () => {
     w.unmount()
   })
 
-  it('055 降级展示时显著提示后端 500 缺陷、缺失字段标注未返回且不伪造默认值，写操作沿用 041 row_version', async () => {
+  it('API-11-055 直连展示真实 visibility/review_days/remind_days（无降级提示），021 使用 055 row_version 改名后重拉 055 与 041', async () => {
     m.listKbSpaces.mockResolvedValue({ items: [{ id: U1, code: 'INT-1', name: '内部知识库', kind: 'internal', active: true, review_template_id: null, row_version: 7 }], hasMore: false, nextCursor: null })
-    m.getKbSpace.mockResolvedValue({
-      data: {
-        id: U1, code: 'INT-1', name: '内部知识库', kind: 'internal', active: true, review_template_id: null, row_version: 7,
-        _detailFallback: true, _detailFallbackReason: 'Wrong number of path arguments for `Path`. Expected 2 but got 1', _detailFallbackRequestId: 'req-055-e2e',
-      },
-    })
+    m.getKbSpace
+      .mockResolvedValueOnce({
+        data: { id: U1, code: 'INT-1', name: '内部知识库', kind: 'internal', active: true, visibility: 'internal', review_template_id: null, review_days: 180, remind_days: 7, row_version: 7 },
+      })
+      .mockResolvedValueOnce({
+        data: { id: U1, code: 'INT-1', name: '改名后空间', kind: 'internal', active: true, visibility: 'internal', review_template_id: null, review_days: 180, remind_days: 7, row_version: 8 },
+      })
     const { pinia } = setupSession(allPerms)
     const w = await mountView(KnowledgeSpacesView, pinia)
-    expect(w.find('[data-test="kb-space-055-fallback"]').exists()).toBe(true)
-    expect(w.find('[data-test="kb-space-055-fallback"]').text()).toContain('req-055-e2e')
-    expect(w.find('[data-test="kb-space-visibility"]').text()).toContain('未返回')
-    expect(w.find('[data-test="kb-space-review-settings"]').text()).toContain('不填默认值冒充')
-    expect(w.find('[data-test="kb-space-review-settings"]').text()).toContain('未返回')
+    expect(w.find('[data-test="kb-space-055-fallback"]').exists()).toBe(false)
+    expect(w.find('[data-test="kb-space-visibility"]').text()).toContain('internal')
+    expect(w.find('[data-test="kb-space-visibility"]').text()).not.toContain('未返回')
+    expect(w.find('[data-test="kb-space-review-settings"]').text()).toContain('180')
+    expect(w.find('[data-test="kb-space-review-settings"]').text()).toContain('7')
+    expect(w.find('[data-test="kb-space-review-settings"]').text()).not.toContain('未返回')
+    expect(w.find('[data-test="kb-space-review-settings"]').text()).not.toContain('055 降级')
+
     m.renameKbSpace.mockResolvedValueOnce({ data: { space_id: U1, name: '改名后空间', row_version: 8 } })
     await w.find('[data-test="kb-space-rename-input"]').setValue('改名后空间')
     await w.find('[data-test="kb-space-rename-submit"]').trigger('click')
     await flushPromises()
     expect(m.renameKbSpace).toHaveBeenCalledWith(U1, '改名后空间', 7, '内部知识库')
+    expect(m.getKbSpace.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(m.getKbSpace.mock.calls.at(-1)).toEqual([U1])
+    expect(w.find('[data-test="kb-space-detail-title"]').text()).toBe('改名后空间')
+    w.unmount()
+  })
+
+  it('API-11-055 返回 404 11_055_HIDDEN 时按不可见处理（info 非故障）、不渲染详情与改名表单，关闭后清空选择并刷新列表', async () => {
+    m.listKbSpaces.mockResolvedValue({ items: [{ id: U1, code: 'INT-1', name: '内部知识库', kind: 'internal', active: true, review_template_id: null, row_version: 7 }], hasMore: false, nextCursor: null })
+    m.getKbSpace.mockRejectedValue(new ApiClientError(404, '11_055_HIDDEN', '目标不存在或不可见', 'req-055-hidden'))
+    const { pinia } = setupSession(allPerms)
+    const w = await mountView(KnowledgeSpacesView, pinia, `/knowledge/spaces?space_id=${U1}`)
+    await flushPromises()
+    const alert = w.find('[data-test="kb-error-alert"][data-error-code="11_055_HIDDEN"]')
+    expect(alert.exists()).toBe(true)
+    expect(alert.attributes('data-severity')).toBe('info')
+    expect(alert.attributes('data-action-kind')).toBe('clear-hidden')
+    expect(w.find('[data-test="kb-err-hint"]').text()).toContain('非系统故障')
+    expect(w.find('[data-test="kb-space-detail-title"]').exists()).toBe(false)
+    expect(w.find('[data-test="kb-space-rename-input"]').exists()).toBe(false)
+    expect(m.renameKbSpace).not.toHaveBeenCalled()
+
+    m.listKbSpaces.mockClear()
+    await w.find('[data-test="kb-err-close-hidden"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="kb-error-alert"][data-error-code="11_055_HIDDEN"]').exists()).toBe(false)
+    expect(w.find('[data-test="kb-space-no-selection"]').exists()).toBe(true)
+    expect(m.listKbSpaces).toHaveBeenCalled()
     w.unmount()
   })
 

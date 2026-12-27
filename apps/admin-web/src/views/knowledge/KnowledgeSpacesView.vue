@@ -100,6 +100,15 @@ async function loadSpaceDetail(id: string) {
   }
 }
 
+function clearHiddenSpace() {
+  selectedSpaceId.value = null
+  spaceDetail.value = null
+  detailError.value = null
+  folders.value = []
+  policies.value = []
+  void loadSpaces(true)
+}
+
 async function selectSpace(row: KbRow | string) {
   const id = typeof row === 'string' ? row : String(row.id)
   selectedSpaceId.value = id
@@ -536,7 +545,7 @@ onMounted(async () => {
           v-if="detailError"
           :error="detailError"
           @refresh="() => selectedSpaceId && loadSpaceDetail(selectedSpaceId)"
-          @clear-hidden="selectedSpaceId = null; spaceDetail = null"
+          @clear-hidden="clearHiddenSpace"
           @close="detailError = null"
         />
 
@@ -568,21 +577,6 @@ onMounted(async () => {
             </div>
           </div>
 
-          <el-alert
-            v-if="spaceDetail._detailFallback"
-            type="warning"
-            :closable="false"
-            show-icon
-            style="margin-top: 10px"
-            title="API-11-055 单条详情接口异常（HTTP 500），已降级使用 041 已授权列表对象"
-            data-test="kb-space-055-fallback"
-          >
-            <div style="font-size: 12px; line-height: 1.6">
-              服务端 055 返回「{{ spaceDetail._detailFallbackReason }}」<span v-if="spaceDetail._detailFallbackRequestId">（request_id：{{ spaceDetail._detailFallbackRequestId }}）</span>。
-              041 列表不含的 <code>visibility</code>、<code>review_days</code>、<code>remind_days</code> 下方如实标注「未返回」，不编造默认值；名称、启停与模板等字段均来自真实 041 响应，写操作仍由服务端逐对象校验版本与状态。
-            </div>
-          </el-alert>
-
           <KbErrorAlert
             v-if="actionError"
             :error="actionError"
@@ -596,7 +590,7 @@ onMounted(async () => {
               <el-descriptions :column="2" border size="small">
                 <el-descriptions-item label="空间类型 kind">{{ kbLabel(KB_KIND_LABELS, spaceDetail.kind) }}</el-descriptions-item>
                 <el-descriptions-item label="可见范围 visibility">
-                  <span data-test="kb-space-visibility">{{ spaceDetail.visibility ? `${kbLabel(KB_VISIBILITY_LABELS, String(spaceDetail.visibility))}（${spaceDetail.visibility}）` : '055 不可用，041 未返回该字段' }}</span>
+                  <span data-test="kb-space-visibility">{{ spaceDetail.visibility ? `${kbLabel(KB_VISIBILITY_LABELS, String(spaceDetail.visibility))}（${spaceDetail.visibility}）` : '—' }}</span>
                 </el-descriptions-item>
                 <el-descriptions-item label="负责人 owner_id（员工）"><span style="font-family: monospace">{{ spaceDetail.owner_id }}</span></el-descriptions-item>
                 <el-descriptions-item label="审核模式">
@@ -610,7 +604,7 @@ onMounted(async () => {
 
               <el-card shadow="never" style="margin-top: 12px" data-test="kb-space-review-settings">
                 <template #header><strong>周期复核设置（只读展示，不伪造可修改入口）</strong></template>
-                <p style="margin: 0 0 8px">复核周期：<strong>{{ spaceDetail.review_days ?? '未返回' }}</strong><template v-if="spaceDetail.review_days !== undefined"> 自然日</template> · 提前提醒：<strong>{{ spaceDetail.remind_days ?? '未返回' }}</strong><template v-if="spaceDetail.remind_days !== undefined"> 自然日</template>{{ spaceDetail._detailFallback ? '（055 降级：041 未返回，不填默认值冒充）' : '（默认 180 天 / 7 天）' }}</p>
+                <p style="margin: 0 0 8px">复核周期：<strong>{{ spaceDetail.review_days }}</strong> 自然日 · 提前提醒：<strong>{{ spaceDetail.remind_days }}</strong> 自然日（默认 180 天 / 7 天）</p>
                 <p style="margin: 0; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6">
                   说明：按正式契约 021（PATCH /staff/records/kb-space/{id}）仅允许修改名称 name，携带 review_days、remind_days、active 或 review_template_id 将返回 409 11_021_LOCKED。
                   本页仅提交 <code>{ name }</code>；复核天数与提醒天数的变更需由模块配置治理流程处理，不在前端伪造可修改表单。

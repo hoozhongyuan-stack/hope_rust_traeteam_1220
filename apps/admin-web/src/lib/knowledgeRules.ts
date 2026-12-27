@@ -1008,6 +1008,16 @@ export function describeKbError(err: unknown, context?: { templateDriven?: boole
     )
   }
 
+  if (e.code === '11_055_HIDDEN') {
+    return make(
+      '该空间不存在或当前账号不可见（404 11_055_HIDDEN）',
+      '服务端 API-11-055 返回 11_055_HIDDEN（非系统故障）：目标空间可能不存在，或不在您当前的可见/授权范围内（反枚举保护）。已按不可见处理，不展示旧空间详情或缓存字段；可关闭提示并刷新空间列表第一页。',
+      'clear-hidden',
+      'info',
+      { isHiddenInfo: true },
+    )
+  }
+
   if ((e.status === 404 && /_HIDDEN$/.test(e.code)) || /^11_0\d{2}_HIDDEN$/.test(e.code)) {
     return make(
       '记录不存在或当前账号不可见（404 反枚举保护）',

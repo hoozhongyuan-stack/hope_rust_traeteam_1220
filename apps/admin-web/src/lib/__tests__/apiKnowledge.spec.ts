@@ -247,59 +247,59 @@ describe('API-11 apiKnowledge 客户端封装：路径、If-Match、幂等与响
   })
 })
 
-describe('API-11-055 空间详情 500 Path 参数缺陷的显式降级边界', () => {
+describe('API-11-055 空间详情直连与 404 不可见/异常透传边界（REQ-11）', () => {
   beforeEach(() => {
     apiRequestMock.mockReset()
     idempotencyKeys.reset()
     configureHttpSession({ getCsrfToken: () => 'csrf', onUnauthorized: () => {}, onCsrfFailed: () => {} })
   })
 
-  it('055 正常 200 时不触发降级', async () => {
-    apiRequestMock.mockResolvedValueOnce({ data: { id: U1, name: '内部库', visibility: 'internal', review_days: 180, row_version: 2 }, requestId: 'r-055' })
+  it('055 正常 200 仅请求一次 /records/kb-space/{id} 并返回完整字段，不调用 041、无降级标记', async () => {
+    apiRequestMock.mockResolvedValueOnce({
+      data: { id: U1, code: 'INT-1', name: '内部库', kind: 'internal', visibility: 'internal', review_template_id: null, review_days: 180, remind_days: 7, active: true, row_version: 2 },
+      requestId: 'r-055',
+    })
     const res = await getKbSpace(U1)
     expect(apiRequestMock).toHaveBeenCalledTimes(1)
-    expect(res.data).toMatchObject({ id: U1, visibility: 'internal', review_days: 180 })
+    expect(apiRequestMock.mock.calls[0]?.slice(0, 2)).toEqual(['GET', `/api/v1/staff/records/kb-space/${U1}`])
+    expect(res.data).toMatchObject({ id: U1, visibility: 'internal', review_days: 180, remind_days: 7, row_version: 2 })
     expect(res.data._detailFallback).toBeUndefined()
   })
 
-  it('仅纯文本框架 500（code=HTTP_ERROR）时按游标翻页回退 041 授权列表对象，且不编造 visibility/review_days', async () => {
+  it('055 返回 404 11_055_HIDDEN 时原样抛出，绝不回退 041 列表', async () => {
     const { ApiClientError: ErrCls } = await import('../http')
-    apiRequestMock
-      .mockRejectedValueOnce(new ErrCls(500, 'HTTP_ERROR', '请求未成功（HTTP 500）', 'req-055-500'))
-      .mockResolvedValueOnce({ data: { items: [{ id: U2, name: '其他空间', row_version: 1 }] }, page: { has_more: true, next_cursor: 'cur-p2' } })
-      .mockResolvedValueOnce({ data: { items: [{ id: U1, name: '内部库', active: true, review_template_id: null, row_version: 9 }] }, page: { has_more: false, next_cursor: null } })
-    const res = await getKbSpace(U1)
-    expect(apiRequestMock).toHaveBeenCalledTimes(3)
+    const hidden = new ErrCls(404, '11_055_HIDDEN', '目标不存在或不可见', 'r-404-055')
+    apiRequestMock.mockRejectedValueOnce(hidden)
+    await expect(getKbSpace(U1)).rejects.toBe(hidden)
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
     expect(apiRequestMock.mock.calls[0]?.slice(0, 2)).toEqual(['GET', `/api/v1/staff/records/kb-space/${U1}`])
-    expect(apiRequestMock.mock.calls[2]?.[2]).toEqual(expect.objectContaining({ query: expect.objectContaining({ limit: '100', cursor: 'cur-p2' }) }))
-    expect(res.data).toMatchObject({ id: U1, name: '内部库', row_version: 9, _detailFallback: true, _detailFallbackRequestId: 'req-055-500' })
-    expect('visibility' in res.data).toBe(false)
-    expect('review_days' in res.data).toBe(false)
   })
 
-  it('055 返回带业务 code 的 500、403、404 时不降级，原样抛出错误且不重发列表', async () => {
+  it('055 返回 403、业务 500 或 HTTP_ERROR（含纯文本 500）时一律原样抛出且绝不调用 041', async () => {
     const { ApiClientError: ErrCls } = await import('../http')
     for (const err of [
-      new ErrCls(500, 'DB_ERR', '数据库连接失败', 'r-500'),
-      new ErrCls(500, 'HTTP_ERROR_OTHER', '请求未成功（HTTP 500）', 'r-500b'),
       new ErrCls(403, 'FORBIDDEN', '无权限', 'r-403'),
-      new ErrCls(404, '11_055_HIDDEN', '不可见', 'r-404'),
+      new ErrCls(500, 'DB_ERR', '数据库连接失败', 'r-500'),
+      new ErrCls(500, 'HTTP_ERROR', '请求未成功（HTTP 500）', 'r-500-http'),
     ]) {
       apiRequestMock.mockReset()
       apiRequestMock.mockRejectedValueOnce(err)
       await expect(getKbSpace(U1)).rejects.toBe(err)
       expect(apiRequestMock).toHaveBeenCalledTimes(1)
+      expect(apiRequestMock.mock.calls[0]?.[1]).toBe(`/api/v1/staff/records/kb-space/${U1}`)
     }
   })
 
-  it('055 命中纯文本 500 签名但 041 分页中也不存在该空间时，原样抛出原 055 错误', async () => {
-    const { ApiClientError: ErrCls } = await import('../http')
-    const orig = new ErrCls(500, 'HTTP_ERROR', '请求未成功（HTTP 500）', 'r-055')
-    apiRequestMock
-      .mockRejectedValueOnce(orig)
-      .mockResolvedValueOnce({ data: { items: [] }, page: { has_more: true, next_cursor: null } })
-    await expect(getKbSpace(U1)).rejects.toBe(orig)
-    expect(apiRequestMock).toHaveBeenCalledTimes(2)
+  it('021 PATCH 原始流程：仅提交 {name} 并以 version 传 If-Match 版本，不夹带锁定字段', async () => {
+    apiRequestMock.mockResolvedValueOnce({ data: { space_id: U1, name: '新名称', row_version: 5 }, requestId: 'r-021' })
+    await renameKbSpace(U1, '新名称', 4, '旧名称')
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
+    expect(apiRequestMock).toHaveBeenCalledWith('PATCH', `/api/v1/staff/records/kb-space/${U1}`, expect.objectContaining({
+      body: { name: '新名称' },
+      version: 4,
+      idempotencyScope: `kb.space.rename:${U1}`,
+    }))
+    expect(apiRequestMock.mock.calls[0]?.[2].body).toEqual({ name: '新名称' })
   })
 })
 
