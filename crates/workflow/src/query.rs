@@ -571,6 +571,17 @@ pub async fn get_record(
             .fetch_one(pool)
             .await
             .unwrap_or(false),
+            "wf_task" => {
+                // 任务行级隔离：仅本人办理人（或上方 041 宽权限）可见，不按实例级放大
+                let assignee = item
+                    .get("assignee_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                matches!(
+                    (assignee, principal.employee_id),
+                    (Some(a), Some(e)) if a == e
+                )
+            }
             _ => {
                 // 通过实例归属/任务办理人判断
                 let instance_id = item.get("instance_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());

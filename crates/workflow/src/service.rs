@@ -197,8 +197,9 @@ pub struct RetryReq {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemindReq {
-    #[serde(default)]
-    pub message: Option<String>,
+    /// 正式契约 API-10-050 字段 `reason`（选填 ≤300）；`message` 仅作兼容别名保留。
+    #[serde(default, alias = "message")]
+    pub reason: Option<String>,
 }
 
 pub fn err(status: u16, code: &str, msg: &str) -> ApiError {
@@ -2905,26 +2906,79 @@ pub async fn supplement(
     )
 }
 
+/// 020 恢复前重验原单仍有效：不存在或已作废/删除/撤回时返回 true。
+async fn resume_source_invalid(
+    tx: &mut Transaction<'_, Postgres>,
+    resource: &str,
+    object_id: Uuid,
+) -> AppResult<bool> {
+    let state: Option<String> = match resource {
+        "ct_version" => sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+            .bind(object_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?,
+        "ct_change" => sqlx::query_scalar("SELECT status FROM ct_change WHERE id = $1")
+            .bind(object_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?,
+        "svc_charge" => sqlx::query_scalar("SELECT status FROM svc_charge WHERE id = $1")
+            .bind(object_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?,
+        "ct_contract" | "svc_ticket" | "fin_period" | "fin_adjustment" | "fin_refund"
+        | "fin_allocation" | "fin_bill_request" | "fin_statement" | "crm_quote" | "pm_project"
+        | "pm_milestone" | "pm_requirement" | "pm_change" | "pm_deployment" | "pm_acceptance"
+        | "sys_setting" | "kb_revision" | "ai_version" | "ai_operation" | "ai_egress"
+        | "iam_role" | "iam_binding" | "iam_rule" => {
+            let sql = format!("SELECT 1 FROM {resource} WHERE id = $1");
+            let exists: Option<i32> = sqlx::query_scalar(&sql)
+                .bind(object_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+            return Ok(exists.is_none());
+        }
+        _ => return Ok(false),
+    };
+    Ok(match resource {
+        "ct_version" => matches!(state.as_deref(), None | Some("void") | Some("replaced")),
+        "ct_change" => matches!(state.as_deref(), None | Some("withdrawn")),
+        "svc_charge" => matches!(state.as_deref(), None | Some("declined")),
+        _ => state.is_none(),
+    })
+}
+
 /// API-10-020 挂起恢复（SM1006-1-A05 paused -> processing）
 pub async fn resume_instance(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
+    req: &ReasonReq,
     expected: i64,
 ) -> AppResult<Value> {
-    let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT state, row_version FROM wf_instance WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
-    let Some((state, rv)) = row else {
+    let reason = req.reason.trim();
+    require_text("reason", reason, 1, 500)?;
+    let row: Option<(String, i64, String, Uuid)> = sqlx::query_as(
+        "SELECT state, row_version, resource, object_id FROM wf_instance WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some((state, rv, resource, object_id)) = row else {
         return Err(ApiError::not_found());
     };
     if state != "paused" {
         return Err(err(422, "10_020_STATE", "仅挂起状态可恢复"));
     }
     require_version(expected, rv)?;
+    // 原单已作废/删除/撤回时不允许恢复，保持 paused
+    if resume_source_invalid(tx, &resource, object_id).await? {
+        return Err(err(409, "10_020_GUARD", "原单已失效或不存在，无法恢复"));
+    }
     let applicant_id: Uuid =
         sqlx::query_scalar("SELECT applicant_id FROM wf_instance WHERE id = $1")
             .bind(id)
@@ -2992,8 +3046,8 @@ pub async fn resume_instance(
             next_employee_id: None,
         },
         "sm1006-1-a05",
-        None,
-        json!({"state": "processing"}),
+        Some(reason),
+        json!({"state": "processing", "reason": reason}),
     )
     .await?;
     let history_id = audit(
@@ -3003,7 +3057,7 @@ pub async fn resume_instance(
         "wf_instance",
         Some(id),
         Some(json!({"state": "paused"})),
-        Some(json!({"state": "processing"})),
+        Some(json!({"state": "processing", "reason": reason})),
     )
     .await?;
     Ok(
@@ -3247,7 +3301,7 @@ pub async fn version_action(
     )
 }
 
-/// API-10-050 催办（同一实例当前节点轮次 30 分钟冷却）
+/// API-10-050 催办（同一实例当前节点轮次 30 分钟冷却；写 sys_event 并通知全部 pending 实际处理人）
 pub async fn remind(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
@@ -3255,14 +3309,21 @@ pub async fn remind(
     req: &RemindReq,
     expected: i64,
 ) -> AppResult<Value> {
-    let row: Option<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT applicant_id, state, row_version FROM wf_instance WHERE id = $1 FOR UPDATE",
+    let reason = match req.reason.as_deref().map(str::trim) {
+        Some(r) if !r.is_empty() => {
+            require_text("reason", r, 1, 300)?;
+            Some(r)
+        }
+        _ => None,
+    };
+    let row: Option<(Uuid, String, i64, String)> = sqlx::query_as(
+        "SELECT applicant_id, state, row_version, number FROM wf_instance WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let Some((applicant_id, state, rv)) = row else {
+    let Some((applicant_id, state, rv, number)) = row else {
         return Err(ApiError::not_found());
     };
     if applicant_id != ctx.principal.account_id {
@@ -3293,21 +3354,24 @@ pub async fn remind(
     if pending == 0 {
         return Err(err(409, "10_050_NO_PENDING", "当前没有待办可催办"));
     }
+    // 当前被催办节点：取仍有 pending 任务的步骤（最新派发优先）
     let current_step: Option<(Uuid, i32)> = sqlx::query_as(
-        "SELECT id, round_no FROM wf_step WHERE instance_id = $1 AND state IN ('pending','processing') ORDER BY created_at DESC, id DESC LIMIT 1",
+        "SELECT s.id, s.round_no FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = $1 AND t.state = 'pending' GROUP BY s.id, s.round_no ORDER BY MAX(t.created_at) DESC, s.id DESC LIMIT 1",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let step_id = current_step.as_ref().map(|s| s.0);
-    let round_no = current_step.as_ref().map(|s| s.1);
+    let Some((step_id, round_no)) = current_step else {
+        return Err(err(409, "10_050_NO_PENDING", "当前没有待办可催办"));
+    };
+    // 冷却按 sys_event 的步骤 + 轮次最近催办发生时间核验（30 分钟）
     let last_remind: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT happened_at FROM wf_action WHERE instance_id = $1 AND action = 'remind' AND ($2::uuid IS NULL OR changed_fields->>'step_id' = $2::text) ORDER BY happened_at DESC, id DESC LIMIT 1",
+        "SELECT MAX(occurred_at) FROM sys_event WHERE event_code = 'wf.approval.remind' AND object_type = 'wf_step' AND object_id = $1 AND source_revision = $2",
     )
-    .bind(id)
     .bind(step_id)
-    .fetch_optional(&mut **tx)
+    .bind(i64::from(round_no))
+    .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
     let cooldown = chrono::Duration::minutes(30);
@@ -3319,6 +3383,57 @@ pub async fn remind(
         return Err(err(429, "10_050_REMIND_LIMIT", "催办冷却中，请稍后再试")
             .with_details(json!({"retry_after_secs": secs, "retry_at": retry_at})));
     }
+    // 写入提醒事件（U1: event_key 幂等去重）
+    let event_key = format!("wf-remind:{}", ctx.trace_key);
+    let inserted_event: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO sys_event (event_key, event_code, object_type, object_id, source_revision, occurred_at, recorded_at, request_id, snapshot, created_at, updated_at) VALUES ($1,'wf.approval.remind','wf_step',$2,$3,$4,$4,$5,$6,$4,$4) ON CONFLICT (event_key) DO NOTHING RETURNING id",
+    )
+    .bind(&event_key)
+    .bind(step_id)
+    .bind(i64::from(round_no))
+    .bind(ctx.now)
+    .bind(ctx.trace_key)
+    .bind(json!({"instance_id": id, "pending_task_count": pending}))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let event_id = match inserted_event {
+        Some(eid) => eid,
+        None => sqlx::query_scalar("SELECT id FROM sys_event WHERE event_key = $1")
+            .bind(&event_key)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?,
+    };
+    // 站内通知：全部当前 pending 任务的实际处理人（按账号去重，不重复 @ 已办人）
+    let notify_targets: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT DISTINCT a.id, s.round_no FROM wf_task t JOIN wf_step s ON s.id = t.step_id JOIN iam_account a ON a.employee_id = t.assignee_id AND a.state = 'active' WHERE s.instance_id = $1 AND t.state = 'pending'",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let title_base = match reason {
+        Some(r) => format!("审批催办 {number}：{r}"),
+        None => format!("审批催办 {number}：请及时处理待办"),
+    };
+    let title: String = title_base.chars().take(180).collect();
+    let node_key = format!("wf_remind:{event_id}");
+    for (account_id, todo_round) in &notify_targets {
+        sqlx::query(
+            "INSERT INTO desk_todo (object_type, object_id, node_key, round_no, account_id, title, urgency, status, created_at, updated_at) VALUES ('wf_instance',$1,$2,$3,$4,$5,2,'open',$6,$6) ON CONFLICT (object_type, object_id, node_key, round_no, account_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(&node_key)
+        .bind(*todo_round)
+        .bind(*account_id)
+        .bind(&title)
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    }
+    let notified = notify_targets.len() as i64;
     let action_id = insert_action(
         tx,
         ctx,
@@ -3328,8 +3443,8 @@ pub async fn remind(
             next_employee_id: None,
         },
         "remind",
-        req.message.as_deref(),
-        json!({"reminded": pending, "step_id": step_id, "round_no": round_no}),
+        reason,
+        json!({"reminded": pending, "step_id": step_id, "round_no": round_no, "event_id": event_id, "notified": notified}),
     )
     .await?;
     let next_retry_at = ctx.now + cooldown;
@@ -3340,13 +3455,14 @@ pub async fn remind(
         "wf_instance",
         Some(id),
         None,
-        Some(json!({"reminded": pending, "action_id": action_id, "retry_at": next_retry_at})),
+        Some(json!({"reminded": pending, "action_id": action_id, "event_id": event_id, "notified": notified, "reason": reason, "retry_at": next_retry_at})),
     )
     .await?;
     Ok(json!({
-        "id": id,
+        "id": event_id,
         "instance_id": id,
         "reminded": pending,
+        "notified": notified,
         "row_version": rv,
         "accepted_at": ctx.now,
         "retry_at": next_retry_at,
