@@ -3704,3 +3704,104 @@ async fn kb_s2_scope_links_import_ticket_and_review_worker() {
 
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn kb_s2_space_record_route_055_json_envelope_and_021_patch() {
+    let env = Env::setup().await;
+    let admin = create_staff(&env, "kbadmin7", "kb_admin").await;
+    let publisher = create_staff(&env, "kbpublisher7", "kb_publisher").await;
+    let rs = create_space(
+        &env,
+        &admin,
+        json!({"code": format!("R055-{}", env.suffix), "name": "空间详情", "kind": "internal", "owner_id": admin.employee_id, "visibility": "internal"}),
+    )
+    .await;
+    assert_eq!(rs.status, 200, "{}", rs.body);
+    let space_id = rs.data()["space_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let path = format!("/api/v1/staff/records/kb-space/{space_id}");
+
+    // API-11-055 直连：有权限 200 JSON 信封，含空间详情必要字段
+    let read = Req::new(Method::GET, &path)
+        .bearer(&admin.token)
+        .send(&env.app)
+        .await;
+    assert_eq!(read.status, 200, "{}", read.body);
+    let ct = read
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"), "content-type={ct}");
+    for k in ["visibility", "review_days", "remind_days", "row_version"] {
+        assert!(read.data().get(k).is_some(), "missing {k}: {}", read.body);
+    }
+    assert_eq!(read.data()["visibility"], "internal");
+    assert_eq!(read.data()["review_days"], 180);
+    assert_eq!(read.data()["remind_days"], 7);
+    assert_eq!(read.data()["row_version"], 1);
+
+    // 无权限：403 JSON 信封（非 500 纯文本）
+    let forbidden = Req::new(Method::GET, &path)
+        .bearer(&publisher.token)
+        .send(&env.app)
+        .await;
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body);
+    let ct = forbidden
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"), "content-type={ct}");
+    assert_eq!(forbidden.body["code"], "FORBIDDEN");
+    assert!(forbidden.body["request_id"].is_string());
+
+    // 不存在/不可见：404 JSON 信封 11_055_HIDDEN（非 500 纯文本）
+    let hidden = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/records/kb-space/{}", Uuid::new_v4()),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(hidden.status, 404, "{}", hidden.body);
+    let ct = hidden
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"), "content-type={ct}");
+    assert_eq!(hidden.body["code"], "11_055_HIDDEN");
+    assert!(hidden.body["request_id"].is_string());
+
+    // API-11-021 PATCH 同路径回归：正常改名 200 且 GET 可见新值
+    let rv = row_version(&env, "kb_space", space_id).await;
+    let patch = Req::new(Method::PATCH, &path)
+        .bearer(&admin.token)
+        .idem()
+        .if_match(rv)
+        .body(json!({"name": "空间详情（已改名）"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(patch.status, 200, "{}", patch.body);
+    let ct = patch
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"), "content-type={ct}");
+    assert_eq!(patch.data()["name"], "空间详情（已改名）");
+    assert_eq!(patch.data()["row_version"], rv + 1);
+    let re_read = Req::new(Method::GET, &path)
+        .bearer(&admin.token)
+        .send(&env.app)
+        .await;
+    assert_eq!(re_read.status, 200, "{}", re_read.body);
+    assert_eq!(re_read.data()["name"], "空间详情（已改名）");
+    assert_eq!(re_read.data()["row_version"], rv + 1);
+
+    env.cleanup().await;
+}

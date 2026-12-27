@@ -1288,6 +1288,27 @@ pub async fn staff_read(
     Ok(ApiOk::new(&req_id, out.data))
 }
 
+/// API-11-055 读取知识空间详情（单 Path 参数；不与通用双参数记录详情混用）。
+pub async fn read_space(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    Auth(principal): Auth,
+    Path(space_id): Path<Uuid>,
+) -> ApiResult {
+    let req_id = ctx.request_id;
+    let data = query::get_record(
+        &state.pool,
+        &req_id,
+        &principal,
+        "kb-space",
+        space_id,
+        state.now(),
+    )
+    .await
+    .map_err(|e| api_err(&req_id, e))?;
+    Ok(ApiOk::new(&req_id, data))
+}
+
 pub async fn staff_feedback(
     State(state): State<AppState>,
     ctx: RequestCtx,
