@@ -286,6 +286,89 @@ describe('UI-11-05 检索反馈与纠错页挂载测试（068 HIDDEN 非故障�
     expect(w.find('[data-test="kb-resolve-disabled-reason"]').text()).toContain('尚未认领')
     w.unmount()
   })
+
+  it('011 新增 422（11_011_REVISION_NOT_APPROVED 草稿/审核中、11_011_REVISION_INVALID）：可读提示、保持 processing、抽屉与输入均保留，核准后办结成功', async () => {
+    m.listKbRecords.mockImplementation((key: string) => Promise.resolve({
+      items: key === 'kb-feedback' ? [{ id: U1, kind: 'correction', helpful: false, state: 'processing', feedback_owner: U5, row_version: 4 }] : [],
+      hasMore: false, nextCursor: null,
+    }))
+    m.getKbRecord.mockImplementation((key: string) => {
+      if (key === 'kb-feedback') return Promise.resolve({ data: { ...baseFb, revision_id: U4, content: '需要补充排查步骤' } })
+      if (key === 'kb-usage') return Promise.resolve({ data: { id: U2, action: 'search' } })
+      return Promise.resolve({ data: {} })
+    })
+    m.resolveKbFeedback
+      .mockRejectedValueOnce(new ApiClientError(422, '11_011_REVISION_NOT_APPROVED', '仅可关联已核准版本办结（当前状态：draft）'))
+      .mockRejectedValueOnce(new ApiClientError(422, '11_011_REVISION_NOT_APPROVED', '仅可关联已核准版本办结（当前状态：reviewing）'))
+      .mockRejectedValueOnce(new ApiClientError(422, '11_011_REVISION_INVALID', '解决版本不存在'))
+      .mockResolvedValueOnce({ data: { state: 'closed', row_version: 5 } })
+
+    const { pinia } = setupSession(allPerms, U5, U5)
+    const w = await mountView(KnowledgeFeedbackView, pinia)
+    await w.find('[data-test="kb-fb-open-btn"]').trigger('click')
+    await flushPromises()
+
+    await w.find('[data-test="kb-resolve-reply"]').setValue('已核实问题，按回复说明处理')
+    const draftUuid = '11111111-1111-4111-8111-111111111111'
+    const reviewingUuid = '22222222-2222-4222-8222-222222222222'
+    const missingUuid = '33333333-3333-4333-8333-333333333333'
+    const cases: Array<[string, string, string]> = [
+      [draftUuid, '11_011_REVISION_NOT_APPROVED', 'draft'],
+      [reviewingUuid, '11_011_REVISION_NOT_APPROVED', 'reviewing'],
+      [missingUuid, '11_011_REVISION_INVALID', '不存在'],
+    ]
+
+    for (const [revUuid, expectedCode, msgPart] of cases) {
+      await w.find('[data-test="kb-resolve-revision-id"]').setValue(revUuid)
+      await w.find('[data-test="kb-resolve-submit"]').trigger('click')
+      await flushPromises()
+
+      const alert = w.find(`[data-test="kb-error-alert"][data-error-code="${expectedCode}"]`)
+      expect(alert.exists()).toBe(true)
+      expect(alert.attributes('data-severity')).toBe('warning')
+      expect(alert.attributes('data-action-kind')).toBe('none')
+      const hint = w.find('[data-test="kb-err-hint"]').text()
+      expect(hint).toContain('处理中（processing）')
+      expect(hint).toContain('保留')
+      expect(hint).toContain(msgPart)
+      // 抽屉未关、正文仍在、状态仍为 processing、提示条明确、输入未丢、提交按钮仍可重试
+      expect(w.find('[data-test="kb-feedback-content"]').exists()).toBe(true)
+      expect(w.find('[data-test="kb-resolve-state-keep"]').exists()).toBe(true)
+      expect(w.find('[data-test="kb-resolve-state-keep"]').text()).toContain('processing')
+      expect(w.find('[data-test="kb-resolve-disabled-reason"]').exists()).toBe(false)
+      expect(w.find('[data-test="kb-resolve-submit"]').attributes('disabled')).toBeUndefined()
+      expect((w.find('[data-test="kb-resolve-reply"]').element as HTMLTextAreaElement).value).toBe('已核实问题，按回复说明处理')
+      expect((w.find('[data-test="kb-resolve-revision-id"]').element as HTMLInputElement).value).toBe(revUuid)
+      expect(w.text()).toContain('处理中')
+    }
+    expect(m.resolveKbFeedback).toHaveBeenCalledTimes(3)
+    expect(m.resolveKbFeedback.mock.calls[0]![2]).toBe(4)
+
+    // 更换为已核准修订后可正常办结（反馈状态未被前面 422 改成非 processing）
+    await w.find('[data-test="kb-resolve-revision-id"]').setValue(U3)
+    await w.find('[data-test="kb-resolve-submit"]').trigger('click')
+    await flushPromises()
+    expect(m.resolveKbFeedback).toHaveBeenCalledTimes(4)
+    expect(m.resolveKbFeedback.mock.calls[3]).toEqual([U1, expect.objectContaining({ mode: 'revision', revisionId: U3, reply: '已核实问题，按回复说明处理' }), 4])
+    expect(w.find('[data-test="kb-feedback-content"]').exists()).toBe(false)
+    expect(w.find('[data-test="kb-error-alert"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('054/053 行范围收紧后列表为空：按正常空态展示、无故障告警、仅按 limit=20 常规分页查询不翻页扫描', async () => {
+    m.listKbRecords.mockResolvedValue({ items: [], hasMore: false, nextCursor: null })
+    const { pinia } = setupSession(allPerms, U5, U5)
+    const w = await mountView(KnowledgeFeedbackView, pinia)
+
+    expect(w.find('[data-test="kb-fb-empty"]').exists()).toBe(true)
+    expect(w.find('[data-test="kb-usage-empty"]').exists()).toBe(true)
+    expect(w.find('[data-test="kb-error-alert"]').exists()).toBe(false)
+    const calls = m.listKbRecords.mock.calls
+    expect(calls.some((c) => c[0] === 'kb-feedback' && (c[2] as { limit: number }).limit === 20)).toBe(true)
+    expect(calls.some((c) => c[0] === 'kb-usage' && (c[2] as { limit: number }).limit === 20)).toBe(true)
+    expect(calls.every((c) => (c[2] as { limit: number }).limit !== 100)).toBe(true)
+    w.unmount()
+  })
 })
 
 describe('UI-11-08 员工检索、阅读、收藏与互链页挂载测试', () => {
@@ -447,6 +530,75 @@ describe('UI-11-08 员工检索、阅读、收藏与互链页挂载测试', () =
     expect(disabled.exists()).toBe(true)
     expect(disabled.attributes('disabled')).toBeDefined()
     expect(w.findAll('[data-test="kb-link-open"]')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('互链 051 目标 target_title=null/target_available=false 或下架时按不可见占位展示，绝不渲染标题与空标题、不显示故障告警', async () => {
+    m.readStaffKnowledge.mockResolvedValue({ data: { title: '源文档', body: '源正文', attachments: [], usage_id: U4, entry_id: U5, revision_id: U1 }, requestId: 'r' })
+    m.listKbRecords.mockImplementation((key: string) => {
+      if (key === 'kb-link') return Promise.resolve({
+        items: [
+          { id: U3, target_id: U2, target_title: null, target_available: false, anchor: '锚点甲' },
+          { id: U4, target_id: U3, target_title: '不可见目标残留标题严禁显示', target_available: false, anchor: '' },
+          { id: U2, target_id: U4, target_title: '可见目标文档', target_available: true, anchor: '' },
+        ],
+        hasMore: false,
+      })
+      if (key === 'kb-revision') return Promise.resolve({ items: [{ id: U5, revision: 1, state: 'approved' }], hasMore: false })
+      return Promise.resolve({ items: [], hasMore: false })
+    })
+    m.getKbRecord.mockResolvedValue({ data: { id: U4, row_version: 1 } })
+
+    const { pinia } = setupSession(allPerms)
+    const w = await mountView(KnowledgeSearchView, pinia)
+    await setFieldValue(w, '[data-test="kb-search-input"]', '源文档')
+    m.searchStaffKnowledge.mockResolvedValueOnce({ items: [{ revision_id: U1, title: '源文档', snippet: '源文档', space_kind: 'internal' }], hasMore: false })
+    await w.find('[data-test="kb-search-form"]').trigger('submit')
+    await flushPromises()
+    await w.find('[data-test="kb-result-open-btn"]').trigger('click')
+    await flushPromises()
+
+    const section = w.find('[data-test="kb-links-section"]')
+    expect(section.exists()).toBe(true)
+    const titles = section.findAll('[data-test="kb-link-title"]').map((t) => t.text())
+    expect(titles).toEqual(['目标知识不可见或已下架', '目标知识不可见或已下架', '可见目标文档'])
+    expect(section.text()).not.toContain('不可见目标残留标题严禁显示')
+    expect(section.findAll('[data-test="kb-link-placeholder"]')).toHaveLength(2)
+    expect(section.findAll('[data-test="kb-link-disabled"]')).toHaveLength(2)
+    expect(section.findAll('[data-test="kb-link-open"]')).toHaveLength(1)
+    expect(section.find('[data-test="kb-error-alert"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('互链点击瞬间目标被撤权/隐藏（044 或 058 404 *_HIDDEN）：按不可见占位提示处理，不弹故障 KbErrorAlert', async () => {
+    m.readStaffKnowledge.mockResolvedValue({ data: { title: '源文档', body: '源正文', attachments: [], usage_id: U4, entry_id: U5, revision_id: U1 }, requestId: 'r' })
+    m.listKbRecords.mockImplementation((key: string) => {
+      if (key === 'kb-link') return Promise.resolve({ items: [{ id: U3, target_id: U2, target_title: '原本可见互链', target_available: true }], hasMore: false })
+      if (key === 'kb-revision') return Promise.reject(new ApiClientError(404, '11_044_HIDDEN', '目标不可见'))
+      return Promise.resolve({ items: [], hasMore: false })
+    })
+    m.getKbRecord.mockResolvedValue({ data: { id: U2, row_version: 1 } })
+
+    const { pinia } = setupSession(allPerms)
+    const w = await mountView(KnowledgeSearchView, pinia)
+    await setFieldValue(w, '[data-test="kb-search-input"]', '源文档')
+    m.searchStaffKnowledge.mockResolvedValueOnce({ items: [{ revision_id: U1, title: '源文档', snippet: '源文档', space_kind: 'internal' }], hasMore: false })
+    await w.find('[data-test="kb-search-form"]').trigger('submit')
+    await flushPromises()
+    await w.find('[data-test="kb-result-open-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(w.findAll('[data-test="kb-link-open"]')).toHaveLength(1)
+    await w.find('[data-test="kb-link-open"]').trigger('click')
+    await flushPromises()
+
+    const section = w.find('[data-test="kb-links-section"]')
+    expect(section.find('[data-test="kb-error-alert"]').exists()).toBe(false)
+    expect(section.find('[data-test="kb-link-notice"]').exists()).toBe(true)
+    expect(section.find('[data-test="kb-link-notice"]').text()).toContain('11_044_HIDDEN')
+    expect(section.find('[data-test="kb-link-notice"]').text()).toContain('非系统故障')
+    expect(w.findAll('[data-test="kb-link-open"]')).toHaveLength(0)
+    expect(w.find('[data-test="kb-link-disabled"]').attributes('disabled')).toBeDefined()
     w.unmount()
   })
 })

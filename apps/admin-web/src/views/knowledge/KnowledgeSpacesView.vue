@@ -504,7 +504,7 @@ onMounted(async () => {
         <div v-if="listLoading" style="padding: 24px 0; text-align: center; color: var(--el-text-color-secondary)" data-test="kb-space-list-loading">正在加载空间列表（041）…</div>
         <div v-else-if="!spaces.length && !listError" data-test="kb-space-list-empty">
           <EmptyBlock
-            :description="isFilterEmpty ? '当前筛选条件下暂无空间' : '暂无知识空间，可点击右上角「新建空间」创建'"
+            :description="isFilterEmpty ? '当前筛选条件下暂无可见空间' : (session.can(kbPerm(1)) ? '暂无知识空间，可点击右上角「新建空间」创建' : '当前账号可见范围内暂无知识空间（不在对象级可见范围内的空间不显示，非系统故障）')"
           />
         </div>
 

@@ -401,7 +401,18 @@ async function openRevisionById(revisionId: string): Promise<void> {
       entryId = String(meta.entry_id || entryId)
       synthetic = { ...synthetic, ...meta }
     } catch (err) {
+      // 058 返回 404 11_058_HIDDEN（不可读）或 403 FORBIDDEN（无权限）时按不可见/拒绝处理：
+      // 不伪造 synthetic 修订、不调用 072/044 兜底打开，清空本地详情与编辑器并展示不可见提示
       entryDetailError.value = err
+      selectedEntryId.value = null
+      selectedRevisionRow.value = null
+      entryDetail.value = null
+      revisions.value = []
+      revMetaDetail.value = null
+      clearEditorContentForRevoke('修订不存在或当前账号不可读（058），已清空本地视图。')
+      editorClearedByRevoke.value = false
+      editorClearNotice.value = ''
+      return
     }
   }
   if (entryId) {
@@ -913,6 +924,8 @@ onMounted(async () => {
           请在左侧选择条目，或通过 URL 携带 <code>?entry_id=...</code> / <code>?revision_id=...</code> 进入。
         </div>
 
+        <KbErrorAlert v-if="entryDetailError && !selectedEntryId" :error="entryDetailError" style="margin-top: 12px" @clear-hidden="entryDetailError = null" @close="entryDetailError = null" />
+
         <template v-if="selectedEntryId">
           <div style="border: 1px solid var(--el-border-color-light); border-radius: 8px; padding: 14px 16px; background: #fff">
             <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px">
@@ -1094,6 +1107,9 @@ onMounted(async () => {
               @discard="discardLocalAndReloadServer"
               @close="editorSaveError = null"
             />
+
+            <!-- 058 修订元数据读取失败（如 404 11_058_HIDDEN / 403）：按现有 KbErrorAlert 模式提示 -->
+            <KbErrorAlert v-if="revMetaError" :error="revMetaError" style="margin-top: 10px" @clear-hidden="revMetaDetail = null; revMetaError = null" @close="revMetaError = null" />
 
             <!-- 审核双轨面板 -->
             <KbRevisionReviewPanel

@@ -1018,6 +1018,16 @@ export function describeKbError(err: unknown, context?: { templateDriven?: boole
     )
   }
 
+  if (e.code === '11_065_HIDDEN') {
+    return make(
+      '互链源修订不可读或互链不存在（404 11_065_HIDDEN）',
+      '服务端 API-11-065 返回 11_065_HIDDEN（非系统故障）：该互链的源修订不存在、已撤回，或不在您当前的对象级可读范围内。按不可见处理，不展示互链详情、不当作系统故障；可刷新互链列表或当前正文阅读视图。',
+      'clear-hidden',
+      'info',
+      { isHiddenInfo: true },
+    )
+  }
+
   if ((e.status === 404 && /_HIDDEN$/.test(e.code)) || /^11_0\d{2}_HIDDEN$/.test(e.code)) {
     return make(
       '记录不存在或当前账号不可见（404 反枚举保护）',
@@ -1118,6 +1128,26 @@ export function describeKbError(err: unknown, context?: { templateDriven?: boole
 
   if (e.code === '11_010_KB_INACTIVE') {
     return make('该发布记录已撤回或不在可撤回状态', `当前发布可能已被并发撤回、过期或尚未生效（服务端 ${e.code}）。请刷新发布列表查看最新状态，未重复撤回。`, 'refresh-version', 'info')
+  }
+
+  if (e.code === '11_011_REVISION_NOT_APPROVED') {
+    return make(
+      '关联修订尚未核准，不能办结（422 11_011_REVISION_NOT_APPROVED）',
+      `服务端仅允许关联「已核准（approved）」状态的修订办结；草稿（draft）、审核中（reviewing）或退回（returned）修订须先完成审核核准。本次请求已被拒绝，服务端未写入回复，反馈仍保持「处理中（processing）」未办结，已填写的回复草稿与修订 ID 均已保留，请更换已核准修订后重新提交。${e.message ? `（服务端说明：${e.message}）` : ''}`,
+      'none',
+      'warning',
+      { fieldKey: 'revision_id' },
+    )
+  }
+
+  if (e.code === '11_011_REVISION_INVALID') {
+    return make(
+      '解决修订不存在（422 11_011_REVISION_INVALID）',
+      `您填写的 revision_id 在服务端不存在，未通过办结校验。请核对修订 UUID 是否输入完整、准确，或改填已核准（approved）修订的 UUID。本次请求已被拒绝，服务端未写入回复，反馈仍保持「处理中（processing）」未办结，回复草稿与输入的修订 ID 均已保留。${e.message ? `（服务端说明：${e.message}）` : ''}`,
+      'none',
+      'warning',
+      { fieldKey: 'revision_id' },
+    )
   }
 
   if (e.code === '11_011_MERGE_LOOP') {

@@ -436,6 +436,38 @@ describe('REQ-11 错误码可读映射、审核双轨 409、068 非故障、撤�
     expect(s055.title).toContain('11_055_HIDDEN')
     expect(s055.hint).toContain('非系统故障')
     expect(describeKbError(err(404, '11_072_VERSION_HIDDEN')).actionKind).toBe('clear-hidden')
+    const l065 = describeKbError(err(404, '11_065_HIDDEN', '目标不存在或不可见'))
+    expect(l065.severity).toBe('info')
+    expect(l065.actionKind).toBe('clear-hidden')
+    expect(l065.isHiddenInfo).toBe(true)
+    expect(l065.title).toContain('11_065_HIDDEN')
+    expect(l065.hint).toContain('源修订')
+    expect(l065.hint).toContain('非系统故障')
+  })
+
+  it('011 新增 422：11_011_REVISION_NOT_APPROVED 与 11_011_REVISION_INVALID 为 warning/none，说明保持 processing 且草稿保留', () => {
+    const np = describeKbError(err(422, '11_011_REVISION_NOT_APPROVED', '仅可关联已核准版本办结（当前状态：draft）'))
+    expect(np.severity).toBe('warning')
+    expect(np.actionKind).toBe('none')
+    expect(np.fieldKey).toBe('revision_id')
+    expect(np.title).toContain('11_011_REVISION_NOT_APPROVED')
+    expect(np.hint).toContain('processing')
+    expect(np.hint).toContain('保留')
+    expect(np.hint).toContain('draft')
+    expect(np.hint).toContain('approved')
+
+    const npReviewing = describeKbError(err(422, '11_011_REVISION_NOT_APPROVED', '仅可关联已核准版本办结（当前状态：reviewing）'))
+    expect(npReviewing.hint).toContain('reviewing')
+
+    const inv = describeKbError(err(422, '11_011_REVISION_INVALID', '解决版本不存在'))
+    expect(inv.severity).toBe('warning')
+    expect(inv.actionKind).toBe('none')
+    expect(inv.fieldKey).toBe('revision_id')
+    expect(inv.title).toContain('11_011_REVISION_INVALID')
+    expect(inv.hint).toContain('processing')
+    expect(inv.hint).toContain('不存在')
+    expect(inv.hint).toContain('保留')
+    expect(inv.actionKind).not.toBe('refresh-version')
   })
 
   it('撤权/不可用码触发 clear-content 清空正文/usage 缓存，usage 失效保留草稿', () => {

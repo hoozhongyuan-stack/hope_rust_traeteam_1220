@@ -422,6 +422,53 @@ describe('UI-11-02 知识编写与版本对比页挂载测试', () => {
     expect(entryListCalls).toHaveLength(0)
     w.unmount()
   })
+
+  it('058 深链修订返回 404 11_058_HIDDEN：按不可见 info 提示展示、不伪造 synthetic 修订、不调用 072/044 兜底、不渲染详情', async () => {
+    mockEntryBase()
+    m.listKbRecords.mockResolvedValue({ items: [], hasMore: false, nextCursor: null })
+    m.getKbRecord.mockImplementation((key: string) => {
+      if (key === 'kb-revision') return Promise.reject(new ApiClientError(404, '11_058_HIDDEN', '目标不存在或不可见'))
+      return Promise.resolve({ data: {} })
+    })
+    const { pinia } = setupSession(allPerms)
+    const w = await mountView(KnowledgeEntriesView, pinia, '/knowledge/entries?revision_id=' + U3)
+    await flushPromises()
+
+    const alert = w.find('[data-test="kb-error-alert"][data-error-code="11_058_HIDDEN"]')
+    expect(alert.exists()).toBe(true)
+    expect(alert.attributes('data-severity')).toBe('info')
+    expect(alert.attributes('data-action-kind')).toBe('clear-hidden')
+    expect(alert.text()).toContain('反枚举保护')
+    expect(w.find('[data-test="kb-entry-title"]').exists()).toBe(false)
+    expect(w.find('[data-test="kb-edit-title"]').exists()).toBe(false)
+    expect(m.getKbEditorView).not.toHaveBeenCalled()
+    const revListCalls = m.listKbRecords.mock.calls.filter((c) => c[0] === 'kb-revision')
+    expect(revListCalls).toHaveLength(0)
+    const detail058Calls = m.getKbRecord.mock.calls.filter((c) => c[0] === 'kb-revision')
+    expect(detail058Calls).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('058 已打开修订刷新详情返回 404 11_058_HIDDEN：revMetaError 如实渲染为 info 不可见提示而非静默吞掉', async () => {
+    mockEntryBase()
+    m.listKbRecords.mockImplementation((key: string) => Promise.resolve({
+      items: key === 'kb-entry' ? [entryRow] : key === 'kb-revision' ? [revRow] : [],
+      hasMore: false,
+    }))
+    m.getKbRecord.mockImplementation((key: string) => {
+      if (key === 'kb-revision') return Promise.reject(new ApiClientError(404, '11_058_HIDDEN', '目标不存在或不可见'))
+      if (key === 'kb-entry') return Promise.resolve({ data: entryRow })
+      return Promise.resolve({ data: {} })
+    })
+    const { pinia } = setupSession(allPerms)
+    const w = await mountView(KnowledgeEntriesView, pinia)
+    await flushPromises()
+
+    const alert = w.find('[data-test="kb-error-alert"][data-error-code="11_058_HIDDEN"]')
+    expect(alert.exists()).toBe(true)
+    expect(alert.attributes('data-severity')).toBe('info')
+    w.unmount()
+  })
 })
 
 describe('UI-11-03 工单提炼与批量导入页挂载测试', () => {

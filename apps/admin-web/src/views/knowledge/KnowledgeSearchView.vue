@@ -340,10 +340,15 @@ async function loadLinks(revisionId: string) {
   }
 }
 
+function linkUnavailable(l: KbRow): boolean {
+  // 051 契约：target_available=false 或 target_title=null 均为不可见/已下架，绝不回显服务端残留标题
+  return l.target_available === false || l.target_title === null || l.target_title === undefined || String(l.target_title).trim() === ''
+}
+
 async function openLinkItem(l: KbRow) {
   linkNotice.value = ''
   const linkId = String(l.id)
-  if (l.target_available === false || unavailableLinks.value.has(linkId)) return
+  if (linkUnavailable(l) || unavailableLinks.value.has(linkId)) return
   if (!session.can(kbPerm(44))) {
     linkNotice.value = '当前账号无修订列表权限（api.11.044），无法解析目标条目的已核准修订，请用上方检索查找相关关键词。'
     return
@@ -366,8 +371,16 @@ async function openLinkItem(l: KbRow) {
     }
   } catch (err) {
     unavailableLinks.value = new Set([...unavailableLinks.value, linkId])
-    linkNotice.value = '解析目标修订失败或目标已不可用，已标记不可用。'
-    linksError.value = err
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : ''
+    const status = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0
+    // 目标在点击瞬间被撤权/下架/隐藏（403/404、*_HIDDEN、11_019_KB_UNAVAILABLE）属正常对象隔离，按不可见占位提示而非系统故障
+    if (status === 403 || status === 404 || /_HIDDEN$/.test(code) || code === '11_019_KB_UNAVAILABLE') {
+      linkNotice.value = `目标知识已不可见或已下架（${code || `HTTP ${status}`}），已按不可见占位处理，不展示目标标题；非系统故障，其余互链不受影响。`
+      linksError.value = null
+    } else {
+      linkNotice.value = '解析目标修订时发生异常，已临时标记该互链不可点击；可点击「刷新互链」重新读取最新状态。'
+      linksError.value = err
+    }
   }
 }
 
@@ -581,21 +594,22 @@ onMounted(() => {
               <KbErrorAlert v-if="linksError" :error="linksError" style="margin-top: 8px" @close="linksError = null" />
               <p v-if="linkNotice" style="font-size: 12px; color: var(--el-color-warning-dark-2, #b88230)" data-test="kb-link-notice">{{ linkNotice }}</p>
               <p v-if="!can051" style="font-size: 12px; color: var(--el-text-color-secondary)">当前账号无互链列表权限（api.11.051）。</p>
-              <p v-else-if="!linksLoading && !links.length && !linksError" style="font-size: 12px; color: var(--el-text-color-secondary)">暂无相关知识链接</p>
+              <p v-else-if="!linksLoading && !links.length && !linksError" style="font-size: 12px; color: var(--el-text-color-secondary)">暂无相关知识链接（源修订不可读或无可见互链时为空，非系统故障）</p>
               <div v-for="l in links" :key="String(l.id)" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--el-border-color-lighter); font-size: 13px" data-test="kb-link-row">
                 <div>
-                  <span style="font-weight: 600" data-test="kb-link-title">{{ l.target_title || '关联知识条目' }}</span>
+                  <span style="font-weight: 600" data-test="kb-link-title">{{ linkUnavailable(l) ? '目标知识不可见或已下架' : String(l.target_title) }}</span>
+                  <span v-if="linkUnavailable(l)" style="margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary)" data-test="kb-link-placeholder">不可见/已下架占位（不展示标题）</span>
                   <span v-if="l.anchor" style="color: var(--el-text-color-secondary); margin-left: 8px">锚点：{{ l.anchor }}</span>
                 </div>
                 <el-button
-                  v-if="l.target_available !== false && !unavailableLinks.has(String(l.id))"
+                  v-if="!linkUnavailable(l) && !unavailableLinks.has(String(l.id))"
                   size="small"
                   type="primary"
                   link
                   data-test="kb-link-open"
                   @click="openLinkItem(l)"
                 >打开关联知识</el-button>
-                <el-button v-else size="small" disabled data-test="kb-link-disabled">已停用/不可用</el-button>
+                <el-button v-else size="small" disabled data-test="kb-link-disabled">{{ linkUnavailable(l) || unavailableLinks.has(String(l.id)) ? '不可见/已下架' : '已停用/不可用' }}</el-button>
               </div>
             </div>
 

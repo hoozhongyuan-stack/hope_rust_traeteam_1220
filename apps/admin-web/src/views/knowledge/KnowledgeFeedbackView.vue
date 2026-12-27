@@ -43,6 +43,7 @@ const fbNav = ref(cursorNavInit())
 
 const infoBannerError = ref<unknown>(null)
 const drawerOpen = ref(false)
+const drawerTab = ref('info')
 const detailLoading = ref(false)
 const selectedFeedbackId = ref<string | null>(null)
 const feedbackDetail = ref<KbRow | null>(null)
@@ -146,6 +147,7 @@ async function openFeedback(row: KbRow) {
   resolveError.value = null
   infoBannerError.value = null
   selectedFeedbackId.value = id
+  drawerTab.value = 'info'
   drawerOpen.value = true
   detailLoading.value = true
   try {
@@ -240,7 +242,8 @@ async function submitResolve() {
     selectedFeedbackId.value = null
     await loadFeedback(false)
   } catch (err) {
-    // 422 11_011_MERGE_LOOP / 409 11_011_GUARD 等失败时保留抽屉、回复草稿与合并/修订输入
+    // 422 11_011_REVISION_NOT_APPROVED / 11_011_REVISION_INVALID / 11_011_MERGE_LOOP、409 11_011_GUARD 等失败时：
+    // 服务端未办结（仍为 processing），前端保留抽屉、feedbackDetail.state 不变，并保留回复草稿与修订/合并输入
     resolveError.value = err
   } finally {
     resolveBusy.value = false
@@ -447,7 +450,7 @@ onMounted(() => {
       <KbErrorAlert v-if="detailError" :error="detailError" @close="detailError = null" />
 
       <template v-if="feedbackDetail">
-        <el-tabs>
+        <el-tabs v-model="drawerTab">
           <el-tab-pane label="反馈内容" name="info">
             <div style="margin-bottom: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
               <el-tag size="small" :type="feedbackDetail.kind === 'praise' ? 'success' : 'warning'">{{ feedbackDetail.kind === 'praise' ? '点赞' : '纠错' }}</el-tag>
@@ -543,6 +546,12 @@ onMounted(() => {
                 @click="submitResolve"
               >办结反馈（011）</el-button>
             </el-form>
+
+            <p
+              v-if="resolveError && feedbackDetail.state === 'processing'"
+              style="margin: 12px 0 0; font-size: 12px; color: var(--el-text-color-secondary)"
+              data-test="kb-resolve-state-keep"
+            >当前反馈仍为「{{ kbStateLabel(feedbackDetail.state) }}（{{ feedbackDetail.state }}）」，本次提交未生效、未办结；已填写的回复与修订 ID / 合并 ID 均已保留。</p>
 
             <KbErrorAlert
               v-if="resolveError"

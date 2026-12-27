@@ -303,6 +303,36 @@ describe('API-11-055 空间详情直连与 404 不可见/异常透传边界（RE
   })
 })
 
+describe('API-11-065 知识互链详情原样透传与 11_065_HIDDEN 边界（REQ-11）', () => {
+  beforeEach(() => {
+    apiRequestMock.mockReset()
+    idempotencyKeys.reset()
+    configureHttpSession({ getCsrfToken: () => 'csrf', onUnauthorized: () => {}, onCsrfFailed: () => {} })
+  })
+
+  it('065 源可读但目标不可见/下架：200 返回 target_title=null、target_available=false 原样透传，不补假标题', async () => {
+    apiRequestMock.mockResolvedValueOnce({
+      data: { id: U1, revision_id: U2, target_id: U3, anchor: '片段', target_title: null, target_available: false, row_version: 1 },
+      requestId: 'r-065-null',
+    })
+    const res = await getKbRecord('kb-link', U1)
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
+    expect(apiRequestMock.mock.calls[0]?.slice(0, 2)).toEqual(['GET', `/api/v1/staff/records/kb-link/${U1}`])
+    expect(res.data.target_title).toBeNull()
+    expect(res.data.target_available).toBe(false)
+  })
+
+  it('065 源不可读返回 404 11_065_HIDDEN 时原样抛出，仅 1 次请求、绝不回退 051 列表扫描', async () => {
+    const { ApiClientError: ErrCls } = await import('../http')
+    const hidden = new ErrCls(404, '11_065_HIDDEN', '目标不存在或不可见', 'r-065-hidden')
+    apiRequestMock.mockRejectedValueOnce(hidden)
+    await expect(getKbRecord('kb-link', U1)).rejects.toBe(hidden)
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
+    expect(apiRequestMock.mock.calls[0]?.[1]).toBe(`/api/v1/staff/records/kb-link/${U1}`)
+    expect(apiRequestMock.mock.calls.some((c) => String(c[1]).includes('/kb-link?'))).toBe(false)
+  })
+})
+
 describe('listKbDictionary 白名单与查询参数', () => {
   it('ticket_closed 带 status=closed，未知类型本地拦截不发请求', async () => {
     apiRequestMock.mockResolvedValueOnce({ data: { items: [{ id: U1 }] } })
