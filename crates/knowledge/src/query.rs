@@ -485,14 +485,12 @@ pub async fn get_record(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> AppResult<Value> {
-    let (_, detail_perm, prefix) = permissions(resource).ok_or_else(ApiError::not_found)?;
+    let (_, detail_perm, _) = permissions(resource).ok_or_else(ApiError::not_found)?;
     authorize_kb(pool, req_id, principal, detail_perm, now).await?;
-    let hidden = format!("{prefix}_HIDDEN");
-    let hidden = if resource == "kb-feedback" {
-        "11_068_HIDDEN".to_string()
-    } else {
-        hidden
-    };
+    let hidden = format!(
+        "{}_HIDDEN",
+        detail_perm.trim_start_matches("api.").replace('.', "_")
+    );
     match resource {
         "kb-space" => fetch_json(
             pool,

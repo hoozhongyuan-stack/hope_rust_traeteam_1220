@@ -1083,7 +1083,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/staff/records/kb-space/{id}",
-            get(records::get_record).patch(knowledge::patch_space),
+            get(knowledge::read_space).patch(knowledge::patch_space),
         )
         .route(
             "/api/v1/staff/actions/kb-space/{id}/{action}",
