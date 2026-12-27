@@ -755,4 +755,31 @@ describe('REQ-10 重新发起草稿暂存与深链安全过滤', () => {
     expect(parseLaunchQuery({ resource: 'bad', object_id: 'bad', action: 'x'.repeat(49), source_version: '0', prior_id: 'bad', return_url: '//evil' })).toEqual({})
     expect(parseLaunchQuery({ source_version: 3 })).toEqual({})
   })
+
+  it('3fcbfd2 错误语义映射：044 10_044_HIDDEN 归为非故障隔离并引导刷新待办，020 GUARD/STATE/reason 422 文案准确', () => {
+    const h = describeWfError({ code: '10_044_HIDDEN', status: 404, message: '记录不存在或无权查看' })
+    expect(h.actionKind).toBe('clear-hidden')
+    expect(h.title).toContain('当前办理范围')
+    expect(h.hint).toContain('非系统故障')
+    expect(h.hint).not.toContain('后端缺陷')
+
+    const g = describeWfError({ code: '10_020_GUARD', status: 409, message: '原单已失效或不存在，无法恢复' })
+    expect(g.actionKind).toBe('refresh-version')
+    expect(g.hint).toContain('原单已失效或不存在，无法恢复')
+    expect(g.hint).toContain('void')
+    expect(g.hint).toContain('replaced')
+    expect(g.hint).toContain('paused')
+    expect(g.hint).toContain('result=deny')
+
+    const st = describeWfError({ code: '10_020_STATE', status: 422, message: '仅挂起状态可恢复' })
+    expect(st.actionKind).toBe('refresh-version')
+    expect(st.hint).toContain('result=deny')
+
+    const f = describeWfError({ code: 'INVALID_FIELD', status: 422, message: '业务参数校验失败', errors: [{ field: 'reason', message: '办理原因必填', code: 'INVALID_FIELD' }] })
+    expect(f.title).toContain('reason')
+    expect(f.fieldKey).toBe('reason')
+    expect(f.hint).toContain('办理原因必填')
+    expect(f.hint).toContain('1～500')
+    expect(f.hint).toContain('result=deny')
+  })
 })

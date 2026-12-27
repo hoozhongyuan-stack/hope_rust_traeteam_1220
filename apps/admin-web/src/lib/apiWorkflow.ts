@@ -5,6 +5,7 @@
 import { apiRequest } from './http'
 import {
   WfLocalValidationError,
+  charLength,
   WF_RECORD_DEFS,
   buildMyApplicationsQuery,
   buildMyCcQuery,
@@ -361,17 +362,28 @@ export const disableWfVersion = (id: string, versionRowVersion: number) =>
 export const resumeWfVersion = (id: string, versionRowVersion: number) =>
   callWrite(`/api/v1/staff/actions/wf-version/${requirePathId(id, '版本 ID')}/sm1002-1-a05`, undefined, requireRowVersion(versionRowVersion), 'wf.version.a05')
 
-/** API-10-020 恢复挂起实例（api.10.020，SM1006-1-A05，无 body） */
-export const resumeWfInstance = (id: string, instanceRowVersion: number) =>
-  callWrite(`/api/v1/staff/actions/wf-instance/${requirePathId(id, '实例 ID')}/sm1006-1-a05`, undefined, requireRowVersion(instanceRowVersion), 'wf.instance.a05')
+/** API-10-020 恢复挂起（api.10.020，URL 固定 sm1006-1-a05；3fcbfd2 起 ReasonReq reason 必填 trim 后 1～500，选填 evidence_ids，deny_unknown_fields） */
+export async function resumeWfInstance(id: string, reason: string, instanceRowVersion: number, evidenceIds?: string[]): Promise<WfDetailResult> {
+  const clean = String(reason ?? '').trim()
+  if (!clean || charLength(clean) > 500) {
+    throw new WfLocalValidationError('恢复原因 reason 必填，trim 后长度须在 1～500 个字符之间', 'reason')
+  }
+  const body: Record<string, unknown> = { reason: clean }
+  if (evidenceIds && evidenceIds.length) body.evidence_ids = evidenceIds
+  return callWrite(`/api/v1/staff/actions/wf-instance/${requirePathId(id, '实例 ID')}/sm1006-1-a05`, body, requireRowVersion(instanceRowVersion), 'wf.instance.a05')
+}
 
 /** API-10-021 终止实例（api.10.021，URL 固定 sm1006-1-a11 承载 A11/A12/A13，ReasonReq reason 1～500） */
 export const terminateWfInstance = (id: string, reason: string, instanceRowVersion: number) =>
   callWrite(`/api/v1/staff/actions/wf-instance/${requirePathId(id, '实例 ID')}/sm1006-1-a11`, { reason }, requireRowVersion(instanceRowVersion), 'wf.instance.a11')
 
-/** API-10-050 催办（api.10.050，fa77e36 起强制 If-Match 实例 row_version；RemindReq 字段名为 message 而非 reason；30 分钟冷却 429 带 Retry-After） */
-export async function remindWfInstance(instanceId: string, message: string | null, instanceRowVersion: number): Promise<WfDetailResult> {
-  return callWrite(`/api/v1/staff/approvals/${requirePathId(instanceId, '实例 ID')}/reminders`, { message: message && message.trim() ? message.trim() : null }, requireRowVersion(instanceRowVersion), 'wf.instance.remind')
+/** API-10-050 催办（api.10.050，强制 If-Match 实例 row_version；正式契约字段 reason 选填 ≤300（message 仅为后端兼容别名，前端统一发 reason）；30 分钟冷却 429 带 Retry-After） */
+export async function remindWfInstance(instanceId: string, reason: string | null, instanceRowVersion: number): Promise<WfDetailResult> {
+  const clean = String(reason ?? '').trim()
+  if (charLength(clean) > 300) {
+    throw new WfLocalValidationError('催办理由 reason 长度不能超过 300 个字符（trim 后按字符计）', 'reason')
+  }
+  return callWrite(`/api/v1/staff/approvals/${requirePathId(instanceId, '实例 ID')}/reminders`, { reason: clean || null }, requireRowVersion(instanceRowVersion), 'wf.instance.remind')
 }
 
 /** API-10-055 抄送标记已读（补口 api.10.055，需 If-Match 抄送 row_version，无 body，重复调用不改写首次 read_at） */

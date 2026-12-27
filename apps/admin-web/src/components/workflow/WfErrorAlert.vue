@@ -31,8 +31,9 @@ const isVersionRequired = computed(() => Boolean(view.value && (view.value.statu
 const alertType = computed(() => {
   const v = view.value
   if (!v) return 'info'
+  if (v.code === '10_044_HIDDEN') return 'info'
   if (isStaleConflict.value || v.code === '10_050_REMIND_LIMIT') return 'warning'
-  if (v.actionKind === 'retry-network' || v.code === '10_011_RESTART_REQUIRED' || v.code === '10_012_PROOF_CONFLICT' || v.code === '10_013_RESULT_UNKNOWN') return 'warning'
+  if (v.actionKind === 'retry-network' || v.code === '10_011_RESTART_REQUIRED' || v.code === '10_012_PROOF_CONFLICT' || v.code === '10_013_RESULT_UNKNOWN' || v.code === '10_020_GUARD') return 'warning'
   if (v.isLocal) return 'info'
   return 'error'
 })
@@ -52,6 +53,7 @@ function runPrimary() {
 }
 
 function primaryText(): string {
+  if (view.value?.code === '10_044_HIDDEN') return '刷新我的待办（014）并移除当前工作台选中项'
   if (isStaleConflict.value) return '以最新版为基础重新编辑（重读详情，不自动提交）'
   if (isVersionRequired.value) return '重新读取最新详情与版本号（不自动重提）'
   switch (view.value?.actionKind) {

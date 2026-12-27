@@ -360,7 +360,7 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(w.text()).toContain('转交/加签目标不合规')
   })
 
-  it('UI-10-05：fa77e36 普通审批人 044 正常返回 200 详情可办理；044 返回 404 10_044_HIDDEN 时如实展示错误不伪装', async () => {
+  it('UI-10-05：044 正常返回 200 详情可办理；同实例非本人 404 10_044_HIDDEN 以非故障 info 展示并引导刷新待办', async () => {
     setPerms(['api.10.014', 'api.10.044', 'api.10.007'])
     const row = { id: TASK_ID, instance_id: INST_ID, state: 'pending', row_version: 4, instance_number: 'WF-044-OK', node_name: '一级审批' }
     vi.mocked(listMyWfTasks).mockResolvedValue(pageOf([row]))
@@ -379,11 +379,22 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(decideWfTask).toHaveBeenCalledWith(TASK_ID, 'approve', '同意办理', 4)
     expect((w.get('[data-test="decide-approve"]').element as HTMLButtonElement).disabled).toBe(true)
 
-    // 场景 2：044 真实返回 404 10_044_HIDDEN -> 如实渲染错误提示，不再谎称后端缺陷
+    // 场景 2（3fcbfd2）：044 同实例非本人返回 404 10_044_HIDDEN -> 渲染 info 级隔离提示（非 error 故障样式）、不展示他人任务与办理按钮，点击主按钮刷新 014 待办
     const w2 = await mountView(ApprovalTasksView, '/approval/tasks')
     vi.mocked(getWfTask).mockRejectedValue(apiErr(404, '10_044_HIDDEN', '记录不存在或无权查看'))
+    vi.mocked(listMyWfTasks).mockClear()
     await clickBtnByText(w2, '办理')
-    expect(w2.findAll('[data-test="wf-error-alert"]').some((a) => a.attributes('data-error-code') === '10_044_HIDDEN')).toBe(true)
+    const hiddenAlert = w2.findAll('[data-test="wf-error-alert"]').find((a) => a.attributes('data-error-code') === '10_044_HIDDEN')
+    expect(hiddenAlert).toBeTruthy()
+    expect(hiddenAlert!.find('.el-alert').classes()).toContain('el-alert--info')
+    expect(hiddenAlert!.find('.el-alert').classes()).not.toContain('el-alert--error')
+    expect(hiddenAlert!.text()).toContain('非系统故障')
+    expect(w2.find('[data-test="decide-approve"]').exists()).toBe(false)
+
+    await clickBtn(w2, '[data-test="wf-error-primary"]')
+    expect(listMyWfTasks).toHaveBeenCalledTimes(1)
+    expect(w2.find('[data-test="task-detail-notice"]').exists()).toBe(true)
+    expect(w2.get('[data-test="task-detail-notice"]').text()).toContain('非系统故障')
   })
 
   it('UI-10-05：fa77e36 催办 050 带实例 row_version，成功进入 30 分钟冷却；429 10_050_REMIND_LIMIT 显示冷却警示且不自动重试', async () => {
@@ -393,13 +404,16 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     vi.mocked(getWfTask).mockResolvedValue({ data: row } as never)
     vi.mocked(getWfInstance).mockResolvedValue({ data: { id: INST_ID, state: 'processing', row_version: 6 } } as never)
     vi.mocked(remindWfInstance)
-      .mockResolvedValueOnce({ data: { reminded: 1, action_id: TASK_ID, action_code: 'sm1009-1-a02', row_version: 6, retry_at: new Date(Date.now() + 1700_000).toISOString() } } as never)
+      .mockResolvedValueOnce({ data: { id: DEL_ID, reminded: 1, notified: 1, action_id: TASK_ID, row_version: 6, retry_at: new Date(Date.now() + 1700_000).toISOString() } } as never)
 
     const w = await mountView(ApprovalTasksView, '/approval/tasks')
     await clickBtnByText(w, '办理')
-    await setByTest(w, 'remind-message', '请优先处理')
+    await setByTest(w, 'remind-reason', '请优先处理')
     await clickBtn(w, '[data-test="btn-remind"]')
     expect(remindWfInstance).toHaveBeenCalledWith(INST_ID, '请优先处理', 6)
+    expect(w.get('[data-test="remind-notice"]').text()).toContain('reminded=1')
+    expect(w.get('[data-test="remind-notice"]').text()).toContain('notified=1')
+    expect(w.get('[data-test="remind-result-summary"]').text()).toContain('notified')
     expect(w.find('[data-test="remind-cooldown-text"]').exists()).toBe(true)
     expect((w.get('[data-test="btn-remind"]').element as HTMLButtonElement).disabled).toBe(true)
     expect(w.text()).toContain('30 分钟冷却')
@@ -915,5 +929,120 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(pauseWfVersion).toHaveBeenCalledTimes(2)
     expect(pauseWfVersion).toHaveBeenLastCalledWith(VER_ID, 4)
     expect(getWfTemplate).not.toHaveBeenCalled()
+  })
+
+  it('UI-10-04：020 恢复原因 reason 必填（空/纯空白本地拦截不发请求），trim 后随请求提交并刷新实例状态', async () => {
+    setPerms(['api.10.052', 'api.10.041', 'api.10.020'])
+    const instRow = { id: INST_ID, number: 'WF-020', resource: 'ct_version', state: 'paused', row_version: 3, object_id: OBJ_ID }
+    vi.mocked(listMyWfApplications).mockResolvedValue(pageOf([instRow]))
+    vi.mocked(getWfInstance).mockResolvedValue({ data: instRow } as never)
+    vi.mocked(resumeWfInstance).mockResolvedValue({ data: { state: 'processing', row_version: 4, action_code: 'sm1006-1-a05' } } as never)
+
+    const w = await mountView(ApprovalMineView, '/approval/mine')
+    await clickBtnByText(w, '详情')
+    await clickBtn(w, '[data-test="btn-open-resume"]')
+    expect(w.text()).not.toContain('后端 020 不接收 Body reason')
+
+    // 勾选确认但不填 reason -> 本地校验拦截，resumeWfInstance 0 调用
+    await checkByTest(w, 'resume-confirm-check')
+    await clickBtn(w, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).not.toHaveBeenCalled()
+    expect(w.find('[data-test="wf-error-alert"]').attributes('data-error-code')).toBe('LOCAL_VALIDATION')
+
+    // 输入纯空白 -> 自动取消确认勾选；重新勾选提交仍本地拦截
+    await setByTest(w, 'resume-reason', '   ')
+    expect((w.get('[data-test="confirm-resume"]').element as HTMLButtonElement).disabled).toBe(true)
+    await checkByTest(w, 'resume-confirm-check')
+    await clickBtn(w, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).not.toHaveBeenCalled()
+
+    // 填入合法 reason（首尾空格 trim）-> 重新勾选后提交 200
+    await setByTest(w, 'resume-reason', '  异常已消除恢复  ')
+    await checkByTest(w, 'resume-confirm-check')
+    await clickBtn(w, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).toHaveBeenCalledTimes(1)
+    expect(resumeWfInstance).toHaveBeenCalledWith(INST_ID, '异常已消除恢复', 3)
+  })
+
+  it('UI-10-04：020 遇 409 10_020_GUARD 原单作废提示实例保持 paused 且保留输入；遇 412 刷新最新 row_version 不自动重提并手动重提 200', async () => {
+    setPerms(['api.10.052', 'api.10.041', 'api.10.020'])
+    let serverRv = 3
+    const baseRow = { id: INST_ID, number: 'WF-020-G', resource: 'ct_version', state: 'paused', row_version: 3, object_id: OBJ_ID }
+    vi.mocked(listMyWfApplications).mockResolvedValue(pageOf([baseRow]))
+    vi.mocked(getWfInstance).mockImplementation(async () => ({ data: { ...baseRow, row_version: serverRv } } as never))
+
+    // 409 GUARD
+    const w1 = await mountView(ApprovalMineView, '/approval/mine')
+    await clickBtnByText(w1, '详情')
+    await clickBtn(w1, '[data-test="btn-open-resume"]')
+    vi.mocked(resumeWfInstance).mockRejectedValueOnce(apiErr(409, '10_020_GUARD', '原单已失效或不存在，无法恢复'))
+    await setByTest(w1, 'resume-reason', '尝试恢复已作废原单')
+    await checkByTest(w1, 'resume-confirm-check')
+    await clickBtn(w1, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).toHaveBeenCalledTimes(1)
+    const gAlert = w1.get('[data-test="wf-error-alert"]')
+    expect(gAlert.attributes('data-error-code')).toBe('10_020_GUARD')
+    expect(gAlert.text()).toContain('原单已失效或不存在')
+    expect(gAlert.text()).toContain('result=deny')
+    expect(w1.get('[data-test="resume-current-state"]').text().trim()).toBe('paused')
+    expect(valByTest(w1, 'resume-reason')).toBe('尝试恢复已作废原单')
+
+    // 412 STALE_VERSION -> 刷新
+    const w2 = await mountView(ApprovalMineView, '/approval/mine')
+    await clickBtnByText(w2, '详情')
+    await clickBtn(w2, '[data-test="btn-open-resume"]')
+    vi.mocked(resumeWfInstance)
+      .mockRejectedValueOnce(Object.assign(apiErr(412, 'STALE_VERSION', '数据版本已变化'), { details: { current_row_version: 5 } }))
+      .mockResolvedValueOnce({ data: { state: 'processing', row_version: 6, action_code: 'sm1006-1-a05' } } as never)
+    await setByTest(w2, 'resume-reason', '并发版本恢复测试')
+    await checkByTest(w2, 'resume-confirm-check')
+    await clickBtn(w2, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).toHaveBeenCalledTimes(2)
+    expect(resumeWfInstance).toHaveBeenNthCalledWith(2, INST_ID, '并发版本恢复测试', 3)
+    expect(w2.findAll('[data-test="wf-error-alert"]').some((a) => a.attributes('data-error-code') === 'STALE_VERSION')).toBe(true)
+    expect((w2.get('[data-test="confirm-resume"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    serverRv = 5
+    await clickBtnByText(w2, '以最新版为基础重新编辑')
+    expect(w2.get('[data-test="resume-fresh-rv"]').text().trim()).toBe('5')
+    expect(w2.get('[data-test="resume-refresh-notice"]').text()).toContain('row_version=5')
+    expect(valByTest(w2, 'resume-reason')).toBe('并发版本恢复测试')
+    expect(resumeWfInstance).toHaveBeenCalledTimes(2) // 未自动重提
+
+    await checkByTest(w2, 'resume-confirm-check')
+    await clickBtn(w2, '[data-test="confirm-resume"]')
+    expect(resumeWfInstance).toHaveBeenCalledTimes(3)
+    expect(resumeWfInstance).toHaveBeenLastCalledWith(INST_ID, '并发版本恢复测试', 5)
+  })
+
+  it('UI-10-05：050 催办理由 reason 超 300 字符本地拦截；催办 412 保留 reason 并支持刷新实例版本后手动重提', async () => {
+    setPerms(['api.10.014', 'api.10.044', 'api.10.041', 'api.10.050'])
+    const row = { id: TASK_ID, instance_id: INST_ID, state: 'pending', row_version: 2, instance_number: 'WF-REMIND-412' }
+    vi.mocked(listMyWfTasks).mockResolvedValue(pageOf([row]))
+    vi.mocked(getWfTask).mockResolvedValue({ data: row } as never)
+    vi.mocked(getWfInstance).mockResolvedValue({ data: { id: INST_ID, state: 'processing', row_version: 6 } } as never)
+    vi.mocked(remindWfInstance)
+      .mockRejectedValueOnce(Object.assign(apiErr(412, 'STALE_VERSION', '实例版本已变更'), { details: { current_row_version: 8 } }))
+      .mockResolvedValueOnce({ data: { id: DEL_ID, reminded: 1, notified: 1, row_version: 8, retry_at: new Date(Date.now() + 1800_000).toISOString() } } as never)
+
+    const w = await mountView(ApprovalTasksView, '/approval/tasks')
+    await clickBtnByText(w, '办理')
+    await setByTest(w, 'remind-reason', '理'.repeat(301))
+    await clickBtn(w, '[data-test="btn-remind"]')
+    expect(remindWfInstance).not.toHaveBeenCalled()
+
+    await setByTest(w, 'remind-reason', '请在今天下班前审完')
+    await clickBtn(w, '[data-test="btn-remind"]')
+    expect(remindWfInstance).toHaveBeenCalledTimes(1)
+    expect(w.findAll('[data-test="wf-error-alert"]').some((a) => a.attributes('data-error-code') === 'STALE_VERSION')).toBe(true)
+
+    vi.mocked(getWfInstance).mockResolvedValue({ data: { id: INST_ID, state: 'processing', row_version: 8 } } as never)
+    await clickBtnByText(w, '以最新版为基础重新编辑')
+    expect(valByTest(w, 'remind-reason')).toBe('请在今天下班前审完')
+    expect(remindWfInstance).toHaveBeenCalledTimes(1) // 刷新不自动重发催办
+
+    await clickBtn(w, '[data-test="btn-remind"]')
+    expect(remindWfInstance).toHaveBeenCalledTimes(2)
+    expect(remindWfInstance).toHaveBeenLastCalledWith(INST_ID, '请在今天下班前审完', 8)
   })
 })

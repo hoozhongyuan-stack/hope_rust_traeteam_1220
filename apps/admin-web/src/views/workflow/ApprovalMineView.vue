@@ -38,10 +38,12 @@ import {
   parseJsonRecord,
   restoreCriticalFields,
   shortUuid,
+  toErrorLike,
   topFieldPaths,
   transitionsFrom,
   validateReasonText,
   writeRelaunchDraft,
+  WfLocalValidationError,
   type CursorNav,
 } from '@/lib/workflowRules'
 import WfErrorAlert from '@/components/workflow/WfErrorAlert.vue'
@@ -494,32 +496,100 @@ const resumeVisible = ref(false)
 const resumeSaving = ref(false)
 const resumeError = ref<unknown>(null)
 const resumeConfirmed = ref(false)
+const resumeReason = ref('')
+const resumeFreshRv = ref(1)
+const resumeCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const resumeRefreshNotice = ref('')
 
-function openResume() {
+async function openResume() {
+  resumeReason.value = ''
   resumeError.value = null
   resumeConfirmed.value = false
+  resumeCompareRows.value = []
+  resumeRefreshNotice.value = ''
+  if (can(wfPerm(41))) {
+    try {
+      const d = await getWfInstance(String(detail.value?.id || selectedId.value))
+      detail.value = d.data
+    } catch (e) {
+      resumeError.value = e
+    }
+  }
+  resumeFreshRv.value = Number(detail.value?.row_version || currentRowVersion.value)
   resumeVisible.value = true
 }
 let lastResumeRetry: (() => Promise<void>) | null = null
 async function submitResume() {
   if (resumeSaving.value || !resumeConfirmed.value) return
+  resumeRefreshNotice.value = ''
+  const reasonErr = validateReasonText(resumeReason.value, '恢复原因 reason', 500)
+  if (reasonErr) {
+    resumeError.value = new WfLocalValidationError(reasonErr, 'reason')
+    return
+  }
   const id = String(detail.value?.id || selectedId.value)
-  const rv = currentRowVersion.value
-  lastResumeRetry = () => doResume(id, rv)
-  await doResume(id, rv)
+  const rv = resumeFreshRv.value
+  const reason = resumeReason.value.trim()
+  lastResumeRetry = () => doResume(id, reason, rv)
+  await doResume(id, reason, rv)
 }
-async function doResume(id: string, rv: number) {
+async function doResume(id: string, reason: string, rv: number) {
   if (resumeSaving.value) return
   resumeSaving.value = true
   resumeError.value = null
   try {
-    await resumeWfInstance(id, rv)
+    const res = await resumeWfInstance(id, reason, rv)
     resumeVisible.value = false
-    await afterMutationSuccess('挂起实例已恢复审批（paused → processing）')
+    await afterMutationSuccess(`挂起实例已恢复（200 · action_code=${String(res.data.action_code || 'sm1006-1-a05')} · paused → ${String(res.data.state || 'processing')} · 最新 row_version=${String(res.data.row_version ?? rv)}，恢复原因已写入办理意见 opinion 与审计 reason）`)
   } catch (e) {
     resumeError.value = e
+    resumeRefreshNotice.value = ''
+    const info = toErrorLike(e)
+    if (isStaleVersionError(e)) {
+      const srv = describeWfError(e).currentRowVersion
+      resumeConfirmed.value = false
+      resumeCompareRows.value = [
+        { field: 'If-Match 实例 row_version', before: `本地提交 row_version=${rv}`, after: srv !== undefined ? `服务端当前 row_version=${srv}` : '待刷新', critical: true },
+        { field: '恢复原因 reason', before: reason, after: '本地原因已保留（不自动重提，需重新勾选确认）', critical: false },
+      ]
+    } else {
+      resumeCompareRows.value = []
+      // 409 GUARD / 422 STATE 拒绝后实例保持原状态（如 paused），静默重读 041 核对当前状态与 rv（不自动重提、不清空原因）
+      if ((info.status === 409 || info.status === 422) && can(wfPerm(41))) {
+        try {
+          const d = await getWfInstance(id)
+          detail.value = d.data
+          resumeFreshRv.value = Number(d.data.row_version || resumeFreshRv.value)
+        } catch {
+          // 详情重读失败不覆盖原错误提示
+        }
+      }
+    }
   } finally {
     resumeSaving.value = false
+  }
+}
+
+async function refreshResumeLatest() {
+  const id = String(detail.value?.id || selectedId.value)
+  const srv = describeWfError(resumeError.value).currentRowVersion
+  try {
+    if (can(wfPerm(41))) {
+      const d = await getWfInstance(id)
+      detail.value = d.data
+    } else if (srv !== undefined) {
+      detail.value = { ...(detail.value || {}), row_version: srv }
+    }
+    resumeFreshRv.value = Number(detail.value?.row_version || srv || resumeFreshRv.value)
+    resumeCompareRows.value = [
+      { field: 'If-Match 实例 row_version', before: '原提交版本已过期或需刷新', after: `已刷新为最新 row_version=${resumeFreshRv.value}（当前状态 ${currentInstanceState.value || '—'}）`, critical: true },
+      { field: '恢复原因 reason', before: resumeReason.value || '（待填写）', after: '本地原因已保留（未自动重提）', critical: false },
+    ]
+    resumeError.value = null
+    resumeConfirmed.value = false
+    resumeRefreshNotice.value = `已读取最新实例状态（${currentInstanceState.value || '—'}）与 If-Match row_version=${resumeFreshRv.value}，本地恢复原因已保留、未自动提交。请核对当前状态与原单有效性后重新勾选确认并手动点击「确认恢复」。`
+  } catch (e) {
+    resumeError.value = e
   }
 }
 
@@ -715,7 +785,7 @@ onMounted(() => {
               </el-tooltip>
               <el-tooltip :disabled="canResumeState" content="仅已挂起（paused）状态可由流程主管恢复（020）" placement="top">
                 <span>
-                  <el-button v-if="can('api.10.020')" type="success" size="small" plain :disabled="!canResumeState" @click="openResume">恢复挂起（020）</el-button>
+                  <el-button v-if="can('api.10.020')" type="success" size="small" plain :disabled="!canResumeState" data-test="btn-open-resume" @click="openResume">恢复挂起（020）</el-button>
                 </span>
               </el-tooltip>
               <el-tooltip :disabled="canTerminateState" content="仅 processing / return / paused 状态可终止（021）" placement="top">
@@ -868,14 +938,29 @@ onMounted(() => {
     </el-dialog>
 
     <!-- 恢复挂起弹窗（020） -->
-    <el-dialog v-model="resumeVisible" title="恢复挂起实例（API-10-020 · api.10.020）" width="540px">
-      <WfErrorAlert v-if="resumeError" :error="resumeError" @close="resumeError = null" @retry="submitResume" />
-      <p>目标实例：<code>{{ detail?.id }}</code>（当前 row_version = {{ detail?.row_version }}，目标流转 SM1006-1-A05：paused → processing）</p>
-      <el-alert type="info" :closable="false" title="后端 020 不接收 Body reason 参数；恢复时服务端校验原单快照守卫并尝试重新派单（若原审批人已不可用将重新挂起）。" class="mb12" />
-      <el-checkbox v-model="resumeConfirmed">确认恢复该挂起实例</el-checkbox>
+    <el-dialog v-model="resumeVisible" title="恢复挂起实例（API-10-020 · api.10.020 · ReasonReq.reason 必填）" width="580px">
+      <WfErrorAlert v-if="resumeError" :error="resumeError" :compare-rows="resumeCompareRows.length ? resumeCompareRows : null" @close="resumeError = null" @retry="() => lastResumeRetry && lastResumeRetry()" @refresh="refreshResumeLatest" @discard="resumeError = null" />
+      <el-alert v-if="resumeRefreshNotice" type="info" :closable="false" show-icon class="mb12" :title="resumeRefreshNotice" data-test="resume-refresh-notice" />
+      <el-table v-if="resumeRefreshNotice && resumeCompareRows.length && !resumeError" :data="resumeCompareRows" size="small" border class="mb12" data-test="resume-compare-table">
+        <el-table-column prop="field" label="字段" width="160" />
+        <el-table-column prop="before" label="原提交/原值" min-width="170" />
+        <el-table-column prop="after" label="当前刷新后状态" min-width="200" />
+      </el-table>
+      <el-descriptions :column="1" border size="small" class="mb12">
+        <el-descriptions-item label="目标实例 ID"><code class="small">{{ detail?.id || selectedId }}</code></el-descriptions-item>
+        <el-descriptions-item label="当前实例状态"> <strong data-test="resume-current-state">{{ currentInstanceState || '—' }}</strong>（目标流转 SM1006-1-A05：paused → processing）</el-descriptions-item>
+        <el-descriptions-item label="本次 If-Match row_version"><strong data-test="resume-fresh-rv">{{ resumeFreshRv }}</strong>（详情当前 row_version = {{ detail?.row_version ?? '—' }}）</el-descriptions-item>
+      </el-descriptions>
+      <el-alert type="info" :closable="false" title="3fcbfd2 起 020 强制要求 Body 携带必填字段 reason（trim 后 1～500 字符）" description="空/缺失/纯空白 reason 返回 422 INVALID_FIELD 并写拒绝审计（result=deny）；原单已作废 void / 已替换 replaced（或撤回、删除）及无可用审批人返回 409 10_020_GUARD，实例保持 paused 并写拒绝审计。合法恢复后 reason 写入 wf_action.opinion 与成功审计。" class="mb12" data-test="resume-rule-alert" />
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="恢复原因 reason（必填，trim 后 1～500 字符；修改原因会重置下方确认勾选）" required :error="resumeReason ? (validateReasonText(resumeReason, '恢复原因 reason', 500) || '') : ''">
+          <el-input v-model="resumeReason" type="textarea" :rows="3" maxlength="500" show-word-limit placeholder="如：异常时段已结束，原单仍有效，申请恢复办理" data-test="resume-reason" @input="resumeConfirmed = false" />
+        </el-form-item>
+      </el-form>
+      <el-checkbox v-model="resumeConfirmed" data-test="resume-confirm-check">确认恢复该挂起实例（携带上方 reason 与最新 If-Match）</el-checkbox>
       <template #footer>
         <el-button @click="resumeVisible = false">取消</el-button>
-        <el-button type="success" :disabled="!resumeConfirmed || resumeSaving" :loading="resumeSaving" @click="submitResume">确认恢复</el-button>
+        <el-button type="success" :disabled="!resumeConfirmed || resumeSaving" :loading="resumeSaving" data-test="confirm-resume" @click="submitResume">确认恢复</el-button>
       </template>
     </el-dialog>
 

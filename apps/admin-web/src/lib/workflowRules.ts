@@ -1115,7 +1115,8 @@ const CODE_RULES: Record<string, { title: string; hint: string; action?: WfError
   '10_013_STATE': { title: '当前执行状态不允许重试', hint: '仅「执行失败（failed）」且所属审批实例仍为「已通过（approved）」的执行项可重试。请刷新执行项状态。', action: 'refresh-version' },
   '10_015_STATE': { title: '模板启停状态不适用', hint: '目标模板可能已处于目标启停状态或版本冲突，请刷新模板列表后再操作。', action: 'refresh-version' },
   '10_018_STATE': { title: '当前版本状态不允许执行 018 停用（422）', hint: '018（固定尾码 sm1002-1-a03）按版本锁定行状态解析状态机边：published → disabled 执行 sm1002-1-a03，paused → disabled 自动执行 sm1002-1-a04（同源权限 api.10.018，响应 action_code 为实际执行边码）。当前版本不在 published 或 paused 状态（如已为 disabled 或仍为 draft），请刷新版本列表确认最新状态。', action: 'refresh-version' },
-  '10_020_STATE': { title: '仅挂起状态实例可恢复', hint: '仅「已挂起（paused）」状态的实例可执行恢复操作，请刷新实例状态。', action: 'refresh-version' },
+  '10_020_STATE': { title: '仅挂起状态实例可恢复（422）', hint: '020 仅允许「已挂起（paused）」状态实例恢复。当前实例已被并发恢复或状态已变化，本次请求被拒绝并已写拒绝审计（result=deny）；请点击刷新读取最新实例状态，不自动重提。', action: 'refresh-version' },
+  '10_044_HIDDEN': { title: '该任务不在您的当前办理范围内（或已不可查看）', hint: '审批任务按行级归属隔离：同一实例中其他审批人名下的任务，非当前办理人读取时服务端统一返回 404 10_044_HIDDEN（与任务不存在同样返回 404，属正常数据隔离保护而非系统故障，不展示他人任务字段）。若您刚完成办理/转交或从旧链接进入，请点击下方「刷新我的待办（014）」查看最新可办任务；具 041 实例宽权限的流程主管/管理员可正常读取。', action: 'clear-hidden' },
   '10_021_STATE': { title: '当前实例状态不可终止', hint: '仅「审批中（processing）」「待补正（return）」「已挂起（paused）」状态可终止，终态实例不可再终止。', action: 'refresh-version' },
   '10_014_DELEGATE': { title: '检测到失效委托关联的未办任务', hint: '您的待办中存在由已撤销或已到期委托派生的任务，服务端拒绝返回混合列表。可清除筛选刷新重试；若仍 409，说明失效任务尚未被关闭，请通知流程管理员处理（已记录为后端口径风险）。', action: 'reset-filter' },
   '10_050_STATE': { title: '实例已终结，无需催办', hint: '当前实例已不在审批中/待补正/挂起状态（如已通过、已撤回或已终止），无需催办。', action: 'refresh-version' },
@@ -1134,7 +1135,7 @@ const CODE_RULES: Record<string, { title: string; hint: string; action?: WfError
   '10_016_GUARD': { title: '模板恢复前置条件未满足（409）', hint: '恢复模板要求存在合规的已发布版本或其他业务前置未满足。请检查该模板是否已有 published 版本。', action: 'refresh-version' },
   '10_019_GUARD': { title: '版本恢复前置条件或冲突检查未通过（409）', hint: '恢复紧急暂停版本须风险已消除且与同模板其它已发布版本无匹配冲突。请核对在途清单与优先级冲突后再试。', action: 'refresh-version' },
   '10_019_STATE': { title: '已停用或非暂停版本不可直接恢复', hint: '仅「紧急暂停（paused）」状态版本可执行 019 恢复；已停用（disabled）版本不可直接恢复，请复制新版本重新模拟发布。', action: 'refresh-version' },
-  '10_020_GUARD': { title: '实例恢复守卫未通过（409）', hint: '挂起实例恢复前原单或快照守卫校验未通过（原单已失效或关键内容已变更）。请核对原单状态或由申请人撤回后重新发起。', action: 'refresh-version' },
+  '10_020_GUARD': { title: '原单已失效或无法派单，禁止恢复（409 10_020_GUARD）', hint: '020 恢复前原单重验/派单守卫未通过：可能原单已作废 void、已替换 replaced（ct_change 已撤回 withdrawn、svc_charge 已 declined 或原单已删除），或当前节点仍无可用审批人。实例保持「已挂起（paused）」且 row_version 不变、未结束原挂起时段、未写入成功办理动作，服务端已写入拒绝审计（result=deny）。若原单已作废/替换请重新发起审批，勿重复盲目恢复。', action: 'refresh-version' },
   '10_015_EVIDENCE': { title: '模板停用缺少必要凭据或复核（422）', hint: '服务端要求该边提供有效凭据依据。受 B5-BLK-02 附件基座阻断影响，当前前端暂停附件绑定入口，请联系流程主管处理。' },
   '10_016_EVIDENCE': { title: '模板恢复缺少必要凭据（422）', hint: '服务端要求提供有效凭据。受 B5-BLK-02 阻断影响前端暂停附件绑定，请联系流程主管处理。' },
   '10_017_EVIDENCE': { title: '版本紧急暂停缺少必要风险凭据（422）', hint: '紧停需有效风险凭据；受 B5-BLK-02 附件基座阻断影响，如服务端强制要求凭据请联系流程主管。' },
@@ -1267,6 +1268,15 @@ export function describeWfError(err: unknown, context?: { resource?: string }): 
     rule = { title: `业务前置守卫未通过（${e.code}）`, hint: e.message ? `服务端提示：${e.message}。请核对前置条件（原单状态/版本、人员冲突、配额或凭据有效性）后重试。` : '操作未通过服务端业务前置守卫，请核对原单状态与前置条件。', action: e.status === 409 ? 'refresh-version' : 'none' }
   }
 
+  if (e.code === 'INVALID_FIELD' && (e.field === 'reason' || issues.some((i) => i.field === 'reason'))) {
+    const msg = issues.find((i) => i.field === 'reason')?.message || e.message
+    rule = {
+      title: '字段 reason 校验未通过（422 INVALID_FIELD）',
+      hint: `${msg || 'reason 不符合必填或长度要求'}。020 恢复要求 Body 携带必填字段 reason（trim 后 1～500 字符），缺失/纯空白/超长服务端均返回 422 并写拒绝审计（sys_audit result=deny），实例保持原状态；050 催办理由选填上限 300 字符。已保留本地已填写内容，未写入业务数据。`,
+      action: 'none',
+      fieldKey: 'reason',
+    }
+  }
   if (!rule) {
     if (e.isLocal || e.code === 'LOCAL_VALIDATION') {
       rule = { title: '本地校验提示', hint: e.message, fieldKey: e.field }
@@ -1298,7 +1308,7 @@ export function describeWfError(err: unknown, context?: { resource?: string }): 
       ? `${e.message}（已保留已填写内容，未写入数据）`
       : rule.hint || e.message
 
-  const serverReasonCodes = new Set(['10_002_GRAPH_INVALID', '10_004_GRAPH_INVALID', '10_012_PROOF_CONFLICT', '10_012_STATE'])
+  const serverReasonCodes = new Set(['10_002_GRAPH_INVALID', '10_004_GRAPH_INVALID', '10_012_PROOF_CONFLICT', '10_012_STATE', '10_020_GUARD'])
   if (serverReasonCodes.has(e.code) && e.message && e.message !== '请求失败' && !hint.includes(e.message)) {
     hint = `${hint}\n服务端具体原因：${e.message}`
   }

@@ -219,7 +219,7 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     expect(fetchMock.mock.calls.length).toBe(countBefore)
   })
 
-  it('015～021、050、053、055 状态机尾码与无 Body 接口严格按契约', async () => {
+  it('015～021、050、053、055 状态机尾码、020 reason 必填与 050 正式 reason 字段严格按契约', async () => {
     await disableWfTemplate(U1, 3)
     let c = lastCall(fetchMock)
     expect(c.url).toBe(`/api/v1/staff/actions/wf-template/${U1}/sm1001-1-a01`)
@@ -242,11 +242,14 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     await resumeWfVersion(U2, 7)
     expect(lastCall(fetchMock).url).toBe(`/api/v1/staff/actions/wf-version/${U2}/sm1002-1-a05`)
 
-    await resumeWfInstance(U3, 8)
+    await resumeWfInstance(U3, '  异常已消除恢复办理  ', 8)
     c = lastCall(fetchMock)
     expect(c.url).toBe(`/api/v1/staff/actions/wf-instance/${U3}/sm1006-1-a05`)
     expect(c.headers['If-Match']).toBe('"8"')
-    expect(c.body).toBeNull()
+    expect(c.body).toEqual({ reason: '异常已消除恢复办理' })
+
+    await resumeWfInstance(U3, '恢复并附凭据', 9, [U1])
+    expect(lastCall(fetchMock).body).toEqual({ reason: '恢复并附凭据', evidence_ids: [U1] })
 
     await terminateWfInstance(U3, '业务取消', 8)
     c = lastCall(fetchMock)
@@ -269,10 +272,23 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     c = lastCall(fetchMock)
     expect(c.url).toBe(`/api/v1/staff/approvals/${U1}/reminders`)
     expect(c.headers['If-Match']).toBe('"7"')
-    expect(c.body).toEqual({ message: '请尽快处理' })
+    expect(c.body).toEqual({ reason: '请尽快处理' })
+    expect('message' in (c.body as Record<string, unknown>)).toBe(false)
     await remindWfInstance(U1, null, 2)
-    expect(lastCall(fetchMock).body).toEqual({ message: null })
+    expect(lastCall(fetchMock).body).toEqual({ reason: null })
     expect(lastCall(fetchMock).headers['If-Match']).toBe('"2"')
+  })
+
+  it('3fcbfd2：020 reason 空/纯空白/>500 与 050 reason >300 在 API 封装层本地拦截，不发出 HTTP 请求', async () => {
+    const before = fetchMock.mock.calls.length
+    for (const bad of ['', '   ', '　', 'x'.repeat(501)]) {
+      await expect(resumeWfInstance(U3, bad, 5)).rejects.toThrow(/reason/)
+    }
+    await expect(remindWfInstance(U1, '理'.repeat(301), 5)).rejects.toThrow(/300/)
+    expect(fetchMock.mock.calls.length).toBe(before)
+
+    await remindWfInstance(U1, '理'.repeat(300), 5)
+    expect(lastCall(fetchMock).body).toEqual({ reason: '理'.repeat(300) })
   })
 
   it('fa77e36：http 基座保留错误响应 details 与 Retry-After 头（供 412 current_row_version 与 429 冷却解析）', async () => {

@@ -30,11 +30,13 @@ import {
   describeWfError,
   formatDateTime,
   isDelegateStaleError,
+  isHiddenErrorCode,
   isStaleVersionError,
   isUuid,
   shortUuid,
   toErrorLike,
   validateReasonText,
+  WfLocalValidationError,
   type CursorNav,
 } from '@/lib/workflowRules'
 import WfErrorAlert from '@/components/workflow/WfErrorAlert.vue'
@@ -160,6 +162,7 @@ const selectedTaskId = ref('')
 const selectedTask = ref<Record<string, unknown> | null>(null)
 const taskDetailLoading = ref(false)
 const taskDetailError = ref<unknown>(null)
+const taskDetailNotice = ref('')
 const instanceSnapshot = ref<Record<string, unknown> | null>(null)
 const snapshotNote = ref('')
 const snapshotLoading = ref(false)
@@ -196,6 +199,7 @@ async function loadTaskWorkbench(taskId: string) {
   if (!taskId) return
   taskDetailLoading.value = true
   taskDetailError.value = null
+  taskDetailNotice.value = ''
   snapshotNote.value = ''
   instanceSnapshot.value = null
   try {
@@ -204,8 +208,12 @@ async function loadTaskWorkbench(taskId: string) {
       selectedTask.value = { ...(selectedTask.value || {}), ...res.data }
     }
   } catch (e) {
-    // fa77e36 起后端按任务归属判定 044 可见性：本人任务正常 200；非本人/越权或已被清理返回 404 10_044_HIDDEN，如实展示不伪装
+    // 3fcbfd2 起 044 严格行级隔离：本人任务 200；同实例非本人任务/不存在任务返回 404 10_044_HIDDEN（正常隔离而非故障）；具 041 宽权限可读
     taskDetailError.value = e
+    if (isHiddenErrorCode(toErrorLike(e).code, toErrorLike(e).status)) {
+      selectedTask.value = null
+      decideResult.value = null
+    }
   } finally {
     taskDetailLoading.value = false
   }
@@ -462,6 +470,20 @@ async function handleRouteRefresh() {
   }
 }
 
+async function handleTaskDetailRefresh() {
+  const e = taskDetailError.value
+  const info = toErrorLike(e)
+  if (isHiddenErrorCode(info.code, info.status)) {
+    taskDetailError.value = null
+    selectedTask.value = null
+    selectedTaskId.value = ''
+    await loadMyTasks(true, true)
+    taskDetailNotice.value = '已刷新我的待办（014）：此前请求的任务不在您的可查看/可办理范围（044 返回 404 10_044_HIDDEN 属正常行级隔离，非系统故障），工作台已清理选中项并展示您当前最新的本人待办。'
+    return
+  }
+  await reloadCurrentTaskStatus()
+}
+
 // ---------- 催办（050） ----------
 const remindInstanceId = ref('')
 const remindMessage = ref('')
@@ -531,8 +553,8 @@ async function submitRemind() {
     remindError.value = Object.assign(new Error('请提供合法的审批实例 UUID 以发送催办'), { code: 'INVALID_FIELD', status: 422 })
     return
   }
-  if (remindMessage.value.trim().length > 500) {
-    remindError.value = Object.assign(new Error('催办留言 message 长度建议不超过 500 字符'), { code: 'INVALID_FIELD', status: 422 })
+  if (Array.from(remindMessage.value.trim()).length > 300) {
+    remindError.value = new WfLocalValidationError('催办理由 reason 长度不能超过 300 个字符（trim 后按字符计）', 'reason')
     return
   }
   const msg = remindMessage.value.trim() || null
@@ -561,7 +583,7 @@ async function doRemind(target: string, msg: string | null) {
     const retryAtMs = res.data.retry_at ? Date.parse(String(res.data.retry_at)) : NaN
     const until = !Number.isNaN(retryAtMs) && retryAtMs > Date.now() ? retryAtMs : Date.now() + 30 * 60_000
     applyRemindCooldown(target, until)
-    remindNotice.value = `服务端催办成功（200）：触达待办 ${String(res.data.reminded ?? '—')} 个，动作码 ${String(res.data.action_code || 'sm1009-1-a02')}，row_version=${String(res.data.row_version ?? rv)}；下次可催办时间 retry_at=${res.data.retry_at ? formatDateTime(String(res.data.retry_at)) : '30 分钟后'}。`
+    remindNotice.value = `服务端催办成功（200）：本次催办待办数 reminded=${String(res.data.reminded ?? '—')}，实际触达处理人账号数 notified=${String(res.data.notified ?? '—')}，实例 row_version=${String(res.data.row_version ?? rv)}（催办不改实例版本），下次可催办时间 retry_at=${res.data.retry_at ? formatDateTime(String(res.data.retry_at)) : '30 分钟后'}。已写入 wf_action（action=remind，opinion=reason）与站内通知 desk_todo。`
     ElMessage.success(`催办已发送（服务端冷却至 ${res.data.retry_at ? formatDateTime(String(res.data.retry_at)) : '30 分钟后'}）`)
   } catch (e) {
     remindError.value = e
@@ -575,7 +597,7 @@ async function doRemind(target: string, msg: string | null) {
     } else if (isStaleVersionError(e) && vw.currentRowVersion !== undefined) {
       remindCompareRows.value = [
         { field: 'If-Match 实例 row_version', before: `本次提交 row_version=${usedRv}`, after: `服务端当前 row_version=${vw.currentRowVersion}（来自 412 details.current_row_version）`, critical: true },
-        { field: '催办留言 message', before: msg || '（空留言）', after: '本地留言已保留（不自动重提）', critical: false },
+        { field: '催办理由 reason', before: msg || '（空 reason，默认提示）', after: '本地 reason 已保留（不自动重提）', critical: false },
       ]
     } else {
       remindCompareRows.value = []
@@ -593,7 +615,7 @@ async function handleRemindRefresh() {
       const fresh = await getWfInstance(target)
       const rv = Number(fresh.data.row_version || 0)
       remindManualRv.value = String(rv)
-      remindNotice.value = `已通过 041 重新读取服务端最新实例 row_version=${rv}（本地留言已保留，未自动发送催办），请手动再次点击「发送催办（050）」。`
+      remindNotice.value = `已通过 041 重新读取服务端最新实例 row_version=${rv}（本地 reason 已保留，未自动发送催办），请手动再次点击「发送催办（050）」。`
       remindError.value = null
       return
     } catch {
@@ -793,8 +815,9 @@ onUnmounted(() => {
               </div>
             </div>
           </template>
-          <el-empty v-if="!selectedTask && !taskDetailLoading" description="点击左侧待办任务进入办理工作台（查看上下文、填写意见、转交/加签）" :image-size="80" />
-          <WfErrorAlert v-if="taskDetailError" :error="taskDetailError" @close="taskDetailError = null" @refresh="reloadCurrentTaskStatus" />
+          <el-empty v-if="!selectedTask && !taskDetailLoading && !taskDetailError" description="点击左侧待办任务进入办理工作台（查看上下文、填写意见、转交/加签）" :image-size="80" />
+          <el-alert v-if="taskDetailNotice" type="info" :closable="false" show-icon :title="taskDetailNotice" class="mb8" data-test="task-detail-notice" />
+          <WfErrorAlert v-if="taskDetailError" :error="taskDetailError" @close="taskDetailError = null" @refresh="handleTaskDetailRefresh" />
 
           <template v-if="selectedTask">
             <el-descriptions :column="2" border size="small">
@@ -881,10 +904,10 @@ onUnmounted(() => {
         </el-card>
 
         <!-- 催办（050） -->
-        <el-card shadow="never" class="mt12">
-          <template #header><span>催办审批（API-10-050 · api.10.050 · RemindReq.message）</span></template>
+        <el-card shadow="never" class="mt12" data-test="remind-card">
+          <template #header><span>催办审批（API-10-050 · api.10.050 · RemindReq.reason）</span></template>
           <WfErrorAlert v-if="remindError" :error="remindError" :compare-rows="remindCompareRows.length ? remindCompareRows : null" @close="remindError = null" @retry="() => lastRemindRetry && lastRemindRetry()" @refresh="handleRemindRefresh" @discard="remindError = null" />
-          <el-alert v-if="remindNotice" class="mb8" type="success" :closable="false" show-icon :title="remindNotice" data-test="remind-notice" />
+          <el-alert v-if="remindNotice" class="mb8" :type="remindResult ? 'success' : 'info'" :closable="false" show-icon :title="remindNotice" data-test="remind-notice" />
           <el-form label-position="top" size="small">
             <el-form-item label="目标实例 instance_id（留空则催办当前选中任务的实例）">
               <el-input v-model="remindInstanceId" :placeholder="selectedTask?.instance_id ? `当前实例：${selectedTask.instance_id}` : '输入实例 UUID'" clearable data-test="remind-instance-id" />
@@ -892,8 +915,8 @@ onUnmounted(() => {
             <el-form-item v-if="!can(wfPerm(41))" label="实例 row_version（050 If-Match 必填；无 041 详情权限时需手工填写）">
               <el-input v-model="remindManualRv" placeholder="填入实例当前 row_version（正整数，默认 1）" clearable data-test="remind-manual-rv" />
             </el-form-item>
-            <el-form-item label="催办留言 message（选填，后端字段名为 message，映射写入动作记录 opinion）">
-              <el-input v-model="remindMessage" maxlength="500" placeholder="如：请优先处理本月回款相关审批" data-test="remind-message" />
+            <el-form-item label="催办理由 reason（选填，trim 后 1～300 字符；正式契约字段 reason，后端兼容别名 message 前端不再使用）">
+              <el-input v-model="remindMessage" maxlength="300" show-word-limit placeholder="如：请优先处理本月回款相关审批（选填）" data-test="remind-reason" />
             </el-form-item>
             <div class="btn-group">
               <el-button type="warning" plain :loading="remindSending" :disabled="!can('api.10.050') || remindSending || remindRemainSec > 0" data-test="btn-remind" @click="submitRemind">
@@ -902,7 +925,7 @@ onUnmounted(() => {
               <span v-if="remindRemainSec > 0" class="muted small" data-test="remind-cooldown-text">服务端 30 分钟冷却倒计时中（{{ remindCooldownText }}），冷却期内不可重复催办同一实例当前轮次。</span>
             </div>
           </el-form>
-          <div v-if="remindResult" class="mt8 small muted">最近催办结果：触达待办数 <strong>{{ remindResult.reminded }}</strong> · 动作 ID <code>{{ remindResult.action_id }}</code><span v-if="remindResult.retry_at"> · retry_at={{ formatDateTime(String(remindResult.retry_at)) }}</span></div>
+          <div v-if="remindResult" class="mt8 small muted" data-test="remind-result-summary">最近催办结果：本次催办待办 reminded <strong>{{ remindResult.reminded }}</strong> · 触达账号 notified <strong>{{ remindResult.notified }}</strong> · 动作 ID <code>{{ remindResult.action_id }}</code><span v-if="remindResult.retry_at"> · retry_at={{ formatDateTime(String(remindResult.retry_at)) }}</span></div>
         </el-card>
 
         <!-- 附件关联元数据（032/046） -->
