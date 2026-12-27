@@ -206,6 +206,28 @@ pub async fn list_records(
 ) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
     let now = state.now();
+    // 模块 11 企业知识库（B5 S2）：服务端筛选、游标分页与 11_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_knowledge::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, has_more, next_cursor, total) = hope_knowledge::query::list_records(
+            &state.pool,
+            &req_id,
+            &principal,
+            internal,
+            &params,
+            now,
+        )
+        .await
+        .map_err(|e| map_err(&req_id, e))?;
+        let page = hope_core::response::Page {
+            has_more,
+            next_cursor,
+            total,
+        };
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     // 模块 10 审批中心（B5 S1）：服务端筛选、游标分页与 10_0xx_FILTER/CURSOR 错误码
     if let Some(internal) = hope_workflow::query::internal_of(&resource) {
         let params: HashMap<String, String> =
@@ -217,6 +239,7 @@ pub async fn list_records(
         let page = hope_core::response::Page {
             has_more,
             next_cursor,
+            total: None,
         };
         let envelope = ok_page(&req_id, json!({"items": items}), page);
         return Ok(axum::Json(envelope).into_response());
@@ -316,6 +339,13 @@ async fn get_record_impl(
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let now = state.now();
+    if let Some(internal) = hope_knowledge::query::internal_of(resource) {
+        let data =
+            hope_knowledge::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
     if let Some(internal) = hope_workflow::query::internal_of(resource) {
         let data = hope_workflow::query::get_record(&state.pool, principal, internal, id, now)
             .await

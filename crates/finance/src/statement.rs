@@ -1436,6 +1436,7 @@ pub async fn portal_statements(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

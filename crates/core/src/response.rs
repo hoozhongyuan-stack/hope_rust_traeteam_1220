@@ -32,6 +32,9 @@ pub struct Page {
     pub has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// 可选总数（仅部分列表返回，如收藏列表）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
 }
 
 pub type ApiResponse<T> = SuccessEnvelope<T>;

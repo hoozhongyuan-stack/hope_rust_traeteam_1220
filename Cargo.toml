@@ -11,6 +11,7 @@ members = [
     "crates/ticket",
     "crates/workflow",
     "crates/finance",
+    "crates/knowledge",
     "apps/api",
     "apps/worker",
     "apps/migrate",
@@ -53,6 +54,7 @@ hope-delivery = { path = "crates/delivery" }
 hope-ticket = { path = "crates/ticket" }
 hope-finance = { path = "crates/finance" }
 hope-workflow = { path = "crates/workflow" }
+hope-knowledge = { path = "crates/knowledge" }
 
 [profile.dev]
 debug = 0

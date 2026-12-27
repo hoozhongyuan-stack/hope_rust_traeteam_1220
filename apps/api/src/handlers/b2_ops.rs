@@ -925,6 +925,7 @@ pub async fn chat_transcript(
     let page = Page {
         has_more: data["page"]["has_more"].as_bool().unwrap_or(false),
         next_cursor: data["page"]["next_cursor"].as_str().map(str::to_string),
+        total: None,
     };
     let envelope = ok_page(&ctx.request_id, json!({"items": data["items"]}), page);
     Ok(axum::Json(envelope).into_response())

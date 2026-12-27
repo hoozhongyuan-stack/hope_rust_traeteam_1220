@@ -413,6 +413,7 @@ pub async fn public_search(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }
@@ -621,6 +622,7 @@ pub async fn chat_messages(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

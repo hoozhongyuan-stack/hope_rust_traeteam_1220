@@ -569,6 +569,7 @@ dependencies = [
  "hope-delivery",
  "hope-finance",
  "hope-iam",
+ "hope-knowledge",
  "hope-settings",
  "hope-ticket",
  "hope-workflow",
@@ -581,6 +582,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -702,6 +704,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hope-knowledge"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "hope-core",
+ "hope-db",
+ "hope-iam",
+ "hope-workflow",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hope-migrate"
 version = "0.1.0"
 dependencies = [
@@ -754,10 +775,14 @@ dependencies = [
  "hope-crm",
  "hope-db",
  "hope-finance",
+ "hope-knowledge",
  "hope-settings",
  "hope-ticket",
+ "serde_json",
+ "sqlx",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

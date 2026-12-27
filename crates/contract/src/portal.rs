@@ -305,6 +305,7 @@ pub async fn portal_list(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }
@@ -507,6 +508,7 @@ pub async fn portal_documents(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

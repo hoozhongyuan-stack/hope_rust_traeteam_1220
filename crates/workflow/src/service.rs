@@ -1743,6 +1743,66 @@ pub async fn run_execution(
                 }
             }
         }
+        "knowledge.revision.approve" => {
+            let rv = business_row_version(tx, "kb_revision", object_id).await?;
+            if rv != Some(source_version) {
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "知识修订版本已变化".into(),
+                ))
+            } else {
+                let cur: Option<(String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT state, approval_id FROM kb_revision WHERE id = $1 FOR UPDATE",
+                )
+                .bind(object_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                match cur {
+                    None => Err(ExecFailure::Failed("SOURCE_STALE", "知识修订不存在".into())),
+                    Some((st, aid)) if st == "approved" => {
+                        if aid == Some(instance_id) {
+                            business_ref = Some(format!("kb_revision:{object_id}"));
+                            Ok(())
+                        } else {
+                            Err(ExecFailure::Failed(
+                                "SOURCE_STALE",
+                                "知识修订已由其他流程核准".into(),
+                            ))
+                        }
+                    }
+                    Some((st, aid)) if st == "reviewing" && aid == Some(instance_id) => {
+                        sqlx::query(
+                            "UPDATE kb_revision SET state = 'approved', human_checked = true, updated_at = $2, row_version = row_version + 1 WHERE id = $1",
+                        )
+                        .bind(object_id)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                        audit(
+                            tx,
+                            ctx,
+                            "kb_revision.sm1104-1-a04",
+                            "kb_revision",
+                            Some(object_id),
+                            Some(json!({"state": "reviewing"})),
+                            Some(json!({"state": "approved", "approval_id": instance_id, "reason": "审批流程终态驱动"})),
+                        )
+                        .await?;
+                        business_ref = Some(format!("kb_revision:{object_id}"));
+                        Ok(())
+                    }
+                    Some((st, _)) if st == "returned" => {
+                        Err(ExecFailure::Failed("SOURCE_STALE", "知识修订已退回".into()))
+                    }
+                    Some(_) => Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "知识修订不在待审状态".into(),
+                    )),
+                }
+            }
+        }
         _ => Err(ExecFailure::Unknown(
             "EXECUTOR_NOT_REGISTERED",
             format!("执行命令 {command} 未注册处理器，结果未知"),
@@ -2182,6 +2242,29 @@ pub async fn decide(
                 Some(json!({"state": "return"})),
             )
             .await?;
+            if resource == "kb_revision" {
+                let updated = sqlx::query(
+                    "UPDATE kb_revision SET state = 'returned', updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND state = 'reviewing' AND approval_id = $2",
+                )
+                .bind(object_id)
+                .bind(instance_id)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if updated.rows_affected() > 0 {
+                    audit(
+                        tx,
+                        ctx,
+                        "kb_revision.sm1104-1-a03",
+                        "kb_revision",
+                        Some(object_id),
+                        Some(json!({"state": "reviewing"})),
+                        Some(json!({"state": "returned", "approval_id": instance_id, "reason": opinion})),
+                    )
+                    .await?;
+                }
+            }
             Ok(
                 json!({"instance_id": instance_id, "state": "return", "execution_ids": execution_ids}),
             )
@@ -2236,6 +2319,29 @@ pub async fn decide(
                 Some(json!({"state": "rejected", "opinion": opinion})),
             )
             .await?;
+            if resource == "kb_revision" {
+                let updated = sqlx::query(
+                    "UPDATE kb_revision SET state = 'returned', updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND state = 'reviewing' AND approval_id = $2",
+                )
+                .bind(object_id)
+                .bind(instance_id)
+                .bind(ctx.now)
+                .execute(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                if updated.rows_affected() > 0 {
+                    audit(
+                        tx,
+                        ctx,
+                        "kb_revision.sm1104-1-a03",
+                        "kb_revision",
+                        Some(object_id),
+                        Some(json!({"state": "reviewing"})),
+                        Some(json!({"state": "returned", "approval_id": instance_id, "reason": opinion})),
+                    )
+                    .await?;
+                }
+            }
             Ok(
                 json!({"instance_id": instance_id, "state": "rejected", "execution_ids": execution_ids}),
             )

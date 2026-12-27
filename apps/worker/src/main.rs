@@ -73,6 +73,21 @@ async fn main() {
                         tracing::error!(error = %e, "finance worker failed");
                     }
                 }
+                match hope_knowledge::worker::tick(&pool, now).await {
+                    Ok(summary) => {
+                        if summary.get("attachments_parsed").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                            + summary.get("imports_processed").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                            + summary.get("publications_expired").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                            + summary.get("reviews_created").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                            > 0
+                        {
+                            tracing::info!(%summary, "knowledge worker applied");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "knowledge worker failed");
+                    }
+                }
                 match hope_ticket::worker::run_ticket_worker(&pool, now).await {
                     Ok(closed) => {
                         if closed > 0 {

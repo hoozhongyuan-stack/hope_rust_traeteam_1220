@@ -251,6 +251,7 @@ pub async fn portal_list(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

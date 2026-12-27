@@ -34,7 +34,7 @@ fn has_bearer(headers: &HeaderMap) -> bool {
 
 /// 客户中心与后台禁止共享缓存：所有客户门户响应强制 `private, no-store`。
 fn apply_portal_no_store(path: &str, response: &mut Response) {
-    if path.starts_with("/api/v1/portal/") {
+    if path.starts_with("/api/v1/portal/") || path.starts_with("/api/v1/public/knowledge/") {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),

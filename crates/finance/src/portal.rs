@@ -404,6 +404,7 @@ pub async fn portal_invoices(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

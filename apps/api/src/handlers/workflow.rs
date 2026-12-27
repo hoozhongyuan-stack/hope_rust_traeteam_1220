@@ -1149,6 +1149,7 @@ pub async fn my_tasks(
     let page = hope_core::response::Page {
         has_more,
         next_cursor,
+        total: None,
     };
     Ok(Json(ok_page(&req_id, json!({"items": items}), page)).into_response())
 }
@@ -1170,6 +1171,7 @@ pub async fn my_applications(
     let page = hope_core::response::Page {
         has_more,
         next_cursor,
+        total: None,
     };
     Ok(Json(ok_page(&req_id, json!({"items": items}), page)).into_response())
 }
@@ -1191,6 +1193,7 @@ pub async fn my_cc(
     let page = hope_core::response::Page {
         has_more,
         next_cursor,
+        total: None,
     };
     Ok(Json(ok_page(&req_id, json!({"items": items}), page)).into_response())
 }
@@ -1282,6 +1285,7 @@ pub async fn by_object(
     let page = hope_core::response::Page {
         has_more,
         next_cursor,
+        total: None,
     };
     Ok(Json(ok_page(&req_id, json!({"items": items}), page)).into_response())
 }
@@ -1303,6 +1307,7 @@ pub async fn list_dispatch(
     let page = hope_core::response::Page {
         has_more,
         next_cursor,
+        total: None,
     };
     let envelope = ok_page(req_id, json!({"items": items}), page);
     Ok(Json(envelope).into_response())

@@ -187,6 +187,7 @@ pub async fn list_tickets(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

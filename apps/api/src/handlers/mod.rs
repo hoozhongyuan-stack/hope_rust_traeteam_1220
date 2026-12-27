@@ -6,6 +6,7 @@ pub mod finance;
 pub mod finance_s2;
 pub mod finance_s3;
 pub mod iam;
+pub mod knowledge;
 pub mod project;
 pub mod public;
 pub mod records;
