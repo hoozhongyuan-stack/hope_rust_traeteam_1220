@@ -25,6 +25,30 @@ fn check_version(expected: i64, current: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// 空间管理范围：负责人或显式 admin/write 策略授权，显式 deny 优先。
+async fn space_manage_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    space_id: Uuid,
+    space_owner: Uuid,
+) -> AppResult<bool> {
+    let m = access::load_membership(tx, ctx.principal, ctx.now).await?;
+    let read_decision =
+        access::space_policy_decision(tx, &m, space_id, &["read", "search"], ctx.now).await?;
+    if read_decision == Some(false) {
+        return Ok(false);
+    }
+    let manage_decision =
+        access::space_policy_decision(tx, &m, space_id, &["admin", "write"], ctx.now).await?;
+    if manage_decision == Some(false) {
+        return Ok(false);
+    }
+    if manage_decision == Some(true) || ctx.principal.employee_id == Some(space_owner) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct AuditRecord<'a> {
     action: &'a str,
     object_type: &'a str,
@@ -252,13 +276,17 @@ pub async fn create_folder(
     req: &FolderCreate,
 ) -> AppResult<Value> {
     hope_iam::require_len("title", &req.title, 1, 180)?;
-    let row = sqlx::query("SELECT row_version FROM kb_space WHERE id = $1 FOR UPDATE")
+    let row = sqlx::query("SELECT row_version, owner_id FROM kb_space WHERE id = $1 FOR UPDATE")
         .bind(space_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?
         .ok_or_else(|| err(404, "11_002_FOLDER_PARENT", "目录父级或空间无效"))?;
     let rv: i64 = row.try_get("row_version").map_err(db)?;
+    let owner_id: Uuid = row.try_get("owner_id").map_err(db)?;
+    if !space_manage_allowed(tx, ctx, space_id, owner_id).await? {
+        return Err(ApiError::forbidden("空间不存在或无权管理"));
+    }
     check_version(expected, rv)?;
     if let Some(pid) = req.parent_id {
         let parent: Option<(Uuid,)> =
@@ -337,13 +365,17 @@ pub async fn create_policy(
     {
         return Err(err(422, "11_003_POLICY_BOUNDARY", "策略时间窗无效"));
     }
-    let row = sqlx::query("SELECT row_version FROM kb_space WHERE id = $1 FOR UPDATE")
+    let row = sqlx::query("SELECT row_version, owner_id FROM kb_space WHERE id = $1 FOR UPDATE")
         .bind(space_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?
         .ok_or_else(|| err(422, "11_003_POLICY_BOUNDARY", "空间或主体不存在"))?;
     let rv: i64 = row.try_get("row_version").map_err(db)?;
+    let owner_id: Uuid = row.try_get("owner_id").map_err(db)?;
+    if !space_manage_allowed(tx, ctx, space_id, owner_id).await? {
+        return Err(ApiError::forbidden("空间不存在或无权管理"));
+    }
     check_version(expected, rv)?;
     if let Some(fid) = req.folder_id {
         let ok: Option<Uuid> = sqlx::query_scalar("SELECT space_id FROM kb_folder WHERE id = $1")
@@ -1917,13 +1949,24 @@ pub async fn resolve_feedback(
         }
     }
     if let Some(rid) = req.revision_id {
-        let ok: Option<i32> = sqlx::query_scalar("SELECT 1 FROM kb_revision WHERE id = $1")
-            .bind(rid)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-        if ok.is_none() {
-            return Err(ApiError::invalid_field("revision_id", "解决版本不存在"));
+        let rev_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM kb_revision WHERE id = $1")
+                .bind(rid)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db)?;
+        match rev_state.as_deref() {
+            Some("approved") => {}
+            Some(other) => {
+                return Err(err(
+                    422,
+                    "11_011_REVISION_NOT_APPROVED",
+                    format!("仅可关联已核准版本办结（当前状态：{other}）"),
+                ));
+            }
+            None => {
+                return Err(err(422, "11_011_REVISION_INVALID", "解决版本不存在"));
+            }
         }
     }
     sqlx::query(
@@ -1978,14 +2021,19 @@ pub async fn patch_space(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().count() <= 120)
         .ok_or_else(|| ApiError::invalid_field("name", "名称长度非法"))?;
-    let row = sqlx::query("SELECT name, row_version FROM kb_space WHERE id = $1 FOR UPDATE")
-        .bind(space_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| err(404, "11_021_EMPTY", "空间不存在"))?;
+    let row =
+        sqlx::query("SELECT name, row_version, owner_id FROM kb_space WHERE id = $1 FOR UPDATE")
+            .bind(space_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| err(404, "11_021_EMPTY", "空间不存在"))?;
     let old_name: String = row.try_get("name").map_err(db)?;
     let rv: i64 = row.try_get("row_version").map_err(db)?;
+    let owner_id: Uuid = row.try_get("owner_id").map_err(db)?;
+    if !space_manage_allowed(tx, ctx, space_id, owner_id).await? {
+        return Err(err(404, "11_021_HIDDEN", "空间不存在或无权管理"));
+    }
     check_version(expected, rv)?;
     sqlx::query("UPDATE kb_space SET name = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
         .bind(space_id)
@@ -2266,13 +2314,16 @@ async fn action_space(
         .ok_or_else(|| err(404, format!("11_{api}_STATE"), "空间不存在"))?;
     let active: bool = row.try_get("active").map_err(db)?;
     let rv: i64 = row.try_get("row_version").map_err(db)?;
+    let owner_id: Uuid = row.try_get("owner_id").map_err(db)?;
+    if !space_manage_allowed(tx, ctx, id, owner_id).await? {
+        return Err(err(404, format!("11_{api}_HIDDEN"), "空间不存在或无权管理"));
+    }
     check_version(expected, rv)?;
     if active != code_from {
         return Err(err(422, format!("11_{api}_STATE"), "当前状态无适用边"));
     }
     if code_to {
         // 启用前校验负责人仍有效、绑定模板仍有效
-        let owner_id: Uuid = row.try_get("owner_id").map_err(db)?;
         if !employee_active(tx, owner_id).await? {
             return Err(err(409, format!("11_{api}_GUARD"), "负责人无效"));
         }
@@ -2602,6 +2653,16 @@ async fn action_attachment(
         .bind(emp)
         .bind(ctx.now)
         .bind(new_rv)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        // 核实通过后来源有效，分块才由 pending 进入 ready（SM1112-1 A01）
+        sqlx::query(
+            "UPDATE kb_chunk SET index_state='ready', updated_at=$2, row_version=row_version+1
+             WHERE attachment_id=$1 AND index_state='pending'",
+        )
+        .bind(id)
+        .bind(ctx.now)
         .execute(&mut **tx)
         .await
         .map_err(db)?;

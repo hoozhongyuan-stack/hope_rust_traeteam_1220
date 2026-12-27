@@ -4118,3 +4118,101 @@ async fn b5_s1_fix2_api_10_050_remind_reason_event_notify() {
 
     env.cleanup().await;
 }
+
+/// 回归观察项：wf_node.assignee_spec 为 NULL（历史夹具）不得导致 submit 500；
+/// 新建版本省略 assignees 时落库兜底为 {}，不得写入 NULL。
+#[tokio::test]
+async fn it_10_02_null_assignee_spec_submit_fallback_and_create_default() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 1, false).await;
+
+    // 新建版本节点省略 assignees：start/end 兜底为 {}
+    let tpl = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        "/api/v1/staff/workflow-templates",
+        Some(json!({
+            "code": format!("TNULL-{}", env.suffix),
+            "name": "空经办配置兜底",
+            "resource": "ct_version",
+            "action": "sm0303-1-a03",
+            "owner_id": actors.designer.employee_id
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(tpl.status, 200, "{}", tpl.body);
+    let tid = Uuid::parse_str(tpl.data()["template_id"].as_str().unwrap()).unwrap();
+    let ver = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(json!({
+            "priority": 20,
+            "criteria": {},
+            "form_spec": {},
+            "nodes": [
+                {"code": "start", "kind": "start"},
+                {"code": "approve", "kind": "approve", "mode": "all", "assignees": {"employee_ids": [actors.approvers[0].employee_id.to_string()]}},
+                {"code": "end", "kind": "end"}
+            ],
+            "edges": [
+                {"from": "start", "to": "approve", "priority": 1, "is_default": true},
+                {"from": "approve", "to": "end", "priority": 1, "is_default": true}
+            ],
+            "starts_at": "2026-01-01T00:00:00Z",
+            "ends_at": null
+        })),
+        Some(1),
+    )
+    .await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    let vid_default: Uuid = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
+    let null_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wf_node WHERE version_id = $1 AND assignee_spec IS NULL",
+    )
+    .bind(vid_default)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(null_count, 0, "省略 assignees 应兜底为 {{}} 而非 NULL");
+
+    // 发布流程后模拟历史 NULL：submit 不 500，按无可用审批人挂起
+    let (_, vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "all",
+        10,
+        false,
+    )
+    .await;
+    let (_, ct_version_id) = seed_contract_version(&env, "100.00", "review").await;
+    sqlx::query(
+        "UPDATE wf_node SET assignee_spec = NULL WHERE version_id = $1 AND kind = 'approve'",
+    )
+    .bind(vid)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let sub = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        ct_version_id,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(
+        sub.status, 200,
+        "NULL assignee_spec submit 不得 500: {}",
+        sub.body
+    );
+    assert_eq!(sub.data()["state"], "paused");
+
+    env.cleanup().await;
+}

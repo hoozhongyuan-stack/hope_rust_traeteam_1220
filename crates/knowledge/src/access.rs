@@ -147,6 +147,12 @@ pub struct ScopeFilter {
     pub module: Option<String>,
 }
 
+fn policy_row_matches_desired(row_actions: &Value, desired: &[&str]) -> bool {
+    desired
+        .iter()
+        .any(|action| actions_match(row_actions, action))
+}
+
 /// 策略判定：任一匹配 deny 优先拒绝；否则任一匹配 allow 放行；无匹配规则返回 None。
 pub async fn policy_decision(
     conn: &mut PgConnection,
@@ -155,6 +161,19 @@ pub async fn policy_decision(
     folder_id: Option<Uuid>,
     entry_id: Uuid,
     action: &str,
+    now: DateTime<Utc>,
+) -> AppResult<Option<bool>> {
+    policy_decision_actions(conn, m, space_id, folder_id, entry_id, &[action], now).await
+}
+
+/// 多个动作按“任一命中即视为匹配该行”，仍保持显式 deny 优先。
+pub async fn policy_decision_actions(
+    conn: &mut PgConnection,
+    m: &Membership,
+    space_id: Uuid,
+    folder_id: Option<Uuid>,
+    entry_id: Uuid,
+    desired: &[&str],
     now: DateTime<Utc>,
 ) -> AppResult<Option<bool>> {
     type PolicyRowTuple = (Option<Uuid>, Option<Uuid>, String, Uuid, Value, String);
@@ -188,7 +207,51 @@ pub async fn policy_decision(
         if !m.subject_matches(&kind, subject_id) {
             continue;
         }
-        if !actions_match(&actions, action) {
+        if !policy_row_matches_desired(&actions, desired) {
+            continue;
+        }
+        matched_any = true;
+        if effect == "deny" {
+            return Ok(Some(false));
+        }
+        if effect == "allow" {
+            allowed = true;
+        }
+    }
+    if matched_any {
+        Ok(Some(allowed))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 空间级策略（`folder_id` 与 `entry_id` 均为空）的多动作判定；显式 deny 优先。
+pub async fn space_policy_decision(
+    conn: &mut PgConnection,
+    m: &Membership,
+    space_id: Uuid,
+    desired: &[&str],
+    now: DateTime<Utc>,
+) -> AppResult<Option<bool>> {
+    type SpacePolicyRow = (String, Uuid, Value, String);
+    let rows: Vec<SpacePolicyRow> = sqlx::query_as(
+        "SELECT subject_kind, subject_id, actions, effect
+         FROM kb_access
+         WHERE space_id = $1 AND entry_id IS NULL AND folder_id IS NULL
+           AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)",
+    )
+    .bind(space_id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut allowed = false;
+    let mut matched_any = false;
+    for (kind, subject_id, actions, effect) in rows {
+        if !m.subject_matches(&kind, subject_id) {
+            continue;
+        }
+        if !policy_row_matches_desired(&actions, desired) {
             continue;
         }
         matched_any = true;

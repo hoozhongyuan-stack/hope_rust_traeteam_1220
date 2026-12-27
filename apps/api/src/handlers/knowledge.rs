@@ -1524,12 +1524,13 @@ pub async fn public_attachment(
         .parse::<axum::http::HeaderValue>()
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let disposition = format!("attachment; filename*=UTF-8''{}", rfc5987(&att.file_name));
+    let actual_len = att.content.len();
     let mut resp = (StatusCode::OK, att.content).into_response();
     resp.headers_mut().insert(header::CONTENT_TYPE, media);
     if let Ok(v) = HeaderValue::from_str(&disposition) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&att.byte_size.to_string()) {
+    if let Ok(v) = HeaderValue::from_str(&actual_len.to_string()) {
         resp.headers_mut().insert(header::CONTENT_LENGTH, v);
     }
     resp.headers_mut().insert(
