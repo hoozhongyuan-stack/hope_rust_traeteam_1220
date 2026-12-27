@@ -1821,3 +1821,68 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **OBS-24-03（已知边界，非阻断）**：087 响应不附 `field_modes` 元数据，前端以「键省略 / 首字符+`***` 形态 / 全文」判定并保守把任何 `***` 结尾值视为非原文；与 D-025 边界说明一致，独立探针已验证 API 不会将掩码值当原文返回。
 - **未测项**：未做性能/负载压测、生产部署/高可用/备份恢复演练（按要求不在本轮范围）；未独立执行 04 的 Chrome 端到端截图走查（其证据仅作参考，不作为放行依据；本轮以真实 API 黑盒、真实 Nuxt 生产 SSR/BFF、Node 单测与源码核对覆盖 UI-06-09/10 关键行为）；未真实接入 OSS 对象存储（S3 无附件/文件链路）；037 显式传入 `approval_id` 的审批绑定消费由既有 `b4_s3_integration` 覆盖，未另做独立黑盒反例。
 - **状态**：按指令将 `docs/PROGRESS.md` B4-S3 后端与前端两行转「已验收」（验收人 05，验收日期 2026-12-26，依据本节 §24），并同步批次「财务与激励」摘要；未合并 main、未打 tag、未部署。证据归档 `/home/trae/b4-s3-verify-evidence/`。
+
+
+## 25 B5 S1 模块 10 审批中心前后端独立验收（不通过：5 阻断，退回 03/04 整改）
+
+- **验收对象**：`b5/frontend` 提交 `1e21f91cf0e23992446ab5c2e5ccbd0f84c241db`（含普通合并的 `b5/backend` 提交 `fa77e36c624b4ee5ee7c8361e1383d10c0d7d46f`）。范围 `docs/PRODUCT.md` §12 模块 10（UI-10-01～08 共 8 页、API-10-001～052 正式 52 项 + 补口 053～056、8 组状态机）与 `docs/TECH.md` §21；13 份 V1.0 正式需求 `SHA256SUMS.txt` 13/13 通过。验收方式：独立隔离 PostgreSQL 18 空库迁移与回退、迁移/运行账号分离、独立编译启动 `hope-api`、独立 Python HTTP+SQL 黑盒探针（不使用 04 的 E2E/测试证据，不修改被测实现）；未合并 main、未打 tag、未部署。
+- **验收人/日期**：05 独立质量与安全，2026-12-27（北京时间）。
+
+### 25.1 结论
+
+**不通过，5 项阻断（Q-01～Q-05），B5-S1 后端与前端两行不转「已验收」，退回 03/04 整改。** 独立探针 **132 项断言，127 通过、5 失败**；失败项归并为 5 个阻断（3 个接口行为/契约阻断 + 2 个 020 恢复前置/入参阻断）。已独立确认通过的关键点：
+
+1. **`If-Match` 与真实条件更新**：对 19 个写接口逐一实测，缺头 **19/19 返回 428**、非法头 `abc` **19/19 返回 422**；002 过期版本 412 且 `details.current_row_version=1`；017/018 过期 412 时数据库状态保持原值；002 旧版本 412、当前版本 200；015/016 旧版本 412、当前版本 200；007 过期 412 且任务保持 `pending`；012/050/055 过期均 412；并发同一任务 `decide` 恰 1 个 200、另 1 个 409/412，仅 1 条 `sm1006-1-a06` 动作、原单只锁定一次。
+2. **044 与对象隔离**：审批人读取本人待办 044 返回 200 且含 `instance_id`/`state=pending`；无关用户读任务 403/404、非申请人读实例 404 `10_041_HIDDEN`；非归属人办理任务 403 且任务不变；010/053/055 越权均 403/404；056 非申请人按原单查询 404。**但同实例另一审批人读取非本人任务详情返回 200，见 Q-01。**
+3. **`/records/*` 状态码**：14 个资源 × 3 角色（wfadmin/approver1/applicant2）× 列表/详情共 **84 次真实请求全部仅返回 200/403/404，无 500**；无权限列表 403 `FORBIDDEN`、有权限不存在对象 404 HIDDEN；非相关人按 `instance_id` 查 `wf-action` 返回空列表不泄露，申请人可读本实例动作历史。
+4. **012 核实与 013 重试**：非 `unknown` 执行项（success/failed）再核实 422 `10_012_STATE`；不存在证据 UUID 409 `10_012_PROOF_CONFLICT`、非 UUID 证据 400 BAD_REQUEST、`isolated` 非 ready 凭据 409、伪造 `business_ref` 409、原单被其他审批锁定 409、超长 `business_ref` 422，全部非 500 且失败不推进 `row_version`；真实核实器在 Applied+ready 时落 `success`/`sm1014-1-a04`/`row_version=2` 并回填 canonical `business_ref=ct_version:<id>`（049 重读一致），NotApplied 时落 `failed`/`sm1014-1-a06` 且不伪造 `business_ref`；013 对 `unknown` 422 `10_013_RESULT_UNKNOWN`、对已 success 422 `10_013_STATE`、原授权版本变化 409 `10_013_SOURCE_STALE`、恢复源版本后重试成功且 `attempts=2`；049 非宽视图隐藏内部 `last_error`。
+5. **018 paused→disabled 与 019**：发布态 018 走 `sm1002-1-a03`；017 暂停返回 `paused`/`a02`/`row_version=3`；018 对 `paused` 使用固定尾码 `sm1002-1-a03` 请求返回 200 且 `action_code=sm1002-1-a04`、`state=disabled`、`row_version=4`；`disabled` 调 019 返回 422 `10_019_STATE`；019 在 `paused` 上恢复为 `published`/`a05`/`row_version=4`。
+6. **002 `name`/`field_modes` 往返与发布前置**：002 保存节点 `name` 与 `field_modes` 后 051 编辑器回读完全一致（`{"fixed_amount":"masked","parties":"hidden"}`）；`field_modes` 未声明字段、非法模式、节点名超长均 422；仅 start/end 草稿可保存 200，003 模拟 `passed=false` 且 issues 含「审批节点」，004 发布返回 422 `10_004_GRAPH_INVALID`（强制至少 1 个 approve 节点）。
+7. **050 冷却**：首次催办 200 带 `retry_at`；冷却内再次催办返回 **429 `10_050_REMIND_LIMIT`**，响应头 `Retry-After`（1..1800 且实测 ≥1700s）与 `details.retry_after_secs` 一致且含 `retry_at`；过期 `If-Match` 优先于冷却返回 412；已通过实例返回 422 `10_050_STATE`。**但请求字段与事件/通知契约不符，见 Q-04/Q-05。**
+8. **`sequential` 逐个激活**：初始仅 approver1 有 1 条 pending，approver2/03 的 014 列表为 0 且不报 409；approver1 同意后仅 approver2 出现 1 条；approver2 同意后仅 approver3 出现 1 条；approver3 终批后实例 `approved`、原单 `ct_version` 锁定 `approval_id=实例`、生成 success 执行项并回填 `ct_version:<id>`。
+9. **052 游标**：对 applicant 全部实例（含 SQL 制造的 `created_at` 两两相同 tie）按 `limit=2` 完整遍历，`seen == 全部实例`、无重复无遗漏、不含 applicant2 实例、顺序严格 `created_at DESC,id DESC`；非法游标 400 `10_052_CURSOR`、未知筛选参数与 `limit=0` 均 422 `10_052_FILTER`。
+10. **幂等、并发与日志**：006 同幂等键重复提交返回同一 `instance_id` 且只建 1 实例、同键异参 409 `KEY_CONFLICT`、新键在途重复 409 `10_006_APPROVAL_DUP`；并发同幂等键提交均 200 且同一实例、仅 1 条实例；并发办理同一任务恰 1 个成功；日志不含明文口令/`hope_session=`/`Bearer `/`Authorization`、无堆栈/SQL 泄漏，含 `request_id`/`method`/`path`/`status`/`duration`，`sys_audit` 已记录 wf 审计事件。
+11. **前端门禁**：`apps/admin-web` `vue-tsc --noEmit` 0 错误；`vitest run` **47 个测试文件 429 项全部通过**（138 个 suite）；全局覆盖率 lines **99.57%** / branches **91.94%** / functions **99.62%** / statements **99.57%**；`pnpm build` 成功 14.23s；`workflowRoutes.ts` 注册 UI-10-01～08 共 8 个页面路由且对应视图文件齐全。
+
+### 25.2 独立环境与门禁实测
+
+- **环境**：Rust stable `rustc 1.100.1 (20ddd0171 2026-11-25)` / cargo 1.100.1（`RUSTUP_TOOLCHAIN=stable`，C 链接器经 `/home/trae/cc` 包装器可用）；Node `v24.24.0`、pnpm `10.12.4`；PostgreSQL 18（`/home/trae/pg/usr/lib/postgresql/18/bin`，本机新集群 `127.0.0.1:55493`，独立角色 `hope_migrator`/`hope_runtime`，空库 `hope_qa` 与回退演练库 `hope_rb_qa`）。
+- **服务与夹具**：`target/debug/hope-api` 以运行账号 `hope_runtime` 启动于 `127.0.0.1:18089`，日志 `/home/trae/b5-s1-verify-evidence/api.log`；体系/账号/角色绑定、合成 `crm_customer`/`ct_contract`/`ct_version`、`sys_file(ready|isolated)`、`unknown` 执行项与作废原单等负向前置由 SQL 写入独立 QA 库并在探针中明示；所有审批主链路（建模板/版本/模拟/发布/提交/办理/条件更新/催办/核实/委托/抄送/游标/并发）均走真实 HTTP API。
+- **本地门禁（全部通过）**：
+  - `python3 scripts/ci/check_docs.py` 通过；`docs/requirements` `sha256sum -c SHA256SUMS.txt` 13/13 OK。
+  - `cargo fmt --all -- --check` rc=0；`cargo clippy --workspace --all-targets --all-features -- -D warnings` rc=0；`cargo build --workspace --all-targets` rc=0；`cargo test --workspace` **34 个测试目标 121 项全过（0 失败）**，其中 `b5_s1_workflow_integration` 9 项通过。
+  - `apps/admin-web`：`pnpm install --frozen-lockfile`（离线 store）成功、`pnpm typecheck` 0 错误、`vitest` 47 文件/429 用例全过、`pnpm build` 成功；覆盖率汇总见 §25.1 第 11 项。
+- **迁移与账号分离**：空库 `hope_qa` 迁移成功且再次 `migrate` 幂等，共 **26** 条迁移（含 5 条 B5 迁移）；`hope_rb_qa` 空库迁移后执行 `scripts/db/b5_s0_rollback.sql`：表 **219→168→219**、B5 角色 **19→0→19**、规则 **1543→1004→1543**、B5 迁移记录 **5→0→5**，索引 `uq_wf_instance_04` 删除/重建且 `wf_instance` 的 `version_id/dept_id/prior_id/ended_at` 4 列保留，回退后重放 `migrate` 恢复一致；`check-separation` 输出 `migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0`/`account separation ok`；运行账号 `CREATE TABLE` 被拒（`permission denied for schema public`），业务表 `SELECT` 正常。
+- **独立探针**：Python 探针 `/home/trae/b5-s1-verify-evidence/probe.py` 覆盖 S1 If-Match/模板/状态机、S1O 主管权限观测、S2 044/records/隔离、S3 串签、S4 游标、S5 催办、S6 核实/重试、S7 委托/抄送/撤回/补充、S8 恢复/终止、S9 并发/幂等、S10 日志/审计；结果 **132 项断言：127 通过，5 失败**，明细见 `probe-results.json`/`probe-final.log`。证据归档 `/home/trae/b5-s1-verify-evidence/`（`probe.py`、`probe-results.json`、`probe-final.log`、`api.log`、`cargo-test.log`、`vitest.json`、`vitest-run.log`、`admin-web-typecheck-build.log`、`gate-docs-migration.log`）。
+
+### 25.3 阻断项清单（退回 03/04 修复）
+
+- **Q-01【阻断｜03 后端｜对象级越权】API-10-044 任务详情同实例非本人任务可读（`GET /staff/records/wf-task/{id}`）**
+  - **复现**：会签（all）节点配置 approver1、approver2；applicant 提交生成同实例 2 个 pending 任务 t1（`assignee_id=principal_id=approver1`）、t2（approver2）；用 approver2 令牌请求 `/api/v1/staff/records/wf-task/{t1.id}`，实测 **HTTP 200**，返回 t1 详情（`assignee_id=approver1`、`state=pending` 等）；同角色 014 列表仅显示 t2，不显示 t1。
+  - **期望**：按 [docs/PRODUCT.md](PRODUCT.md) §12.4.2（`wf-task` 非管理员强制 `assignee_id == principal.employee_id OR principal_id == principal.employee_id`（或有效受托范围））与 §12.5.2 UI-10-05，非本人且非委托人应返回 **404 `10_044_HIDDEN`**，不得读取他人任务详情。
+  - **定位**：`crates/workflow/src/query.rs` `get_record` 第 590-609 行对带 `instance_id` 的资源（含 `wf_task`）仅判断「本实例存在任一 assignee 为本人任务」即放行，应为任务行级本人/受托判断；列表 `scope_clause` 已按行级正确限制，详情与列表口径不一致。
+- **Q-02【阻断｜03 后端｜恢复前置缺失】API-10-020 对已作废原单的 paused 实例仍恢复成功（B5M10-30）**
+  - **复现**：发布模板→applicant 提交或单实例 `processing`→管理员 017 暂停版本使实例 `paused`；SQL 将 `ct_version.state='void'` 且 `row_version=row_version+1` 模拟原单作废；supervisor 以当前 `If-Match` 调 `POST /staff/actions/wf-instance/{id}/sm1006-1-a05`，实测 **HTTP 200 `action_code=sm1006-1-a05`、`state=processing`**；实例未保持 `paused`。
+  - **期望**：按 [docs/PRODUCT.md](PRODUCT.md) §12.5.2 UI-10-04/020 与验收场景 `B5M10-30`，服务端须重验原单存在且有效/版本兼容，不满足返回 **409 `10_020_GUARD`**（或按合同 422 状态错误），实例保持 `paused`。
+  - **定位**：`crates/workflow/src/service.rs` `resume_instance`（第 2909 行起）仅做 `paused` 状态、挂起原因与审批人可用性检查，未调用原单/绑定快照重验。
+- **Q-03【阻断｜03 后端 + 04 前端适配｜入参校验缺失】API-10-020 缺少必填 `reason` 仍恢复成功**
+  - **复现**：对合法 `paused` 实例不带请求体调用 020（`If-Match` 当前版本），实测 **HTTP 200** 恢复为 `processing`，响应 `action_code=sm1006-1-a05`；handler 无 `ApiJson` 提取器，`reason`/`evidence_ids` 被整体忽略。
+  - **期望**：按 [docs/PRODUCT.md](PRODUCT.md) §12.5.2（020 入参 `reason: 字符串≤500*` 必填、`evidence_ids: UUID[]`）与正式 API-10-020，缺 `reason` 应返回 400/422 拒绝恢复，并按规定写入失败审计；合法请求须落审计与证据校验。前端 020 调用需同步发送 `reason`。
+- **Q-04【阻断｜03 后端 + 04 前端适配｜接口字段契约不符】API-10-050 催办不接受契约字段 `reason`**
+  - **复现**：对含 pending 待办的 `processing` 实例以当前 `If-Match` POST `{"reason":"按合同字段催办"}`，实测 **HTTP 400 `BAD_REQUEST`**，消息 `unknown field reason, expected message`；改用 `{"message":"..."}` 或 `{}` 才返回 200。前端 `apiWorkflow.ts` 实际发送 `message`。
+  - **期望**：按 [docs/PRODUCT.md](PRODUCT.md) §12.5.2 API-10-050 与正式 API-10-050，Body 字段为 `reason`（选填，≤300），应接受 `{"reason":"..."}` 返回 200 并落对应字段；如确认改名须走文档变更评审而非仅前端适配。定位：`crates/workflow/src/service.rs` 第 199 行 `RemindReq { message }`（`deny_unknown_fields`）、`apps/api/src/handlers/workflow.rs` 第 1033 行。
+- **Q-05【阻断｜03 后端｜事件/通知契约缺失】API-10-050 催办未写入 `sys_event` 与站内通知**
+  - **复现**：成功催办 200 后查询当前步骤 `SELECT count(*) FROM sys_event WHERE event_code='wf.approval.remind' AND object_id='<当前 wf_step.id>'`，实测催办前后均为 **0**；代码仅写入 `wf_action` 与 `sys_audit`，无站内通知。探针实测 `before=0, after=0`（step_id `01a2b63b-a6a4-7daf-ac18-a214e58b8830`）。
+  - **期望**：按 [docs/PRODUCT.md](PRODUCT.md) §12.5.2 API-10-050 约定，催办须写入一条 `sys_event`（`event_code='wf.approval.remind'`、`object_type='wf_step'`、`object_id=当前步骤 id`、`source_revision=当前步骤 round_no`、`snapshot={instance_id,pending_task_count}`），并生成站内通知投递给全部 pending 待办处理人；冷却判定应以该契约事件为源。定位：`crates/workflow/src/service.rs` `remind`（第 3251 行起）无 `sys_event`/通知写入。
+
+### 25.4 `wf_supervisor` 权限判定与观察项
+
+- **OBS-25-01（非阻断｜属最小权限设计，建议后续确认操作可达性）**：经独立库查询与 HTTP 实测，种子 `wf_supervisor` 确有 `015～019`（模板停用/恢复、版本暂停/停用/恢复）与 `020/021/027/041`；对 `wf-instance` 详情（041）实测 **200**，对 `records/wf-template`、`records/wf-version` 的列表与详情（022/023/036/037）实测 **403 `FORBIDDEN`**（04 备注中「无 036/037/041」的 041 部分与实测不符，041 已授予）。主管仍可先以错误 `If-Match` 触发真实 412 取 `details.current_row_version=3`，再重试 018 成功（200 `state=disabled`、`action_code=sm1002-1-a04`），015 停用/016 恢复均 200；`wf_supervisor` 模板操作在 `docs/PRODUCT.md` §12.4.2 仅为建议岗位角色模板，未明确要求模板/版本只读权限，且未授予宽读不构成越权或安全放宽。**判定：属最小权限预期内的设计，记为观察项，不列阻断、不改权限**；建议 02/03 后续确认流程主管在 UI-10-01 是否需要 022/023/036/037 只读以便选择对象（当前页面列表会 403，只能凭 ID + 412 兜底操作）。
+- **OBS-25-02（非阻断｜时间精度展示）**：055 重复标记已读时数据库 `read_at` 保持不变（`14:41:34.330253+08` 前后一致），但首次响应返回纳秒精度 `...330253008Z`、重复响应返回入库微秒精度 `...330253Z`，仅为响应序列化精度差异，不构成覆盖或越权。
+- **OBS-25-03（非阻断｜范围说明）**：`wf_*` 表无站点/签约主体维度的字段，本轮对象隔离按申请人、任务办理人、委托受托人、抄送收件人与角色/员工归属验证；未发现跨站点/跨主体入口。012 因 `B5-BLK-02` 附件上传基座未批，按页面提示口径以 SQL 预置 `sys_file` ready/isolated 行验证真实核实器与拒绝路径。
+
+### 25.5 未覆盖项、CI 与状态
+
+- **未覆盖/未做项**：未独立运行 Chrome 端到端浏览器走查（前端以路由/视图静态核对、`vue-tsc`、429 项官测与生产构建覆盖，04 的截图不作为放行依据）；未真实接入外部执行器/Worker 轮询与 013 多实例并发重试端到端；未做性能压测（`B5-BLK-04` 负载基线与环境未批）；未对 56 个 API × 全部角色/筛选组合穷举（重点写接口 If-Match 19 项矩阵、14 资源 × 3 角色 records 矩阵、8 组状态机关键边与 52/53/54/55/56 主链路已测）；9 项冒烟/401 异常边界、登录/会话、其他模块回归不在本轮范围。
+- **CI**：远端 GitHub Actions run `52068658982`（`https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/52068658982`）终态 **success / completed**，`headSha=1e21f91cf0e23992446ab5c2e5ccbd0f84c241db`、`headBranch=b5/frontend`，4 个 job（文档检查、Rust、Node、B5 等等）均 success；本地独立门禁结果与其一致（见 §25.2）。
+- **状态**：按指令只修改 `docs/PROGRESS.md` B5-S1 后端与前端两行，状态由「待验收」改为「阻断（05 验收不通过）」并按 `check_docs.py` 允许状态列值列 Q-01～Q-05 与 §25 引用；**不转「已验收」**，退回 03/04 修复后由 05 复验。本轮未修改任何被测实现、未合并 main、未打 tag、未部署。证据归档 `/home/trae/b5-s1-verify-evidence/`。
