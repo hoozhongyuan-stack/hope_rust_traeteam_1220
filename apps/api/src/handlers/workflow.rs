@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -18,7 +19,9 @@ use uuid::Uuid;
 
 use crate::error::{ApiErr, ApiOk, ApiResult, map_err};
 use crate::extract::{ApiJson, Auth, RequestCtx};
-use crate::handlers::{WriteStart, authorize_target, finish_write_snapshot, if_match, start_write};
+use crate::handlers::{
+    WriteStart, authorize_target, finish_write_snapshot, if_match, record_rejection, start_write,
+};
 use crate::state::AppState;
 use crate::svc_try;
 
@@ -921,13 +924,28 @@ pub async fn transition_version(
     Ok(ApiOk::new(&req_id, data))
 }
 
-/// API-10-020 恢复挂起实例
+/// 解析 020 必填 Body：空体、非法 JSON 或缺 reason 均按 422 INVALID_FIELD 拒绝。
+fn parse_reason_body(bytes: &[u8]) -> Result<ReasonReq, ApiError> {
+    if bytes.is_empty() {
+        return Err(ApiError::invalid_field("reason", "办理原因必填"));
+    }
+    let req: ReasonReq = serde_json::from_slice(bytes).map_err(|e| {
+        ApiError::invalid_field("reason", format!("办理原因必填且请求体须合法: {e}"))
+    })?;
+    if req.reason.trim().is_empty() {
+        return Err(ApiError::invalid_field("reason", "办理原因必填"));
+    }
+    Ok(req)
+}
+
+/// API-10-020 恢复挂起实例（reason 必填 ≤500，缺失/非法拒绝并落拒绝审计）
 pub async fn resume_instance(
     State(state): State<AppState>,
     ctx: RequestCtx,
     headers: HeaderMap,
     Auth(principal): Auth,
     Path(id): Path<Uuid>,
+    raw_body: Bytes,
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let expected = require_if_match(&headers)?;
@@ -942,8 +960,23 @@ pub async fn resume_instance(
     )
     .await?;
     let action = "wf_instance.sm1006-1-a05";
-    let payload = json!({});
-    let mut tx = match start_write(&state, &principal, action, &headers, &payload)
+    let body: ReasonReq = match parse_reason_body(&raw_body) {
+        Ok(b) => b,
+        Err(e) => {
+            record_rejection(
+                &state,
+                &req_id,
+                &principal,
+                action,
+                "wf_instance",
+                Some(id),
+                &e,
+            )
+            .await;
+            return Err(map_err(&req_id, e));
+        }
+    };
+    let mut tx = match start_write(&state, &principal, action, &headers, &body)
         .await
         .map_err(|e| map_err(&req_id, e))?
     {
@@ -959,7 +992,7 @@ pub async fn resume_instance(
         action,
         "wf_instance",
         Some(id),
-        service::resume_instance(&mut tx, &wctx, id, expected).await
+        service::resume_instance(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,

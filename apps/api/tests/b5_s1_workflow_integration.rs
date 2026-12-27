@@ -2122,7 +2122,7 @@ async fn it_10_04_delegation_cc_pause_execution_and_selfreview_pause() {
         &actors.admin.token,
         Method::POST,
         &format!("/api/v1/staff/actions/wf-instance/{inst6}/sm1006-1-a05"),
-        Some(json!({})),
+        Some(json!({"reason": "问题已消除恢复"})),
         Some(inst6_rv2),
     )
     .await;
@@ -2191,7 +2191,7 @@ async fn it_10_04_delegation_cc_pause_execution_and_selfreview_pause() {
         &actors.admin.token,
         Method::POST,
         &format!("/api/v1/staff/actions/wf-instance/{inst7}/sm1006-1-a05"),
-        Some(json!({})),
+        Some(json!({"reason": "尝试恢复"})),
         Some(inst7_rv),
     )
     .await;
@@ -2586,7 +2586,7 @@ async fn b5_s1_fix_if_match_task_instance_delegation_cc() {
         &actors.admin.token,
         Method::POST,
         &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a05"),
-        Some(json!({})),
+        Some(json!({"reason": "恢复"})),
         Some(999),
     )
     .await;
@@ -2596,7 +2596,7 @@ async fn b5_s1_fix_if_match_task_instance_delegation_cc() {
         &actors.admin.token,
         Method::POST,
         &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a05"),
-        Some(json!({})),
+        Some(json!({"reason": "恢复"})),
         Some(inst2_rv2),
     )
     .await;
@@ -2807,7 +2807,24 @@ async fn b5_s1_fix_task_visibility_records_authz_and_052_cursor() {
     .await;
     assert_eq!(outsider_detail.status, 404, "{}", outsider_detail.body);
     assert_eq!(outsider_detail.body["code"], "10_044_HIDDEN");
-    assert_eq!(other_detail.status, 200, "{}", other_detail.body);
+    // Q-01：同实例非本人任务按任务行级隔离，不再按实例级放大
+    assert_eq!(other_detail.status, 404, "{}", other_detail.body);
+    assert_eq!(other_detail.body["code"], "10_044_HIDDEN");
+    // 具 041 宽权限的流程主管仍可读取任务详情
+    let supervisor_detail = call(
+        &env,
+        &supervisor.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-task/{t0}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(supervisor_detail.status, 200, "{}", supervisor_detail.body);
+    assert_eq!(
+        supervisor_detail.data()["instance_id"].as_str().unwrap(),
+        inst.to_string()
+    );
     // 列表按 instance_id 过滤（wf_task 无该列）
     let list_task = call(
         &env,
@@ -3594,7 +3611,7 @@ async fn b5_s1_fix_018_node_fields_publish_and_sequential_remind() {
     assert_eq!(rem2.status, 429, "{}", rem2.body);
     assert_eq!(rem2.body["code"], "10_050_REMIND_LIMIT");
     assert!(rem2.headers.get("retry-after").is_some());
-    sqlx::query("UPDATE wf_action SET happened_at = $2 - interval '31 minutes' WHERE instance_id = $1 AND action = 'remind'")
+    sqlx::query("UPDATE sys_event SET occurred_at = $2 - interval '31 minutes' WHERE event_code = 'wf.approval.remind' AND object_type = 'wf_step' AND object_id IN (SELECT id FROM wf_step WHERE instance_id = $1)")
         .bind(inst_rem)
         .bind(env.now)
         .execute(&env.pool)
@@ -3605,11 +3622,499 @@ async fn b5_s1_fix_018_node_fields_publish_and_sequential_remind() {
         &actors.applicant.token,
         Method::POST,
         &format!("/api/v1/staff/approvals/{inst_rem}/reminders"),
-        Some(json!({"message": "冷却后催办"})),
+        Some(json!({"reason": "冷却后催办"})),
         Some(2),
     )
     .await;
     assert_eq!(rem3.status, 200, "{}", rem3.body);
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix2_api_10_020_resume_guard_and_reason_required() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let (_, vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "all",
+        61,
+        false,
+    )
+    .await;
+    let (_, version_id) = seed_contract_version(&env, "100.00", "review").await;
+    let sub = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    let inst = Uuid::parse_str(sub.data()["instance_id"].as_str().unwrap()).unwrap();
+    // 版本紧急暂停使实例进入 paused
+    let ver_rv: i64 = sqlx::query_scalar("SELECT row_version FROM wf_version WHERE id = $1")
+        .bind(vid)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let pause = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
+        Some(json!({})),
+        Some(ver_rv),
+    )
+    .await;
+    assert_eq!(pause.status, 200, "{}", pause.body);
+    let inst_rv: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // Q-02：原单 ct_version.state='void' 时恢复必须 409 10_020_GUARD 并保持 paused
+    sqlx::query("UPDATE ct_version SET state = 'void' WHERE id = $1")
+        .bind(version_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let actions_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wf_action WHERE instance_id = $1")
+            .bind(inst)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let deny_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'wf_instance.sm1006-1-a05' AND object_type = 'wf_instance' AND object_id = $1 AND result = 'deny'",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let guard = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst}/sm1006-1-a05"),
+        Some(json!({"reason": "问题已消除申请恢复"})),
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(guard.status, 409, "{}", guard.body);
+    assert_eq!(guard.body["code"], "10_020_GUARD");
+    let (state_after, rv_after): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_instance WHERE id = $1")
+            .bind(inst)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(state_after, "paused", "原单失效恢复失败后必须保持 paused");
+    assert_eq!(rv_after, inst_rv);
+    let open_pause: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wf_pause WHERE instance_id = $1 AND ends_at IS NULL",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(open_pause, 1, "挂起时段不得被提前结束");
+    let actions_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wf_action WHERE instance_id = $1")
+            .bind(inst)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(actions_after, actions_before, "守卫拒绝不得写入办理动作");
+    let (deny_result, deny_reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT result, reason FROM sys_audit WHERE action = 'wf_instance.sm1006-1-a05' AND object_type = 'wf_instance' AND object_id = $1 AND result = 'deny' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(deny_result, "deny");
+    assert!(deny_reason.unwrap_or_default().contains("10_020_GUARD"));
+    let deny_after_guard: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'wf_instance.sm1006-1-a05' AND object_type = 'wf_instance' AND object_id = $1 AND result = 'deny'",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(deny_after_guard, deny_before + 1);
+
+    // 恢复原单有效状态，验证 Q-03：无 Body、缺 reason、空白 reason 均 422 拒绝并落拒绝审计
+    sqlx::query("UPDATE ct_version SET state = 'review' WHERE id = $1")
+        .bind(version_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let mut expected_deny = deny_after_guard;
+    let no_body = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst}/sm1006-1-a05"),
+        None,
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(no_body.status, 422, "{}", no_body.body);
+    assert_eq!(no_body.body["code"], "INVALID_FIELD");
+    expected_deny += 1;
+    let missing_reason = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst}/sm1006-1-a05"),
+        Some(json!({})),
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(missing_reason.status, 422, "{}", missing_reason.body);
+    assert_eq!(missing_reason.body["code"], "INVALID_FIELD");
+    expected_deny += 1;
+    let blank_reason = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst}/sm1006-1-a05"),
+        Some(json!({"reason": "   "})),
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(blank_reason.status, 422, "{}", blank_reason.body);
+    assert_eq!(blank_reason.body["code"], "INVALID_FIELD");
+    expected_deny += 1;
+    let deny_now: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_audit WHERE action = 'wf_instance.sm1006-1-a05' AND object_type = 'wf_instance' AND object_id = $1 AND result = 'deny'",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        deny_now, expected_deny,
+        "每次缺 Body/缺 reason 拒绝须落审计"
+    );
+    let (latest_reason, latest_changes): (Option<String>, Option<Value>) = sqlx::query_as(
+        "SELECT reason, changes FROM sys_audit WHERE action = 'wf_instance.sm1006-1-a05' AND object_type = 'wf_instance' AND object_id = $1 AND result = 'deny' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(latest_reason.unwrap_or_default().contains("INVALID_FIELD"));
+    assert_eq!(latest_changes.unwrap()["code"], "INVALID_FIELD");
+    let still_paused: String = sqlx::query_scalar("SELECT state FROM wf_instance WHERE id = $1")
+        .bind(inst)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(still_paused, "paused");
+
+    // 合法 reason 恢复成功，并写入办理动作与成功审计
+    let ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst}/sm1006-1-a05"),
+        Some(json!({"reason": "问题已消除，恢复办理"})),
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.data()["state"], "processing");
+    assert_eq!(ok.data()["action_code"], "sm1006-1-a05");
+    let opinion: Option<String> = sqlx::query_scalar(
+        "SELECT opinion FROM wf_action WHERE instance_id = $1 AND action = 'sm1006-1-a05' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(opinion.as_deref(), Some("问题已消除，恢复办理"));
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix2_api_10_050_remind_reason_event_notify() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let (_, _vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "all",
+        62,
+        false,
+    )
+    .await;
+    let (_, version_id) = seed_contract_version(&env, "100.00", "review").await;
+    let sub = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    let inst = Uuid::parse_str(sub.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (step_id, round_no): (Uuid, i32) = sqlx::query_as(
+        "SELECT s.id, s.round_no FROM wf_step s WHERE s.instance_id = $1 ORDER BY s.created_at DESC, s.id DESC LIMIT 1",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let inst_rv: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // Q-04：按正式契约传 reason 应受理（非 400 BAD_REQUEST）
+    let idem1 = key();
+    let first = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/approvals/{inst}/reminders"),
+    )
+    .bearer(Some(&actors.applicant.token))
+    .body(json!({"reason": "请尽快审批"}))
+    .idem_opt(Some(&idem1))
+    .if_match_opt(Some(inst_rv))
+    .send(&env.app)
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let event_id = Uuid::parse_str(first.data()["id"].as_str().unwrap()).unwrap();
+    assert_ne!(event_id, inst, "data.id 应为提醒事件而非实例");
+    assert_eq!(first.data()["reminded"], 2);
+    assert_eq!(first.data()["notified"], 2);
+    let accepted = DateTime::parse_from_rfc3339(first.data()["accepted_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let retry_at = DateTime::parse_from_rfc3339(first.data()["retry_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(accepted, env.now);
+    assert_eq!(retry_at, env.now + chrono::Duration::minutes(30));
+
+    // Q-05：sys_event(wf.approval.remind) 写入且字段符合 G10 契约
+    let (ev_id, ev_code, ev_obj_type, ev_obj_id, ev_rev, ev_occ, ev_req, ev_snap): (
+        Uuid,
+        String,
+        String,
+        Uuid,
+        i64,
+        DateTime<Utc>,
+        String,
+        Value,
+    ) = sqlx::query_as(
+        "SELECT id, event_code, object_type, object_id, source_revision, occurred_at, request_id, snapshot FROM sys_event WHERE event_code = 'wf.approval.remind' AND object_id = $1",
+    )
+    .bind(step_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(ev_id, event_id);
+    assert_eq!(ev_code, "wf.approval.remind");
+    assert_eq!(ev_obj_type, "wf_step");
+    assert_eq!(ev_obj_id, step_id);
+    assert_eq!(ev_rev, i64::from(round_no));
+    assert_eq!(ev_occ, env.now);
+    assert!(!ev_req.is_empty());
+    assert_eq!(ev_snap["instance_id"], json!(inst.to_string()));
+    assert_eq!(ev_snap["pending_task_count"], 2);
+    let event_key: String = sqlx::query_scalar("SELECT event_key FROM sys_event WHERE id = $1")
+        .bind(ev_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert!(event_key.starts_with("wf-remind:"), "{event_key}");
+
+    // Q-05：通知全部当前 pending 实际处理人（两位审批人各一条 open 待办）
+    let todo_node_key = format!("wf_remind:{event_id}");
+    let todos: Vec<(Uuid, i32, String, i32, String)> = sqlx::query_as(
+        "SELECT account_id, round_no, status, urgency, title FROM desk_todo WHERE object_type = 'wf_instance' AND object_id = $1 AND node_key = $2 ORDER BY account_id",
+    )
+    .bind(inst)
+    .bind(&todo_node_key)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(todos.len(), 2, "两位 pending 处理人均须收到站内通知");
+    let mut notified_accounts: Vec<Uuid> = todos.iter().map(|t| t.0).collect();
+    notified_accounts.sort();
+    let mut expect_accounts = vec![
+        actors.approvers[0].account_id,
+        actors.approvers[1].account_id,
+    ];
+    expect_accounts.sort();
+    assert_eq!(notified_accounts, expect_accounts);
+    for (_, todo_round, status, urgency, title) in &todos {
+        assert_eq!(*todo_round, round_no);
+        assert_eq!(status, "open");
+        assert_eq!(*urgency, 2);
+        assert!(title.contains("请尽快审批"), "{title}");
+    }
+
+    // 幂等重放：同 Idempotency-Key 同参数返回原事件，不重复写事件/通知
+    let replay = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/approvals/{inst}/reminders"),
+    )
+    .bearer(Some(&actors.applicant.token))
+    .body(json!({"reason": "请尽快审批"}))
+    .idem_opt(Some(&idem1))
+    .if_match_opt(Some(inst_rv))
+    .send(&env.app)
+    .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.data()["id"], json!(event_id.to_string()));
+    let ev_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_event WHERE event_code = 'wf.approval.remind' AND object_id = $1",
+    )
+    .bind(step_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(ev_count, 1, "幂等重放不得重复写事件");
+    let todo_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'wf_instance' AND object_id = $1 AND node_key = $2",
+    )
+    .bind(inst)
+    .bind(&todo_node_key)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(todo_count, 2, "幂等重放不得重复通知");
+
+    // 30 分钟冷却：冷却内再次催办 429 且不写事件/通知
+    let limited = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/reminders"),
+        Some(json!({"reason": "冷却内再次催办"})),
+        Some(inst_rv),
+    )
+    .await;
+    assert_eq!(limited.status, 429, "{}", limited.body);
+    assert_eq!(limited.body["code"], "10_050_REMIND_LIMIT");
+    assert_eq!(
+        limited
+            .headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1800")
+    );
+    let ev_count2: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_event WHERE event_code = 'wf.approval.remind' AND object_id = $1",
+    )
+    .bind(step_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(ev_count2, 1, "冷却拒绝不得写事件");
+    let todo_count2: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM desk_todo WHERE object_type = 'wf_instance' AND object_id = $1 AND node_key = $2",
+    )
+    .bind(inst)
+    .bind(&todo_node_key)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(todo_count2, 2, "冷却拒绝不得重复通知");
+
+    // 一名审批人已办后冷却到期再催：仅通知剩余 pending 处理人
+    let (t0, rv0) = task_for(&env, inst, actors.approvers[0].employee_id).await;
+    let d0 = decide(&env, &actors.approvers[0].token, t0, rv0, "approve", "同意").await;
+    assert_eq!(d0.status, 200, "{}", d0.body);
+    sqlx::query("UPDATE sys_event SET occurred_at = $2 - interval '31 minutes' WHERE id = $1")
+        .bind(event_id)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let inst_rv2: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let second = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/reminders"),
+        Some(json!({"reason": "剩余审批人请尽快处理"})),
+        Some(inst_rv2),
+    )
+    .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    let event2 = Uuid::parse_str(second.data()["id"].as_str().unwrap()).unwrap();
+    assert_ne!(event2, event_id);
+    assert_eq!(second.data()["reminded"], 1);
+    assert_eq!(second.data()["notified"], 1);
+    let todos2: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT account_id, status FROM desk_todo WHERE object_type = 'wf_instance' AND object_id = $1 AND node_key = $2",
+    )
+    .bind(inst)
+    .bind(format!("wf_remind:{event2}"))
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        todos2.len(),
+        1,
+        "仅通知当前 pending 处理人，不重复 @ 已办人"
+    );
+    assert_eq!(todos2[0].0, actors.approvers[1].account_id);
+    assert_eq!(todos2[0].1, "open");
+    let second_opinion: Option<String> = sqlx::query_scalar(
+        "SELECT opinion FROM wf_action WHERE instance_id = $1 AND action = 'remind' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(inst)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(second_opinion.as_deref(), Some("剩余审批人请尽快处理"));
+
+    // 冷却边界：恰满 30 分钟允许再次催办
+    sqlx::query("UPDATE sys_event SET occurred_at = $2 - interval '30 minutes' WHERE id = $1")
+        .bind(event2)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let boundary = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/reminders"),
+        Some(json!({"reason": "恰满冷却再催"})),
+        Some(inst_rv2),
+    )
+    .await;
+    assert_eq!(boundary.status, 200, "{}", boundary.body);
+    let ev_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sys_event WHERE event_code = 'wf.approval.remind' AND object_id = $1",
+    )
+    .bind(step_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(ev_total, 3);
 
     env.cleanup().await;
 }
