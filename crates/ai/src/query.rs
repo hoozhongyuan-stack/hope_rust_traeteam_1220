@@ -410,7 +410,7 @@ async fn transform_row(
                 .and_then(|v| v.as_str())
                 .and_then(|s| Uuid::parse_str(s).ok());
             if let Some(vid) = vid {
-                let knowledge = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Value)>(
+                let knowledge = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Value>)>(
                     "SELECT id, space_id, folder_id, conditions FROM ai_knowledge WHERE version_id = $1 ORDER BY id",
                 )
                 .bind(vid)
@@ -419,7 +419,9 @@ async fn transform_row(
                 .map_err(db)?;
                 let k_json: Vec<Value> = knowledge
                     .into_iter()
-                    .map(|(id, sid, fid, cond)| json!({"id": id, "space_id": sid, "folder_id": fid, "conditions": cond}))
+                    .map(|(id, sid, fid, cond)| {
+                        json!({"id": id, "space_id": sid, "folder_id": fid, "conditions": cond.unwrap_or_else(|| json!({}))})
+                    })
                     .collect();
                 let tools = sqlx::query(
                     "SELECT s.id, s.tool_id, s.scope, s.max_items::bigint AS max_items, t.code, t.method, t.mode, t.permission, t.enabled
@@ -793,6 +795,155 @@ pub async fn get_record(
 // ---------------------------------------------------------------------------
 // 会话增量读取 / 详情 / 流
 // ---------------------------------------------------------------------------
+/// G14 旧会话重验：按目标原单重新执行逐对象与字段 authorize（调岗/撤权后不得继续读）。
+async fn context_subject_ok(
+    pool: &PgPool,
+    principal: &Principal,
+    subject: &Value,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let Some(resource) = subject.get("resource").and_then(|v| v.as_str()) else {
+        return Ok(true);
+    };
+    let Some(oid) = subject
+        .get("object_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(sv) = subject.get("source_version").and_then(|v| v.as_i64()) else {
+        return Ok(false);
+    };
+    let fk: Vec<String> = subject
+        .get("field_keys")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (table, allowed): (&str, &[&str]) = match resource {
+        "crm_customer" => (
+            "crm_customer",
+            &[
+                "name",
+                "lifecycle",
+                "owner_id",
+                "grade",
+                "risk",
+                "cooperation",
+                "service_state",
+                "profile",
+                "demand",
+                "region",
+                "industry",
+            ],
+        ),
+        "crm_opportunity" => (
+            "crm_opportunity",
+            &[
+                "code",
+                "name",
+                "state",
+                "expected",
+                "probability",
+                "close_on",
+                "owner_id",
+                "customer_id",
+                "stage_id",
+                "remark",
+            ],
+        ),
+        "crm_lead" => (
+            "crm_lead",
+            &[
+                "code",
+                "title",
+                "status",
+                "company",
+                "region",
+                "industry",
+                "demand",
+                "budget_low",
+                "budget_high",
+                "owner_id",
+            ],
+        ),
+        "ct_contract" => (
+            "ct_contract",
+            &[
+                "contract_no",
+                "name",
+                "state",
+                "total_amount",
+                "customer_id",
+                "start_on",
+                "end_on",
+            ],
+        ),
+        "svc_ticket" => (
+            "svc_ticket",
+            &[
+                "ticket_no",
+                "title",
+                "status",
+                "priority",
+                "customer_id",
+                "category_id",
+                "owner_id",
+                "details",
+            ],
+        ),
+        _ => return Ok(false),
+    };
+    if fk.is_empty() || fk.iter().any(|f| !allowed.contains(&f.as_str())) {
+        return Ok(false);
+    }
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let rules =
+        hope_iam::load_rules_in(&mut conn, principal.account_id, principal.member_id, now).await?;
+    let has_read = rules.iter().any(|r| {
+        r.effect == hope_core::Effect::Allow
+            && (r.resource == table || r.resource == "*")
+            && matches!(r.action.as_str(), "*" | "read" | "list")
+            && r.starts_at <= now
+            && r.ends_at.is_none_or(|e| e > now)
+    });
+    drop(conn);
+    if !has_read {
+        return Ok(false);
+    }
+    let cur: Option<i64> =
+        sqlx::query_scalar(&format!("SELECT row_version FROM {table} WHERE id = $1"))
+            .bind(oid)
+            .fetch_optional(pool)
+            .await
+            .map_err(db)?;
+    if cur != Some(sv) {
+        return Ok(false);
+    }
+    let target = match hope_iam::load_target(pool, table, oid, now).await {
+        Ok(t) => t,
+        Err(e) if e.status == 404 => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let decision = hope_iam::authorize(pool, principal, &target, table, "read", now).await?;
+    if !decision.allowed {
+        return Ok(false);
+    }
+    for f in &fk {
+        if matches!(
+            hope_core::field_mode(&decision.fields, f),
+            Some("hidden" | "deny")
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn verify_conversation_actor(
     pool: &PgPool,
     principal: &Principal,
@@ -841,7 +992,22 @@ async fn verify_conversation_actor(
                 && csa(pool, principal, conversation_id, now).await?
         }
     };
+    let ok = if ok && actor.realm == "staff" {
+        match subject.as_ref() {
+            Some(s) => context_subject_ok(pool, principal, s, now).await?,
+            None => true,
+        }
+    } else {
+        ok
+    };
     if !ok {
+        if matches!(code, "030" | "031" | "032") {
+            return Err(ApiError::new(
+                401,
+                format!("12_{code}_SESSION"),
+                "会话不可用",
+            ));
+        }
         return Err(ApiError::new(
             422,
             format!("12_{code}_CHAT_SCOPE"),
@@ -998,6 +1164,15 @@ pub async fn stream_payload(
     code: &str,
     now: DateTime<Utc>,
 ) -> AppResult<String> {
+    let (state, _, _) =
+        verify_conversation_actor(pool, principal, actor, conversation_id, code, now).await?;
+    if state == "closed" {
+        return Err(ApiError::new(
+            409,
+            format!("12_{code}_STREAM"),
+            "会话已结束，无法继续订阅",
+        ));
+    }
     let data = read_messages(
         pool,
         principal,

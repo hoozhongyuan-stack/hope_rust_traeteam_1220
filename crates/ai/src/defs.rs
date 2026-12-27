@@ -216,8 +216,8 @@ pub const SM1214_EDGES: &[Edge] = &[
         code: "sm1214-1-a04",
     },
     Edge {
-        from: "running",
-        to: "running",
+        from: "preview",
+        to: "invalid",
         code: "sm1214-1-a05",
     },
     Edge {
@@ -534,6 +534,15 @@ mod tests {
         ];
         assert_eq!(total.iter().sum::<usize>(), 58);
         assert_eq!(total.len(), 14);
+    }
+
+    #[test]
+    fn sm1214_a05_is_preview_to_invalid() {
+        let a05 = SM1214_EDGES
+            .iter()
+            .find(|e| e.code == "sm1214-1-a05")
+            .expect("sm1214-1-a05");
+        assert_eq!((a05.from, a05.to), ("preview", "invalid"));
     }
 
     #[test]

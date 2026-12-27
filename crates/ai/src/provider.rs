@@ -195,6 +195,10 @@ pub fn generate(
     fallback_local_only: Option<bool>,
     egress_permitted: bool,
 ) -> Result<(ProviderReply, Route), ProviderError> {
+    // 全局 fail-closed：真实供应方配置与密钥注入规范未提供时，任何主/备模型均不发起调用
+    if real_provider_blocked() {
+        return Err(ProviderError::RealProviderBlocked);
+    }
     if !primary_local_only {
         // 主模型为外部模型：必须实时持有外发许可，否则不发送任何请求
         if !egress_permitted {

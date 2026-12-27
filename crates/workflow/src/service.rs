@@ -1906,6 +1906,32 @@ pub async fn run_execution(
                     || preview_hash.as_deref() != Some(approved_hash)
                     || recomputed != approved_hash
                 {
+                    sqlx::query(
+                        "UPDATE ai_operation SET state = 'invalid', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(object_id)
+                    .bind(ctx.now)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    sqlx::query(
+                        "UPDATE ai_operation_item SET state = 'failed', reason = '预览摘要不一致未执行', row_version = row_version + 1, updated_at = $2 WHERE operation_id = $1 AND state IN ('pending','unknown')",
+                    )
+                    .bind(object_id)
+                    .bind(ctx.now)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    audit(
+                        tx,
+                        ctx,
+                        "ai_operation.invalid",
+                        "ai_operation",
+                        Some(object_id),
+                        Some(json!({"state": "reviewing"})),
+                        Some(json!({"state": "invalid", "reason": "PREVIEW_CHANGED", "action_code": "sm1214-1-a07"})),
+                    )
+                    .await?;
                     Err(ExecFailure::Failed(
                         "PREVIEW_CHANGED",
                         "预览快照已变化，须重新预览确认".into(),
@@ -1935,13 +1961,31 @@ pub async fn run_execution(
                     };
                     if !tool_ok || !account_ok {
                         sqlx::query(
-                            "UPDATE ai_operation SET state = 'failed', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                            "UPDATE ai_operation SET state = 'invalid', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
                         )
                         .bind(object_id)
                         .bind(ctx.now)
                         .execute(&mut **tx)
                         .await
                         .map_err(ApiError::internal)?;
+                        sqlx::query(
+                            "UPDATE ai_operation_item SET state = 'failed', reason = '工具或发起人授权已失效未执行', row_version = row_version + 1, updated_at = $2 WHERE operation_id = $1 AND state IN ('pending','unknown')",
+                        )
+                        .bind(object_id)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                        audit(
+                            tx,
+                            ctx,
+                            "ai_operation.invalid",
+                            "ai_operation",
+                            Some(object_id),
+                            Some(json!({"state": "reviewing"})),
+                            Some(json!({"state": "invalid", "reason": "AUTH_INVALID", "action_code": "sm1214-1-a07"})),
+                        )
+                        .await?;
                         Err(ExecFailure::Failed(
                             "AUTH_INVALID",
                             "工具或发起人授权已失效".into(),
@@ -2024,13 +2068,31 @@ pub async fn run_execution(
                         }
                         if !precheck_ok {
                             sqlx::query(
-                                "UPDATE ai_operation SET state = 'failed', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                                "UPDATE ai_operation SET state = 'invalid', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
                             )
                             .bind(object_id)
                             .bind(ctx.now)
                             .execute(&mut **tx)
                             .await
                             .map_err(ApiError::internal)?;
+                            sqlx::query(
+                                "UPDATE ai_operation_item SET state = 'failed', reason = '原单版本变化或预览范围失效未执行', row_version = row_version + 1, updated_at = $2 WHERE operation_id = $1 AND state IN ('pending','unknown')",
+                            )
+                            .bind(object_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                            audit(
+                                tx,
+                                ctx,
+                                "ai_operation.invalid",
+                                "ai_operation",
+                                Some(object_id),
+                                Some(json!({"state": "reviewing"})),
+                                Some(json!({"state": "invalid", "reason": "PREVIEW_CHANGED", "action_code": "sm1214-1-a07"})),
+                            )
+                            .await?;
                             Err(ExecFailure::Failed(
                                 "PREVIEW_CHANGED",
                                 "原单版本变化或预览范围失效，须重新预览确认".into(),
@@ -2053,7 +2115,7 @@ pub async fn run_execution(
                                     Some(nv) => {
                                         let rref = format!("{table}:{oid}#{nv}");
                                         sqlx::query(
-                                            "UPDATE ai_operation_item SET state = 'done', result_ref = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
+                                            "UPDATE ai_operation_item SET state = 'success', result_ref = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
                                         )
                                         .bind(iid)
                                         .bind(&rref)

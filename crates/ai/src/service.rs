@@ -1589,9 +1589,13 @@ pub async fn revoke_egress(
     ctx: &WriteCtx<'_>,
     grant_id: Uuid,
     expected: i64,
+    action: &str,
     reason: &str,
 ) -> AppResult<Value> {
     valid_reason(reason, "12_089_STATE")?;
+    if !matches!(action, "sm1206-1-a03" | "sm1206-1-a04") {
+        return Err(err(422, "12_089_STATE", "不支持的外传撤销动作"));
+    }
     let row = sqlx::query("SELECT starts_at, ends_at, revoked_at, row_version FROM ai_egress WHERE id = $1 FOR UPDATE")
         .bind(grant_id)
         .fetch_optional(&mut **tx)
@@ -1608,11 +1612,14 @@ pub async fn revoke_egress(
     if revoked_at.is_some() || ctx.now >= ends_at {
         return Err(err(422, "12_089_STATE", "许可已撤销或已到期"));
     }
-    let action = if ctx.now < starts_at {
+    let phase_action = if ctx.now < starts_at {
         "sm1206-1-a03"
     } else {
         "sm1206-1-a04"
     };
+    if action != phase_action {
+        return Err(err(422, "12_089_STATE", "动作与许可当前阶段不匹配"));
+    }
     let new_ver: i64 = sqlx::query_scalar(
         "UPDATE ai_egress SET revoked_at = $1, row_version = row_version + 1, updated_at = $1 WHERE id = $2 RETURNING row_version",
     )

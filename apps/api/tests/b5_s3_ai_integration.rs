@@ -109,6 +109,18 @@ impl Req {
         self.if_match = Some(v);
         self
     }
+    fn cookie(mut self, t: &str) -> Self {
+        self.cookie = Some(t.to_string());
+        self
+    }
+    fn csrf(mut self, t: &str) -> Self {
+        self.csrf = Some(t.to_string());
+        self
+    }
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
     async fn send(self, app: &Router) -> Resp {
         let mut b = Request::builder()
             .method(self.method)
@@ -376,6 +388,176 @@ async fn create_staff(env: &Env, label: &str, role_code: &str) -> Staff {
 }
 
 static PROVIDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn grant_role(env: &Env, account_id: Uuid, role_code: &str) {
+    let role_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM iam_role WHERE code=$1 AND realm='staff'")
+            .bind(role_code)
+            .fetch_one(&env.pool)
+            .await
+            .expect("role");
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(account_id)
+    .bind(role_id)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .expect("grant role");
+}
+
+async fn add_channel(
+    env: &Env,
+    admin: &Staff,
+    version_id: Uuid,
+    channel: &str,
+    site_id: Option<Uuid>,
+) -> Uuid {
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/versions/{version_id}/channels"),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .body(json!({
+        "channel": channel,
+        "site_id": site_id,
+        "audience": {},
+        "retain_days": 30,
+        "starts_at": "2026-01-01T00:00:00Z",
+        "ends_at": "2026-02-01T00:00:00Z"
+    }))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "create channel {channel}: {}", r.body);
+    let cid = r.data()["channel_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = action(
+        env,
+        admin,
+        "ai-channel",
+        cid,
+        "sm1204-1-a01",
+        1,
+        json!({"reason": "开放入口"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "open channel {channel}: {}", r.body);
+    cid
+}
+
+/// 创建客户企业、客户成员账号并登录，返回 (account_id, member_id, customer_id, cookie_token)。
+async fn create_portal_customer(
+    env: &Env,
+    label: &str,
+    site_id: Uuid,
+) -> (Uuid, Uuid, Uuid, String) {
+    let login = format!("{label}-{}", env.suffix);
+    let customer_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_customer (code, name, kind, first_source, lifecycle, ownership, created_at, updated_at) VALUES ($1,$2,'enterprise','测试','prospect','private',$3,$3) RETURNING id",
+    )
+    .bind(format!("CU-{label}-{}", env.suffix))
+    .bind(format!("客户企业-{label}"))
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("customer");
+    let acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_account (realm, login, pwd_hash, state) VALUES ('customer',$1,$2,'active') RETURNING id",
+    )
+    .bind(&login)
+    .bind(admin_hash())
+    .fetch_one(&env.pool)
+    .await
+    .expect("customer account");
+    let member: Uuid = sqlx::query_scalar(
+        "INSERT INTO iam_member (account_id, customer_id, state, approved_at) VALUES ($1,$2,'active',$3) RETURNING id",
+    )
+    .bind(acc)
+    .bind(customer_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("member");
+    sqlx::query("INSERT INTO iam_member_site (member_id, site_id, starts_at) VALUES ($1,$2,$3)")
+        .bind(member)
+        .bind(site_id)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .expect("member site");
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, member_id, starts_at, granted_by) VALUES ($1,'01900000-0000-7000-8000-000000000009',$2,$3,$4)",
+    )
+    .bind(acc)
+    .bind(member)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .expect("customer binding");
+    let r = Req::new(Method::POST, "/api/v1/auth/sessions")
+        .body(json!({"realm": "customer", "login": login, "password": "Admin#12345"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "customer login: {}", r.body);
+    (acc, member, customer_id, r.token())
+}
+
+async fn confirm_op(env: &Env, actor: &Staff, op_id: Uuid, expected: i64, confirmed: bool) -> Resp {
+    Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/operations/{op_id}/confirm"),
+    )
+    .bearer(&actor.token)
+    .idem()
+    .if_match(expected)
+    .body(json!({"confirmed": confirmed}))
+    .send(&env.app)
+    .await
+}
+
+async fn retry_op(
+    env: &Env,
+    actor: &Staff,
+    op_id: Uuid,
+    expected: i64,
+    item_ids: Vec<Uuid>,
+) -> Resp {
+    Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/operations/{op_id}/retry-preview"),
+    )
+    .bearer(&actor.token)
+    .idem()
+    .if_match(expected)
+    .body(json!({"item_ids": item_ids}))
+    .send(&env.app)
+    .await
+}
+
+/// 仅测试内使用：串行持锁期间临时设置环境变量并在作用域结束清理。
+struct EnvVarGuard {
+    key: &'static str,
+}
+impl EnvVarGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        // SAFETY: 调用方持有 PROVIDER_LOCK 串行锁，测试进程内无并发读写该环境变量。
+        unsafe { std::env::set_var(key, val) };
+        Self { key }
+    }
+}
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: 同上，仅在测试作用域结束时清理。
+        unsafe { std::env::remove_var(self.key) };
+    }
+}
 
 async fn action(
     env: &Env,
@@ -782,6 +964,8 @@ async fn approve_ai_operation(
 async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
     let env = Env::setup().await;
     let admin = create_staff(&env, "aia", "ai_admin").await;
+    // 007/008 逐对象鉴权需要 CRM 规则：管理员叠加 sales 角色并拥有目标客户
+    grant_role(&env, admin.account_id, "sales").await;
     let stack = base_stack(&env, &admin, true, None).await;
 
     // 033 硬禁清单与未注册方法
@@ -867,10 +1051,34 @@ async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
             .await
             .unwrap();
 
+    let dept_id: Uuid =
+        sqlx::query_scalar("SELECT dept_id FROM org_assignment WHERE employee_id=$1 LIMIT 1")
+            .bind(admin.employee_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let owner_customer: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_customer (code, name, kind, first_source, lifecycle, ownership, owner_id, dept_id, created_at, updated_at) VALUES ($1,'工具测试客户','enterprise','测试','prospect','private',$2,$3,$4,$4) RETURNING id",
+    )
+    .bind(format!("TC-{}", env.suffix))
+    .bind(admin.employee_id)
+    .bind(dept_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     let contact_id: Uuid = sqlx::query_scalar(
         "INSERT INTO crm_contact (name, note) VALUES ('测试联系人','原备注') RETURNING id",
     )
     .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO crm_customer_contact (customer_id, contact_id, roles, main_flag) VALUES ($1,$2,'{}'::jsonb,true)",
+    )
+    .bind(owner_customer)
+    .bind(contact_id)
+    .execute(&env.pool)
     .await
     .unwrap();
 
@@ -948,6 +1156,16 @@ async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
     .await;
     assert_eq!(r.status, 200, "confirm: {}", r.body);
     assert_eq!(r.data()["state"], "success");
+    // P0-2：明细状态仅允许 pending/success/failed/unknown，成功写 success
+    assert_eq!(r.data()["items"][0]["state"], "success", "{}", r.body);
+    let item_states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op_id)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(item_states, vec!["success".to_string()]);
     let (note, ver): (String, i64) =
         sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
             .bind(contact_id)
@@ -1055,6 +1273,19 @@ async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
         .await
         .unwrap();
     assert_eq!(op_state, "success");
+    // P0-2：审批执行成功路径明细写 success（不得写 done）
+    let op2_items: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op2)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        op2_items,
+        vec!["success".to_string()],
+        "审批执行成功明细状态须为 success"
+    );
 
     // 防「批 100 执 99999」：审批前篡改预览内容（不改 preview_hash），执行器须拒绝且原单零改动
     let r = Req::new(Method::POST, "/api/v1/staff/ai/operation-previews")
@@ -1124,6 +1355,25 @@ async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
     assert!(
         last_err.contains("PREVIEW_CHANGED"),
         "应记录 PREVIEW_CHANGED: {last_err}"
+    );
+    // P1-12：篡改预览导致审批执行失败，操作单置 invalid 且明细清到终态，不得停在 reviewing/pending
+    let op3_state: String = sqlx::query_scalar("SELECT state FROM ai_operation WHERE id=$1")
+        .bind(op3)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(op3_state, "invalid", "篡改预览后操作单应置 invalid");
+    let op3_items: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op3)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert!(!op3_items.is_empty());
+    assert!(
+        op3_items.iter().all(|s| s == "failed"),
+        "篡改预览后明细应清到终态 failed: {op3_items:?}"
     );
     env.cleanup().await;
 }
@@ -1408,6 +1658,38 @@ async fn ai_context_conversation_crm_read_permission() {
     assert!(r.data()["id"].as_str().is_some(), "{}", r.body);
     assert_eq!(r.data()["field_keys"], json!(["name"]));
     assert_eq!(r.data()["row_version"], 1);
+    let context_conv = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+
+    // P1-9：087 新建上下文写 sys_event，subject.snapshot 仅存引用与 field_keys，不落字段明文
+    let (event_code, ev_snapshot): (String, Value) = sqlx::query_as(
+        "SELECT event_code, snapshot FROM sys_event WHERE object_type='ai_conversation' AND object_id=$1",
+    )
+    .bind(context_conv)
+    .fetch_one(&env.pool)
+    .await
+    .expect("sys_event for context conversation");
+    assert_eq!(event_code, "ai.context.created");
+    assert_eq!(ev_snapshot["resource"], "crm_customer");
+    assert_eq!(ev_snapshot["object_id"], customer_id.to_string());
+    assert_eq!(ev_snapshot["field_keys"], json!(["name"]));
+    assert!(
+        !ev_snapshot.to_string().contains("上下文客户"),
+        "sys_event 不得存字段明文: {ev_snapshot}"
+    );
+    let subject: Value = sqlx::query_scalar("SELECT subject FROM ai_conversation WHERE id=$1")
+        .bind(context_conv)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert!(
+        !subject.to_string().contains("上下文客户"),
+        "subject 不得落字段明文: {subject}"
+    );
+    assert_eq!(subject["snapshot"]["resource"], "crm_customer");
+    assert_eq!(subject["snapshot"]["object_id"], customer_id.to_string());
+    assert_eq!(subject["snapshot"]["source_version"], 1);
+    assert_eq!(subject["snapshot"]["field_keys"], json!(["name"]));
+    assert!(subject["snapshot"].get("name").is_none());
 
     let r = Req::new(Method::POST, "/api/v1/staff/ai/context-conversations")
         .bearer(&no_read.token)
@@ -1423,6 +1705,108 @@ async fn ai_context_conversation_crm_read_permission() {
         .await;
     assert_eq!(r.status, 403, "无读权应拒绝: {}", r.body);
     assert_eq!(r.body["code"], "12_087_FIELD_DENIED", "{}", r.body);
+
+    // 上下文会话首轮：实时 authorize 读取字段并调用模型
+    let calls_before = hope_ai::provider::local_calls();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{context_conv}/messages"),
+    )
+    .bearer(&crm_ok.token)
+    .idem()
+    .if_match(1)
+    .body(json!({"body": "客户当前情况如何"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "上下文会话首轮发送: {}", r.body);
+    assert_eq!(hope_ai::provider::local_calls(), calls_before + 1);
+    let calls_before = hope_ai::provider::local_calls();
+    let calls_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // 调岗/转交导致原单不在授权范围：旧会话重验目标字段 authorize 失败，不得继续读
+    sqlx::query("UPDATE crm_customer SET owner_id=$2, dept_id=$3 WHERE id=$1")
+        .bind(customer_id)
+        .bind(env.admin_employee_id)
+        .bind(dept_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{context_conv}/messages"),
+    )
+    .bearer(&crm_ok.token)
+    .idem()
+    .if_match(2)
+    .body(json!({"body": "调岗后还能读吗"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 403, "调岗后旧会话应拒绝读取: {}", r.body);
+    assert_eq!(r.body["code"], "12_024_FIELD_DENIED", "{}", r.body);
+    assert_eq!(
+        hope_ai::provider::local_calls(),
+        calls_before,
+        "不得调用模型"
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{context_conv}"),
+    )
+    .bearer(&crm_ok.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 401, "调岗后旧会话详情应失效: {}", r.body);
+    assert_eq!(r.body["code"], "12_032_SESSION", "{}", r.body);
+
+    // 恢复归属后撤权：旧会话同样不得继续读
+    sqlx::query("UPDATE crm_customer SET owner_id=$2, dept_id=$3 WHERE id=$1")
+        .bind(customer_id)
+        .bind(crm_ok.employee_id)
+        .bind(dept_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE iam_binding SET revoked_at=$2 WHERE account_id=$1 AND role_id=$3")
+        .bind(crm_ok.account_id)
+        .bind(env.now)
+        .bind(sales_role)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{context_conv}/messages"),
+    )
+    .bearer(&crm_ok.token)
+    .idem()
+    .if_match(2)
+    .body(json!({"body": "撤权后还能读吗"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 403, "撤权后旧会话应拒绝读取: {}", r.body);
+    assert_eq!(r.body["code"], "12_024_FIELD_DENIED", "{}", r.body);
+    assert_eq!(
+        hope_ai::provider::local_calls(),
+        calls_before,
+        "不得调用模型"
+    );
+    let calls_rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(calls_rows_after, calls_rows, "撤权/调岗后不得新增模型调用");
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{context_conv}/messages?after=0"),
+    )
+    .bearer(&crm_ok.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 422, "撤权后旧会话增量读取应拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_025_CHAT_SCOPE", "{}", r.body);
     env.cleanup().await;
 }
 
@@ -1487,7 +1871,12 @@ async fn ai_revocation_invalidates_old_conversation_and_citations() {
     assert_eq!(r.data()["role"], "assistant");
     assert!(r.data()["body"].as_str().unwrap().contains("桩模型"));
 
-    // P0 S13：070 补 instructions/policy/tools
+    // P0 S13：070 补 instructions/policy/tools；P1-10：conditions 为 NULL 时按空条件返回不得 500
+    sqlx::query("UPDATE ai_knowledge SET conditions = NULL WHERE version_id = $1")
+        .bind(stack.version_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
     let r = Req::new(
         Method::GET,
         format!("/api/v1/staff/records/ai-version/{}", stack.version_id),
@@ -1505,6 +1894,12 @@ async fn ai_revocation_invalidates_old_conversation_and_citations() {
     assert!(r.data()["policy"].is_object());
     assert!(r.data()["tools"].is_array());
     assert_eq!(r.data()["knowledge"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r.data()["knowledge"][0]["conditions"],
+        json!({}),
+        "ai_knowledge.conditions IS NULL 应按空条件返回: {}",
+        r.body
+    );
 
     // P0 S15：061 补 message_id 与 locator/source_available
     let r = Req::new(
@@ -1600,6 +1995,1331 @@ async fn ai_revocation_invalidates_old_conversation_and_citations() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 403, "撤权后记录接口不得访问: {}", r.body);
+    hope_ai::provider::reset_stub();
+    env.cleanup().await;
+}
+
+async fn staff_conv_with_call(
+    env: &Env,
+    actor: &Staff,
+    channel_id: Uuid,
+    text: &str,
+) -> (Uuid, Uuid) {
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/conversations")
+        .bearer(&actor.token)
+        .idem()
+        .body(json!({"channel_id": channel_id, "subject": "集成测试会话"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "create conv: {}", r.body);
+    let conv_id = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{conv_id}/messages"),
+    )
+    .bearer(&actor.token)
+    .idem()
+    .if_match(1)
+    .body(json!({"body": text}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "send staff message: {}", r.body);
+    let call_id: Uuid = sqlx::query_scalar(
+        "SELECT k.id FROM ai_call k JOIN ai_message m ON m.id = k.input_id WHERE m.conversation_id = $1 ORDER BY k.started_at DESC LIMIT 1",
+    )
+    .bind(conv_id)
+    .fetch_one(&env.pool)
+    .await
+    .expect("call id");
+    (conv_id, call_id)
+}
+
+async fn preview_op(
+    env: &Env,
+    actor: &Staff,
+    call_id: Uuid,
+    tool_id: Uuid,
+    object_ids: Vec<Uuid>,
+    versions: Value,
+    change: &str,
+) -> Resp {
+    let count = object_ids.len() as i64;
+    Req::new(Method::POST, "/api/v1/staff/ai/operation-previews")
+        .bearer(&actor.token)
+        .idem()
+        .body(json!({
+            "call_id": call_id,
+            "tool_id": tool_id,
+            "input": {
+                "resource": "crm_contact",
+                "object_ids": object_ids,
+                "versions": versions,
+                "changes": {"note": change},
+                "count": count
+            }
+        }))
+        .send(&env.app)
+        .await
+}
+
+/// P0-1/2/3：007/008 逐对象鉴权、call_id 归属、masked/hidden、明细 success、009 重试语义。
+#[tokio::test]
+async fn ai_operation_object_auth_and_retry_semantics() {
+    let _lock = PROVIDER_LOCK.lock().await;
+    hope_ai::provider::reset_stub();
+    let env = Env::setup().await;
+    let admin = create_staff(&env, "aia", "ai_admin").await;
+    let sales = create_staff(&env, "op07", "ai_admin").await;
+    grant_role(&env, sales.account_id, "sales").await;
+    let stack = base_stack(&env, &admin, true, None).await;
+    let sales_role: Uuid =
+        sqlx::query_scalar("SELECT id FROM iam_role WHERE code='sales' AND realm='staff'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+
+    let r = Req::new(Method::POST, "/api/v1/staff/definitions/ai-tool")
+        .bearer(&admin.token)
+        .idem()
+        .body(json!({
+            "code": format!("contact-note2-{}", env.suffix),
+            "method": "crm.contact.note.update",
+            "mode": "confirm",
+            "input_spec": {"fields": ["object_ids", "changes"], "required": ["object_ids", "changes"]},
+            "permission": "api.12.007"
+        }))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "create tool: {}", r.body);
+    let tool_id = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let r = action(
+        &env,
+        &admin,
+        "ai-tool",
+        tool_id,
+        "sm1207-1-a01",
+        1,
+        json!({"reason": "启用工具"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "enable tool: {}", r.body);
+
+    let (_admin_conv, admin_call) =
+        staff_conv_with_call(&env, &admin, stack.channel_id, "管理员调用").await;
+    let (_sales_conv, sales_call) =
+        staff_conv_with_call(&env, &sales, stack.channel_id, "销售调用").await;
+
+    let sales_dept: Uuid =
+        sqlx::query_scalar("SELECT dept_id FROM org_assignment WHERE employee_id=$1 LIMIT 1")
+            .bind(sales.employee_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let mut contacts: Vec<Uuid> = Vec::new();
+    for (label, note) in [("一", "原备注"), ("二", "原备注2")] {
+        let cust: Uuid = sqlx::query_scalar(
+            "INSERT INTO crm_customer (code,name,kind,first_source,lifecycle,ownership,owner_id,dept_id,created_at,updated_at) VALUES ($1,$2,'enterprise','测试','prospect','private',$3,$4,$5,$5) RETURNING id",
+        )
+        .bind(format!("SC-{label}-{}", env.suffix))
+        .bind(format!("销售客户-{label}"))
+        .bind(sales.employee_id)
+        .bind(sales_dept)
+        .bind(env.now)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let c: Uuid =
+            sqlx::query_scalar("INSERT INTO crm_contact (name, note) VALUES ($1,$2) RETURNING id")
+                .bind(format!("联系人-{label}"))
+                .bind(note)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO crm_customer_contact (customer_id, contact_id, roles, main_flag) VALUES ($1,$2,'{}'::jsonb,true)",
+        )
+        .bind(cust)
+        .bind(c)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        contacts.push(c);
+    }
+    let c1 = contacts[0];
+    let c2 = contacts[1];
+
+    // P0-1：仅持 ai_admin、无 CRM 规则时拒绝预览，且不泄露 before.note
+    let r = preview_op(
+        &env,
+        &admin,
+        admin_call,
+        tool_id,
+        vec![c1],
+        json!({c1.to_string(): 1}),
+        "越权备注",
+    )
+    .await;
+    assert_eq!(r.status, 422, "无 CRM 规则应拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_007_TOOL_FORBIDDEN", "{}", r.body);
+    assert!(
+        !r.body.to_string().contains("原备注"),
+        "不得泄露 before.note: {}",
+        r.body
+    );
+
+    // P0-1：call_id 归属校验，他人 call_id 必须拒绝
+    let r = preview_op(
+        &env,
+        &sales,
+        admin_call,
+        tool_id,
+        vec![c1],
+        json!({c1.to_string(): 1}),
+        "冒用调用",
+    )
+    .await;
+    assert_eq!(r.status, 404, "他人 call_id 必须拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_007_CALL_SCOPE", "{}", r.body);
+
+    // P0-1 masked：预览只显示掩码，确认只写掩码
+    sqlx::query("UPDATE iam_rule SET field_modes=$2::jsonb WHERE role_id=$1 AND resource='crm_contact' AND action='*' AND account_id IS NULL")
+        .bind(sales_role)
+        .bind(r#"{"fields":["note"],"modes":["masked"]}"#)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = preview_op(
+        &env,
+        &sales,
+        sales_call,
+        tool_id,
+        vec![c1],
+        json!({c1.to_string(): 1}),
+        "AI 建议备注",
+    )
+    .await;
+    assert_eq!(r.status, 200, "sales preview masked: {}", r.body);
+    assert_eq!(
+        r.data()["preview"]["items"][0]["before"]["note"],
+        "***",
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        r.data()["preview"]["items"][0]["after"]["note"],
+        "***",
+        "{}",
+        r.body
+    );
+    assert_eq!(r.data()["preview"]["changes"]["note"], "***", "{}", r.body);
+    assert!(
+        !r.body.to_string().contains("原备注"),
+        "掩码预览不得泄露明文: {}",
+        r.body
+    );
+    let op1 = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = confirm_op(&env, &sales, op1, 1, true).await;
+    assert_eq!(r.status, 200, "masked confirm: {}", r.body);
+    assert_eq!(r.data()["state"], "success");
+    assert_eq!(r.data()["items"][0]["state"], "success", "{}", r.body);
+    let (note, ver): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((note.as_str(), ver), ("***", 2), "masked 只写掩码");
+    let item1: Uuid = sqlx::query_scalar(
+        "SELECT id FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq LIMIT 1",
+    )
+    .bind(op1)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let op1_states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op1)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        op1_states,
+        vec!["success".to_string()],
+        "P0-2 成功写 success"
+    );
+
+    // P0-1 hidden：007 拒绝且不泄露字段
+    sqlx::query("UPDATE iam_rule SET field_modes=$2::jsonb WHERE role_id=$1 AND resource='crm_contact' AND action='*' AND account_id IS NULL")
+        .bind(sales_role)
+        .bind(r#"{"fields":["note"],"modes":["hidden"]}"#)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = preview_op(
+        &env,
+        &sales,
+        sales_call,
+        tool_id,
+        vec![c1],
+        json!({c1.to_string(): 2}),
+        "隐藏字段写入",
+    )
+    .await;
+    assert_eq!(r.status, 422, "hidden 字段应拒绝预览: {}", r.body);
+    assert_eq!(r.body["code"], "12_007_TOOL_FORBIDDEN", "{}", r.body);
+    assert!(
+        !r.body.to_string().contains("原备注") && !r.body.to_string().contains("***"),
+        "hidden 字段不得泄露: {}",
+        r.body
+    );
+
+    // 恢复全权限：008 预览后权限收紧为 hidden 必须拒绝、置 invalid、明细终态
+    sqlx::query("UPDATE iam_rule SET field_modes='{}'::jsonb WHERE role_id=$1 AND resource='crm_contact' AND action='*' AND account_id IS NULL")
+        .bind(sales_role)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = preview_op(
+        &env,
+        &sales,
+        sales_call,
+        tool_id,
+        vec![c1],
+        json!({c1.to_string(): 2}),
+        "正常备注",
+    )
+    .await;
+    assert_eq!(r.status, 200, "full preview: {}", r.body);
+    let op_h = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    sqlx::query("UPDATE iam_rule SET field_modes=$2::jsonb WHERE role_id=$1 AND resource='crm_contact' AND action='*' AND account_id IS NULL")
+        .bind(sales_role)
+        .bind(r#"{"fields":["note"],"modes":["hidden"]}"#)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = confirm_op(&env, &sales, op_h, 1, true).await;
+    assert_eq!(r.status, 422, "008 复核权限应收紧拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_008_PREVIEW_CHANGED", "{}", r.body);
+    let (note, ver): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((note.as_str(), ver), ("***", 2), "拒绝时原单零改动");
+    let op_h_state: String = sqlx::query_scalar("SELECT state FROM ai_operation WHERE id=$1")
+        .bind(op_h)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let op_h_items: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op_h)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(op_h_state, "invalid");
+    assert_eq!(op_h_items, vec!["failed".to_string()]);
+    sqlx::query("UPDATE iam_rule SET field_modes='{}'::jsonb WHERE role_id=$1 AND resource='crm_contact' AND action='*' AND account_id IS NULL")
+        .bind(sales_role)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // P0-3：成功项重试 → 422 12_009_ITEM_UNCERTAIN，不得新建操作单
+    let op1_rv: i64 = sqlx::query_scalar("SELECT row_version FROM ai_operation WHERE id=$1")
+        .bind(op1)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let ops_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_operation")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let r = retry_op(&env, &sales, op1, op1_rv, vec![item1]).await;
+    assert_eq!(r.status, 422, "成功项不得重试: {}", r.body);
+    assert_eq!(r.body["code"], "12_009_ITEM_UNCERTAIN", "{}", r.body);
+    let ops_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_operation")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(ops_after, ops_before, "拒绝重试不得新建操作单");
+
+    // partial：两项预览，强制第二项版本失配导致部分成功
+    let r = preview_op(
+        &env,
+        &sales,
+        sales_call,
+        tool_id,
+        vec![c1, c2],
+        json!({c1.to_string(): 2, c2.to_string(): 1}),
+        "批量备注",
+    )
+    .await;
+    assert_eq!(r.status, 200, "two items preview: {}", r.body);
+    let op2 = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    sqlx::query("UPDATE ai_operation_item SET expected_version=99 WHERE operation_id=$1 AND seq=2")
+        .bind(op2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = confirm_op(&env, &sales, op2, 1, true).await;
+    assert_eq!(r.status, 200, "partial confirm: {}", r.body);
+    assert_eq!(r.data()["state"], "partial", "{}", r.body);
+    let items2: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op2)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(items2.len(), 2);
+    assert_eq!(items2[0].1, "success");
+    assert_eq!(items2[1].1, "failed");
+    let item_ok = items2[0].0;
+    let item_fail = items2[1].0;
+    let (n1, v1): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((n1.as_str(), v1), ("批量备注", 3));
+    let (n2, v2): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((n2.as_str(), v2), ("原备注2", 1));
+    let op2_rv: i64 = sqlx::query_scalar("SELECT row_version FROM ai_operation WHERE id=$1")
+        .bind(op2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // 混合 failed+success 不得静默部分重试
+    let r = retry_op(&env, &sales, op2, op2_rv, vec![item_ok, item_fail]).await;
+    assert_eq!(r.status, 422, "混合勾选须整体拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_009_ITEM_UNCERTAIN", "{}", r.body);
+    let r = retry_op(&env, &sales, op2, op2_rv, vec![item_ok]).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_009_ITEM_UNCERTAIN", "{}", r.body);
+    // 混合 failed+unknown 同样整体拒绝
+    sqlx::query("UPDATE ai_operation_item SET state='unknown' WHERE id=$1")
+        .bind(item_fail)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = retry_op(&env, &sales, op2, op2_rv, vec![item_fail]).await;
+    assert_eq!(r.status, 422, "unknown 项不得重试: {}", r.body);
+    assert_eq!(r.body["code"], "12_009_ITEM_UNCERTAIN", "{}", r.body);
+    let r = retry_op(&env, &sales, op2, op2_rv, vec![item_ok, item_fail]).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_009_ITEM_UNCERTAIN", "{}", r.body);
+    sqlx::query("UPDATE ai_operation_item SET state='failed' WHERE id=$1")
+        .bind(item_fail)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // partial 重试：新建操作单与新 preview，原单原样保留
+    let r = retry_op(&env, &sales, op2, op2_rv, vec![item_fail]).await;
+    assert_eq!(r.status, 200, "partial retry failed item: {}", r.body);
+    let op2b = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_ne!(op2b, op2, "重试必须新建操作单");
+    assert_eq!(r.data()["state"], "confirming");
+    assert_eq!(r.data()["preview"]["prior_operation_id"], op2.to_string());
+    assert_eq!(
+        r.data()["preview"]["prior_item_ids"],
+        json!([item_fail.to_string()])
+    );
+    assert_eq!(r.data()["preview"]["count"], 1);
+    assert_eq!(r.data()["preview"]["items"][0]["object_id"], c2.to_string());
+    assert_eq!(r.data()["preview"]["items"][0]["expected_version"], 1);
+    let (op2_state, op2_rv_after): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM ai_operation WHERE id=$1")
+            .bind(op2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((op2_state.as_str(), op2_rv_after), ("partial", op2_rv));
+    let old_items_after: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op2)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_items_after, items2, "原单明细不得被改写");
+    let new_items: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq",
+    )
+    .bind(op2b)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_items, vec!["pending".to_string()]);
+    let r = confirm_op(&env, &sales, op2b, 1, true).await;
+    assert_eq!(r.status, 200, "retry confirm: {}", r.body);
+    assert_eq!(r.data()["state"], "success");
+    let (n2, v2): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((n2.as_str(), v2), ("批量备注", 2));
+
+    // 汇总 failed 的失败项必须可重试
+    let r = preview_op(
+        &env,
+        &sales,
+        sales_call,
+        tool_id,
+        vec![c2],
+        json!({c2.to_string(): 2}),
+        "单失败备注",
+    )
+    .await;
+    assert_eq!(r.status, 200, "single preview: {}", r.body);
+    let op3 = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    sqlx::query("UPDATE ai_operation_item SET expected_version=99 WHERE operation_id=$1")
+        .bind(op3)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = confirm_op(&env, &sales, op3, 1, true).await;
+    assert_eq!(r.status, 200, "failed confirm: {}", r.body);
+    assert_eq!(r.data()["state"], "failed", "{}", r.body);
+    let op3_item: (Uuid, String) = sqlx::query_as(
+        "SELECT id, state FROM ai_operation_item WHERE operation_id=$1 ORDER BY seq LIMIT 1",
+    )
+    .bind(op3)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(op3_item.1, "failed");
+    let op3_rv: i64 = sqlx::query_scalar("SELECT row_version FROM ai_operation WHERE id=$1")
+        .bind(op3)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let r = retry_op(&env, &sales, op3, op3_rv, vec![op3_item.0]).await;
+    assert_eq!(r.status, 200, "failed summary retry: {}", r.body);
+    let op3b = r.data()["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_ne!(op3b, op3);
+    assert_eq!(r.data()["preview"]["prior_operation_id"], op3.to_string());
+    let r = confirm_op(&env, &sales, op3b, 1, true).await;
+    assert_eq!(r.status, 200, "failed retry confirm: {}", r.body);
+    assert_eq!(r.data()["state"], "success");
+    let (n2, v2): (String, i64) =
+        sqlx::query_as("SELECT note, row_version FROM crm_contact WHERE id=$1")
+            .bind(c2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((n2.as_str(), v2), ("单失败备注", 3));
+
+    // P0-2：明细状态仅允许 pending/success/failed/unknown
+    let all_states: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT state FROM ai_operation_item")
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+    for s in &all_states {
+        assert!(
+            matches!(s.as_str(), "pending" | "success" | "failed" | "unknown"),
+            "非法明细状态: {s}"
+        );
+    }
+    assert!(!all_states.iter().any(|s| s == "done"));
+    hope_ai::provider::reset_stub();
+    env.cleanup().await;
+}
+
+/// P0-4/5/6 + P1-8：接管链路、会话流关闭态与 after 校验、030/031 会话鉴权、012 工单、缓存头。
+#[tokio::test]
+async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
+    let _lock = PROVIDER_LOCK.lock().await;
+    hope_ai::provider::reset_stub();
+    let env = Env::setup().await;
+    let admin = create_staff(&env, "aia", "ai_admin").await;
+    let stack = base_stack(&env, &admin, true, None).await;
+    let site_id: Uuid = sqlx::query_scalar("SELECT id FROM cms_site LIMIT 1")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let visitor_ch = add_channel(&env, &admin, stack.version_id, "visitor", Some(site_id)).await;
+    let portal_ch = add_channel(&env, &admin, stack.version_id, "portal", Some(site_id)).await;
+    let host = format!("kb-{}.test", env.suffix);
+    let origin = format!("https://{host}");
+    let visitor = format!("vis-{}", env.suffix);
+
+    // 员工会话：详情 no-store；after 非数值 4xx；关闭后发送/SSE 409
+    let (staff_conv, _) =
+        staff_conv_with_call(&env, &admin, stack.channel_id, "员工会话首轮").await;
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "P1-8 员工 AI 会话详情 Cache-Control"
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/messages?after=abc"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "after 非数值必须 4xx: {}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/stream?after=abc"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "SSE after 非数值必须 4xx: {}", r.body);
+    sqlx::query(
+        "UPDATE ai_conversation SET state='closed', ended_at=$2, row_version=row_version+1 WHERE id=$1",
+    )
+    .bind(staff_conv)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/messages"),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .if_match(3)
+    .body(json!({"body": "关闭后再发"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "关闭会话发送须 409: {}", r.body);
+    assert_eq!(r.body["code"], "12_024_CHAT_ENDED", "{}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/stream?after=0"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "关闭会话 SSE 须 409: {}", r.body);
+    assert_eq!(r.body["code"], "12_029_STREAM", "{}", r.body);
+    // P0-6：026 无效 message_id → 422 12_026_ANSWER_INVALID
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/feedback")
+        .bearer(&admin.token)
+        .idem()
+        .body(json!({"message_id": Uuid::new_v4(), "rating": 5}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_026_ANSWER_INVALID", "{}", r.body);
+
+    // 官网会话：030 无 Cookie/他人 Cookie 401；正确访客 200 + no-store；after 非数值 4xx
+    let r = Req::new(Method::POST, "/api/v1/public/ai/conversations")
+        .header("host", &host)
+        .header("x-visitor-key", &visitor)
+        .idem()
+        .body(json!({"channel_id": visitor_ch, "subject": "官网咨询"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "public create: {}", r.body);
+    let conv_pub = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}"),
+    )
+    .header("host", &host)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 401, "公开 030 无 Cookie 应 401: {}", r.body);
+    assert_eq!(r.body["code"], "12_030_SESSION", "{}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", "other-visitor")
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 401, "公开 030 他人 Cookie 应 401: {}", r.body);
+    assert_eq!(r.body["code"], "12_030_SESSION", "{}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "P1-8 公开 030 Cache-Control"
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/messages?after=xyz"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "公开 after 非数值必须 4xx: {}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/stream?after=xyz"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "公开 SSE after 非数值必须 4xx: {}", r.body);
+    // 014 发送 + 016 无效 message_id
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/messages"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .idem()
+    .if_match(1)
+    .body(json!({"body": "你好，咨询产品"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "public send: {}", r.body);
+    let pub_msg = r.data()["message_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = Req::new(Method::POST, "/api/v1/public/ai/feedback")
+        .header("host", &host)
+        .header("origin", &origin)
+        .header("x-visitor-key", &visitor)
+        .idem()
+        .body(json!({"message_id": Uuid::new_v4(), "rating": 5}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_016_ANSWER_INVALID", "{}", r.body);
+    // 他人访客对存在的他方回答评价同样 422 ANSWER_INVALID，不泄露存在性
+    let r = Req::new(Method::POST, "/api/v1/public/ai/feedback")
+        .header("host", &host)
+        .header("origin", &origin)
+        .header("x-visitor-key", "other-visitor")
+        .idem()
+        .body(json!({"message_id": pub_msg, "rating": 5}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_016_ANSWER_INVALID", "{}", r.body);
+    // 员工对非本人可见回答评价同样 422 12_026_ANSWER_INVALID
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/feedback")
+        .bearer(&admin.token)
+        .idem()
+        .body(json!({"message_id": pub_msg, "rating": 5}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_026_ANSWER_INVALID", "{}", r.body);
+    // P0-4：017 reason 超 300 → 422
+    let long_reason = "长".repeat(301);
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/handoff"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .idem()
+    .if_match(2)
+    .body(json!({"reason": long_reason}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 422, "reason 超 300 应 422: {}", r.body);
+    // P0-4：017 请求人工不立即置 human，等待 010 受理
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/handoff"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .idem()
+    .if_match(2)
+    .body(json!({"reason": "需要人工协助"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "handoff request: {}", r.body);
+    assert_eq!(r.data()["state"], "waiting", "{}", r.body);
+    assert_eq!(r.data()["fallback"], "leave_message", "{}", r.body);
+    assert_eq!(r.data()["conversation_id"], conv_pub.to_string());
+    let handoff_id = r.data()["handoff_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let (cstate, crv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM ai_conversation WHERE id=$1")
+            .bind(conv_pub)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (cstate.as_str(), crv),
+        ("bot", 2),
+        "017 不得立即置 human 且不得改会话版本"
+    );
+    // 无坐席留言回退：发送只留言，不调用模型、不新增 ai_call/助手消息
+    let calls_before = hope_ai::provider::local_calls();
+    let acalls_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let assistant_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ai_message WHERE conversation_id=$1 AND role='assistant'",
+    )
+    .bind(conv_pub)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/messages"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .idem()
+    .if_match(2)
+    .body(json!({"body": "人工未到先留言"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "leave message fallback: {}", r.body);
+    assert_eq!(r.data()["state"], "done", "{}", r.body);
+    assert_eq!(hope_ai::provider::local_calls(), calls_before);
+    let acalls_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(acalls_after, acalls_before, "留言回退不得新增模型调用");
+    let assistant_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ai_message WHERE conversation_id=$1 AND role='assistant'",
+    )
+    .bind(conv_pub)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(assistant_after, assistant_before);
+    // P0-4：010 受理返回 conversation_id，会话进入 human
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/handoffs/{handoff_id}/accept"),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .if_match(1)
+    .body(json!({}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "accept handoff: {}", r.body);
+    assert_eq!(
+        r.data()["conversation_id"],
+        conv_pub.to_string(),
+        "010 成功响应补 conversation_id: {}",
+        r.body
+    );
+    assert_eq!(r.data()["employee_id"], admin.employee_id.to_string());
+    let (cstate, crv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM ai_conversation WHERE id=$1")
+            .bind(conv_pub)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!((cstate.as_str(), crv), ("human", 4));
+    // P0-4：048 渠道已关闭 → 409 12_048_GUARD 且不得翻转状态
+    let r = action(
+        &env,
+        &admin,
+        "ai-channel",
+        visitor_ch,
+        "sm1204-1-a02",
+        2,
+        json!({"reason": "停用渠道"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "disable channel: {}", r.body);
+    let r = action(
+        &env,
+        &admin,
+        "ai-conversation",
+        conv_pub,
+        "sm1209-1-a02",
+        4,
+        json!({"reason": "交回机器人"}),
+    )
+    .await;
+    assert_eq!(r.status, 409, "渠道关闭时 048 应 409: {}", r.body);
+    assert_eq!(r.body["code"], "12_048_GUARD", "{}", r.body);
+    let (cstate, crv, h_ended): (String, i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT c.state, c.row_version, h.ended_at FROM ai_conversation c JOIN ai_handoff h ON h.id=$2 WHERE c.id=$1",
+    )
+    .bind(conv_pub)
+    .bind(handoff_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!((cstate.as_str(), crv), ("human", 4), "048 拒绝不得翻转状态");
+    assert!(h_ended.is_none(), "048 拒绝不得关闭接管");
+    // 公开会话关闭态：014 发送 409 12_014_CHAT_ENDED；027 流 409 12_027_STREAM
+    sqlx::query(
+        "UPDATE ai_conversation SET state='closed', ended_at=$2, row_version=row_version+1 WHERE id=$1",
+    )
+    .bind(conv_pub)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/messages"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .idem()
+    .if_match(5)
+    .body(json!({"body": "关闭后发送"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "12_014_CHAT_ENDED", "{}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/stream?after=0"),
+    )
+    .header("host", &host)
+    .header("origin", &origin)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "12_027_STREAM", "{}", r.body);
+
+    // 门户：018 创建、031 本客户 200 + no-store / 跨客户 401、019 发送、020/028 after、021、012
+    let (_acc_a, _mem_a, _cust_a, cookie_a) = create_portal_customer(&env, "pa", site_id).await;
+    let (_acc_b, _mem_b, _cust_b, cookie_b) = create_portal_customer(&env, "pb", site_id).await;
+    let csrf_a = hope_iam::csrf_token_for(&cookie_a);
+    let csrf_b = hope_iam::csrf_token_for(&cookie_b);
+    let r = Req::new(Method::POST, "/api/v1/portal/ai/conversations")
+        .cookie(&cookie_a)
+        .csrf(&csrf_a)
+        .idem()
+        .body(json!({"channel_id": portal_ch, "subject": "客户咨询"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "portal create: {}", r.body);
+    let conv_portal = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "031 Cache-Control"
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}"),
+    )
+    .cookie(&cookie_b)
+    .csrf(&csrf_b)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 401, "门户 031 跨客户应 401: {}", r.body);
+    assert_eq!(r.body["code"], "12_031_SESSION", "{}", r.body);
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/messages"),
+    )
+    .cookie(&cookie_a)
+    .csrf(&csrf_a)
+    .idem()
+    .if_match(1)
+    .body(json!({"body": "我想查询服务进度"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "portal send: {}", r.body);
+    let portal_msg = r.data()["message_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/messages?after=nan"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "门户 after 非数值必须 4xx: {}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/stream?after=nan"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 400, "门户 SSE after 非数值必须 4xx: {}", r.body);
+    let r = Req::new(Method::POST, "/api/v1/portal/ai/feedback")
+        .cookie(&cookie_a)
+        .csrf(&csrf_a)
+        .idem()
+        .body(json!({"message_id": Uuid::new_v4(), "rating": 4}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_021_ANSWER_INVALID", "{}", r.body);
+    // 跨客户评价他方回答同样 422 12_021_ANSWER_INVALID
+    let r = Req::new(Method::POST, "/api/v1/portal/ai/feedback")
+        .cookie(&cookie_b)
+        .csrf(&csrf_b)
+        .idem()
+        .body(json!({"message_id": portal_msg, "rating": 4}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.body["code"], "12_021_ANSWER_INVALID", "{}", r.body);
+    // P0-6：012 工单 title 161 / summary 2001 必须 422，成功响应补 ticket_no
+    sqlx::query("INSERT INTO svc_category (code, name) VALUES ($1, 'AI 咨询')")
+        .bind(format!("AC-{}", env.suffix))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/ticket"),
+    )
+    .cookie(&cookie_a)
+    .csrf(&csrf_a)
+    .idem()
+    .if_match(2)
+    .body(json!({"title": "题".repeat(161), "summary": "摘要", "confirmed": true}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 422, "title 161 字应 422: {}", r.body);
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/ticket"),
+    )
+    .cookie(&cookie_a)
+    .csrf(&csrf_a)
+    .idem()
+    .if_match(2)
+    .body(json!({"title": "服务请求", "summary": "摘".repeat(2001), "confirmed": true}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 422, "summary 2001 字应 422: {}", r.body);
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/ticket"),
+    )
+    .cookie(&cookie_a)
+    .csrf(&csrf_a)
+    .idem()
+    .if_match(2)
+    .body(json!({"title": "服务请求", "summary": "需要人工协助处理", "confirmed": true}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "create ticket: {}", r.body);
+    let ticket_no_resp = r.data()["ticket_no"]
+        .as_str()
+        .expect("012 响应补 ticket_no")
+        .to_string();
+    assert!(!ticket_no_resp.is_empty());
+    let ticket_id = r.data()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let ticket_no_db: String = sqlx::query_scalar("SELECT ticket_no FROM svc_ticket WHERE id=$1")
+        .bind(ticket_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(ticket_no_resp, ticket_no_db);
+    // 门户关闭态：019 发送 409 12_019_CHAT_ENDED；028 流 409 12_028_STREAM
+    sqlx::query(
+        "UPDATE ai_conversation SET state='closed', ended_at=$2, row_version=row_version+1 WHERE id=$1",
+    )
+    .bind(conv_portal)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/messages"),
+    )
+    .cookie(&cookie_a)
+    .csrf(&csrf_a)
+    .idem()
+    .if_match(3)
+    .body(json!({"body": "关闭后发送"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "12_019_CHAT_ENDED", "{}", r.body);
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/stream?after=0"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "12_028_STREAM", "{}", r.body);
+    hope_ai::provider::reset_stub();
+    env.cleanup().await;
+}
+
+/// P0-7：real/external 全局 fail-closed（本地主模型也阻断且 ai_call 不增加）；P1-11：ai-egress a04。
+#[tokio::test]
+async fn ai_provider_fail_closed_and_egress_a04() {
+    let _lock = PROVIDER_LOCK.lock().await;
+    hope_ai::provider::reset_stub();
+    let env = Env::setup().await;
+    let admin = create_staff(&env, "aia", "ai_admin").await;
+    let stack = base_stack(&env, &admin, true, None).await;
+    let (conv, _) = staff_conv_with_call(&env, &admin, stack.channel_id, "基线调用").await;
+
+    for mode in ["real", "external"] {
+        let calls_before = hope_ai::provider::local_calls();
+        let acalls_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        let msgs_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ai_message WHERE conversation_id=$1")
+                .bind(conv)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        {
+            let _guard = EnvVarGuard::set("HOPE_AI_PROVIDER", mode);
+            let r = Req::new(
+                Method::POST,
+                format!("/api/v1/staff/ai/conversations/{conv}/messages"),
+            )
+            .bearer(&admin.token)
+            .idem()
+            .if_match(2)
+            .body(json!({"body": "真实模型外发应阻断"}))
+            .send(&env.app)
+            .await;
+            assert_eq!(r.status, 503, "HOPE_AI_PROVIDER={mode} 应 503: {}", r.body);
+            assert_eq!(r.body["code"], "12_024_PROVIDER_BLOCKED", "{}", r.body);
+        }
+        assert_eq!(
+            hope_ai::provider::local_calls(),
+            calls_before,
+            "HOPE_AI_PROVIDER={mode} 不得调用本地模型"
+        );
+        let acalls_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(acalls_after, acalls_before, "ai_call 不得增加");
+        let msgs_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ai_message WHERE conversation_id=$1")
+                .bind(conv)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(msgs_after, msgs_before, "阻断后不得落消息");
+        let rv: i64 = sqlx::query_scalar("SELECT row_version FROM ai_conversation WHERE id=$1")
+            .bind(conv)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(rv, 2, "阻断后会话版本不得变化");
+    }
+
+    // P1-11：ai-egress 撤销动作码与 URL 一致（active 阶段 a04 可调、返回码相符）
+    let wf_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, form_snapshot, submitted_at, created_at, updated_at) VALUES ($1,'ai_egress',$2,1,'sm1206-1-a01',$3,'approved','{}'::jsonb,$4,$4,$4) RETURNING id",
+    )
+    .bind(format!("EG-{}", env.suffix))
+    .bind(Uuid::new_v4())
+    .bind(admin.account_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/versions/{}/egress", stack.version_id),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .body(json!({
+        "connection_id": stack.connection_id,
+        "purpose": "外发联调",
+        "data_class": "internal",
+        "fields": ["public"],
+        "approval_id": wf_id,
+        "starts_at": "2026-01-01T00:00:00Z",
+        "ends_at": "2026-02-01T00:00:00Z"
+    }))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "create egress: {}", r.body);
+    let grant_id = r.data()["grant_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = action(
+        &env,
+        &admin,
+        "ai-egress",
+        grant_id,
+        "sm1206-1-a03",
+        1,
+        json!({"reason": "未到生效阶段不可用 a03"}),
+    )
+    .await;
+    assert_eq!(r.status, 422, "阶段不符动作应 422: {}", r.body);
+    assert_eq!(r.body["code"], "12_089_STATE", "{}", r.body);
+    let r = action(
+        &env,
+        &admin,
+        "ai-egress",
+        grant_id,
+        "sm1206-1-a04",
+        1,
+        json!({"reason": "到期前撤销许可"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "sm1206-1-a04 应可调: {}", r.body);
+    assert_eq!(
+        r.data()["action_code"],
+        "sm1206-1-a04",
+        "返回动作码须与 URL 一致: {}",
+        r.body
+    );
+    assert_eq!(r.data()["row_version"], 2);
+    let revoked: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM ai_egress WHERE id=$1")
+            .bind(grant_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(revoked.is_some(), "撤销后应写 revoked_at");
+    // planned 阶段（starts_at 未到）：a04 拒绝，a03 可调且返回动作码一致
+    let wf2: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, form_snapshot, submitted_at, created_at, updated_at) VALUES ($1,'ai_egress',$2,1,'sm1206-1-a01',$3,'approved','{}'::jsonb,$4,$4,$4) RETURNING id",
+    )
+    .bind(format!("EG2-{}", env.suffix))
+    .bind(Uuid::new_v4())
+    .bind(admin.account_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/versions/{}/egress", stack.version_id),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .body(json!({
+        "connection_id": stack.connection_id,
+        "purpose": "计划外发",
+        "data_class": "internal",
+        "fields": ["public"],
+        "approval_id": wf2,
+        "starts_at": "2026-01-10T00:00:00Z",
+        "ends_at": "2026-02-01T00:00:00Z"
+    }))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "create planned egress: {}", r.body);
+    let grant2 = r.data()["grant_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let r = action(
+        &env,
+        &admin,
+        "ai-egress",
+        grant2,
+        "sm1206-1-a04",
+        1,
+        json!({"reason": "未生效不可用 a04"}),
+    )
+    .await;
+    assert_eq!(r.status, 422, "计划阶段 a04 应 422: {}", r.body);
+    assert_eq!(r.body["code"], "12_089_STATE", "{}", r.body);
+    let r = action(
+        &env,
+        &admin,
+        "ai-egress",
+        grant2,
+        "sm1206-1-a03",
+        1,
+        json!({"reason": "生效前撤回"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "planned sm1206-1-a03 应可调: {}", r.body);
+    assert_eq!(r.data()["action_code"], "sm1206-1-a03", "{}", r.body);
     hope_ai::provider::reset_stub();
     env.cleanup().await;
 }
