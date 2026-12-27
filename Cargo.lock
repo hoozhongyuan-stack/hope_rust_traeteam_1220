@@ -571,6 +571,7 @@ dependencies = [
  "hope-iam",
  "hope-settings",
  "hope-ticket",
+ "hope-workflow",
  "http",
  "serde",
  "serde_json",
@@ -686,6 +687,7 @@ name = "hope-iam"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "bigdecimal",
  "chrono",
  "hex",
  "hope-core",
@@ -756,6 +758,21 @@ dependencies = [
  "hope-ticket",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hope-workflow"
+version = "0.1.0"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "hope-core",
+ "hope-db",
+ "hope-iam",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "uuid",
 ]
 
 [[package]]

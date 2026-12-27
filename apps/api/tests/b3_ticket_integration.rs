@@ -1605,17 +1605,50 @@ async fn it_05_03_auto_close_worker_idempotent_and_exceptions() {
     .await;
     assert_eq!(ch.status, 200, "charge: {}", ch.body);
     let ch_id = Uuid::parse_str(ch.data()["id"].as_str().unwrap()).unwrap();
-    let rv = row_version(&env, "svc_charge", ch_id).await;
-    let submit = call(
+    // B5 S0（TBD-94 A）：05-038 携带有效 approval_id 只做只读校验，不得直达 offered 或消费审批
+    let rv_charge = row_version(&env, "svc_charge", ch_id).await;
+    let charge_snap: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('amount', amount::text, 'scope', scope, 'ticket_id', ticket_id::text, 'line_id', line_id::text) FROM svc_charge WHERE id = $1",
+    )
+    .bind(ch_id)
+    .fetch_one(&env.pool)
+    .await
+    .expect("charge snapshot");
+    let forged_approval: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, form_snapshot, submitted_at, decided_by, decided_at, created_at, updated_at) VALUES ($1, 'svc_charge', $2, $3, 'sm0517-1-a02', $4, 'approved', $5, $6, $7, $6, $6, $6) RETURNING id",
+    )
+    .bind(format!("WF-TEST-{}", Uuid::new_v4().simple()))
+    .bind(ch_id)
+    .bind(rv_charge)
+    .bind(svc.account_id)
+    .bind(&charge_snap)
+    .bind(env.now)
+    .bind(worker.account_id)
+    .fetch_one(&env.pool)
+    .await
+    .expect("approved wf_instance fixture");
+    let jump = call(
         &env,
         &svc.token,
         Method::POST,
         &format!("/api/v1/staff/actions/svc-charge/{ch_id}/sm0517-1-a01"),
-        Some(action_body("送审")),
-        Some(rv),
+        Some(json!({"reason": "带审批送审", "evidence_ids": null, "approval_id": forged_approval, "receiver_id": null})),
+        Some(rv_charge),
     )
     .await;
-    assert_eq!(submit.status, 200, "charge submit: {}", submit.body);
+    assert_eq!(jump.status, 200, "05-038 with approval_id: {}", jump.body);
+    assert_eq!(
+        jump.data()["status"],
+        "pending",
+        "05-038 不得凭 approval_id 直达 offered"
+    );
+    let consumed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(forged_approval)
+            .fetch_one(&env.pool)
+            .await
+            .expect("consumed_at query");
+    assert!(consumed_at.is_none(), "05-038 送审不得消费审批单");
     let rv = row_version(&env, "svc_ticket", tc).await;
     let sol_c = call(
         &env,

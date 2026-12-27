@@ -18,6 +18,64 @@ FROM (VALUES
 ) AS r(resource);
 DELETE FROM iam_rule WHERE role_id = '01900000-0000-7000-8000-000000000009';
 
+-- 2.0) B5 兼容（只追加）：先移除依赖 wf_instance/sys_file 的 B5 S0 新增表并删除对应迁移记录，
+-- 保证下方 DROP TABLE wf_instance 可执行，且重新迁移时 B5 结构与权限种子完整恢复。
+ALTER TABLE wf_instance DROP CONSTRAINT IF EXISTS fk_wf_instance_version_id;
+ALTER TABLE wf_instance DROP CONSTRAINT IF EXISTS fk_wf_instance_dept_id;
+ALTER TABLE wf_instance DROP CONSTRAINT IF EXISTS fk_wf_instance_prior_id;
+DROP TABLE IF EXISTS ai_feedback;
+DROP TABLE IF EXISTS ai_handoff;
+DROP TABLE IF EXISTS ai_quota_hold;
+DROP TABLE IF EXISTS ai_quota;
+DROP TABLE IF EXISTS ai_operation_item;
+DROP TABLE IF EXISTS ai_operation;
+DROP TABLE IF EXISTS ai_citation;
+DROP TABLE IF EXISTS ai_call;
+DROP TABLE IF EXISTS ai_message_file;
+DROP TABLE IF EXISTS ai_message;
+DROP TABLE IF EXISTS ai_conversation;
+DROP TABLE IF EXISTS ai_tool_scope;
+DROP TABLE IF EXISTS ai_tool;
+DROP TABLE IF EXISTS ai_egress;
+DROP TABLE IF EXISTS ai_knowledge;
+DROP TABLE IF EXISTS ai_channel;
+DROP TABLE IF EXISTS ai_version;
+DROP TABLE IF EXISTS ai_model;
+DROP TABLE IF EXISTS ai_agent;
+DROP TABLE IF EXISTS kb_feedback;
+DROP TABLE IF EXISTS kb_usage;
+DROP TABLE IF EXISTS kb_favorite;
+DROP TABLE IF EXISTS kb_chunk;
+DROP TABLE IF EXISTS kb_link;
+DROP TABLE IF EXISTS kb_import_item;
+DROP TABLE IF EXISTS kb_review;
+DROP TABLE IF EXISTS kb_publication;
+DROP TABLE IF EXISTS kb_access;
+DROP TABLE IF EXISTS kb_scope;
+DROP TABLE IF EXISTS kb_attachment;
+DROP TABLE IF EXISTS kb_revision;
+DROP TABLE IF EXISTS kb_entry;
+DROP TABLE IF EXISTS kb_folder;
+DROP TABLE IF EXISTS kb_space;
+DROP TABLE IF EXISTS sys_consume;
+DROP TABLE IF EXISTS sys_event;
+DROP TABLE IF EXISTS sys_attachment;
+DROP TABLE IF EXISTS sys_connection;
+DROP TABLE IF EXISTS wf_execution;
+DROP TABLE IF EXISTS wf_pause;
+DROP TABLE IF EXISTS wf_cc;
+DROP TABLE IF EXISTS wf_attachment;
+DROP TABLE IF EXISTS wf_action;
+DROP TABLE IF EXISTS wf_task;
+DROP TABLE IF EXISTS wf_delegation;
+DROP TABLE IF EXISTS wf_step;
+DROP TABLE IF EXISTS wf_simulation;
+DROP TABLE IF EXISTS wf_edge;
+DROP TABLE IF EXISTS wf_node;
+DROP TABLE IF EXISTS wf_version;
+DROP TABLE IF EXISTS wf_template;
+DELETE FROM _sqlx_migrations WHERE version IN (20261227000100, 20261227000200, 20261227000300, 20261227000400, 20261227000500);
+
 -- 2) 删除审批外键与最小审批表
 ALTER TABLE iam_rule DROP CONSTRAINT IF EXISTS fk_iam_rule_approval;
 ALTER TABLE iam_binding DROP CONSTRAINT IF EXISTS fk_iam_binding_approval;

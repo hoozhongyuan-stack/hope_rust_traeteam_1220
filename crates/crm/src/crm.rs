@@ -2667,22 +2667,14 @@ pub async fn transition_quote(
         if !hope_iam::reviewer_can_review(tx, reviewer, "crm_quote", &target, ctx.now).await? {
             return Err(ApiError::state_conflict(INVALID, "复核人无权复核该报价"));
         }
-        let consumed = sqlx::query(
-            "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
+        hope_iam::binding::mark_consumed(
+            tx,
+            approval_id,
+            ctx.principal.account_id,
+            ctx.now,
+            INVALID,
         )
-        .bind(approval_id)
-        .bind(ctx.now)
-        .bind(ctx.principal.account_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?
-        .rows_affected();
-        if consumed != 1 {
-            return Err(ApiError::state_conflict(
-                INVALID,
-                "审批单已使用，不可重复使用",
-            ));
-        }
+        .await?;
         approval_used = Some(approval_id);
     }
     if to == "active" && row.4 < today {

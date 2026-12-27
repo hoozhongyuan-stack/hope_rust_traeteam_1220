@@ -4,7 +4,7 @@ use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
     auth, b2, b2_ops, b3, finance, finance_s2, finance_s3, iam, project, public, records, settings,
-    sites, ticket,
+    sites, ticket, workflow,
 };
 use crate::middleware::request_context;
 use crate::state::AppState;
@@ -893,6 +893,92 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/portal/statements/{id}/confirm",
             post(finance_s3::portal_confirm_statement),
+        )
+        // B5 S1 模块 10 审批中心（API-10-001～056）
+        .route(
+            "/api/v1/staff/workflow-templates",
+            post(workflow::create_template),
+        )
+        .route(
+            "/api/v1/staff/workflow-templates/{id}/versions",
+            post(workflow::create_version),
+        )
+        .route(
+            "/api/v1/staff/workflow-versions/{id}/simulate",
+            post(workflow::simulate),
+        )
+        .route(
+            "/api/v1/staff/workflow-versions/{id}/publish",
+            post(workflow::publish),
+        )
+        .route(
+            "/api/v1/staff/workflow-versions/{id}/editor",
+            get(workflow::editor),
+        )
+        .route("/api/v1/staff/approval-previews", post(workflow::preview))
+        .route("/api/v1/staff/approvals", post(workflow::submit))
+        .route(
+            "/api/v1/staff/approvals/{id}/withdraw",
+            post(workflow::withdraw),
+        )
+        .route(
+            "/api/v1/staff/approvals/{id}/supplement",
+            post(workflow::supplement),
+        )
+        .route(
+            "/api/v1/staff/approvals/{id}/reminders",
+            post(workflow::remind),
+        )
+        .route("/api/v1/staff/approval-tasks", get(workflow::my_tasks))
+        .route(
+            "/api/v1/staff/approval-tasks/{id}/decide",
+            post(workflow::decide),
+        )
+        .route(
+            "/api/v1/staff/approval-tasks/{id}/route",
+            post(workflow::route_task),
+        )
+        .route(
+            "/api/v1/staff/approval-executions/{id}/verify",
+            post(workflow::verify_execution),
+        )
+        .route(
+            "/api/v1/staff/approval-executions/{id}/retry",
+            post(workflow::retry_execution),
+        )
+        .route(
+            "/api/v1/staff/delegations",
+            post(workflow::create_delegation),
+        )
+        .route(
+            "/api/v1/staff/actions/wf-delegation/{id}/sm1008-1-a03",
+            post(workflow::revoke_delegation),
+        )
+        .route(
+            "/api/v1/staff/actions/wf-template/{id}/{act}",
+            post(workflow::transition_template),
+        )
+        .route(
+            "/api/v1/staff/actions/wf-version/{id}/{act}",
+            post(workflow::transition_version),
+        )
+        .route(
+            "/api/v1/staff/actions/wf-instance/{id}/sm1006-1-a05",
+            post(workflow::resume_instance),
+        )
+        .route(
+            "/api/v1/staff/actions/wf-instance/{id}/sm1006-1-a11",
+            post(workflow::terminate_instance),
+        )
+        .route(
+            "/api/v1/staff/me/applications",
+            get(workflow::my_applications),
+        )
+        .route("/api/v1/staff/me/cc", get(workflow::my_cc))
+        .route("/api/v1/staff/cc/{id}/read", post(workflow::mark_cc_read))
+        .route(
+            "/api/v1/staff/objects/{resource}/{object_id}/approvals",
+            get(workflow::by_object),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(

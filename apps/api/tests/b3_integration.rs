@@ -606,8 +606,35 @@ async fn insert_approval(
     applicant: Uuid,
     decided_by: Uuid,
 ) -> Uuid {
+    let snapshot: Value = match resource {
+        "ct_version" => sqlx::query_scalar(
+            "SELECT jsonb_build_object('fixed_amount', fixed_amount::text, 'net_amount', net_amount::text, 'tax', tax::text, 'discount', discount::text, 'parties', parties, 'payment_terms', payment_terms) FROM ct_version WHERE id = $1",
+        )
+        .bind(object_id)
+        .fetch_optional(&env.pool)
+        .await
+        .expect("ct_version snapshot")
+        .unwrap_or_else(|| json!({})),
+        "ct_change" => sqlx::query_scalar(
+            "SELECT jsonb_build_object('delta', delta::text, 'kind', kind, 'old_id', old_id::text, 'new_id', new_id::text, 'impact', impact) FROM ct_change WHERE id = $1",
+        )
+        .bind(object_id)
+        .fetch_optional(&env.pool)
+        .await
+        .expect("ct_change snapshot")
+        .unwrap_or_else(|| json!({})),
+        "svc_charge" => sqlx::query_scalar(
+            "SELECT jsonb_build_object('amount', amount::text, 'scope', scope, 'ticket_id', ticket_id::text, 'line_id', line_id::text) FROM svc_charge WHERE id = $1",
+        )
+        .bind(object_id)
+        .fetch_optional(&env.pool)
+        .await
+        .expect("svc_charge snapshot")
+        .unwrap_or_else(|| json!({})),
+        _ => json!({}),
+    };
     sqlx::query_scalar(
-        "INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, decided_by, decided_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7, $8, $8, $8) RETURNING id",
+        "INSERT INTO wf_instance (number, resource, object_id, source_version, action, applicant_id, state, decided_by, decided_at, form_snapshot, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7, $8, $9, $8, $8) RETURNING id",
     )
     .bind(format!("WF-{}", Uuid::new_v4().simple()))
     .bind(resource)
@@ -617,9 +644,149 @@ async fn insert_approval(
     .bind(applicant)
     .bind(decided_by)
     .bind(env.now)
+    .bind(snapshot)
     .fetch_one(&env.pool)
     .await
     .expect("wf_instance fixture")
+}
+
+async fn ensure_workflow_flow(
+    env: &TestEnv,
+    resource: &str,
+    action: &str,
+    applicant_account: Uuid,
+) {
+    sqlx::query(
+        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, starts_at) SELECT $1,'wf_instance','submit','allow','self','2020-01-01T00:00:00Z'::timestamptz WHERE NOT EXISTS (SELECT 1 FROM iam_rule WHERE account_id = $1 AND resource = 'wf_instance' AND action = 'submit')",
+    )
+    .bind(applicant_account)
+    .execute(&env.pool)
+    .await
+    .expect("applicant workflow rule");
+    sqlx::query(
+        "INSERT INTO iam_rule (account_id, resource, action, effect, scope_kind, starts_at) SELECT $1,'wf_task','decide','allow','all_authorized','2020-01-01T00:00:00Z'::timestamptz WHERE NOT EXISTS (SELECT 1 FROM iam_rule WHERE account_id = $1 AND resource = 'wf_task' AND action = 'decide')",
+    )
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .expect("approver workflow rule");
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wf_template WHERE resource = $1 AND action = $2 AND active = true)",
+    )
+    .bind(resource)
+    .bind(action)
+    .fetch_one(&env.pool)
+    .await
+    .expect("flow exists");
+    if exists {
+        return;
+    }
+    let tid: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_template (code, name, resource, action, owner_id, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,true,$6,$6) RETURNING id",
+    )
+    .bind(format!("T-{}-{resource}-{action}", env.suffix))
+    .bind(format!("测试流程 {resource}"))
+    .bind(resource)
+    .bind(action)
+    .bind(env.admin_employee_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("template");
+    let vid: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_version (template_id, revision, state, priority, criteria, form_spec, owner_id, reviewer_id, starts_at, ends_at, created_at, updated_at) VALUES ($1,1,'published',100,'{}'::jsonb,'{}'::jsonb,$2,$2,'2020-01-01T00:00:00Z'::timestamptz,NULL,$3,$3) RETURNING id",
+    )
+    .bind(tid)
+    .bind(env.admin_employee_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("version");
+    let n_start: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_node (version_id, code, name, kind, assignee_spec, field_modes, created_at, updated_at) VALUES ($1,'start','开始','start','{}'::jsonb,'{}'::jsonb,$2,$2) RETURNING id",
+    )
+    .bind(vid)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("start");
+    let n_approve: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_node (version_id, code, name, kind, vote_mode, assignee_spec, field_modes, created_at, updated_at) VALUES ($1,'approve','审批','approve','all',$2,'{}'::jsonb,$3,$3) RETURNING id",
+    )
+    .bind(vid)
+    .bind(json!({"employee_ids": [env.admin_employee_id]}))
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("approve");
+    let n_end: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_node (version_id, code, name, kind, assignee_spec, field_modes, created_at, updated_at) VALUES ($1,'end','结束','end','{}'::jsonb,'{}'::jsonb,$2,$2) RETURNING id",
+    )
+    .bind(vid)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .expect("end");
+    for (from, to) in [(n_start, n_approve), (n_approve, n_end)] {
+        sqlx::query(
+            "INSERT INTO wf_edge (from_id, to_id, priority, expression, is_default, created_at, updated_at) VALUES ($1,$2,1,'{}'::jsonb,true,$3,$3)",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .expect("edge");
+    }
+}
+
+/// B5：合同送审只进 review；经模块 10 提交并审批后由批后执行器统一消费并推进原单状态。
+async fn workflow_approve(
+    env: &TestEnv,
+    applicant_account: Uuid,
+    applicant_token: &str,
+    resource: &str,
+    object_id: Uuid,
+    action: &str,
+    source_version: i64,
+) -> Uuid {
+    ensure_workflow_flow(env, resource, action, applicant_account).await;
+    let submit = call(
+        env,
+        applicant_token,
+        Method::POST,
+        "/api/v1/staff/approvals",
+        Some(json!({
+            "resource": resource,
+            "object_id": object_id,
+            "action": action,
+            "source_version": source_version,
+            "form": {}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(submit.status, 200, "workflow submit: {}", submit.body);
+    let instance_id = Uuid::parse_str(submit.data()["instance_id"].as_str().unwrap()).unwrap();
+    let task_id: Uuid = sqlx::query_scalar(
+        "SELECT t.id FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = $1 AND t.state = 'pending' LIMIT 1",
+    )
+    .bind(instance_id)
+    .fetch_one(&env.pool)
+    .await
+    .expect("pending task");
+    let decide = call(
+        env,
+        &env.admin_token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-tasks/{task_id}/decide"),
+        Some(json!({"decision": "approve", "opinion": "同意"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(decide.status, 200, "workflow decide: {}", decide.body);
+    assert_eq!(decide.data()["state"], "approved", "{}", decide.body);
+    instance_id
 }
 
 async fn row_version(env: &TestEnv, table: &str, id: Uuid) -> i64 {
@@ -845,27 +1012,34 @@ async fn submit_change(
     .await;
     assert_eq!(ch.status, 200, "{}", ch.body);
     let cid = Uuid::parse_str(ch.data()["change_id"].as_str().unwrap()).unwrap();
-    let wf = insert_approval(
-        env,
-        "ct_change",
-        cid,
-        "sm0308-1-a03",
-        row_version(env, "ct_change", cid).await,
-        owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let sub = call(
         env,
         &owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-change/{cid}/sm0308-1-a01"),
-        Some(action_body("变更送审并核准", Some(wf))),
+        Some(action_body("变更送审", None)),
         Some(row_version(env, "ct_change", cid).await),
     )
     .await;
     assert_eq!(sub.status, 200, "{}", sub.body);
-    assert_eq!(sub.data()["status"], "signing");
+    assert_eq!(sub.data()["status"], "review", "{}", sub.body);
+    let src_ver = row_version(env, "ct_change", cid).await;
+    let _inst = workflow_approve(
+        env,
+        owner.account_id,
+        &owner.token,
+        "ct_change",
+        cid,
+        "sm0308-1-a03",
+        src_ver,
+    )
+    .await;
+    let status_after: String = sqlx::query_scalar("SELECT status FROM ct_change WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status_after, "signing");
     cid
 }
 
@@ -941,28 +1115,35 @@ async fn drive_to_active(
         .fetch_one(&env.pool)
         .await
         .unwrap();
-    // 送审 + 审批核准（一次性消费）
-    let appr = insert_approval(
-        env,
-        "ct_version",
-        version_id,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
+    // 送审（只进 review）→ 模块 10 审批 → 批后执行器一次性消费并锁定
     let submit = call(
         env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-version/{version_id}/sm0303-1-a01"),
-        Some(action_body("送审", Some(appr))),
+        Some(action_body("送审", None)),
         Some(1),
     )
     .await;
     assert_eq!(submit.status, 200, "submit version: {}", submit.body);
-    assert_eq!(submit.data()["state"], "locked");
+    assert_eq!(submit.data()["state"], "review", "{}", submit.body);
+    let src_ver = row_version(env, "ct_version", version_id).await;
+    let _inst = workflow_approve(
+        env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        src_ver,
+    )
+    .await;
+    let state_after: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+        .bind(version_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(state_after, "locked");
     // 双方线下签署件 + 双人复核（复核人=admin，非经办人）
     let e1 = seed_file(env, "sign-seller").await;
     let e2 = seed_file(env, "sign-buyer").await;
@@ -1426,7 +1607,7 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     )
     .await;
     assert_eq!(r4.status, 422, "{}", r4.body);
-    // 合法审批单：一次性消费 → locked
+    // 合法审批单：仅只读校验，不跳状态、不消费 → review；随后经模块 10 审批并由执行器消费 → locked
     let submitted = call(
         &env,
         &fx.owner.token,
@@ -1437,14 +1618,38 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     )
     .await;
     assert_eq!(submitted.status, 200, "{}", submitted.body);
-    assert_eq!(submitted.data()["state"], "locked");
-    let consumed: Option<DateTime<Utc>> =
+    assert_eq!(submitted.data()["state"], "review", "{}", submitted.body);
+    let not_consumed: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
             .bind(wf_valid)
             .fetch_one(&env.pool)
             .await
             .unwrap();
-    assert!(consumed.is_some(), "审批单应一次性消费");
+    assert!(not_consumed.is_none(), "送审不得消费审批单");
+    let src_ver = row_version(&env, "ct_version", version2_id).await;
+    let wf_inst = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        version2_id,
+        "sm0303-1-a03",
+        src_ver,
+    )
+    .await;
+    let locked_state: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+        .bind(version2_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(locked_state, "locked");
+    let consumed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT consumed_at FROM wf_instance WHERE id = $1")
+            .bind(wf_inst)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(consumed.is_some(), "模块 10 审批执行应一次性消费");
     // 审批单复用：同一审批单用于另一合同的版本必须拒绝（原合同锁定版本不得由编制版本自动作废，B3-QA-05）
     let reuse_contract = call(
         &env,
@@ -1752,26 +1957,28 @@ async fn it_03_01_contract_lifecycle_effect_opportunity_installments() {
     .await;
     assert_eq!(ver4.status, 200, "{}", ver4.body);
     let version4_id = Uuid::parse_str(ver4.data()["version_id"].as_str().unwrap()).unwrap();
-    let wf_v4 = insert_approval(
-        &env,
-        "ct_version",
-        version4_id,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let sub4 = call(
         &env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-version/{version4_id}/sm0303-1-a01"),
-        Some(action_body("送审并核准", Some(wf_v4))),
+        Some(action_body("送审", None)),
         Some(1),
     )
     .await;
     assert_eq!(sub4.status, 200, "{}", sub4.body);
+    assert_eq!(sub4.data()["state"], "review", "{}", sub4.body);
+    let src_ver4 = row_version(&env, "ct_version", version4_id).await;
+    let _inst4 = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        version4_id,
+        "sm0303-1-a03",
+        src_ver4,
+    )
+    .await;
     // 双人复核绑定登记人（B3-QA-01）：主管（非经办人）登记后自复核 → 409；另一主管复核通过
     let s_admin = call(
         &env,
@@ -2398,27 +2605,39 @@ async fn it_03_02_change_delivery_termination_void() {
     .await;
     assert_eq!(change2.status, 200, "{}", change2.body);
     let change2_id = Uuid::parse_str(change2.data()["change_id"].as_str().unwrap()).unwrap();
-    let wf_change = insert_approval(
-        &env,
-        "ct_change",
-        change2_id,
-        "sm0308-1-a03",
-        row_version(&env, "ct_change", change2_id).await,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let change2_submit = call(
         &env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-change/{change2_id}/sm0308-1-a01"),
-        Some(action_body("变更送审并核准", Some(wf_change))),
+        Some(action_body("变更送审", None)),
         Some(row_version(&env, "ct_change", change2_id).await),
     )
     .await;
     assert_eq!(change2_submit.status, 200, "{}", change2_submit.body);
-    assert_eq!(change2_submit.data()["status"], "signing");
+    assert_eq!(
+        change2_submit.data()["status"],
+        "review",
+        "{}",
+        change2_submit.body
+    );
+    let src_ver = row_version(&env, "ct_change", change2_id).await;
+    let _inst = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_change",
+        change2_id,
+        "sm0308-1-a03",
+        src_ver,
+    )
+    .await;
+    let status_after: String = sqlx::query_scalar("SELECT status FROM ct_change WHERE id = $1")
+        .bind(change2_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status_after, "signing");
 
     // 变更生效：缺签署依据 → 409；合法（finance 核验人）→ active，写差额事实与幂等通知
     let change_no_ev = call(
@@ -3115,26 +3334,28 @@ async fn it_03_02_change_delivery_termination_void() {
     )
     .await;
     let sc_vid = Uuid::parse_str(sc_v.data()["version_id"].as_str().unwrap()).unwrap();
-    let wf_sc = insert_approval(
-        &env,
-        "ct_version",
-        sc_vid,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let sc_sub = call(
         &env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-version/{sc_vid}/sm0303-1-a01"),
-        Some(action_body("送审", Some(wf_sc))),
+        Some(action_body("送审", None)),
         Some(1),
     )
     .await;
     assert_eq!(sc_sub.status, 200, "{}", sc_sub.body);
+    assert_eq!(sc_sub.data()["state"], "review", "{}", sc_sub.body);
+    let src_ver_sc = row_version(&env, "ct_version", sc_vid).await;
+    let _inst_sc = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        sc_vid,
+        "sm0303-1-a03",
+        src_ver_sc,
+    )
+    .await;
     let e_seller = seed_file(&env, "sign-seller2").await;
     let e_buyer2 = seed_file(&env, "sign-buyer2").await;
     let e_check = seed_file(&env, "check2").await;
@@ -3513,26 +3734,28 @@ async fn it_03_03_authz_isolation_idempotency_portal_lists() {
     .await;
     assert_eq!(ver.status, 200, "{}", ver.body);
     let version_id = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
-    let wf_v = insert_approval(
-        &env,
-        "ct_version",
-        version_id,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let sub = call(
         &env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-version/{version_id}/sm0303-1-a01"),
-        Some(action_body("送审", Some(wf_v))),
+        Some(action_body("送审", None)),
         Some(1),
     )
     .await;
     assert_eq!(sub.status, 200, "{}", sub.body);
+    assert_eq!(sub.data()["state"], "review", "{}", sub.body);
+    let src_ver = row_version(&env, "ct_version", version_id).await;
+    let _inst = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        src_ver,
+    )
+    .await;
     // 签署（用于门户签署件）
     let sign_file = seed_file(&env, "portal-sign").await;
     let check_file = seed_file(&env, "portal-check").await;
@@ -4644,26 +4867,28 @@ async fn it_03_06_first_payment_gate_and_b4_fixture() {
     .await;
     assert_eq!(ver.status, 200, "{}", ver.body);
     let version_id = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
-    let wf = insert_approval(
-        &env,
-        "ct_version",
-        version_id,
-        "sm0303-1-a03",
-        1,
-        fx.owner.account_id,
-        env.admin_account_id,
-    )
-    .await;
     let sub = call(
         &env,
         &fx.owner.token,
         Method::POST,
         &format!("/api/v1/staff/actions/ct-version/{version_id}/sm0303-1-a01"),
-        Some(action_body("送审并核准", Some(wf))),
+        Some(action_body("送审", None)),
         Some(1),
     )
     .await;
     assert_eq!(sub.status, 200, "{}", sub.body);
+    assert_eq!(sub.data()["state"], "review", "{}", sub.body);
+    let src_ver = row_version(&env, "ct_version", version_id).await;
+    let _inst = workflow_approve(
+        &env,
+        fx.owner.account_id,
+        &fx.owner.token,
+        "ct_version",
+        version_id,
+        "sm0303-1-a03",
+        src_ver,
+    )
+    .await;
     let e_seller = seed_file(&env, "fp-seller").await;
     let e_buyer = seed_file(&env, "fp-buyer").await;
     let e_check = seed_file(&env, "fp-check").await;

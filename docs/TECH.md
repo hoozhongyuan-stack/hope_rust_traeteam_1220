@@ -1380,3 +1380,59 @@ python3 scripts/ci/check_docs.py
 - **06_018_OLD_REVISION 定位详情**：**HTTP 409**；错误体顶层 `details={chain_key, statement_no, latest_revision, latest_statement_id, revision, statement_id}`，仅返回当前客户本链可见范围内的最新已发布/异议中/已确认版本；对已 replaced 或存在更高已发布版的旧版，即使 `If-Match` 过期也先返 `OLD_REVISION`；跨客户/不可见仍优先 422 `06_016_STATEMENT_HIDDEN` 且不带 `details`。`06_018_DISPUTE_OPEN` 同为 **HTTP 409**（无 `details`）。
 - **087 受控字段**：`fin_dispute` 详情返回 `reason`/`decision`，按 `field_modes` 控制 `full`/`masked`/`hidden`（缺省按 masked）；跨客户/超范围 404 `06_087_HIDDEN` 不返回任何内容。
 - 边界说明：`ApiError` 新增可选 `details`，仅在 `error_envelope` 存在时序列化为顶层 `details` 字段，其余错误响应结构不变，前端可忽略。
+
+## 21 B5 S0 基座与 S1 模块 10 审批中心（D-026）
+
+### 21.1 范围与分支
+
+- 分支 `b5/backend`，自远端 `b5/scope`（`4ee0e3b`）新建，只在本分支写入；范围依据 `docs/PRODUCT.md` §12 与追踪矩阵模块 10/11/12 章节。
+- 负责人已确认（D-026）：**补口口径全按 02 建议 A**——10 个 API 补口（`API-10-053～056`、`API-12-088～093`）与 5 项 P0 非破坏只读补字段（S07/S09/S13/S14/S15）全部纳入 B5 范围；**模块 07/08 不并入 B5**，顺延后续批次。
+- 本轮实现 B5-S0 基座与契约准备 + B5-S1 模块 10 审批中心后端。模块 11/12 本轮只落 S0 表结构、权限目录/角色种子与审批绑定登记，接口与页面能力随后续 S2/S3 实现；5 项 P0 只读补字段按建议 A 纳入 B5 契约口径，随模块 11/12 接口落地，本轮不宣称完成。
+- 与正式需求/范围稿的差异：① 已发布迁移（0001～0018、00500、B3 project-patch）一字未改，B5 全部只追加新迁移；② 回退按 TBD-95 保留 `wf_instance` 新增可空列不删，避免丢失已写入数据；③ 模块 10 权限点按正式编号 `api.10.001～056` 落目录，resource 取归属表名（`wf_template`/`wf_version`/`wf_simulation`/`wf_instance`/`wf_task`/`wf_delegation`/`wf_execution` 等），模块 11/12 权限点 resource 统一 `kb`/`ai`、action 为正式编号 `api.11.xxx`/`api.12.xxx`；④ 03-027/029、05-038 旧测试中依赖 `approval_id` 直达状态的分支已改为「送审进 `review`/`pending` → 模块 10 审批 → 批后执行器消费并推进」，属 B5-S0 堵口要求，不改变 B1～B4 已验收业务语义。
+
+### 21.2 迁移与回退（只追加）
+
+- 新增 5 个迁移（共 51 张新表 + `wf_instance` 增量改列，另含角色与权限种子）：
+  - `migrations/20261227000100_b5_s0_workflow.sql`：`wf_template`/`wf_version`/`wf_node`/`wf_edge`/`wf_simulation`/`wf_step`/`wf_delegation`/`wf_task`/`wf_action`/`wf_attachment`/`wf_cc`/`wf_pause`/`wf_execution` 13 张表；`wf_instance` 追加 `version_id/dept_id/prior_id/ended_at` 与 3 个外键、4 个索引；**U4 在途唯一预检**：建唯一索引前用 `DO $$` 统计 `state IN ('processing','return','paused')` 按 `(resource,object_id,source_version,action)` 的重复组，命中即 `RAISE EXCEPTION ... ERRCODE '23505'` 中止迁移并输出冲突键清单，不静默改历史或删数据；无重复时建部分唯一索引 `uq_wf_instance_04`。
+  - `migrations/20261227000200_b5_s0_base.sql`：跨批基座 `sys_connection`/`sys_attachment`/`sys_event`/`sys_consume`（含 Worker 租约 `locked_by/locked_until/attempts/next_retry_at/last_error` 与部分索引）。
+  - `migrations/20261227000300_b5_s0_knowledge.sql`：15 张 `kb_*` 表（`kb_embedding` 按 TBD-102 A 不建）。
+  - `migrations/20261227000400_b5_s0_ai.sql`：19 张 `ai_*` 表。
+  - `migrations/20261227000500_b5_s0_permissions.sql`：19 个 B5 角色（`wf_*` 7、`kb_*` 5、`ai_*` 7）与 539 条 `iam_rule` 种子（每角色独立 `INSERT ... WHERE NOT EXISTS`，可重复执行）。
+- 回退脚本 `scripts/db/b5_s0_rollback.sql`：删除 U4 与新增索引、`wf_instance` 三个新外键（保留新增列，TBD-95）；删除 B5 角色与规则；逆序删除 51 张新表；删除 5 条 B5 `_sqlx_migrations` 记录；不触碰 B1～B4 任何表/规则/迁移记录。为保持 B1 回退集成测试兼容，`scripts/db/b1_remediation_rollback.sql` 在 DROP `wf_instance` 前追加清理 B5 外键、B5 新表与 B5 迁移记录。
+- 演练实测（隔离 PostgreSQL 18，`hope` 库）：空库升级通过（219 表、19 个 B5 角色、539 条规则、`uq_wf_instance_04` 存在、5 条 B5 迁移记录）→ 执行 `b5_s0_rollback.sql` 成功（表 219→168 即 −51、B5 角色 19→0、B5 迁移记录 5→0、`wf_instance` 4 个新列保留、唯一索引已删）→ 重新迁移成功（表 168→219、角色 19、规则 539、索引恢复、迁移记录 5）。U4 预检实测（`hope_u4` 库）：预置 2 条同键 `processing` 记录后执行迁移命中 `23505` 中止，`wf_instance` 保留 2 条重复数据且未创建 `uq_wf_instance_04`（`pg_indexes` 计数 0）。
+- 迁移账号与运行账号分离沿用既有约定（`hope_migrator` 执行 DDL，`hope_runtime` 仅 DML）；B5 未新增任何运行账号 DDL 权限。
+
+### 21.3 权限目录与角色种子
+
+- `crates/core/src/permissions.rs` 新增 `B5_PERMISSIONS` 222 项（模块 10 共 56 项 = 52 正式 + 4 补口；模块 11 共 73 项；模块 12 共 93 项 = 87 正式 + 6 补口），与 `B1_PERMISSIONS` 536 项取并集，目录总计 758 项；`catalog()`/`find_by_api_id`/`find_by_code` 合并检索，不丢任何既有码（单测断言 B1 536 + B5 222 = 758 且权限码唯一）。
+- 模块 10 正式编号 `api.10.001～056` 全部落目录；补口 `api.10.053～056` 与 `api.12.088～093` 按建议 A 纳入。B5 角色种子共 539 条规则，仅授予本模块资源与动作，无 `*` 通配；`wf_admin`/`wf_supervisor`/`wf_applicant`/`wf_approver`/`wf_designer`/`wf_tester`/`wf_reviewer` 权限按职责分离（编制与发布分属 `wf_designer` 与 `wf_reviewer`）。
+
+### 21.4 审批绑定白名单与快照（TBD-93/94）
+
+- `crates/iam/src/binding.rs` 新增 `ApprovalBindingSpec` 静态白名单（`APPROVAL_SPECS`）与 `spec_for`/`canonical_action`/`snapshot_for`/`compare_snapshot_fields`/`mark_consumed`：
+  - 合同版本 `ct_version`、合同变更 `ct_change`、工单商务确认 `svc_charge` 与 B5 新资源（`kb_revision`/`ai_version`/`ai_operation`/`ai_egress`）声明必填快照字段（合同版本：`fixed_amount/net_amount/tax/discount/parties/payment_terms`；合同变更：`delta/kind/old_id/new_id/impact`；工单收费：`amount/scope/ticket_id/line_id`；其余按范围稿），并声明 `binding_action`、`allowed_actions`、送审目标态、消费动作、批后执行命令与自审/复核资格口径；B1～B4 旧资源保留白名单登记（快照字段在后续批次补齐）。
+  - 快照逐字段比对：数字/数字字符串按 `BigDecimal` 数值规范化比较（`100` 与 `100.00` 等价），其余按 JSON 深度相等；任一字段缺失或不一致即拒绝，禁止只比四元组。
+  - `mark_consumed` 是唯一更新 `wf_instance.consumed_at/consumed_by` 的入口（条件更新 `WHERE consumed_at IS NULL`，重复消费返回冲突）；消费方不再直接写该两列，`crates/crm/src/crm.rs` 与 `crates/settings/src/service.rs` 已改为调用 `mark_consumed`。
+  - `validate_approval_readonly`（只读校验：白名单 + 对象/动作/源版本/申请人/复核人非申请人且具备复核资格 + 逐字段快照）与 `consume_approval`（只读校验 + `mark_consumed`）拆分；旧 `validate_approval` 委托 `consume_approval` 保持 B1～B4 语义。
+
+### 21.5 跨模块堵口（03-027/029 与 05-038）
+
+- 合同 03-027/029（`crates/contract/src/service.rs`）：删除凭 `approval_id` 直接跳 `locked`/`signing` 并消费审批的分支；携带 `approval_id` 时仅调用 `validate_approval_readonly` 做白名单+快照+复核校验，送审统一只进入 `review`；审批通过后由模块 10 批后执行器 `contract.version.approve`/`contract.change.approve` 校验原单 `row_version` 与状态、更新原单并 `mark_consumed`，防止小额批准执行大额或直达生效/报价。
+- 工单 05-038（`crates/ticket/src/defs.rs`）：删除凭 `approval_id` 直达 `offered` 并消费审批的分支；`approval_id` 仅只读校验，送审固定进入 `pending`；批准后由执行器 `ticket.charge.approve` 推进 `offered` 并 `mark_consumed`。
+- 对应测试：`b3_integration`/`b3_project_integration` 中 03-027/029 用例改为「正常送审进 review → 模块 10 审批 → 执行器 locked/signing」；`b3_ticket_integration` 新增 05-038 携带有效 `approval_id` 断言：返回 `pending` 且审批单 `consumed_at` 仍为空。
+
+### 21.6 模块 10 审批中心（56 API、8 组状态机）
+
+- 新增 crate `hope-workflow`（`crates/workflow`：`defs.rs` 状态机边、`service.rs` 写服务、`query.rs` 查询与行范围收敛）；处理器 `apps/api/src/handlers/workflow.rs` 注册 56 项 API（52 正式 + 4 补口 `API-10-053～056`）：
+  - 模板与版本：`001` 创建模板、`002` 编制版本、`003` 模拟审批、`004` 发布（复核人与编制人分离、模拟通过且未过期、匹配优先级冲突校验）、`005` 预览路径、`015/016` 模板启停、`017/018/019` 版本紧急暂停/停用/恢复；
+  - 实例与办理：`006` 提交审批（白名单、原单版本、在途唯一、快照固化、附件）、`007` 审批决定（禁止自审/同自然人回避、委托实时复核、办理前逐字段快照核对防「批 100 执 99999」、会签 `all`/或签 `any`、驳回/退补、批后执行）、`008` 转交/加签、`009` 限时委托（禁止向本人与转委托链）、`010` 申请人撤回、`011` 补正（关键字段变化须重提）、`012` 核实执行项、`013` 重试执行（`unknown` 结果先核实）、`014` 本人待审批（含 S01 补字段与委托失效 409）、`020/021` 挂起恢复/终止、`050` 催办；
+  - 补口与记录：`053` 撤销限时委托（`sm1008-1-a03/a04`）、`054` 本人抄送箱、`055` 抄送已读幂等（SM1012-1）、`056` 按原单查询审批；`022～049` 14 类资源记录列表/详情（`wf-template` 等）及 `051` 版本编辑器回显、`052` 我的申请；
+  - 状态机 8 组：`SM1001-1`（模板启停）、`SM1002-1`（版本草稿/发布/暂停/停用/恢复）、`SM1006-1`（实例草稿/处理中/退补/挂起/通过/驳回/撤回/终止 13 边）、`SM1007-1`（附件状态枚举）、`SM1008-1`（委托计划/生效/到期/撤销 4 边）、`SM1009-1`（任务待办/完成/转交/失效）、`SM1012-1`（抄送已读派生）、`SM1014-1`（执行 pending/running/success/failed/unknown 7 边）。
+- 关键一致性：提交与审批决定在短事务内行锁/条件更新；`uq_wf_instance_04` 保证同原单版本动作在途唯一（重复提交 409 `10_006_APPROVAL_DUP`）；写操作统一幂等键与 `If-Match`（缺 428/旧 412）；批后执行器仅执行白名单命令（`contract.version.approve`/`contract.change.approve`/`ticket.charge.approve`），校验原单 `row_version`、状态与快照后更新原单并 `mark_consumed`，执行失败落 `failed` 保留重试/核实入口。
+- 逐对象鉴权与脱敏：`query.rs` 对 14 类 `wf-*` 资源做行范围收敛（宽权限全量，其余仅本人/申请人/办理人/受托人相关），申请人与审批人姓名按首字符+`**` 掩码；`records.rs` 对 `wf-*` 资源分派到 `hope_workflow::query`；日志与错误响应不输出敏感字段或内部 SQL。
+
+### 21.7 测试与门禁
+
+- 新增集成测试 `apps/api/tests/b5_s1_workflow_integration.rs`（4 项，真实 PostgreSQL 18 隔离库 + 固定时钟）：① 模板/版本/模拟/发布（编制人自发布 409、路径歧义 409、缺结束节点 422、编辑器回显、模板启停与版本暂停/恢复/停用、14 类记录列表与详情、筛选/游标错误）；② 提交/会签/禁止自审/快照防篡改/执行成功与原单 locked/审批单消费/催办状态/按原单查询与逐对象隐藏；③ 或签/驳回/退补与关键字段变化拒绝/撤回/转交与加签/优先级切换；④ 委托与转委托链拒绝/委托生效与撤销后拒绝/抄送与已读幂等/执行失败重试与 `unknown` 核实/版本暂停恢复终止/无人可审挂起与恢复失败。
+- 全量门禁（2026-12-27，隔离 PostgreSQL 18，本地）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 全绿 **116** 项（单元 49 + 集成 67，其中 B5 集成 4、b1 8、b2 19、b3 6、b3_project 9、b3_ticket 11、b4_s1 3、b4_s2 3、b4_s3 4）；`python3 scripts/ci/check_docs.py` 与 `docs/requirements/SHA256SUMS.txt` 校验通过。
+- 已知未完成/顺延：模块 11/12 接口与页面未实现（仅表、权限、契约登记）；5 项 P0 只读补字段待模块 11/12 接口实现时落地；B5 S2/S3 及 05 独立验收未执行；Worker 侧 `wf_execution` 异步轮询/重试队列本轮仅保留表结构与执行记录，未新增独立 Worker 循环（同步白名单命令在事务内执行，失败保留重试/核实接口）。
