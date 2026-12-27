@@ -5,7 +5,7 @@ use hope_core::{ApiError, AppResult, Principal};
 use hope_iam::WriteCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::defs;
@@ -1490,6 +1490,17 @@ async fn set_execution_outcome(
     Ok(())
 }
 
+type OpPlanRow = (
+    Uuid,
+    Uuid,
+    i64,
+    String,
+    String,
+    &'static str,
+    &'static str,
+    String,
+);
+
 /// 执行并核实一条 wf_execution：统一消费审批 + 更新原单（支持合同版本/变更与工单商务确认）。
 /// 明确失败落 failed；结果无法判定（如重试时原单已处于目标态但归属不明、命令未注册处理器）落 unknown 待 012 核实。
 pub async fn run_execution(
@@ -1827,6 +1838,273 @@ pub async fn run_execution(
                         "SOURCE_STALE",
                         "知识修订不在待审状态".into(),
                     )),
+                }
+            }
+        }
+        "ai.operation.execute" => {
+            use sha2::{Digest, Sha256};
+            let op = sqlx::query(
+                "SELECT state, preview, preview_hash, row_version, approval_id, tool_id, initiated_by FROM ai_operation WHERE id = $1 FOR UPDATE",
+            )
+            .bind(object_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+            let Some(op) = op else {
+                return Err(ApiError::internal("ai_operation 不存在"));
+            };
+            let st: String = op.try_get("state").map_err(ApiError::internal)?;
+            let preview: Value = op.try_get("preview").map_err(ApiError::internal)?;
+            let preview_hash: Option<String> = op.try_get("preview_hash").ok().flatten();
+            let op_rv: i64 = op.try_get("row_version").map_err(ApiError::internal)?;
+            let op_approval: Option<Uuid> = op.try_get("approval_id").ok().flatten();
+            let tool_id: Uuid = op.try_get("tool_id").map_err(ApiError::internal)?;
+            let initiator: Option<Uuid> = op.try_get("initiated_by").ok().flatten();
+            if matches!(st.as_str(), "success" | "partial" | "failed") {
+                if op_approval == Some(instance_id) {
+                    business_ref = Some(format!("ai_operation:{object_id}"));
+                    Ok(())
+                } else {
+                    Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "操作单已由其他流程处理".into(),
+                    ))
+                }
+            } else if st == "unknown" || st == "running" {
+                Err(ExecFailure::Unknown(
+                    "AMBIGUOUS_RESULT",
+                    "操作单执行状态不明，须人工核实".into(),
+                ))
+            } else if st != "reviewing" {
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "操作单不在待审批状态".into(),
+                ))
+            } else if op_rv != source_version {
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "操作单版本已变化".into(),
+                ))
+            } else if op_approval != Some(instance_id) {
+                Err(ExecFailure::Failed(
+                    "STALE_APPROVAL",
+                    "审批归属与操作单不一致".into(),
+                ))
+            } else {
+                let approved_hash = snapshot
+                    .get("preview_hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut h = Sha256::new();
+                h.update(
+                    serde_json::to_string(&preview)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                let recomputed = hex::encode(h.finalize());
+                if approved_hash.is_empty()
+                    || preview_hash.as_deref() != Some(approved_hash)
+                    || recomputed != approved_hash
+                {
+                    Err(ExecFailure::Failed(
+                        "PREVIEW_CHANGED",
+                        "预览快照已变化，须重新预览确认".into(),
+                    ))
+                } else {
+                    // 工具与发起人仍然有效
+                    let tool_ok: Option<(bool, String)> = sqlx::query_as(
+                        "SELECT enabled, method FROM ai_tool WHERE id = $1 FOR SHARE",
+                    )
+                    .bind(tool_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+                    let tool_ok = tool_ok.is_some_and(|(en, m)| {
+                        en && !m.to_ascii_lowercase().contains("approve")
+                            && !m.to_ascii_lowercase().contains("grant")
+                    });
+                    let account_ok: bool = match initiator {
+                        Some(acc) => sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM iam_account WHERE id = $1 AND state = 'active')",
+                        )
+                        .bind(acc)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?,
+                        None => false,
+                    };
+                    if !tool_ok || !account_ok {
+                        sqlx::query(
+                            "UPDATE ai_operation SET state = 'failed', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                        )
+                        .bind(object_id)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                        Err(ExecFailure::Failed(
+                            "AUTH_INVALID",
+                            "工具或发起人授权已失效".into(),
+                        ))
+                    } else {
+                        let items = preview
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let rows = sqlx::query(
+                            "SELECT id, object_id, expected_version, state FROM ai_operation_item WHERE operation_id = $1 ORDER BY seq FOR UPDATE",
+                        )
+                        .bind(object_id)
+                        .fetch_all(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                        let col_for =
+                            |res: &str| -> Option<(&'static str, &'static str, &'static str)> {
+                                match res {
+                                    "crm_opportunity" => {
+                                        Some(("crm_opportunity", "remark", "crm_opportunity"))
+                                    }
+                                    "crm_contact" => Some(("crm_contact", "note", "crm_contact")),
+                                    "crm_intent" => Some(("crm_intent", "note", "crm_intent")),
+                                    _ => None,
+                                }
+                            };
+                        let mut plan: Vec<OpPlanRow> = Vec::new();
+                        let mut precheck_ok = true;
+                        for r in &rows {
+                            let iid: Uuid = r.try_get("id").map_err(ApiError::internal)?;
+                            let oid: Uuid = r.try_get("object_id").map_err(ApiError::internal)?;
+                            let exp: i64 =
+                                r.try_get("expected_version").map_err(ApiError::internal)?;
+                            let isstate: String = r.try_get("state").map_err(ApiError::internal)?;
+                            if isstate != "pending" {
+                                continue;
+                            }
+                            let it = items.iter().find(|x| {
+                                x.get("object_id").and_then(|v| v.as_str())
+                                    == Some(&oid.to_string())
+                            });
+                            let Some(it) = it else {
+                                precheck_ok = false;
+                                break;
+                            };
+                            let res = it.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+                            let Some((table, col, res_name)) = col_for(res) else {
+                                precheck_ok = false;
+                                break;
+                            };
+                            let val = it
+                                .get("after")
+                                .and_then(|a| a.get(col))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let cur: Option<i64> = sqlx::query_scalar(&format!(
+                                "SELECT row_version FROM {table} WHERE id = $1"
+                            ))
+                            .bind(oid)
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                            if cur != Some(exp) {
+                                precheck_ok = false;
+                                break;
+                            }
+                            plan.push((
+                                iid,
+                                oid,
+                                exp,
+                                val,
+                                res_name.to_string(),
+                                table,
+                                col,
+                                res.to_string(),
+                            ));
+                        }
+                        if !precheck_ok {
+                            sqlx::query(
+                                "UPDATE ai_operation SET state = 'failed', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                            )
+                            .bind(object_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                            Err(ExecFailure::Failed(
+                                "PREVIEW_CHANGED",
+                                "原单版本变化或预览范围失效，须重新预览确认".into(),
+                            ))
+                        } else {
+                            let mut failed = 0usize;
+                            for (iid, oid, exp, val, _res, table, col, _raw) in &plan {
+                                let sql = format!(
+                                    "UPDATE {table} SET {col} = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1 AND row_version = $4 RETURNING row_version"
+                                );
+                                let nv: Option<i64> = sqlx::query_scalar(&sql)
+                                    .bind(oid)
+                                    .bind(val)
+                                    .bind(ctx.now)
+                                    .bind(exp)
+                                    .fetch_optional(&mut **tx)
+                                    .await
+                                    .map_err(ApiError::internal)?;
+                                match nv {
+                                    Some(nv) => {
+                                        let rref = format!("{table}:{oid}#{nv}");
+                                        sqlx::query(
+                                            "UPDATE ai_operation_item SET state = 'done', result_ref = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
+                                        )
+                                        .bind(iid)
+                                        .bind(&rref)
+                                        .bind(ctx.now)
+                                        .execute(&mut **tx)
+                                        .await
+                                        .map_err(ApiError::internal)?;
+                                    }
+                                    None => {
+                                        failed += 1;
+                                        sqlx::query(
+                                            "UPDATE ai_operation_item SET state = 'failed', reason = '执行前原单版本变化', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+                                        )
+                                        .bind(iid)
+                                        .bind(ctx.now)
+                                        .execute(&mut **tx)
+                                        .await
+                                        .map_err(ApiError::internal)?;
+                                    }
+                                }
+                            }
+                            let final_state = if failed == 0 {
+                                "success"
+                            } else if failed == plan.len() {
+                                "failed"
+                            } else {
+                                "partial"
+                            };
+                            sqlx::query(
+                                "UPDATE ai_operation SET state = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
+                            )
+                            .bind(object_id)
+                            .bind(final_state)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                            audit(
+                                tx,
+                                ctx,
+                                "ai_operation.execute",
+                                "ai_operation",
+                                Some(object_id),
+                                Some(json!({"state": "reviewing"})),
+                                Some(json!({"state": final_state, "action_code": "sm1214-1-a04"})),
+                            )
+                            .await?;
+                            business_ref = Some(format!("ai_operation:{object_id}"));
+                            Ok(())
+                        }
+                    }
                 }
             }
         }

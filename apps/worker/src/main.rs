@@ -88,6 +88,16 @@ async fn main() {
                         tracing::error!(error = %e, "knowledge worker failed");
                     }
                 }
+                match hope_ai::worker::run_once(&pool, now).await {
+                    Ok(purged) => {
+                        if purged > 0 {
+                            tracing::info!(purged, "ai retention purge applied");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "ai worker failed");
+                    }
+                }
                 match hope_ticket::worker::run_ticket_worker(&pool, now).await {
                     Ok(closed) => {
                         if closed > 0 {

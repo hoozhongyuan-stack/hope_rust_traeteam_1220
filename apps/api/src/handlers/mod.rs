@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod auth;
 pub mod b2;
 pub mod b2_ops;

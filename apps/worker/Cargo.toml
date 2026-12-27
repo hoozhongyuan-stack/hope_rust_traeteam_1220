@@ -17,6 +17,7 @@ hope-crm.workspace = true
 hope-ticket.workspace = true
 hope-finance.workspace = true
 hope-knowledge.workspace = true
+hope-ai.workspace = true
 sqlx.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

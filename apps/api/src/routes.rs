@@ -3,7 +3,7 @@ use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::handlers::{
-    auth, b2, b2_ops, b3, finance, finance_s2, finance_s3, iam, knowledge, project, public,
+    ai, auth, b2, b2_ops, b3, finance, finance_s2, finance_s3, iam, knowledge, project, public,
     records, settings, sites, ticket, workflow,
 };
 use crate::middleware::request_context;
@@ -1120,6 +1120,158 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/staff/actions/kb-feedback/{id}/{action}",
             post(knowledge::action_feedback),
+        )
+        // 模块 12 AI Agent 智能体（B5-S3）
+        .route("/api/v1/staff/ai/models", post(ai::create_model))
+        .route("/api/v1/staff/ai/agents", post(ai::create_agent))
+        .route(
+            "/api/v1/staff/ai/agents/{id}/versions",
+            post(ai::create_version),
+        )
+        .route(
+            "/api/v1/staff/ai/versions/{id}/egress",
+            post(ai::create_egress),
+        )
+        .route(
+            "/api/v1/staff/ai/versions/{id}/channels",
+            post(ai::create_channel),
+        )
+        .route("/api/v1/staff/ai/quotas", post(ai::create_quota))
+        .route(
+            "/api/v1/staff/ai/operation-previews",
+            post(ai::preview_operation),
+        )
+        .route(
+            "/api/v1/staff/ai/operations/{id}/confirm",
+            post(ai::confirm_operation),
+        )
+        .route(
+            "/api/v1/staff/ai/operations/{id}/retry-preview",
+            post(ai::retry_preview),
+        )
+        .route(
+            "/api/v1/staff/ai/handoffs/{id}/accept",
+            post(ai::accept_handoff),
+        )
+        .route(
+            "/api/v1/public/ai/conversations",
+            post(ai::create_public_conversation),
+        )
+        .route(
+            "/api/v1/public/ai/conversations/{id}/messages",
+            post(ai::send_public_message).get(ai::read_public_messages),
+        )
+        .route(
+            "/api/v1/public/ai/conversations/{id}/handoff",
+            post(ai::handoff_public),
+        )
+        .route(
+            "/api/v1/public/ai/conversations/{id}/inquiry",
+            post(ai::inquiry_public),
+        )
+        .route(
+            "/api/v1/public/ai/conversations/{id}/stream",
+            get(ai::stream_public_conversation),
+        )
+        .route(
+            "/api/v1/public/ai/conversations/{id}",
+            get(ai::detail_public_conversation),
+        )
+        .route("/api/v1/public/ai/feedback", post(ai::feedback_public))
+        .route(
+            "/api/v1/portal/ai/conversations",
+            post(ai::create_portal_conversation),
+        )
+        .route(
+            "/api/v1/portal/ai/conversations/{id}/messages",
+            post(ai::send_portal_message).get(ai::read_portal_messages),
+        )
+        .route(
+            "/api/v1/portal/ai/conversations/{id}/handoff",
+            post(ai::handoff_portal),
+        )
+        .route(
+            "/api/v1/portal/ai/conversations/{id}/ticket",
+            post(ai::ticket_portal),
+        )
+        .route(
+            "/api/v1/portal/ai/conversations/{id}/stream",
+            get(ai::stream_portal_conversation),
+        )
+        .route(
+            "/api/v1/portal/ai/conversations/{id}",
+            get(ai::detail_portal_conversation),
+        )
+        .route("/api/v1/portal/ai/feedback", post(ai::feedback_portal))
+        .route(
+            "/api/v1/staff/ai/conversations",
+            post(ai::create_staff_conversation),
+        )
+        .route(
+            "/api/v1/staff/ai/conversations/{id}/messages",
+            post(ai::send_staff_message).get(ai::read_staff_messages),
+        )
+        .route(
+            "/api/v1/staff/ai/conversations/{id}/staff-replies",
+            post(ai::staff_reply),
+        )
+        .route(
+            "/api/v1/staff/ai/conversations/{id}/stream",
+            get(ai::stream_staff_conversation),
+        )
+        .route(
+            "/api/v1/staff/ai/conversations/{id}",
+            get(ai::detail_staff_conversation),
+        )
+        .route(
+            "/api/v1/staff/ai/context-conversations",
+            post(ai::context_conversation),
+        )
+        .route("/api/v1/staff/ai/feedback", post(ai::feedback_staff))
+        .route("/api/v1/staff/definitions/ai-tool", post(ai::create_tool))
+        .route(
+            "/api/v1/staff/records/ai-agent/{id}",
+            get(records::get_ai_agent).patch(ai::patch_agent),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-agent/{id}/{action}",
+            post(ai::action_agent),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-model/{id}/{action}",
+            post(ai::action_model),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-version/{id}/{action}",
+            post(ai::action_version),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-channel/{id}/{action}",
+            post(ai::action_channel),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-egress/{id}/{action}",
+            post(ai::action_egress),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-tool/{id}/{action}",
+            post(ai::action_tool),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-conversation/{id}/{action}",
+            post(ai::action_conversation),
+        )
+        .route(
+            "/api/v1/staff/actions/ai-feedback/{id}/{action}",
+            post(ai::action_feedback),
+        )
+        .route("/api/v1/staff/ai/connections", get(ai::connections))
+        .route("/api/v1/staff/ai/handoff-queue", get(ai::handoff_queue))
+        .route("/api/v1/staff/ai/quota-warnings", get(ai::quota_warnings))
+        .route("/api/v1/staff/me/ai/operations", get(ai::my_operations))
+        .route(
+            "/api/v1/staff/me/ai/operations/{id}",
+            get(ai::my_operation_detail),
         )
         // 通用记录列表与详情（逐对象鉴权）
         .route(

@@ -555,13 +555,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "hope-ai"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bigdecimal",
+ "chrono",
+ "hex",
+ "hope-core",
+ "hope-db",
+ "hope-iam",
+ "hope-knowledge",
+ "hope-workflow",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hope-api"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "bigdecimal",
  "chrono",
  "hex",
+ "hope-ai",
  "hope-contract",
  "hope-core",
  "hope-crm",
@@ -771,6 +794,7 @@ name = "hope-worker"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hope-ai",
  "hope-core",
  "hope-crm",
  "hope-db",
@@ -791,11 +815,13 @@ version = "0.1.0"
 dependencies = [
  "bigdecimal",
  "chrono",
+ "hex",
  "hope-core",
  "hope-db",
  "hope-iam",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "uuid",
 ]

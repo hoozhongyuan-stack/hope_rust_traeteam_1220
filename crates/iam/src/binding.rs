@@ -173,12 +173,12 @@ pub const APPROVAL_SPECS: &[ApprovalBindingSpec] = &[
         business_api_ref: "API-12-062",
         anchor_object: "self",
         source_version: "row_version",
-        required_snapshot_fields: &["call_id", "tool_id", "request_key"],
+        required_snapshot_fields: &["call_id", "tool_id", "request_key", "preview_hash"],
         forbid_extra_mutation_fields: true,
         submit_target_state: "reviewing",
         approved_consume_action: "sm1214-1-a02",
-        post_approve_flow: PostApproveFlow::LocalAtomic,
-        wf_execution_command: None,
+        post_approve_flow: PostApproveFlow::WfExecutionAsync,
+        wf_execution_command: Some("ai.operation.execute"),
         applicant_match_rule: "principal_eq_applicant",
         reviewer_qualify_rule: "{\"required_permissions\":[\"api.12.062\"],\"allow_list_fallback\":false}",
         self_review_guard: "{\"block_same_account\":true,\"block_same_employee\":true,\"block_delegation_conflict\":true}",
@@ -655,7 +655,7 @@ pub async fn snapshot_for(
             "SELECT jsonb_build_object('agent_id', agent_id::text, 'instructions', instructions, 'policy', policy) FROM ai_version WHERE id = $1"
         }
         "ai_operation" => {
-            "SELECT jsonb_build_object('call_id', call_id::text, 'tool_id', tool_id::text, 'request_key', request_key) FROM ai_operation WHERE id = $1"
+            "SELECT jsonb_build_object('call_id', call_id::text, 'tool_id', tool_id::text, 'request_key', request_key, 'preview_hash', COALESCE(preview_hash,'')) FROM ai_operation WHERE id = $1"
         }
         "ai_egress" => {
             "SELECT jsonb_build_object('connection_id', connection_id::text, 'purpose', purpose, 'data_class', data_class, 'fields', fields) FROM ai_egress WHERE id = $1"
