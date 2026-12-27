@@ -152,4 +152,125 @@ describe('useAiConversation 状态机（UI-12-05 / UI-12-06，CT-13 / CT-14）',
     expect(chat.bubbles.value).toEqual([])
     expect(chat.conversationId.value).toBeNull()
   })
+
+  it('API-12-017 / 022 转人工返回 state=waiting、fallback=leave_message 时会话不置 human，留言回退保留 bot，坐席 human 后清除待受理标记', async () => {
+    let convState = 'bot'
+    let convVer = 1
+    aiBffRequestMock.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (url.endsWith('/handoff') && opts?.method === 'POST') {
+        return okRes({ handoff_id: MID1, conversation_id: CID, state: 'waiting', fallback: 'leave_message' })
+      }
+      if (url.endsWith('/messages') && opts?.method === 'POST') {
+        convVer += 1
+        return okRes({ message_id: MID2, seq: 2, state: 'done', row_version: convVer })
+      }
+      if (url.endsWith('/messages')) {
+        return okRes(null, {
+          items: [
+            { message_id: MID1, seq: 1, role: 'user', body: '请人工协助', state: 'done' },
+            { message_id: MID2, seq: 2, role: 'user', body: '补充留言', state: 'done' },
+          ],
+        })
+      }
+      return okRes({ id: CID, state: convState, row_version: convVer }, { etag: `"${convVer}"` })
+    })
+
+    const chat = useAiConversation({ bffBase: '/api/ai/public', visitorKey: () => 'ai-vk-test123456' })
+    expect(await chat.restoreConversation(CID)).toBe(true)
+    expect(chat.convState.value).toBe('bot')
+
+    expect(await chat.requestHandoff('合同问题需要人工协助')).toBe(true)
+    expect(chat.handoffWaiting.value).toBe(true)
+    expect(chat.convState.value).toBe('bot')
+    expect(chat.handoffNotice.value).toContain('waiting')
+    expect(chat.handoffNotice.value).toContain('leave_message')
+    expect(chat.handoffNotice.value).toContain('不调用模型')
+
+    expect(await chat.sendMessage('补充一条留言')).toBe(true)
+    expect(chat.convState.value).toBe('bot')
+    expect(chat.handoffWaiting.value).toBe(true)
+
+    convState = 'human'
+    expect(await chat.refreshDetail()).toBe(true)
+    expect(chat.convState.value).toBe('human')
+    expect(chat.handoffWaiting.value).toBe(false)
+  })
+
+  it('API-12-030 / 031 401 *_SESSION 清空会话气泡、游标与 URL 深链、保留草稿并显示精确原因提示；400/409 分支状态处理', async () => {
+    let detailFail: { status: number; code: string; message: string } | null = null
+    let isClosed = false
+    aiBffRequestMock.mockImplementation(async (url: string, opts?: { method?: string }) => {
+      if (detailFail) return { ...okRes(null), ok: false, ...detailFail }
+      if (url.endsWith('/messages') && opts?.method === 'POST') {
+        isClosed = true
+        return { ...okRes(null), ok: false, status: 409, code: '12_014_CHAT_ENDED', message: '会话已结束' }
+      }
+      if (url.endsWith('/messages')) {
+        return okRes(null, { items: [{ message_id: MID1, seq: 1, role: 'user', body: '历史问题', state: 'done' }] })
+      }
+      return okRes({ id: CID, state: isClosed ? 'closed' : 'bot', row_version: 3 }, { etag: '"3"' })
+    })
+
+    const routes: Array<string | null> = []
+    const pubChat = useAiConversation({
+      bffBase: '/api/ai/public',
+      visitorKey: () => 'ai-vk-test123456',
+      onPersistRoute: (id) => routes.push(id),
+    })
+    expect(await pubChat.restoreConversation(CID)).toBe(true)
+    expect(pubChat.bubbles.value).toHaveLength(1)
+
+    pubChat.draft.value = '未发送草稿'
+    detailFail = { status: 401, code: '12_030_SESSION', message: '会话不可用' }
+    expect(await pubChat.refreshDetail()).toBe(false)
+    expect(pubChat.conversationId.value).toBeNull()
+    expect(pubChat.bubbles.value).toEqual([])
+    expect(pubChat.lastStreamAfter.value).toBe('0')
+    expect(pubChat.draft.value).toBe('未发送草稿')
+    expect(pubChat.contextNotice.value).toContain('12_030_SESSION')
+    expect(routes.at(-1)).toBeNull()
+
+    detailFail = null
+    pubChat.contextNotice.value = ''
+    detailFail = { status: 401, code: '12_031_SESSION', message: '会话不可用' }
+    const portalChat = useAiConversation({ bffBase: '/api/ai/portal', ensureCsrf: async () => 'csrf-t' })
+    portalChat.bubbles.value = [{ key: 'k', messageId: MID1, eventIds: [], seq: 1, role: 'user', body: '客户旧消息', state: 'done', citations: [], provisional: false }]
+    portalChat.conversationId.value = CID
+    portalChat.draft.value = '客户草稿'
+    expect(await portalChat.refreshDetail()).toBe(false)
+    expect(portalChat.conversationId.value).toBeNull()
+    expect(portalChat.bubbles.value).toEqual([])
+    expect(portalChat.draft.value).toBe('客户草稿')
+    expect(portalChat.contextNotice.value).toContain('12_031_SESSION')
+    expect(portalChat.contextNotice.value).toContain('客户中心')
+
+    detailFail = null
+    expect(await portalChat.restoreConversation(CID)).toBe(true)
+    expect(await portalChat.sendMessage('关闭后发消息')).toBe(false)
+    expect(portalChat.convState.value).toBe('closed')
+    expect(portalChat.draft.value).toBe('关闭后发消息')
+    expect(portalChat.canSend.value).toBe(false)
+  })
+
+  it('CT-13 SSE 拉流收到 409 时将会话标记 closed 并提示不自动重连，400 游标错误纠正游标且保留提示不被同步清空', async () => {
+    aiBffRequestMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/messages')) {
+        return okRes(null, { items: [{ message_id: MID1, seq: 2, role: 'user', body: 'm', state: 'done' }] })
+      }
+      return okRes({ id: CID, state: 'bot', row_version: 3 }, { etag: '"3"' })
+    })
+    consumeAiSseMock.mockRejectedValue({ status: 409, code: '12_027_STREAM', message: '会话已结束，无法继续订阅' })
+
+    const chat = useAiConversation({ bffBase: '/api/ai/public', visitorKey: () => 'ai-vk-test123456' })
+    await chat.restoreConversation(CID)
+    expect(await chat.syncAll()).toBe(true)
+    expect(chat.convState.value).toBe('closed')
+    expect(chat.streamNotice.value).toContain('不会自动重连')
+
+    consumeAiSseMock.mockRejectedValue({ status: 400, code: '12_027_STREAM', message: 'after 必须为整数' })
+    chat.lastStreamAfter.value = 'abc'
+    expect(await chat.syncAll()).toBe(true)
+    expect(chat.lastStreamAfter.value).toBe('2')
+    expect(chat.streamNotice.value).toContain('400')
+  })
 })

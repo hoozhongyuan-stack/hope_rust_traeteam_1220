@@ -111,7 +111,7 @@ export function buildAiListQuery(raw: Record<string, unknown> | undefined): { ok
   const src = raw || {}
   if (src.after !== undefined && src.after !== null && String(src.after).trim() !== '') {
     const a = String(src.after).trim()
-    if (!/^\d+$/.test(a)) return { ok: false, status: 422, code: '12_015_CHAT_SCOPE', message: 'after 参数须为非负整数序号' }
+    if (!/^\d+$/.test(a)) return { ok: false, status: 400, code: '12_015_CURSOR', message: 'after 参数须为非负整数序号' }
     query.after = a
   }
   if (src.cursor !== undefined && src.cursor !== null && String(src.cursor).trim() !== '') {
@@ -129,11 +129,11 @@ export function buildAiListQuery(raw: Record<string, unknown> | undefined): { ok
   return { ok: true, query }
 }
 
-export function buildStreamQuery(raw: Record<string, unknown> | undefined): { ok: true; query: Record<string, string> } | { ok: false; status: number; code: string; message: string } {
+export function buildStreamQuery(raw: Record<string, unknown> | undefined, code = '12_027_STREAM'): { ok: true; query: Record<string, string> } | { ok: false; status: number; code: string; message: string } {
   const query: Record<string, string> = {}
   const a = raw && raw.after !== undefined ? String(raw.after).trim() : ''
   if (a) {
-    if (!/^\d+$/.test(a)) return { ok: false, status: 422, code: '12_027_STREAM', message: '流式游标 after 须为非负整数' }
+    if (!/^\d+$/.test(a)) return { ok: false, status: 400, code, message: '流式游标 after 须为非负整数' }
     query.after = a
   }
   return { ok: true, query }
@@ -162,6 +162,9 @@ function upstreamFailure(res: { status: number; transportError?: boolean }, pars
     return { status: res.status >= 500 ? 503 : res.status || 502, body: { code: 'UPSTREAM_ERROR', message: fallback, data: null } }
   }
   if (portal && res.status === 401) {
+    const upstreamCode = typeof parsed.code === 'string' ? parsed.code : ''
+    // 后端会话级业务 401（如 12_031_SESSION）原样透传错误码与说明，供页面区分“会话归属/上下文失效”与普通登录过期
+    if (/^12_\d{3}_/.test(upstreamCode)) return { status: 401, body: parsed }
     return { status: 401, body: { ...parsed, code: 'PORTAL_LOGIN_REQUIRED', message: '登录状态已失效，请重新登录客户中心' } }
   }
   return { status: res.status || 502, body: parsed }
@@ -313,7 +316,7 @@ export async function forwardPortalAi(apiBase: string, opts: PortalForwardOption
     if (!q.ok) return badResult(q)
     query = q.query
   } else if (opts.queryKind === 'stream') {
-    const q = buildStreamQuery(opts.rawQuery)
+    const q = buildStreamQuery(opts.rawQuery, '12_028_STREAM')
     if (!q.ok) return badResult(q)
     query = q.query
   }

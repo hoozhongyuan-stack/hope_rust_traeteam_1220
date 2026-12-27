@@ -60,6 +60,7 @@ export function useAiConversation(options: UseAiConversationOptions) {
   const inputError = ref<string | null>(null)
   const streamNotice = ref('')
   const handoffNotice = ref('')
+  const handoffWaiting = ref(false)
   const contextNotice = ref('')
   const agentOffline = ref(false)
   const originBlocked = ref(false)
@@ -139,6 +140,7 @@ export function useAiConversation(options: UseAiConversationOptions) {
     downDraft.value = {}
     downOpenFor.value = null
     handoffNotice.value = ''
+    handoffWaiting.value = false
     handoffIdemKey = ''
     sendIdemKey = ''
     sendFingerprint = ''
@@ -216,6 +218,7 @@ export function useAiConversation(options: UseAiConversationOptions) {
   function applyDetail(data: unknown, etag?: string | null) {
     const meta: AiConversationMeta = normalizeConversationDetail(data, etag)
     if (meta.state) convState.value = meta.state
+    if (meta.state === 'human' || meta.state === 'closed') handoffWaiting.value = false
     if (meta.rowVersion > 0) rowVersion.value = meta.rowVersion
     if (meta.lastSeq >= 0) lastSeq.value = meta.lastSeq
     if (meta.welcome) welcome.value = meta.welcome
@@ -223,17 +226,24 @@ export function useAiConversation(options: UseAiConversationOptions) {
 
   function handleReadFailure(res: { status: number; code: string; message: string; errors?: unknown; details?: Record<string, unknown> | null }) {
     const view = toErrorView(res)
-    if (options.bffBase === '/api/ai/public' && res.status === 401 && options.visitorKey) {
-      // 访客 Cookie/身份过期：清本地游标与旧会话缓存，不携带旧 conversation_id 到新身份
+    const isSessionRevokedScope = res.status === 422 && res.code.endsWith('_CHAT_SCOPE') && /不可访问|权限已失效/.test(res.message || '')
+    if (res.status === 401 || isSessionRevokedScope) {
+      // 401（12_030_SESSION / 12_031_SESSION / PORTAL_LOGIN_REQUIRED）或 422 会话范围失效：
+      // 立即清空会话内容与本地游标（不残留他人/旧企业消息），保留输入草稿供复制，URL 移除旧 conv 深链
       clearConversationState({ keepDraft: true })
-      visitorSessionReady.value = false
-      contextNotice.value = '访客会话已过期，为保护隐私已清空原会话缓存，请点击「开启新会话」重新咨询。'
+      errorView.value = null
+      if (options.bffBase === '/api/ai/public' && options.visitorKey) visitorSessionReady.value = false
+      options.onPersistRoute?.(null)
+      if (isSessionRevokedScope) {
+        contextNotice.value = `当前会话访问范围或权限已失效（${res.code}），已停止同步并隐藏原会话内容；您的输入已保留，可开启新会话或联系工作人员。`
+      } else if (options.bffBase === '/api/ai/portal') {
+        contextNotice.value = `客户会话访问已失效（${res.code || '12_031_SESSION'}）：登录状态、企业上下文或会话归属已变更。为保护数据安全已清空当前会话内容，请重新登录客户中心或确认所选企业后重新开启会话；您的输入已保留。`
+      } else {
+        contextNotice.value = `公开会话凭证已失效或不属于当前浏览器（${res.code || '12_030_SESSION'}），为保护隐私已清空原会话内容与本地游标；您的输入已保留，请点击「开启新会话」重新咨询。`
+      }
       return
     }
     errorView.value = view
-    if (res.status === 401 && options.bffBase === '/api/ai/portal') {
-      contextNotice.value = '登录状态已失效，请重新登录客户中心。'
-    }
   }
 
   async function pullHistory(afterSeq?: number): Promise<boolean> {
@@ -300,10 +310,16 @@ export function useAiConversation(options: UseAiConversationOptions) {
       if ((e as Error)?.name === 'AbortError') return false
       if (!scopeStillValid(s)) return false
       const err = e as Error & { status?: number; code?: string }
-      // 409 12_027/028_STREAM 或断网均降级走历史游标补拉，绝不重发消息
-      streamNotice.value = err?.code?.includes('_STREAM')
-        ? '流式游标已失效，已自动切换按消息序号补拉（不会重复发送问题）。'
-        : '流式连接暂时中断，正在按消息序号补拉；也可手动点击「重连并补齐」。'
+      // 409 *_STREAM 为会话已结束终态：绝不自动重连；400 after 非法：纠正游标后按消息序号补拉，绝不重发消息
+      if (err?.status === 409) {
+        convState.value = 'closed'
+        streamNotice.value = `会话已结束或实时订阅已终止（${err.code || '12_0xx_STREAM'} 409），系统不会自动重连流式推送；下方仅按消息序号补拉已落库消息（不会重复发送问题），您可开启新会话继续咨询。`
+      } else if (err?.status === 400) {
+        streamNotice.value = `流式游标 after 参数无效（400，${err.message || 'after 须为非负整数'}），已纠正游标并改用消息序号同步（不会重发问题）。`
+        lastStreamAfter.value = String(Math.max(0, lastHistorySeq.value))
+      } else {
+        streamNotice.value = '流式连接暂时中断，正在按消息序号补拉；也可手动点击「重连并补齐」。'
+      }
       return false
     } finally {
       if (streamAbort === ctrl) streamAbort = null
@@ -314,9 +330,10 @@ export function useAiConversation(options: UseAiConversationOptions) {
     if (!conversationId.value || syncing.value) return false
     syncing.value = true
     try {
-      await pullStream()
+      const stOk = await pullStream()
+      if (!conversationId.value) return false
       const ok = await pullHistory(lastHistorySeq.value)
-      if (ok) streamNotice.value = ''
+      if (ok && stOk) streamNotice.value = ''
       return ok
     } finally {
       syncing.value = false
@@ -368,6 +385,7 @@ export function useAiConversation(options: UseAiConversationOptions) {
         return false
       }
       clearConversationState({ keepDraft: true })
+      contextNotice.value = ''
       conversationId.value = newId
       const d = (res.data || {}) as Record<string, unknown>
       convState.value = typeof d.state === 'string' && d.state ? d.state : 'bot'
@@ -397,9 +415,9 @@ export function useAiConversation(options: UseAiConversationOptions) {
     const ok = await refreshDetail()
     if (!scopeStillValid(s)) return false
     if (!ok) {
-      // 深链会话不可访问：清空本地所有痕迹并提示新开会话，不泄露任何片段
+      // 深链会话不可访问：清空本地所有痕迹并提示新开会话，不泄露任何片段（保留 handleReadFailure 已写入的精确 401 原因）
       clearConversationState({ keepDraft: true })
-      contextNotice.value = '当前会话不可访问或不属于当前身份，请开启新对话。'
+      contextNotice.value = contextNotice.value || '当前会话不可访问或不属于当前身份，请开启新对话。'
       options.onPersistRoute?.(null)
       return false
     }
@@ -456,13 +474,14 @@ export function useAiConversation(options: UseAiConversationOptions) {
       if (!res.ok) {
         const view = toErrorView(res)
         errorView.value = view
+        if (res.status === 401) {
+          handleReadFailure(res)
+          return false
+        }
+        if (view.kind === 'chat_ended') convState.value = 'closed'
         if (view.refreshVersion || view.reloadConversation) {
           await refreshDetail()
         }
-        if (options.bffBase === '/api/ai/public' && res.status === 401) {
-          handleReadFailure(res)
-        }
-        if (view.kind === 'chat_ended') await refreshDetail()
         // 草稿 draft.value 原样保留，不自动重发
         return false
       }
@@ -564,7 +583,13 @@ export function useAiConversation(options: UseAiConversationOptions) {
       if (!scopeStillValid(s)) return false
       if (res.ok) {
         handoffIdemKey = ''
-        handoffNotice.value = '已提交转人工请求，坐席接入后将在此会话直接回复您（无需重复提交）。'
+        const d = (res.data || {}) as Record<string, unknown>
+        const st = typeof d.state === 'string' && d.state ? d.state : 'waiting'
+        handoffWaiting.value = st === 'waiting'
+        // 新契约（86fdeae）：017/022 仅创建 waiting 接管单并返回 fallback=leave_message，不把会话置 human
+        handoffNotice.value = st === 'waiting'
+          ? `已提交转人工请求，当前为待坐席受理状态（waiting，fallback=${typeof d.fallback === 'string' ? d.fallback : 'leave_message'}）。坐席受理前会话仍保持原状态（机器人侧），此期间您继续发送的消息将作为留言留存、不调用模型也不产生模型费用；坐席受理后会话进入人工处理（human）并在此回复您。`
+          : '已提交转人工请求，坐席接入后将在此会话直接回复您（无需重复提交）。'
         errorView.value = null
         await refreshDetail()
         await pullHistory(historyAfterSeq(bubbles.value, lastHistorySeq.value))
@@ -610,6 +635,7 @@ export function useAiConversation(options: UseAiConversationOptions) {
     inputError,
     streamNotice,
     handoffNotice,
+    handoffWaiting,
     contextNotice,
     agentOffline,
     originBlocked,

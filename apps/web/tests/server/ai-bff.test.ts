@@ -88,7 +88,8 @@ describe('UI-12-05 / UI-12-06 BFF 本地入参校验（API-12-013~022）', () =>
   it('列表与流式游标查询参数白名单与整数约束', () => {
     expect(buildAiListQuery(undefined)).toEqual({ ok: true, query: {} })
     expect(buildAiListQuery({ after: ' 12 ', cursor: ' 34 ', limit: ' 50 ' })).toEqual({ ok: true, query: { after: '12', cursor: '34', limit: '50' } })
-    expect(buildAiListQuery({ after: '-1' })).toMatchObject({ ok: false, status: 422, code: '12_015_CHAT_SCOPE' })
+    expect(buildAiListQuery({ after: '-1' })).toMatchObject({ ok: false, status: 400, code: '12_015_CURSOR' })
+    expect(buildAiListQuery({ after: 'abc' })).toMatchObject({ ok: false, status: 400, code: '12_015_CURSOR' })
     expect(buildAiListQuery({ cursor: 'abc' })).toMatchObject({ ok: false, status: 400, code: '12_015_CURSOR' })
     expect(buildAiListQuery({ cursor: '1'.repeat(513) }).ok).toBe(false)
     expect(buildAiListQuery({ limit: '0' }).ok).toBe(false)
@@ -98,7 +99,8 @@ describe('UI-12-05 / UI-12-06 BFF 本地入参校验（API-12-013~022）', () =>
 
     expect(buildStreamQuery(undefined)).toEqual({ ok: true, query: {} })
     expect(buildStreamQuery({ after: ' 0 ' })).toEqual({ ok: true, query: { after: '0' } })
-    expect(buildStreamQuery({ after: 'abc' })).toMatchObject({ ok: false, status: 422, code: '12_027_STREAM' })
+    expect(buildStreamQuery({ after: 'abc' })).toMatchObject({ ok: false, status: 400, code: '12_027_STREAM' })
+    expect(buildStreamQuery({ after: '-1' }, '12_028_STREAM')).toMatchObject({ ok: false, status: 400, code: '12_028_STREAM' })
   })
 })
 
@@ -230,9 +232,11 @@ describe('官网公开 BFF（UI-12-05）：隔离 hope_session、Origin/Host 透
     expect(zeroIfMatch.status).toBe(428)
 
     const badQ = await forwardPublicAi(API, { ...base, method: 'GET', queryKind: 'messages', rawQuery: { after: 'x' } })
-    expect(badQ.status).toBe(422)
+    expect(badQ.status).toBe(400)
+    expect(badQ.body?.code).toBe('12_015_CURSOR')
     const badS = await forwardPublicAi(API, { ...base, method: 'GET', queryKind: 'stream', rawQuery: { after: '-1' } })
-    expect(badS.status).toBe(422)
+    expect(badS.status).toBe(400)
+    expect(badS.body?.code).toBe('12_027_STREAM')
 
     const consent = await forwardPublicAi(API, { ...base, idempotencyKey: 'idem-12345678', bodyKind: 'inquiry', body: { contact: '13800001234', consent: false } })
     expect(consent).toMatchObject({ status: 422, body: { code: '12_011_CONSENT_REQUIRED' } })
@@ -332,6 +336,18 @@ describe('客户中心 BFF（UI-12-06）：hope_session 本地门禁、CSRF/If-M
     expect(badQ.status).toBe(422)
   })
 
+  it('API-12-031 / REQ-12 portal 上游 401 中 12_031_SESSION 原样透传不改写，普通登录失效仍映射 PORTAL_LOGIN_REQUIRED', async () => {
+    const upSession = mockHttp(() => ({ status: 401, buffer: Buffer.from(JSON.stringify({ code: '12_031_SESSION', message: '会话不可用' })), headers: {} }))
+    const rSession = await forwardPortalAi(API, { method: 'GET', upstreamPath: `/api/v1/portal/ai/conversations/${CID}`, cookieHeader: 'hope_session=s', httpImpl: upSession.impl })
+    expect(rSession).toMatchObject({ status: 401, body: { code: '12_031_SESSION' } })
+
+    const upAuth = mockHttp(() => ({ status: 401, buffer: Buffer.from(JSON.stringify({ code: '12_031_SESSION', message: '会话不可用' })), headers: {} }))
+    void upAuth
+    const upExpired = mockHttp(() => ({ status: 401, buffer: Buffer.from(JSON.stringify({ code: '01_001_SESSION', message: 'expired' })), headers: {} }))
+    const rExpired = await forwardPortalAi(API, { method: 'GET', upstreamPath: `/api/v1/portal/ai/conversations/${CID}`, cookieHeader: 'hope_session=s', httpImpl: upExpired.impl })
+    expect(rExpired).toMatchObject({ status: 401, body: { code: 'PORTAL_LOGIN_REQUIRED' } })
+  })
+
   it('portal 上游 401 映射为 PORTAL_LOGIN_REQUIRED，SSE 200 原样返回流，transportError 返回 503', async () => {
     const up401 = mockHttp(() => ({ status: 401, buffer: Buffer.from(JSON.stringify({ code: '01_001_SESSION', message: 'expired' })), headers: { etag: '"3"' } }))
     const r401 = await forwardPortalAi(API, { method: 'GET', upstreamPath: '/x', cookieHeader: 'hope_session=s', httpImpl: up401.impl })
@@ -353,7 +369,8 @@ describe('客户中心 BFF（UI-12-06）：hope_session 本地门禁、CSRF/If-M
     expect(rn).toMatchObject({ status: 200, body: { code: 'UPSTREAM_ERROR' } })
 
     const badStream = await forwardPortalAi(API, { method: 'GET', upstreamPath: '/s', cookieHeader: 'hope_session=s', queryKind: 'stream', rawQuery: { after: 'x' }, httpImpl: nonJson.impl })
-    expect(badStream.status).toBe(422)
+    expect(badStream.status).toBe(400)
+    expect(badStream.body?.code).toBe('12_028_STREAM')
   })
 })
 

@@ -9,7 +9,7 @@ import {
   type AiRow,
 } from '@/lib/apiAi'
 import {
-  aiStaleVersionCompare, buildPreviewInput, describeAiError, formatAiDateTime, isUuid,
+  AiLocalValidationError, aiStaleVersionCompare, buildPreviewInput, describeAiError, formatAiDateTime, isUuid,
   operationRetryAvailability, parseToolSpecFields, shortId, summarizeOperationItems,
   toolBindCheck, validateRetryItemIds,
 } from '@/lib/aiRules'
@@ -219,7 +219,12 @@ async function selectOperation(id: string, opts: { syncRoute?: boolean } = {}) {
     detailRow.value = loaded
     detailSource.value = source
     if (opts.syncRoute !== false) {
-      router.replace({ path: '/ai/operations', query: { ...route.query, operation_id: rid } }).catch(() => {})
+      // AdminLayout <router-view :key="route.fullPath#..."> 在 query 变化时会整页卸载重挂载，清空 priorOperationId 等本地状态；
+      // 深链地址镜像改用 history.replaceState（与 KnowledgeEntriesView 一致），刷新/复制链接仍可恢复 operation_id
+      const params = new URLSearchParams(window.location.search)
+      params.set('operation_id', rid)
+      const qs = params.toString()
+      window.history.replaceState(window.history.state ?? null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`)
     }
   } catch (e) {
     detailError.value = e
@@ -251,25 +256,31 @@ async function onConfirmExecute() {
     confirmChecked.value = false
     await selectOperation(selectedId.value, { syncRoute: false })
     confirmChecked.value = false
-    if (nextState === 'partial') {
+    if (nextState === 'partial' || nextState === 'failed' || nextState === 'invalid') {
       confirmFeedbackKind.value = 'partial'
-    } else {
+      if (nextState !== 'partial') ElMessage.warning(`本次执行结果为「${nextState}」（原单未写入成功项或未执行），可仅勾选失败明细重试或重新预览`)
+    } else if (nextState === 'reviewing' || nextState === 'success' || nextState === 'running' || nextState === 'confirming') {
       confirmFeedbackKind.value = 'success'
       ElMessage.success(nextState === 'reviewing' ? '已提交工作流审批（state=reviewing）' : '智能操作已确认并执行完成')
+    } else {
+      confirmFeedbackKind.value = 'partial'
+      ElMessage.warning(`操作单执行后状态：${nextState || '—'}，请核对明细结果`)
     }
     void prevState
     void loadList({ cursor: listCurrentCursor.value })
   } catch (e) {
-    confirmError.value = e
     const info = describeAiError(e)
-    if (info.kind === 'stale_version') {
+    if (info.kind === 'preview_changed' || info.kind === 'confirm_required' || info.kind === 'stale_version') {
+      // 008 预览失效/预检失败后端已将操作单置 invalid（终态）并清空待执行明细：必须重拉详情并禁用原单确认，禁止在原单重试
       const verOld = opRowVersion.value
-      try {
-        const d = can('api.12.093') ? (await getMyOperationDetail(selectedId.value)).row : (await getAiOperation(selectedId.value)).row
-        confirmCompareRows.value = aiStaleVersionCompare(e, { state: prevState, row_version: verOld }, { state: d.state, row_version: d.row_version })
-      } catch {
-        // 保持错误原文
+      await selectOperation(selectedId.value, { syncRoute: false })
+      confirmChecked.value = false
+      confirmError.value = e
+      if (info.kind === 'stale_version' && detailRow.value) {
+        confirmCompareRows.value = aiStaleVersionCompare(e, { state: prevState, row_version: verOld }, { state: detailRow.value.state, row_version: detailRow.value.row_version })
       }
+    } else {
+      confirmError.value = e
     }
   } finally {
     confirmSaving.value = false
@@ -289,6 +300,7 @@ async function refreshDetailKeepConfirmState() {
 const selectedItemIds = ref<string[]>([])
 const retrySaving = ref(false)
 const retryError = ref<unknown | null>(null)
+const priorOperationId = ref('')
 
 function onSelectionChange(rows: AiRow[]) {
   selectedItemIds.value = rows.map((r) => String(r.id))
@@ -298,30 +310,42 @@ async function runRetry(allFailed = false) {
   retryError.value = null
   confirmError.value = null
   if (!selectedId.value || !detailRow.value) return
-  let ids: string[] | undefined
+  if (!retryAvail.value.allowed) {
+    retryError.value = new AiLocalValidationError(retryAvail.value.reason || '当前操作单不满足 009 重试前置条件', 'state')
+    return
+  }
+  let ids: string[] = []
   try {
-    if (allFailed) {
-      ids = undefined
-    } else {
-      ids = validateRetryItemIds(selectedItemIds.value, execItems.value)
-    }
+    // 86fdeae 契约：item_ids 必须显式非空（allFailed 也必须展开为全部 failed 明细 ID，绝不发空 body/省略字段）
+    const rawIds = allFailed ? execItems.value.filter((it) => it.state === 'failed').map((it) => String(it.id)) : selectedItemIds.value
+    ids = validateRetryItemIds(rawIds, execItems.value)
   } catch (e) {
     retryError.value = e
     return
   }
   const ver = opRowVersion.value
   if (!ver) {
-    retryError.value = { status: 0, code: 'LOCAL_VALIDATION', message: '缺少操作单 row_version，请刷新详情' }
+    retryError.value = new AiLocalValidationError('缺少操作单 row_version，请刷新详情', 'row_version')
     return
   }
+  const oldOpId = selectedId.value
   retrySaving.value = true
   try {
-    await retryAiOperation(selectedId.value, ids, ver)
+    const res = await retryAiOperation(oldOpId, ids, ver)
+    const newOpId = String(res.data?.operation_id || '')
+    if (!isUuid(newOpId)) throw new Error('服务端 009 响应未返回有效的新操作单 ID（operation_id）')
     confirmChecked.value = false
     selectedItemIds.value = []
-    await selectOperation(selectedId.value, { syncRoute: false })
-    ElMessage.success('已生成失败项重试预览（state=confirming），请再次核对并显式勾选确认后执行')
+    // 页面切到新操作单（009 返回新 operation_id、新 preview、row_version=1），原操作单保持不变
+    await selectOperation(newOpId, { syncRoute: true })
+    priorOperationId.value = oldOpId !== newOpId ? oldOpId : ''
+    confirmChecked.value = false
+    ElMessage.success('已生成新操作单并自动切换（009 返回新 operation_id 与新预览），请核对新预览后再次显式确认执行')
   } catch (e) {
+    const curId = selectedId.value || oldOpId
+    const prevSelected = [...selectedItemIds.value]
+    if (curId) await selectOperation(curId, { syncRoute: false })
+    selectedItemIds.value = prevSelected.filter((id) => execItems.value.some((it) => String(it.id) === id && it.state === 'failed'))
     retryError.value = e
   } finally {
     retrySaving.value = false
@@ -779,8 +803,11 @@ onMounted(() => {
 
           <!-- 部分成功重试卡 -->
           <div class="retry-box" data-test="op-retry-box">
-            <div><b>四、部分失败重试（009）</b></div>
-            <p class="hint-text">仅「部分成功（partial）」状态可重试 state=failed 的明细项；「结果未知」项须先人工核实原单，绝不盲目重发。009 在原单上重置失败项并重新生成预览，需再次走上方 008 确认。</p>
+            <div><b>四、失败明细重试（009）</b></div>
+            <p class="hint-text">仅「部分成功（partial）」或「失败（failed）」汇总状态可重试 state=failed 的明细项（item_ids 显式非空且只能含 failed 项，混入 success/unknown/pending 将整单 422 ITEM_UNCERTAIN）；「结果未知」项须先人工核实原单，绝不盲目重发。009 不修改原单，而是生成带新预览的新操作单（新 operation_id，state=confirming，需再次走上方 008 显式确认）。</p>
+            <p v-if="priorOperationId" class="hint-text" style="color: var(--el-color-primary)" data-test="op-retry-switched-banner">
+              已切换至新操作单 <code>{{ selectedId }}</code>（由失败明细重试生成；原操作单 <code>{{ priorOperationId }}</code> 保持不变，下方确认将作用于新操作单）。
+            </p>
             <AiErrorAlert v-if="retryError" :error="retryError" :show-actions="false" style="margin: 8px 0" @close="retryError = null" />
             <p v-if="!retryAvail.allowed" class="gate-reason" data-test="op-retry-disabled-reason">{{ retryAvail.reason }}</p>
             <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap">

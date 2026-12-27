@@ -264,7 +264,10 @@ export async function apiRequest<T = unknown>(
         return apiRequest<T>(upperMethod, path, { ...options, _csrfRetried: true })
       }
     }
-    if (response.status === 401 && !NO_REDIRECT_401_PATHS.includes(path)) {
+    // 12_0xx_SESSION（如 12_032_SESSION）表示 AI 会话对象归属/权限/上下文快照失效，并非员工登录凭证失效；
+    // 此类 401 交由页面按 describeAiError 清空会话视图并提示，不触发全局登出跳转 /login。
+    const isAiSessionObject401 = /^12_\d{3}_SESSION$/.test(err.code)
+    if (response.status === 401 && !NO_REDIRECT_401_PATHS.includes(path) && !isAiSessionObject401) {
       bridge?.onUnauthorized(err)
     }
     if (response.status === 403 && err.code === 'CSRF_FAILED') {

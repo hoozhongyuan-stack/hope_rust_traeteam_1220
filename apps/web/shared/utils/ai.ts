@@ -571,7 +571,7 @@ export function describeAiError(input: AiErrorInput): AiErrorView {
       ...base,
       kind: 'provider_blocked',
       title: '未获准外发',
-      hint: '当前模型未获外发许可，系统不会把您的内容传送到外部模型。本次未发生外部调用与费用（当前为桩模式，模型费用 0 元），输入已为您保留。您可稍后重试或转人工服务。',
+      hint: '真实供应方模式（real|external）或供应方清单尚未获准，系统已全局阻断模型调用与外发（含本地主模型直连外部配置），不会把您的内容传送外部模型，也不产生费用与额度占用（当前桩模式下模型费用 0 元，仍同样受全局阻断保护）。您的输入已保留，页面不提供外发开关且不会自动重试；您可转人工服务或提交留言（人工与留言通道不受影响）。',
       providerBlocked: true,
     }
   }
@@ -630,6 +630,14 @@ export function describeAiError(input: AiErrorInput): AiErrorView {
         hint: '服务端尚未配置可用的工单分类，暂时无法直接生成工单。您的标题与摘要已保留，可先使用「请求人工」由坐席协助登记。',
       }
     }
+    if (status === 422 && (rawMsg.includes('160') || rawMsg.includes('2000') || rawMsg.includes('字符') || rawMsg.includes('字'))) {
+      return {
+        ...base,
+        kind: 'validation',
+        title: '工单标题或摘要超长（422）',
+        hint: `${rawMsg}。标题须不超过 160 字、摘要须不超过 2000 字；您填写的标题与摘要已保留，本次未创建工单，请精简后重新确认提交。`,
+      }
+    }
     return {
       ...base,
       kind: 'confirm_required',
@@ -654,12 +662,15 @@ export function describeAiError(input: AiErrorInput): AiErrorView {
       reloadConversation: true,
     }
   }
-  if (code.includes('CHAT_ENDED') || code.includes('HANDOFF_ENDED')) {
+  if (code.includes('CHAT_ENDED') || code.includes('HANDOFF_ENDED') || (status === 409 && /^12_0(27|28|29)_STREAM$/.test(code))) {
+    const isClosedStream = status === 409 && /^12_0(27|28|29)_STREAM$/.test(code)
     return {
       ...base,
       kind: 'chat_ended',
       title: code.includes('HANDOFF_ENDED') ? '人工接管已结束或归属已变更' : '会话已结束',
-      hint: rawMsg ? `${rawMsg} 已同步最新会话状态，您的输入已保留。` : '会话状态已变化，输入已保留；如需继续智能问答，请重新开启新会话。',
+      hint: isClosedStream
+        ? `${rawMsg || '会话已关闭'}。实时流订阅已终止且不会自动重连；您的输入已保留，如需继续智能问答请开启新会话。`
+        : rawMsg ? `${rawMsg} 会话已结束、不能继续发送，实时流同步已停止且不会自动重发；如需继续智能问答，请重新开启新会话（输入已保留）。` : '会话状态已变化，输入已保留；如需继续智能问答，请重新开启新会话。',
       reloadConversation: true,
     }
   }
@@ -691,6 +702,15 @@ export function describeAiError(input: AiErrorInput): AiErrorView {
         : '当前访问来源未获授权，请通过已核准的官网域名访问本服务。系统已停止后续自动请求。',
     }
   }
+  if (status === 400 && (code.includes('_CURSOR') || code.includes('_STREAM') || rawMsg.includes('after'))) {
+    return {
+      ...base,
+      kind: 'validation',
+      title: '读取游标 after 参数无效（400）',
+      hint: `${rawMsg || 'after 须为非负整数'}。系统不会发送非法游标也不会重发问题；请点击「重连并补齐」从有效消息序号重新同步。`,
+      reloadConversation: false,
+    }
+  }
   if (code.includes('_STREAM') || code.includes('CURSOR_INVALID')) {
     return {
       ...base,
@@ -705,11 +725,37 @@ export function describeAiError(input: AiErrorInput): AiErrorView {
       ...base,
       kind: 'validation',
       title: '该回答当前不可评价',
-      hint: '仅已完成且未过保留期的本人会话回答可评价，已为您同步最新会话状态。',
+      hint: `${rawMsg ? `${rawMsg} ` : ''}目标回答可能不存在、已被清理、非智能体/坐席回答或不属于当前会话（不会透露他人记录是否存在）。您的评价文字已保留，已同步最新会话消息，请重新选择回答。`,
       reloadConversation: true,
     }
   }
-  if (code.includes('CHAT_SCOPE') || code.includes('FIELD_DENIED') || code.includes('SOURCE_CHANGED') || code === '12_030_SESSION' || code === '12_031_SESSION') {
+  if (code === '12_017_CHAT_SCOPE' || code === '12_022_CHAT_SCOPE') {
+    if (rawMsg.includes('不可访问') || rawMsg.includes('权限已失效')) {
+      return {
+        ...base,
+        kind: 'scope_forbidden',
+        title: '会话或资料访问受限',
+        hint: `${rawMsg}。会话归属或访问权限已失效，为保护隐私已清空当前会话内容；请重新开启新会话（输入已保留）。`,
+        reloadConversation: true,
+      }
+    }
+    return {
+      ...base,
+      kind: 'validation',
+      title: '转人工原因不符合要求',
+      hint: `${rawMsg || '转接原因须为 1~300 字'}。请填写 1~300 字原因后重新提交，本次未创建重复接管申请，您的输入已保留。`,
+    }
+  }
+  if (code === '12_030_SESSION' || code === '12_031_SESSION') {
+    return {
+      ...base,
+      kind: 'scope_forbidden',
+      title: code === '12_030_SESSION' ? '公开会话凭证已失效（401 12_030_SESSION）' : '客户会话访问已失效（401 12_031_SESSION）',
+      hint: rawMsg || '会话身份或归属已变化，为保护隐私已清空当前会话内容；请开启新会话（输入已保留）。',
+      reloadConversation: true,
+    }
+  }
+  if (code.includes('CHAT_SCOPE') || code.includes('FIELD_DENIED') || code.includes('SOURCE_CHANGED')) {
     return {
       ...base,
       kind: 'scope_forbidden',

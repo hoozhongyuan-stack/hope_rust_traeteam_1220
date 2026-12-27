@@ -152,6 +152,20 @@ describe('公共契约 HTTP 客户端（CSRF / Cookie / If-Match / 幂等 / 错�
     expect(onUnauthorized).toHaveBeenCalledTimes(1)
   })
 
+  it('API-12-032 / REQ-12 401 12_0xx_SESSION 为 AI 会话对象失效而非员工登录失效：抛给调用方且不触发全局登出跳转', async () => {
+    const onUnauthorized = vi.fn()
+    configureHttpSession({ getCsrfToken: () => 'c', onUnauthorized, onCsrfFailed: vi.fn() })
+    for (const code of ['12_032_SESSION', '12_024_SESSION', '12_025_SESSION', '12_029_SESSION']) {
+      fetchMock.mockResolvedValueOnce(jsonResponse(failEnvelope(code, '会话不可用'), 401))
+      await expect(apiRequest('GET', '/api/v1/staff/ai/conversations/11111111-1111-4111-8111-111111111111')).rejects.toMatchObject({ status: 401, code })
+    }
+    expect(onUnauthorized).not.toHaveBeenCalled()
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(failEnvelope('UNAUTHENTICATED', '身份或凭证失效'), 401))
+    await expect(apiRequest('GET', '/api/v1/staff/ai/conversations/11111111-1111-4111-8111-111111111111')).rejects.toMatchObject({ status: 401, code: 'UNAUTHENTICATED' })
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+  })
+
   it('CSRF_FAILED: 服务端 403 CSRF_FAILED 触发桥接回调', async () => {
     const onCsrfFailed = vi.fn()
     configureHttpSession({

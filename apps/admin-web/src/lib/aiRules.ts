@@ -1071,7 +1071,7 @@ export function describeAiError(err: unknown): AiErrorView {
   if (up.includes('PROVIDER_BLOCKED')) {
     return {
       ...base, kind: 'provider_blocked', tone: 'info', title: '未获准外发',
-      message: '真实模型供应方清单与密钥注入规范尚未获批，系统已阻断真实外发通道（503 PROVIDER_BLOCKED）。本次未向外部模型发送任何数据，也不产生外发费用。您的输入已保留，可改用本地内网模型通道或转人工办理。',
+      message: `真实供应方模式（real|external）或供应方清单尚未获准，系统已按全局 fail-closed 阻断模型调用（503 PROVIDER_BLOCKED，含本地主模型直连外部配置场景）。本次未向外部模型发送任何数据、不调用模型也不产生外发费用。您的输入已保留，可转人工办理或提交留言（人工与留言回退不受模型阻断影响），页面不提供外发开关。`,
       showExternalBadge: true, showManualActions: true, keepInput: true,
     }
   }
@@ -1110,14 +1110,42 @@ export function describeAiError(err: unknown): AiErrorView {
       keepInput: true,
     }
   }
+  if (code === '12_007_CALL_SCOPE' || up.includes('12_007_CALL_SCOPE')) {
+    return {
+      ...base, kind: 'forbidden', tone: 'warning', title: '调用单不属于当前操作范围（12_007_CALL_SCOPE）',
+      message: `${msg}。API-12-007 仅允许对本人账号发起、且来自员工渠道的 AI 调用（ai_call）生成预览；本次未生成预览，也未读取业务原单修改前内容。请在本人发起过工具调用的员工会话中操作。`,
+      status, keepInput: true, showRetry: false, autoRetry: false, canReloadVersion: false, showManualActions: false,
+    }
+  }
   if (up.includes('TOOL_FORBIDDEN')) {
+    if (code === '12_007_TOOL_FORBIDDEN') {
+      return {
+        ...base, kind: 'tool_forbidden', tone: 'warning', title: '工具或目标原单权限不足（TOOL_FORBIDDEN）',
+        message: `${msg}。可能原因：工具未启用、缺少工具权限点、目标原单无修改/读取权限、超出数据范围、跨站点/主体或字段为 hidden/deny。系统未展示未授权原单修改前内容（掩码字段仅显示 ***），未生成可用预览。请调整对象与字段，或前往业务模块由有权限人员人工办理。`,
+        status, keepInput: true, showRetry: false, showManualActions: true,
+      }
+    }
     return {
       ...base, kind: 'tool_forbidden', tone: 'warning', title: '工具属于硬禁或未启用动作',
       message: `${msg}。系统硬禁动作不可通过 AI 执行；请前往对应业务模块按正式流程人工办理。`,
       keepInput: true, showManualActions: true,
     }
   }
+  if (up.includes('ITEM_UNCERTAIN')) {
+    return {
+      ...base, kind: 'input', tone: 'warning', title: '重试明细选择不合规（12_009_ITEM_UNCERTAIN）',
+      message: `${msg}。009 重试不会自动部分执行或剔除不合规项：item_ids 必须非空，且只能包含本单状态为「失败（failed）」的明细，不可混入 success/unknown/pending 项，不可含重复或他单 ID。请仅勾选 failed 明细后重新提交（当前勾选已保留，本次未创建新操作单）。`,
+      status, keepInput: true, showRetry: false, autoRetry: false, fieldErrors: { item_ids: msg },
+    }
+  }
   if (up === '12_008_CONFIRM_REQUIRED') {
+    if (/confirming|发起人|不在待确认/.test(msg)) {
+      return {
+        ...base, kind: 'confirm_required', tone: 'warning', title: '操作单已非待确认状态或非本人发起（409）',
+        message: `${msg}。操作单可能已被置为失效（invalid）或已进入审批/执行流程，系统不会在原单上重复确认。请刷新操作单查看最新状态；若已失效（invalid），请重新生成预览（007）创建新操作单。`,
+        keepInput: true, canReloadVersion: true, showRetry: false, autoRetry: false,
+      }
+    }
     return {
       ...base, kind: 'confirm_required', tone: 'warning', title: '本人确认缺失（confirmed=false 未执行）',
       message: `服务端严格确认规则（TBD-105 分支 A2）要求本人明确确认 confirmed=true 才可办理。本次未修改任何业务原单，预览单仍为待确认状态，页面上的输入与选择均已保留。`,
@@ -1125,33 +1153,72 @@ export function describeAiError(err: unknown): AiErrorView {
     }
   }
   if (up.includes('PREVIEW_CHANGED')) {
+    if (code.startsWith('12_009')) {
+      return {
+        ...base, kind: 'preview_changed', tone: 'warning', title: '原单版本已变化，无法重试预览（12_009_PREVIEW_CHANGED）',
+        message: `${msg}。原操作单保持不变；因目标原单版本已变化，请基于最新数据重新生成预览（007）后再确认。`,
+        status, keepInput: true, showRetry: false, canReloadVersion: true, showManualActions: false,
+      }
+    }
     return {
-      ...base, kind: 'preview_changed', tone: 'warning', title: '预览已失效，不可直接执行',
-      message: `${msg}。请基于当前最新数据重新生成预览后再确认（不会自动重发原请求）。`,
-      keepInput: false, showRetry: false,
+      ...base, kind: 'preview_changed', tone: 'warning', title: '预览已失效，操作单已置 invalid 终态',
+      message: `${msg}。该操作单已被服务端置为「失效（invalid）」终态，未执行明细已清为失败（failed），业务原单未修改。不可在原单继续确认；请基于当前最新数据重新生成预览（007，生成新操作单）后再确认，不会自动重发原请求。`,
+      status, keepInput: true, showRetry: false, autoRetry: false, canReloadVersion: true, showManualActions: false,
     }
   }
   if (up.includes('SOURCE_CHANGED')) {
     return {
-      ...base, kind: 'context_changed', tone: 'warning', title: '原单上下文已更新',
-      message: `${msg}。原业务记录自上次读取后已发生变化，请重读最新版本与字段后重新发起上下文会话，系统不会自动替换版本号重发。`,
-      keepInput: true, showRetry: false,
+      ...base, kind: 'context_changed', tone: 'warning', title: '原单上下文已更新（SOURCE_CHANGED）',
+      message: `${msg}。原业务记录 row_version 已变化，原 087 上下文会话已失效且本次未调用模型。草稿已保留供复制，请读取最新原单版本后重新创建上下文会话（不会自动替换版本号重发）。`,
+      status, keepInput: true, disableComposer: true, showRetry: false,
+    }
+  }
+  if (code === '12_024_FIELD_DENIED' && /权限已收回/.test(msg)) {
+    return {
+      ...base, kind: 'context_changed', tone: 'warning', title: '原单上下文读取权限已收回（403）',
+      message: `${msg}。原单已转交、调岗或字段权限被收回，本次消息未发送且不会调用模型；旧上下文会话不可继续发送。草稿已保留供复制，请重新获得授权后新建上下文会话。`,
+      status, keepInput: true, disableComposer: true, showRetry: false, showManualActions: false,
     }
   }
   if (up.includes('FIELD_DENIED')) {
     const denied = e.details?.field_keys ?? e.details?.fields
+    const hasList = Array.isArray(denied) && denied.length > 0
+    const noFieldHint = !hasList && msg.includes('缺少原单读取权限')
     return {
-      ...base, kind: 'forbidden', tone: 'warning', title: '部分上下文字段未获授权',
-      message: `${msg}${Array.isArray(denied) ? `（未授权字段：${denied.join('、')}）` : ''}。未授权字段内容不会展示或带入。`,
-      fieldErrors: { field_keys: '请取消勾选未授权字段后重新提交' }, keepInput: true,
+      ...base, kind: 'forbidden', tone: 'warning', title: noFieldHint ? '缺少原单读取权限' : '部分上下文字段未获授权',
+      message: `${msg}${hasList ? `（未授权字段：${denied.join('、')}）` : ''}。未授权字段内容不会展示或带入。`,
+      fieldErrors: noFieldHint ? {} : { field_keys: hasList ? `不可读取字段：${denied.join('、')}` : '请取消勾选未授权字段后重新提交' },
+      keepInput: true, showRetry: false,
     }
   }
   if (up.includes('TICKET_CONFIRM')) {
+    const isLen = msg.includes('160') || msg.includes('2000') || msg.includes('字符')
+    if (isLen) {
+      return {
+        ...base, kind: 'input', tone: 'warning', title: '工单标题或摘要超长（422）',
+        message: `${msg}。标题须非空且不超过 160 字符、摘要须非空且不超过 2000 字符；本次未创建工单，标题与摘要已保留，请精简后重新勾选确认提交。`,
+        fieldErrors: {
+          ...(msg.includes('160') || msg.includes('标题') ? { title: msg } : {}),
+          ...(msg.includes('2000') || msg.includes('摘要') ? { summary: msg } : {}),
+        },
+        keepInput: true, showRetry: false,
+      }
+    }
     return {
       ...base, kind: 'input', tone: 'warning', title: '请确认转工单内容',
       message: msg || '未勾选确认提交工单（confirmed=false），服务端已拒绝且不创建重复工单。表单内容已保留。',
       fieldErrors: { confirmed: '请勾选确认提交工单' }, keepInput: true,
     }
+  }
+  if (up.includes('ANSWER_INVALID')) {
+    return {
+      ...base, kind: 'input', tone: 'warning', title: '目标回答不可评价或已失效（ANSWER_INVALID）',
+      message: `${msg}。目标消息可能不存在、已被清理、非智能体/坐席回答或不属于当前会话；系统不会透露他人或其他会话记录是否存在。请刷新会话消息后重新选择可评价回答（评价文字已保留）。`,
+      status, keepInput: true, showRetry: false, autoRetry: false, showManualActions: false,
+    }
+  }
+  if (up.endsWith('_RATING_INVALID')) {
+    return { ...base, kind: 'input', tone: 'warning', title: '评分参数不合法（RATING_INVALID）', message: `${msg}。请检查评分值或补充说明（不超过 1000 字符）后重试，输入已保留。`, status, keepInput: true, showRetry: false }
   }
   if (up.includes('CONSENT_REQUIRED') || up.includes('CONSENT_INVALID')) {
     return {
@@ -1228,6 +1295,29 @@ export function describeAiError(err: unknown): AiErrorView {
       keepInput: true,
     }
   }
+  if (code === '12_017_CHAT_SCOPE' || code === '12_022_CHAT_SCOPE') {
+    if (msg.includes('接管原因') || msg.includes('原因')) {
+      return {
+        ...base, kind: 'input', tone: 'warning', title: '接管原因校验未通过（422）',
+        message: `${msg}。请填写 1～300 字符的转人工原因后重新提交，本次未创建接管申请，输入已保留。`,
+        status, keepInput: true, showRetry: false, fieldErrors: { reason: msg },
+      }
+    }
+  }
+  if (up.endsWith('_CHAT_SCOPE') && status === 422 && /不可访问|权限已失效/.test(msg)) {
+    return {
+      ...base, kind: 'context_changed', tone: 'warning', title: '会话访问权限已失效（422）',
+      message: `${msg}。会话可能因调岗、转交、撤权或原单版本变化而不可继续读取或订阅；已停止自动同步并隐藏当前会话内容，请刷新会话列表或重新获取授权上下文。`,
+      status, keepInput: true, disableComposer: true, showRetry: false, autoRetry: false, clearSessionView: true,
+    }
+  }
+  if (code === '12_048_GUARD' || up.endsWith('048_GUARD')) {
+    return {
+      ...base, kind: 'conflict', tone: 'warning', title: '交回机器人被门禁拦截（409 12_048_GUARD）',
+      message: `${msg}。交回机器人需同时满足：渠道已开启且在投放时段内、对应版本已发布、智能体已启用，且由本人持有有效人工接管。本次会话与接管状态均未翻转；可保持人工处理，或联系管理员检查渠道/智能体配置后重试。`,
+      status, canReloadVersion: true, keepInput: true, showRetry: false, autoRetry: false,
+    }
+  }
   if (up.includes('TOOL_SCOPE') || code === '12_003_TOOL_SCOPE') {
     return {
       ...base, kind: 'input', title: '知识或工具绑定校验未通过', message: `${msg}（工具须已启用且非硬禁，scope 须为对象，limit 为 1–100）。`,
@@ -1237,6 +1327,13 @@ export function describeAiError(err: unknown): AiErrorView {
   }
   if (code === '12_003_POLICY') {
     return { ...base, kind: 'input', title: '策略配置不合法', message: msg, fieldErrors: { policy: msg }, keepInput: true }
+  }
+  if (status === 400 && (up.endsWith('_CURSOR') || /^12_0(27|28|29)_STREAM$/.test(code) || up.includes('CURSOR_INVALID') || msg.includes('after'))) {
+    return {
+      ...base, kind: 'cursor', tone: 'warning', title: '读取游标 after 参数无效（400）',
+      message: `${msg}。增量/流式参数 after 必须为非负整数，本次拉取已停止且未发送任何业务写请求。请点击「回到第一页重新加载」或「重置游标重新同步」后继续。`,
+      showRetry: false, autoRetry: false, keepInput: true,
+    }
   }
   if (up.endsWith('_CURSOR') || up.includes('CURSOR_INVALID')) {
     return {
@@ -1259,6 +1356,13 @@ export function describeAiError(err: unknown): AiErrorView {
       ...base, kind: 'offline', tone: 'info', title: '智能咨询暂未开放（不在服务时段或已下线）',
       message: `${msg}。非服务时段不伪造即时回复；帮助中心检索与人工咨询/留言入口仍可正常使用。`,
       keepInput: true, showManualActions: true,
+    }
+  }
+  if (/^12_0(27|28|29)_STREAM$/.test(code) && status === 409) {
+    return {
+      ...base, kind: 'chat_ended', tone: 'info', title: '会话已结束，实时推送已停止（409）',
+      message: `${msg}。会话已关闭，流式订阅已终止且不会自动重连。您的草稿已保留，可新建会话继续咨询。`,
+      keepInput: true, disableComposer: true, showRetry: false, autoRetry: false, showManualActions: true,
     }
   }
   if (up.includes('STREAM') && status === 409) {
@@ -1290,6 +1394,18 @@ export function describeAiError(err: unknown): AiErrorView {
       ...base, kind: 'conflict', tone: 'warning', title: '已发布版本锁定不可改名',
       message: `${msg}。智能体已有发布版本，名称已锁定；如需调整请以新版本说明或新智能体承接。`,
       canReloadVersion: true, keepInput: true,
+    }
+  }
+  if (code === '12_030_SESSION' || code === '12_031_SESSION' || code === '12_032_SESSION') {
+    const specific = code === '12_030_SESSION'
+      ? { title: '公开会话凭证已失效（401 12_030_SESSION）', text: '公开会话不存在、访客 Cookie/Key 与当前浏览器身份不匹配或站点已变更。' }
+      : code === '12_031_SESSION'
+        ? { title: '客户会话身份已失效（401 12_031_SESSION）', text: '客户登录态、成员资格或所选企业上下文已变更，或会话不属于当前客户。' }
+        : { title: '会话或上下文访问已失效（401 12_032_SESSION）', text: '会话归属校验未通过，或上下文原单因调岗、转交、撤权、版本更新已不再授权。' }
+    return {
+      ...base, kind: 'unauthorized', tone: 'warning', title: specific.title,
+      message: `${specific.text}为保护数据安全，前端已隐藏当前会话内容并清空游标，不会自动重拉；请重新核验身份/权限后开启新会话。`,
+      clearSessionView: true, keepInput: false, showRetry: false, autoRetry: false,
     }
   }
   if (status === 401 || up.includes('_SESSION')) {
@@ -1325,10 +1441,9 @@ export function describeAiError(err: unknown): AiErrorView {
 
 export function operationRetryAvailability(op: Record<string, unknown> | null | undefined, items: Array<Record<string, unknown>>, can: (perm: string) => boolean): { allowed: boolean; reason: string } {
   if (!op) return { allowed: false, reason: '未加载操作单' }
-  if (op.state !== 'partial') return { allowed: false, reason: '仅「部分成功（partial）」状态的操作单可重试失败项' }
+  if (op.state !== 'partial' && op.state !== 'failed') return { allowed: false, reason: '仅「部分成功（partial）」或「失败（failed）」状态的操作单可重试失败明细' }
   if (!can('api.12.009')) return { allowed: false, reason: '当前账号缺少 api.12.009（重试失败项）权限点' }
-  if (items.some((it) => it.state === 'unknown')) return { allowed: false, reason: '明细中仍有「结果未知」项，须先人工核实后再处理（系统不自动重发）' }
-  if (!items.some((it) => it.state === 'failed')) return { allowed: false, reason: '当前没有可重试的失败明细项' }
+  if (!items.some((it) => it.state === 'failed')) return { allowed: false, reason: '当前没有可重试的失败明细项（failed）' }
   return { allowed: true, reason: '' }
 }
 

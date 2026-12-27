@@ -1,6 +1,26 @@
 // SSE 帧解析与增量对话归并纯函数（CT-10 / UI-12-05/06/07）
 // 按 after 游标增量拉取；通过 event_id 去重 + message_id/seq 主键归并保证断线重连不重复气泡。
-import { normalizeCitation, normalizeMessageRow, type NormalizedCitation } from './aiRules'
+import { AiLocalValidationError, normalizeCitation, normalizeMessageRow, type NormalizedCitation } from './aiRules'
+
+// 后端契约（86fdeae）：after 仅接受非负整数字符串，非数值/负数返回 400。前端在本地拒绝非法游标，绝不发往服务端。
+export function normalizeStreamAfterParam(after: string): string {
+  const s = String(after ?? '').trim()
+  if (!s) return ''
+  if (!/^\d+$/.test(s)) throw new AiLocalValidationError('after 游标必须为非负整数', 'after')
+  return s
+}
+
+function advanceEventCursor(state: StreamState, candidates: Array<string | number | undefined>): void {
+  // 忽略 'done'/'meta-1' 等非数值标识，防止把 lastEventCursor 写成非数字导致下次 SSE after=... 触发 400；游标单调不回退
+  for (const c of candidates) {
+    const s = c === undefined || c === null ? '' : String(c)
+    if (s && /^\d+$/.test(s) && Number.isSafeInteger(Number(s))) {
+      const cur = /^\d+$/.test(state.lastEventCursor) ? Number(state.lastEventCursor) : 0
+      if (Number(s) >= cur) state.lastEventCursor = s
+      return
+    }
+  }
+}
 
 export interface SseFrame {
   id?: string
@@ -162,8 +182,9 @@ export function applyHistoryItems(state: StreamState, rawItems: unknown, options
 
 function advanceNumericCursor(state: StreamState): void {
   if (state.lastMessageSeq <= 0) return
-  if (!state.lastEventCursor || /^\d+$/.test(state.lastEventCursor)) {
-    state.lastEventCursor = String(state.lastMessageSeq)
+  const cur = /^\d+$/.test(state.lastEventCursor) ? Number(state.lastEventCursor) : 0
+  if (state.lastMessageSeq > cur || !/^\d+$/.test(state.lastEventCursor)) {
+    state.lastEventCursor = String(Math.max(cur, state.lastMessageSeq))
   }
 }
 
@@ -207,7 +228,7 @@ export function applySseFrame(state: StreamState, frame: SseFrame): SseApplyResu
       return { duplicate: true, changed: false, needsSync: false, streamEnded: false, ignored: false }
     }
     rememberEventId(state, eventIdRaw)
-    if (eventIdRaw) state.lastEventCursor = eventIdRaw
+    advanceEventCursor(state, [eventIdRaw, frame.id])
     return { duplicate: false, changed: false, needsSync: kind === 'done', streamEnded: false, ignored: false }
   }
 
@@ -216,7 +237,7 @@ export function applySseFrame(state: StreamState, frame: SseFrame): SseApplyResu
     return { duplicate: true, changed: false, needsSync: false, streamEnded: false, ignored: false }
   }
   rememberEventId(state, eventIdRaw)
-  if (eventIdRaw) state.lastEventCursor = eventIdRaw
+  advanceEventCursor(state, [eventIdRaw, frame.id, typeof payload.seq === 'number' ? payload.seq : undefined])
 
   let bubble = state.bubbles.find((b) => b.messageId === messageId)
   if (!bubble) {
@@ -280,10 +301,18 @@ function rememberEventId(state: StreamState, eventId: string): void {
   }
 }
 
-// SSE after 游标（字符串）：优先后端事件游标，空则回退到最大已落地消息 seq。
+// SSE after 游标（字符串）：始终返回非负整数（优先后端数值事件游标，否则回退最大已落地消息 seq）。
 export function streamAfterCursor(state: StreamState): string {
-  if (state.lastEventCursor) return state.lastEventCursor
+  if (state.lastEventCursor && /^\d+$/.test(state.lastEventCursor)) return state.lastEventCursor
   return state.lastMessageSeq > 0 ? String(state.lastMessageSeq) : '0'
+}
+
+// 仅重置游标以重新对齐（保留已有气泡用于 message_id 去重，不重复渲染气泡）
+export function resetStreamCursor(state: StreamState): void {
+  state.lastEventCursor = ''
+  state.lastMessageSeq = 0
+  state.processedEventIds = []
+  state.streamEnded = false
 }
 
 // 断线重连 / done 对齐参数：015/020/025 用已落地消息 seq 增量补拉。

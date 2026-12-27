@@ -273,17 +273,21 @@ async function acceptHandoff(h: { handoffId: string; rowVersion: number; convers
   acceptSavingId.value = h.handoffId
   try {
     const res = await acceptAiHandoff(h.handoffId, h.rowVersion)
+    // 010 响应含权威 conversation_id（会话已进入 human）；其 row_version 是接管单版本，会话版本须经会话详情/076 重新读取
+    const targetCid = String(res.data.conversation_id || h.conversationId || '').trim()
+    if (!targetCid) throw new Error('服务端 010 响应缺少会话标识 conversation_id')
     if (myEmployeeId.value) {
-      acceptedHandoffMap[h.conversationId] = {
+      acceptedHandoffMap[targetCid] = {
         handoffId: h.handoffId,
         employeeId: myEmployeeId.value,
         rowVersion: Number(res.data.row_version || h.rowVersion + 1),
       }
     }
-    ElMessage.success('已原子领取人工接管（010），会话进入人工接管中（human）')
+    ElMessage.success('已原子领取人工接管（010），已切换至接管会话（human）')
     queueCursorStack.value = []
     await loadQueue(null)
-    await selectConversation(h.conversationId, { conversation_row_version: res.data.conversation_row_version })
+    const matchedRow = queueItems.value.find((r) => String(r.conversation_id || '') === targetCid) || null
+    await selectConversation(targetCid, matchedRow)
     await refreshConvMeta()
   } catch (e) {
     convError.value = e
@@ -360,7 +364,7 @@ function openReturnBot048() {
   const cid = convId.value
   openReasonTask({
     title: '结束人工接管并交回机器人（048）',
-    impact: '触发 SM1209-1-A02（human → bot）；结束后原坐席 086 发言权限立即失效，后续提问将按机器人策略处理。',
+    impact: '触发 SM1209-1-A02（human → bot）；需当前渠道已开启且在投放时段内、版本已发布、智能体启用，否则返回 409 12_048_GUARD 且会话与接管状态保持不变。成功后原坐席 086 发言权限失效。',
     label: '确认交回机器人',
     task: async (reason) => {
       await returnConversationToBot(cid, reason, Number(convRowVersion.value || 1))

@@ -65,6 +65,11 @@ function clearTicketDrafts() {
   ticketIdemKey = ''
 }
 
+// 会话被清空（如 401 12_031_SESSION 会话归属失效或主动关闭视图）时同步清理本页工单草稿与旧工单卡片，避免跨会话残留
+watch(() => chat.conversationId.value, (val, oldVal) => {
+  if (!val && oldVal) clearTicketDrafts()
+})
+
 function clearForEnterpriseSwitch(notice: string) {
   chat.clearAllPrivate()
   clearTicketDrafts()
@@ -131,7 +136,7 @@ const ticketSummary = ref('')
 const ticketConfirmed = ref(false)
 const ticketSubmitting = ref(false)
 const ticketError = ref<ReturnType<typeof describeAiError> | null>(null)
-const ticketResult = ref<{ id: string; label: string } | null>(null)
+const ticketResult = ref<{ id: string; ticketNo: string; label: string } | null>(null)
 const ticketConfirmedEl = ref<HTMLInputElement | null>(null)
 let ticketIdemKey = ''
 
@@ -164,8 +169,12 @@ async function submitTicket() {
   ticketError.value = null
   const v = validateTicketInput({ title: ticketTitle.value, summary: ticketSummary.value, confirmed: ticketConfirmed.value })
   if (!v.ok) {
-    ticketError.value = describeAiError({ status: 409, code: v.field === 'confirmed' ? '12_012_TICKET_CONFIRM' : '12_012_TICKET_FIELD', message: v.message })
-    if (v.field === 'confirmed') ticketConfirmedEl.value?.focus()
+    ticketError.value = describeAiError({ status: v.field === 'confirmed' ? 409 : 422, code: '12_012_TICKET_CONFIRM', message: v.message })
+    if (v.field === 'confirmed') {
+      ticketConfirmedEl.value?.focus()
+    } else {
+      void nextTick(() => document.getElementById(v.field === 'title' ? 'ai-ticket-title-input' : 'ai-ticket-summary-input')?.focus())
+    }
     return
   }
 
@@ -188,7 +197,7 @@ async function submitTicket() {
     if (res.ok) {
       const tid = String(res.data?.ticket_id || '')
       const tno = typeof res.data?.ticket_no === 'string' ? res.data.ticket_no : ''
-      ticketResult.value = { id: tid, label: tno || tid }
+      ticketResult.value = { id: tid, ticketNo: tno, label: tno || tid }
       ticketOpen.value = false
       ticketIdemKey = ''
       // 转工单不改变会话 3 态机，但必须同步最新 ETag/row_version 供下次 If-Match 使用
@@ -211,9 +220,12 @@ async function submitTicket() {
       view.hint = `当前企业成员资格或服务权限已变更，无法提交工单（${res.message || '服务端拒绝'}）。您的标题与摘要已保留，可长按复制。`
     }
     ticketError.value = view
-    if (view.code.includes('12_012_TICKET_CONFIRM') && !res.message.includes('分类')) {
+    if (view.kind === 'confirm_required' && view.code.includes('12_012_TICKET_CONFIRM')) {
       await nextTick()
       ticketConfirmedEl.value?.focus()
+    } else if (view.field === 'title' || view.field === 'summary') {
+      await nextTick()
+      document.getElementById(view.field === 'title' ? 'ai-ticket-title-input' : 'ai-ticket-summary-input')?.focus()
     }
   } finally {
     ticketSubmitting.value = false
@@ -324,7 +336,7 @@ function onErrorReload() {
     void navigateTo({ path: '/portal/login', query: { return_path: route.fullPath || '/portal/ai-assistant' } })
     return
   }
-  if (chat.errorView.value?.code.includes('CHAT_SCOPE')) {
+  if (/^12_(015|020)_CHAT_SCOPE$/.test(chat.errorView.value?.code || '')) {
     chat.clearConversationState({ keepDraft: true })
     contextBanner.value = '原会话不在当前企业可访问范围内，已为您清空会话视图；请点击「开启会话」新建当前企业会话。'
     void router.replace({ path: '/portal/ai-assistant', query: channelInput.value ? { channel: channelInput.value } : {} })
@@ -443,7 +455,8 @@ onBeforeUnmount(() => {
 
         <div v-if="ctx.switching.value" class="ai-switch-mask" role="status" data-test="ai-switching-mask">正在切换企业上下文，已清空旧企业数据…</div>
 
-        <p v-if="contextBanner" class="ai-p-banner ai-p-banner--info" role="status" data-test="ai-portal-context-notice">{{ contextBanner }}</p>
+        <p v-if="contextBanner || chat.contextNotice.value" class="ai-p-banner ai-p-banner--info" role="status" data-test="ai-portal-context-notice">{{ [contextBanner, chat.contextNotice.value].filter(Boolean).join('；') }}</p>
+        <p v-if="chat.handoffWaiting.value" class="ai-p-banner ai-p-banner--info" role="status" data-test="ai-portal-handoff-waiting">接管申请待坐席受理（waiting）：会话暂未切换为人工处理，期间发送的消息作为留言留存、不调用模型。</p>
         <p v-if="chat.handoffNotice.value" class="ai-p-banner ai-p-banner--success" role="status" data-test="ai-portal-handoff-notice">{{ chat.handoffNotice.value }}</p>
 
         <div v-if="!ctx.memberId.value && ctx.ready.value" class="ai-p-card" role="alert" data-test="ai-no-member-card">
@@ -566,7 +579,8 @@ onBeforeUnmount(() => {
               <!-- 工单已创建系统卡片（不改变会话 3 态机） -->
               <div v-if="ticketResult" class="ai-ticket-created" role="status" data-test="ai-ticket-created-card">
                 <strong>工单已创建</strong>
-                <p>工单号 / 标识：<code data-test="ai-ticket-no">{{ ticketResult.label }}</code></p>
+                <p>工单号（ticket_no）：<code data-test="ai-ticket-no">{{ ticketResult.ticketNo || ticketResult.label }}</code></p>
+                <p v-if="ticketResult.id" class="ai-p-muted">工单内部标识（ticket_id）：<code data-test="ai-ticket-id">{{ ticketResult.id }}</code></p>
                 <div class="ai-p-inline-actions">
                   <a v-if="ticketResult.id" :href="`/portal/tickets/${ticketResult.id}`" class="ai-p-btn ai-p-btn--primary ai-p-btn--sm" data-test="ai-ticket-detail-link">查看工单进度</a>
                   <a href="/portal/tickets" class="ai-p-btn ai-p-btn--outline ai-p-btn--sm" data-test="ai-ticket-list-link">查看我的工单</a>

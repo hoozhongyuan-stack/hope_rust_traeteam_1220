@@ -484,16 +484,22 @@ describe('UI-12-08 / API-12-007 / API-12-009 受控操作预览、重试勾选�
     expect(allOk.text).not.toContain('；')
   })
 
-  it('UI-12-08 / API-12-009 operationRetryAvailability：仅 partial 且无 unknown、有 failed 且有权限时可重试', () => {
+  it('UI-12-08 / API-12-009 operationRetryAvailability：partial 或 failed 汇总且含 failed 明细与权限时可重试，选中合规性由 validateRetryItemIds 把关', () => {
     const canAll = () => true
     expect(operationRetryAvailability(null, [], canAll)).toMatchObject({ allowed: false, reason: '未加载操作单' })
     expect(operationRetryAvailability({ state: 'unknown' }, [{ state: 'failed' }], canAll).allowed).toBe(false)
-    expect(operationRetryAvailability({ state: 'failed' }, [{ state: 'failed' }], canAll).reason).toContain('partial')
+    expect(operationRetryAvailability({ state: 'confirming' }, [{ state: 'failed' }], canAll).allowed).toBe(false)
     expect(operationRetryAvailability({ state: 'success' }, [{ state: 'failed' }], canAll).allowed).toBe(false)
+    expect(operationRetryAvailability({ state: 'failed' }, [{ state: 'failed' }], canAll)).toEqual({ allowed: true, reason: '' })
+    expect(operationRetryAvailability({ state: 'partial' }, [{ state: 'failed' }], canAll)).toEqual({ allowed: true, reason: '' })
 
     const partial = { state: 'partial' }
     expect(operationRetryAvailability(partial, [{ state: 'failed' }], () => false).reason).toContain('api.12.009')
-    expect(operationRetryAvailability(partial, [{ state: 'failed' }, { state: 'unknown' }], canAll).reason).toContain('结果未知')
+    expect(operationRetryAvailability(partial, [{ state: 'failed' }, { state: 'unknown' }], canAll)).toEqual({ allowed: true, reason: '' })
+    expect(() => validateRetryItemIds(['u-ok'], [{ id: 'u-ok', state: 'unknown' }])).toThrow('结果未知')
+    expect(() => validateRetryItemIds(['s-ok'], [{ id: 's-ok', state: 'success' }])).toThrow(AiLocalValidationError)
+    expect(() => validateRetryItemIds([], [{ id: 'f-1', state: 'failed' }])).toThrow(AiLocalValidationError)
+    expect(validateRetryItemIds(['f-1'], [{ id: 'f-1', state: 'failed' }])).toEqual(['f-1'])
     expect(operationRetryAvailability(partial, [{ state: 'success' }, { state: 'done' }], canAll).reason).toContain('没有可重试的失败明细项')
     expect(operationRetryAvailability(partial, [{ state: 'failed' }, { state: 'success' }], canAll)).toEqual({ allowed: true, reason: '' })
   })
@@ -589,12 +595,20 @@ describe('REQ-12 describeAiError 统一错误映射（12_* / 024_* 等契约码�
     expect(cr.keepInput).toBe(true)
     expect(cr.canReloadVersion).toBe(false)
 
-    const pc = describeAiError({ status: 409, code: '12_008_PREVIEW_CHANGED', message: '预览已变更' })
+    const pc = describeAiError({ status: 422, code: '12_008_PREVIEW_CHANGED', message: '预览后权限收紧或内容已变更' })
     expect(pc.kind).toBe('preview_changed')
     expect(pc.title).toContain('预览已失效')
+    expect(pc.message).toContain('invalid')
     expect(pc.message).toContain('重新生成预览')
-    expect(pc.keepInput).toBe(false)
+    expect(pc.keepInput).toBe(true)
     expect(pc.showRetry).toBe(false)
+    expect(pc.canReloadVersion).toBe(true)
+
+    const rpc = describeAiError({ status: 422, code: '12_009_PREVIEW_CHANGED', message: '原单版本已变化' })
+    expect(rpc.kind).toBe('preview_changed')
+    expect(rpc.title).toContain('12_009_PREVIEW_CHANGED')
+    expect(rpc.message).toContain('原操作单保持不变')
+    expect(rpc.keepInput).toBe(true)
 
     const sc = describeAiError({ status: 409, code: '12_087_SOURCE_CHANGED', message: '原单已改' })
     expect(sc.kind).toBe('context_changed')
@@ -768,5 +782,143 @@ describe('REQ-12 describeAiError 统一错误映射（12_* / 024_* 等契约码�
     ])
     const noCurrent = aiStaleVersionCompare(new Error('412'), { a: '1' })
     expect(noCurrent[0]?.theirs).toBe('（请点击刷新最新数据核对）')
+  })
+})
+
+describe('API-12-007/008/009/012/016/021/026/017/048/030/031/032 86fdeae 新契约错误码映射（REQ-12）', () => {
+  it('API-12-007 404 12_007_CALL_SCOPE 与 422 12_007_TOOL_FORBIDDEN 区分归属越权与对象/字段权限不足且不泄露 before', () => {
+    const cs = describeAiError({ status: 404, code: '12_007_CALL_SCOPE', message: '调用不存在或无权访问' })
+    expect(cs.kind).toBe('forbidden')
+    expect(cs.status).toBe(404)
+    expect(cs.title).toContain('12_007_CALL_SCOPE')
+    expect(cs.message).toContain('员工渠道')
+    expect(cs.keepInput).toBe(true)
+    expect(cs.showRetry).toBe(false)
+    expect(cs.showManualActions).toBe(false)
+
+    const tf = describeAiError({ status: 422, code: '12_007_TOOL_FORBIDDEN', message: '目标原单字段受限' })
+    expect(tf.kind).toBe('tool_forbidden')
+    expect(tf.title).toContain('工具或目标原单权限不足')
+    expect(tf.message).toContain('hidden/deny')
+    expect(tf.message).toContain('***')
+    expect(tf.showManualActions).toBe(true)
+    expect(tf.showRetry).toBe(false)
+  })
+
+  it('API-12-008 非待确认态/非发起人 12_008_CONFIRM_REQUIRED 提示 invalid 终态并允许刷新，confirmed=false 保持原确认提示', () => {
+    const notState = describeAiError({ status: 409, code: '12_008_CONFIRM_REQUIRED', message: '仅 confirming 状态可由发起人确认' })
+    expect(notState.kind).toBe('confirm_required')
+    expect(notState.title).toContain('非待确认状态')
+    expect(notState.message).toContain('invalid')
+    expect(notState.canReloadVersion).toBe(true)
+    expect(notState.showRetry).toBe(false)
+
+    const noFlag = describeAiError({ status: 409, code: '12_008_CONFIRM_REQUIRED', message: '须明确确认 confirmed' })
+    expect(noFlag.title).toContain('本人确认缺失')
+    expect(noFlag.canReloadVersion).toBe(false)
+  })
+
+  it('API-12-009 422 12_009_ITEM_UNCERTAIN 不静默剔除且提示仅 failed 可勾选、保留勾选与输入', () => {
+    const v = describeAiError({ status: 422, code: '12_009_ITEM_UNCERTAIN', message: 'item_ids 含非 failed 明细或为空' })
+    expect(v.kind).toBe('input')
+    expect(v.title).toContain('12_009_ITEM_UNCERTAIN')
+    expect(v.message).toContain('item_ids')
+    expect(v.message).toContain('failed')
+    expect(v.message).toContain('本次未创建新操作单')
+    expect(v.fieldErrors.item_ids).toContain('item_ids')
+    expect(v.keepInput).toBe(true)
+    expect(v.showRetry).toBe(false)
+  })
+
+  it('API-12-012 超长 title/summary 422 提示字段上限，未勾选确认仍走 confirmed 字段提示；026/016/021 422 ANSWER_INVALID 不泄露他人对象', () => {
+    const lenErr = describeAiError({ status: 422, code: '12_012_TICKET_CONFIRM', message: '标题不超过 160 字符、摘要不超过 2000 字符' })
+    expect(lenErr.kind).toBe('input')
+    expect(lenErr.title).toContain('工单标题或摘要超长')
+    expect(lenErr.fieldErrors.title).toBeTruthy()
+    expect(lenErr.fieldErrors.summary).toBeTruthy()
+    expect(lenErr.fieldErrors.confirmed).toBeUndefined()
+    expect(lenErr.keepInput).toBe(true)
+
+    for (const code of ['12_026_ANSWER_INVALID', '12_016_ANSWER_INVALID', '12_021_ANSWER_INVALID']) {
+      const ai = describeAiError({ status: 422, code, message: '回答不存在或不可评价' })
+      expect(ai.kind).toBe('input')
+      expect(ai.title).toContain('ANSWER_INVALID')
+      expect(ai.message).toContain('不会透露他人或其他会话记录是否存在')
+      expect(ai.showRetry).toBe(false)
+    }
+    expect(describeAiError({ status: 422, code: '12_016_RATING_INVALID', message: '评分非法' }).kind).toBe('input')
+  })
+
+  it('API-12-017/022 原因超长 422 定位 reason，会话归属失效 422 _CHAT_SCOPE 清空会话视图，048 门禁 409 不翻转状态', () => {
+    const r17 = describeAiError({ status: 422, code: '12_017_CHAT_SCOPE', message: '接管原因必填且不超过 300 字符' })
+    expect(r17.kind).toBe('input')
+    expect(r17.fieldErrors.reason).toBeTruthy()
+    expect(r17.clearSessionView).toBeFalsy()
+    expect(r17.keepInput).toBe(true)
+
+    const scopeLost = describeAiError({ status: 422, code: '12_025_CHAT_SCOPE', message: '会话不可访问或权限已失效' })
+    expect(scopeLost.kind).toBe('context_changed')
+    expect(scopeLost.clearSessionView).toBe(true)
+    expect(scopeLost.disableComposer).toBe(true)
+    expect(scopeLost.showRetry).toBe(false)
+
+    const g48 = describeAiError({ status: 409, code: '12_048_GUARD', message: '渠道未开启或不在投放时段' })
+    expect(g48.kind).toBe('conflict')
+    expect(g48.title).toContain('12_048_GUARD')
+    expect(g48.message).toContain('均未翻转')
+    expect(g48.showRetry).toBe(false)
+  })
+
+  it('API-12-029/028/027 SSE 409 精确码 *_STREAM 判会话结束且不重连，区别于 12_029_STREAM_INTERRUPTED；400 after 游标无效', () => {
+    for (const code of ['12_027_STREAM', '12_028_STREAM', '12_029_STREAM']) {
+      const s = describeAiError({ status: 409, code, message: '会话已结束，无法继续订阅' })
+      expect(s.kind).toBe('chat_ended')
+      expect(s.disableComposer).toBe(true)
+      expect(s.showRetry).toBe(false)
+      expect(s.autoRetry).toBe(false)
+    }
+    const interrupted = describeAiError({ status: 409, code: '12_029_STREAM_INTERRUPTED', message: '流中断' })
+    expect(interrupted.kind).toBe('network')
+    expect(interrupted.showRetry).toBe(true)
+
+    for (const code of ['12_025_CURSOR', '12_015_CURSOR', '12_029_STREAM']) {
+      const c = describeAiError({ status: 400, code, message: 'after 必须为整数' })
+      expect(c.kind).toBe('cursor')
+      expect(c.title).toContain('after')
+      expect(c.showRetry).toBe(false)
+    }
+  })
+
+  it('API-12-030/031/032 401 *_SESSION 精确提示并清空会话视图；087 快照变化与撤权提示草稿保留并禁发', () => {
+    const s30 = describeAiError({ status: 401, code: '12_030_SESSION', message: '会话不可用' })
+    expect(s30.kind).toBe('unauthorized')
+    expect(s30.title).toContain('12_030_SESSION')
+    expect(s30.clearSessionView).toBe(true)
+    expect(s30.keepInput).toBe(false)
+    expect(s30.showRetry).toBe(false)
+
+    const s31 = describeAiError({ status: 401, code: '12_031_SESSION', message: '会话不可用' })
+    expect(s31.title).toContain('12_031_SESSION')
+    expect(s31.message).toContain('企业上下文')
+    expect(s31.clearSessionView).toBe(true)
+
+    const s32 = describeAiError({ status: 401, code: '12_032_SESSION', message: '会话不可用' })
+    expect(s32.title).toContain('12_032_SESSION')
+    expect(s32.message).toContain('调岗')
+    expect(s32.clearSessionView).toBe(true)
+
+    const revoked = describeAiError({ status: 403, code: '12_024_FIELD_DENIED', message: '原单读取权限已收回' })
+    expect(revoked.kind).toBe('context_changed')
+    expect(revoked.disableComposer).toBe(true)
+    expect(revoked.keepInput).toBe(true)
+    expect(revoked.message).toContain('不会调用模型')
+
+    const srcChanged = describeAiError({ status: 422, code: '12_024_SOURCE_CHANGED', message: '原单版本已变化' })
+    expect(srcChanged.kind).toBe('context_changed')
+    expect(srcChanged.disableComposer).toBe(true)
+
+    const noRead = describeAiError({ status: 403, code: '12_087_FIELD_DENIED', message: '缺少原单读取权限' })
+    expect(noRead.title).toBe('缺少原单读取权限')
+    expect(noRead.fieldErrors).toEqual({})
   })
 })

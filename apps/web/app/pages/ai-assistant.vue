@@ -234,7 +234,7 @@ async function onReconnect() {
 }
 
 function onErrorReload() {
-  if (chat.errorView.value?.code.includes('CHAT_SCOPE')) {
+  if (/^12_(015|020)_CHAT_SCOPE$/.test(chat.errorView.value?.code || '')) {
     chat.clearConversationState({ keepDraft: true })
     chat.contextNotice.value = '当前会话不可访问，已清空本地视图，请点击「开启新会话」重新咨询。'
     void router.replace({ path: '/ai-assistant', query: channelInput.value ? { channel: channelInput.value } : {} })
@@ -327,6 +327,7 @@ onBeforeUnmount(() => {
             :class="chat.convState.value === 'human' ? 'ai-state-pill--warn' : chat.convState.value === 'closed' ? 'ai-state-pill--neutral' : 'ai-state-pill--processing'"
             data-test="ai-conv-state"
           >{{ chat.conversationId.value ? aiConvStateLabel(chat.convState.value) : '待开启会话' }}</span>
+          <span v-if="chat.handoffWaiting.value" class="ai-human-banner" data-test="ai-handoff-waiting-banner">转人工申请待坐席受理中（waiting）· 会话仍为机器人状态，期间消息按留言留存</span>
           <span v-if="chat.convState.value === 'human'" class="ai-human-banner" data-test="ai-human-mode-banner">人工坐席服务中（已暂停自动回答），您的消息将直接交给坐席</span>
           <span class="ai-fee-note" data-test="ai-fee-stub-note">模型费用：0（本地桩模式测试环境，未产生真实模型计费）</span>
         </div>

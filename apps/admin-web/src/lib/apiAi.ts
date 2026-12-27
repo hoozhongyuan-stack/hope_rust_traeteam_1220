@@ -4,7 +4,7 @@ import { apiRequest, ApiClientError } from './http'
 import { IdempotencyKeyStore } from './idempotency'
 import { AI_RECORD_DEFS } from './aiCatalog'
 import { AiLocalValidationError, buildRecordQuery, isUuid, requireVersion } from './aiRules'
-import { parseSseFrames, type SseFrame } from './aiStream'
+import { normalizeStreamAfterParam, parseSseFrames, type SseFrame } from './aiStream'
 
 export type AiRow = Record<string, unknown>
 
@@ -171,13 +171,15 @@ export function confirmAiOperation(operationId: string, confirmed: boolean, rowV
   const oid = encodeId(operationId, '操作单')
   return writeJson({ method: 'POST', path: `/api/v1/staff/ai/operations/${oid}/confirm`, body: { confirmed: confirmed === true }, version: requireVersion(rowVersion), scope: `api.12.008:confirm:${oid}` })
 }
-export function retryAiOperation(operationId: string, itemIds?: string[] | null, rowVersion?: number | string) { // API-12-009（RetryPreviewReq 仅含 item_ids；不传表示全部可重试失败/未知项）
+export function retryAiOperation(operationId: string, itemIds?: string[] | null, rowVersion?: number | string) { // API-12-009（RetryPreviewReq.item_ids 必填非空，仅 failed 明细；成功返回新 operation_id 与新 preview）
   const oid = encodeId(operationId, '操作单')
   if (rowVersion === undefined || rowVersion === null || rowVersion === '') {
     throw new AiLocalValidationError('重新预览需携带当前操作单 row_version（If-Match）')
   }
-  const body: AiRow = itemIds && itemIds.length ? { item_ids: [...itemIds] } : {}
-  return writeJson({ method: 'POST', path: `/api/v1/staff/ai/operations/${oid}/retry-preview`, body, version: requireVersion(rowVersion), scope: `api.12.009:retry:${oid}`, idemPayload: { item_ids: itemIds && itemIds.length ? [...itemIds] : null } })
+  const ids = Array.isArray(itemIds) ? Array.from(new Set(itemIds.map((s) => String(s).trim()).filter(Boolean))) : []
+  if (!ids.length) throw new AiLocalValidationError('API-12-009 重试必须明确指定非空的失败明细 ID 列表（item_ids），不可留空或自动省略', 'item_ids')
+  const body: AiRow = { item_ids: ids }
+  return writeJson({ method: 'POST', path: `/api/v1/staff/ai/operations/${oid}/retry-preview`, body, version: requireVersion(rowVersion), scope: `api.12.009:retry:${oid}`, idemPayload: { item_ids: ids } })
 }
 export function acceptAiHandoff(handoffId: string, handoffRowVersion: number | string) { // API-12-010（If-Match 为接管行 row_version）
   const hid = encodeId(handoffId, '接管记录')
@@ -298,8 +300,13 @@ export async function getStaffConversationDetail(conversationId: string): Promis
 
 export async function readStaffMessages(conversationId: string, after = 0, cursor?: string | null): Promise<AiListResult> { // API-12-025
   const cid = encodeId(conversationId, '会话')
+  if (!Number.isSafeInteger(after) || after < 0) throw new AiLocalValidationError('after 必须为非负整数', 'after')
+  const c = cursor !== undefined && cursor !== null ? String(cursor).trim() : ''
+  if (c && !/^\d+$/.test(c)) {
+    throw new AiLocalValidationError('cursor 分页游标必须为非负整数字符串', 'cursor')
+  }
   const res = await apiRequest<AiRow>('GET', `/api/v1/staff/ai/conversations/${cid}/messages`, {
-    query: { after: String(after), limit: 100, ...(cursor ? { cursor } : {}) },
+    query: { after: String(after), limit: 100, ...(c ? { cursor: c } : {}) },
   })
   const items = Array.isArray(res.data?.items) ? (res.data!.items as AiRow[]) : []
   const page = res.page || ((res.data?.page && typeof res.data.page === 'object' ? res.data.page : {}) as Record<string, unknown>)
@@ -400,7 +407,8 @@ export async function streamSseUrl(
 function sseUrl(basePath: string, conversationId: string, after: string): string {
   const cid = encodeId(conversationId, '会话')
   const query = new URLSearchParams()
-  if (after) query.set('after', after)
+  const normalized = normalizeStreamAfterParam(after)
+  if (normalized) query.set('after', normalized)
   return `${basePath}${cid}/stream${query.toString() ? `?${query.toString()}` : ''}`
 }
 
@@ -521,8 +529,13 @@ async function apiRequestPublic(method: string, url: string, body?: unknown) {
 
 export function readPublicMessages(conversationId: string, afterSeq = 0, cursor?: string | null, basePrefix = '/api/v1/public/ai/conversations'): Promise<{ items: AiRow[]; hasMore: boolean; nextCursor: string | null }> { // API-12-015 / 020
   const cid = encodeId(conversationId, '会话')
+  if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) throw new AiLocalValidationError('after 必须为非负整数', 'after')
+  const c = cursor !== undefined && cursor !== null ? String(cursor).trim() : ''
+  if (c && !/^\d+$/.test(c)) {
+    throw new AiLocalValidationError('cursor 分页游标必须为非负整数字符串', 'cursor')
+  }
   const q = new URLSearchParams({ after: String(afterSeq), limit: '100' })
-  if (cursor) q.set('cursor', cursor)
+  if (c) q.set('cursor', c)
   return apiRequestPublic('GET', `${basePrefix}/${cid}/messages?${q.toString()}`).then((r) => {
     const items = Array.isArray(r.data.items) ? (r.data.items as AiRow[]) : []
     const p = (r.data.page && typeof r.data.page === 'object' ? r.data.page : {}) as Record<string, unknown>

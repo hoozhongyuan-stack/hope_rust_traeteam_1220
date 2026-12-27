@@ -282,31 +282,27 @@ describe('API-12-007/008/009 预览、本人确认与失败项重试网络契约
     expect(Object.keys(opts.body).sort()).toEqual(['call_id', 'input', 'tool_id'])
   })
 
-  it('API-12-009 retryAiOperation 空列表不带 item_ids，指定列表传 item_ids，缺失版本本地拒绝', async () => {
-    await retryAiOperation(U1, [], 2)
-    expect(apiRequestMock.mock.calls[0]?.[1]).toBe(`/api/v1/staff/ai/operations/${U1}/retry-preview`)
-    expect(apiRequestMock.mock.calls[0]?.[2].body).toEqual({})
-    expect(apiRequestMock.mock.calls[0]?.[2].version).toBe(2)
-    expect('item_ids' in (apiRequestMock.mock.calls[0]?.[2].body as Record<string, unknown>)).toBe(false)
-
-    await retryAiOperation(U1, ['uuid-1'], 2)
-    expect(apiRequestMock.mock.calls[1]?.[2].body).toEqual({ item_ids: ['uuid-1'] })
-
+  it('API-12-009 retryAiOperation item_ids 必填非空（空/null/undefined 本地拒绝不发请求），非空列表去重传 item_ids，缺失版本本地拒绝', async () => {
     await retryAiOperation(U1, [U2, U3], 3)
-    expect(apiRequestMock.mock.calls[2]?.[2].body).toEqual({ item_ids: [U2, U3] })
+    expect(apiRequestMock.mock.calls[0]?.[1]).toBe(`/api/v1/staff/ai/operations/${U1}/retry-preview`)
+    expect(apiRequestMock.mock.calls[0]?.[2].body).toEqual({ item_ids: [U2, U3] })
+    expect(apiRequestMock.mock.calls[0]?.[2].version).toBe(3)
 
-    await retryAiOperation(U1, null, 2)
-    expect(apiRequestMock.mock.calls[3]?.[2].body).toEqual({})
-    await retryAiOperation(U1, undefined, 2)
-    expect(apiRequestMock.mock.calls[4]?.[2].body).toEqual({})
+    await retryAiOperation(U1, [` ${U2} `, U2, U3], 2)
+    expect(apiRequestMock.mock.calls[1]?.[2].body).toEqual({ item_ids: [U2, U3] })
+    expect(apiRequestMock.mock.calls[1]?.[2].version).toBe(2)
 
     apiRequestMock.mockClear()
     for (const call of [
-      () => retryAiOperation(U1, [], undefined),
-      () => retryAiOperation(U1, [], null as unknown as number),
-      () => retryAiOperation(U1, [], ''),
-      () => retryAiOperation(U1, [], 0),
-      () => retryAiOperation('bad', [], 2),
+      () => retryAiOperation(U1, [], 2),
+      () => retryAiOperation(U1, null, 2),
+      () => retryAiOperation(U1, undefined, 2),
+      () => retryAiOperation(U1, ['', '   '], 2),
+      () => retryAiOperation(U1, [U2], undefined),
+      () => retryAiOperation(U1, [U2], null as unknown as number),
+      () => retryAiOperation(U1, [U2], ''),
+      () => retryAiOperation(U1, [U2], 0),
+      () => retryAiOperation('bad', [U2], 2),
     ]) {
       expect(call).toThrow(AiLocalValidationError)
     }
@@ -523,9 +519,21 @@ describe('API-12-023～026/032/086～093 会话、我的操作与接管队列接
     expect(m1).toMatchObject({ items: [{ seq: 1 }], hasMore: true, nextCursor: 'inner-c' })
 
     apiRequestMock.mockResolvedValueOnce({ data: { items: [] }, page: { has_more: true, next_cursor: 'outer-c' } })
-    const m2 = await readStaffMessages(U1, 5, 'cur')
-    expect(apiRequestMock.mock.calls[2]).toEqual(['GET', `/api/v1/staff/ai/conversations/${U1}/messages`, { query: { after: '5', limit: 100, cursor: 'cur' } }])
+    const m2 = await readStaffMessages(U1, 5, ' 50 ')
+    expect(apiRequestMock.mock.calls[2]).toEqual(['GET', `/api/v1/staff/ai/conversations/${U1}/messages`, { query: { after: '5', limit: 100, cursor: '50' } }])
     expect(m2).toMatchObject({ hasMore: true, nextCursor: 'outer-c' })
+
+    apiRequestMock.mockClear()
+    for (const call of [
+      () => readStaffMessages(U1, 5, 'cur'),
+      () => readStaffMessages(U1, 5, '-1'),
+      () => readStaffMessages(U1, -1),
+      () => readStaffMessages(U1, 1.5),
+      () => readStaffMessages(U1, Number.NaN),
+    ]) {
+      await expect(call()).rejects.toThrow(AiLocalValidationError)
+    }
+    expect(apiRequestMock).not.toHaveBeenCalled()
 
     apiRequestMock.mockResolvedValueOnce({ data: { items: 'bad', page: { next_cursor: 123 } } })
     const m3 = await readStaffMessages(U1, 0, null)
@@ -586,7 +594,7 @@ describe('API-12-029 / CT-10 SSE 流式读取（fetch ReadableStream 分片与�
     const frames: unknown[] = []
     const onOpen = vi.fn()
     const controller = new AbortController()
-    await streamStaffEvents(U1, 'evt-2', controller.signal, { onOpen, onFrame: (f) => frames.push(f) })
+    await streamStaffEvents(U1, '2', controller.signal, { onOpen, onFrame: (f) => frames.push(f) })
 
     expect(onOpen).toHaveBeenCalledTimes(1)
     expect(frames).toHaveLength(3)
@@ -595,7 +603,7 @@ describe('API-12-029 / CT-10 SSE 流式读取（fetch ReadableStream 分片与�
     expect(frames[2]).toEqual({ data: '{"tail":true}' })
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(url).toBe(`/api/v1/staff/ai/conversations/${U1}/stream?after=evt-2`)
+    expect(url).toBe(`/api/v1/staff/ai/conversations/${U1}/stream?after=2`)
     expect(init.method).toBe('GET')
     expect(init.credentials).toBe('same-origin')
     expect(init.cache).toBe('no-store')
@@ -605,19 +613,25 @@ describe('API-12-029 / CT-10 SSE 流式读取（fetch ReadableStream 分片与�
     expect(headers['Cache-Control']).toBe('no-cache')
   })
 
-  it('CT-10 SSE UTF-8 多字节字符跨 chunk 拆分仍能正确解码，after 特殊字符 URL 编码与空 after 省略 query', async () => {
+  it('CT-10 SSE UTF-8 多字节字符跨 chunk 拆分仍能正确解码，非法 after 本地拒绝不发请求，空 after 省略 query', async () => {
     const full = new TextEncoder().encode('data: {"text":"中文"}\n\n')
     // 'data: {"text":"' 占 14 字节，'中' 的 3 字节位于 14..16，从第 15 字节处切开
     const splitAt = 15
     fetchMock.mockResolvedValueOnce(sseStreamResponse([full.slice(0, splitAt), full.slice(splitAt)]))
     const frames: string[] = []
-    await streamStaffEvents(U1, 'a b&c', new AbortController().signal, { onFrame: (f) => frames.push(f.data) })
+    await streamStaffEvents(U1, '12', new AbortController().signal, { onFrame: (f) => frames.push(f.data) })
     expect(frames).toEqual(['{"text":"中文"}'])
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/v1/staff/ai/conversations/${U1}/stream?after=a+b%26c`)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/v1/staff/ai/conversations/${U1}/stream?after=12`)
+
+    fetchMock.mockClear()
+    for (const badAfter of ['a b&c', 'done', 'evt-2', '-1', '1.5']) {
+      expect(() => streamStaffEvents(U1, badAfter, new AbortController().signal, { onFrame: () => {} })).toThrow(AiLocalValidationError)
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
 
     fetchMock.mockResolvedValueOnce(sseStreamResponse(['data: {"x":1}\n\n']))
     await streamStaffEvents(U1, '', new AbortController().signal, { onFrame: () => {} })
-    expect(fetchMock.mock.calls[1]?.[0]).toBe(`/api/v1/staff/ai/conversations/${U1}/stream`)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/v1/staff/ai/conversations/${U1}/stream`)
 
     expect(() => streamStaffEvents('bad-id', '1', new AbortController().signal, { onFrame: () => {} })).toThrow(AiLocalValidationError)
   })
@@ -882,9 +896,15 @@ describe('API-12-011～022/027/030 官网公开会话 API（Cookie 域、CSRF、
     expect(() => getPublicConversationDetail('bad-uuid')).toThrow(AiLocalValidationError)
 
     fetchMock.mockResolvedValueOnce(publicOk({ items: [{ seq: 6, body: 'hi' }], page: { has_more: true, next_cursor: 'nc2' } }))
-    const m = await readPublicMessages(U1, 5, 'c 1')
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(`/api/v1/public/ai/conversations/${U1}/messages?after=5&limit=100&cursor=c+1`)
+    const m = await readPublicMessages(U1, 5, ' 31 ')
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(`/api/v1/public/ai/conversations/${U1}/messages?after=5&limit=100&cursor=31`)
     expect(m).toEqual({ items: [{ seq: 6, body: 'hi' }], hasMore: true, nextCursor: 'nc2' })
+
+    fetchMock.mockClear()
+    expect(() => readPublicMessages(U1, 5, 'c 1')).toThrow(AiLocalValidationError)
+    expect(() => readPublicMessages(U1, -2)).toThrow(AiLocalValidationError)
+    expect(() => readPublicMessages(U1, 1.2)).toThrow(AiLocalValidationError)
+    expect(fetchMock).not.toHaveBeenCalled()
 
     fetchMock.mockResolvedValueOnce(publicOk({ items: 'bad', page: 'not-obj' }))
     const m2 = await readPublicMessages(U1, 0, null)

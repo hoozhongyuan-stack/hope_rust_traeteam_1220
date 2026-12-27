@@ -6,14 +6,17 @@ import {
   bubbleText,
   createStreamState,
   historyAfterSeq,
+  normalizeStreamAfterParam,
   parseSseFrames,
   partialOrFallbackBody,
+  resetStreamCursor,
   resetStreamState,
   streamAfterCursor,
   uniqueBubblesByMessage,
   type ChatBubble,
   type StreamState,
 } from '../aiStream'
+import { AiLocalValidationError } from '../aiRules'
 
 function makeBubble(overrides: Partial<ChatBubble> = {}): ChatBubble {
   return {
@@ -112,14 +115,15 @@ describe('CT-10 / UI-12-07 applySseFrame 去重、增量归并与终态处理', 
     // 非 done 元数据事件（带 event_id）
     const meta = applySseFrame(s, { id: 'meta-1', event: 'heartbeat', data: '{"kind":"ping"}' })
     expect(meta).toEqual({ duplicate: false, changed: false, needsSync: false, streamEnded: false, ignored: false })
-    expect(s.lastEventCursor).toBe('meta-1')
+    expect(s.lastEventCursor).toBe('')
+    expect(streamAfterCursor(s)).toBe('0')
     expect(s.bubbles).toEqual([])
     expect(applySseFrame(s, { id: 'meta-1', event: 'heartbeat', data: '{"kind":"ping"}' }).duplicate).toBe(true)
 
     // 无 event_id 的元数据事件：不更新 lastEventCursor、不进 processedEventIds
     const metaNoId = applySseFrame(s, { data: '{}' })
     expect(metaNoId.duplicate).toBe(false)
-    expect(s.lastEventCursor).toBe('meta-1')
+    expect(s.lastEventCursor).toBe('')
     expect(s.processedEventIds).toEqual(['meta-1'])
 
     // done 无 message_id（frame.event = 'done'，payload 无 kind）
@@ -140,10 +144,11 @@ describe('CT-10 / UI-12-07 applySseFrame 去重、增量归并与终态处理', 
     applySseFrame(s, { data: '{"kind":"done"}' })
     expect(s.lastEventCursor).toBe('4')
 
-    // lastEventCursor 为非数字事件游标时保持不变
+    // lastEventCursor 若意外为非数字事件标识，done 时归一为非负整数消息序号游标
     const s2: StreamState = { ...createStreamState(), lastMessageSeq: 6, lastEventCursor: 'evt-99' }
     applySseFrame(s2, { data: '{"kind":"done"}' })
-    expect(s2.lastEventCursor).toBe('evt-99')
+    expect(s2.lastEventCursor).toBe('6')
+    expect(streamAfterCursor(s2)).toBe('6')
   })
 
   it('CT-10 增量 text 追加、body 快照替换不重复、event_id 重复丢弃且不覆盖最新游标', () => {
@@ -154,16 +159,24 @@ describe('CT-10 / UI-12-07 applySseFrame 去重、增量归并与终态处理', 
     expect(s.bubbles).toHaveLength(1)
     expect(s.bubbles[0]).toMatchObject({ messageId: 'm1', role: 'assistant', body: null, liveText: '你好', seq: 1, state: 'generating', streaming: true })
     expect(bubbleText(s.bubbles[0]!)).toBe('你好')
+    expect(s.lastEventCursor).toBe('1')
 
     applySseFrame(s, { data: JSON.stringify({ message_id: 'm1', text: '世界', event_id: 'e2' }) })
     expect(s.bubbles[0]?.liveText).toBe('你好世界')
-    expect(s.lastEventCursor).toBe('e2')
+    expect(s.lastEventCursor).toBe('1')
+    expect(s.processedEventIds).toContain('e2')
 
     // 重放旧事件 e1：重复且不回退游标、不追加文本
     const replayOld = applySseFrame(s, { id: 'e1', data: JSON.stringify({ message_id: 'm1', text: '你好' }) })
     expect(replayOld.duplicate).toBe(true)
     expect(s.bubbles[0]?.liveText).toBe('你好世界')
-    expect(s.lastEventCursor).toBe('e2')
+    expect(s.lastEventCursor).toBe('1')
+
+    // 数字 event_id / frame.id（后端真实 SSE id 为 seq）单调推进游标且不回退
+    applySseFrame(s, { id: '5', data: JSON.stringify({ message_id: 'm1', text: '！', event_id: '5', seq: 5 }) })
+    expect(s.lastEventCursor).toBe('5')
+    applySseFrame(s, { id: '3', data: JSON.stringify({ message_id: 'm1', text: '旧', event_id: '3', seq: 3 }) })
+    expect(s.lastEventCursor).toBe('5')
 
     // body 快照替换 liveText（不追加 payload.text）
     applySseFrame(s, { data: JSON.stringify({ message_id: 'm1', body: '完整快照', text: '不应拼接', event_id: 'e3' }) })
@@ -334,13 +347,44 @@ describe('CT-10 / API-12-025 applyHistoryItems 权威消息归并与游标推进
     expect(s.bubbles.map((b) => b.messageId)).toEqual(['m1'])
   })
 
-  it('API-12-025 lastEventCursor 为非数字时 advanceNumericCursor 不覆盖事件游标', () => {
+  it('API-12-025 / API-12-029 lastEventCursor 恒为非负整数字符串（非数字 event_id 回退数字 seq），streamAfterCursor 可直接作为 after', () => {
     const s = createStreamState()
     applySseFrame(s, { data: JSON.stringify({ event_id: 'evt-abc', message_id: 'm1', seq: 1, text: 'x' }) })
     applyHistoryItems(s, [{ message_id: 'm1', seq: 1, body: '全文', state: 'done' }])
-    expect(s.lastEventCursor).toBe('evt-abc')
-    expect(streamAfterCursor(s)).toBe('evt-abc')
+    expect(s.lastEventCursor).toBe('1')
+    expect(streamAfterCursor(s)).toBe('1')
+    expect(() => normalizeStreamAfterParam(streamAfterCursor(s))).not.toThrow()
     expect(historyAfterSeq(s)).toBe(1)
+  })
+
+  it('API-12-029 / CT-10 后端真实帧格式（id 为数字 seq、event_id 为数字字符串、done 帧 event_id=done）游标推进与 after 校验', () => {
+    const s = createStreamState()
+    const raw = 'id: 1\nevent: message\ndata: {"seq":1,"event_id":"1","message_id":"m1","kind":"delta","text":"你好"}\n\nid: 2\nevent: message\ndata: {"seq":2,"event_id":"2","message_id":"m2","kind":"delta","text":"世界"}\n\nevent: done\ndata: {"event_id":"done","kind":"done","text":""}\n\n'
+    const { frames, rest } = parseSseFrames(raw, true)
+    expect(rest).toBe('')
+    for (const f of frames) applySseFrame(s, f)
+    expect(s.bubbles).toHaveLength(2)
+    expect(s.streamEnded).toBe(true)
+    expect(s.lastEventCursor).toBe('2')
+    expect(streamAfterCursor(s)).toBe('2')
+    expect(s.processedEventIds).toContain('done')
+
+    // 重置游标不丢已有气泡，重拉按 message_id 去重
+    resetStreamCursor(s)
+    expect(streamAfterCursor(s)).toBe('0')
+    expect(s.bubbles).toHaveLength(2)
+    expect(s.streamEnded).toBe(false)
+    for (const f of frames) applySseFrame(s, f)
+    expect(s.bubbles).toHaveLength(2)
+    expect(streamAfterCursor(s)).toBe('2')
+
+    // normalizeStreamAfterParam：空串放行，非负整数原样返回，非法值抛 AiLocalValidationError
+    expect(normalizeStreamAfterParam('')).toBe('')
+    expect(normalizeStreamAfterParam(' 12 ')).toBe('12')
+    expect(normalizeStreamAfterParam('0')).toBe('0')
+    for (const bad of ['done', 'evt-1', '-1', '1.5', 'abc']) {
+      expect(() => normalizeStreamAfterParam(bad)).toThrow(AiLocalValidationError)
+    }
   })
 })
 
@@ -395,7 +439,7 @@ describe('CT-10 / UI-12-07 断线重连 after 游标单调推进与气泡不重�
     applySseFrame(s, { data: JSON.stringify({ message_id: 'm1', seq: 1, role: 'user', body: '问', state: 'done' }) })
     applySseFrame(s, { data: JSON.stringify({ message_id: 'm2', seq: 2, text: '你' }) })
     applySseFrame(s, { data: JSON.stringify({ message_id: 'm2', seq: 2, text: '好' }) })
-    expect(streamAfterCursor(s)).toBe('1') // lastEventCursor 为空时回退 lastMessageSeq
+    expect(streamAfterCursor(s)).toBe('2') // 无数字 event_id 时按已到达消息 seq 推进游标（单调不回退）
     expect(s.bubbles).toHaveLength(2)
     expect(bubbleText(s.bubbles[1]!)).toBe('你好')
 

@@ -403,3 +403,74 @@ describe('错误语义映射：BUDGET_EXHAUSTED / PROVIDER_BLOCKED / 12_033 / 12
     expect(describeAiError({ status: 409, code: 'OTHER_CONFLICT', message: '其他冲突' }).hint).toBe('其他冲突')
   })
 })
+
+describe('API-12-012/017/022/026/016/021/027/028/030/031 86fdeae 新契约错误映射（REQ-12 / CT-13 / CT-14）', () => {
+  it('12_024_PROVIDER_BLOCKED 全局 fail-closed（real|external 含本地主模型、不扣额度、无开关）', () => {
+    const e = describeAiError({ status: 503, code: '12_024_PROVIDER_BLOCKED', message: 'real|external 全局阻断' })
+    expect(e.kind).toBe('provider_blocked')
+    expect(e.providerBlocked).toBe(true)
+    expect(e.hint).toContain('real|external')
+    expect(e.hint).toContain('全局阻断')
+    expect(e.hint).toContain('本地主模型')
+    expect(e.hint).toContain('额度占用')
+    expect(e.autoRetry).toBe(false)
+  })
+
+  it('409 12_0xx_STREAM 与 CHAT_ENDED 判会话结束、禁止自动重连并保留输入；400 非数值 after 判游标参数错误', () => {
+    for (const code of ['12_027_STREAM', '12_028_STREAM']) {
+      const e = describeAiError({ status: 409, code, message: '会话已结束，无法继续订阅' })
+      expect(e.kind).toBe('chat_ended')
+      expect(e.title).toBe('会话已结束')
+      expect(e.hint).toContain('不会自动重连')
+      expect(e.hint).toContain('输入已保留')
+      expect(e.reloadConversation).toBe(true)
+      expect(e.autoRetry).toBe(false)
+    }
+    expect(describeAiError({ status: 409, code: '12_014_CHAT_ENDED', message: '会话已关闭' }).kind).toBe('chat_ended')
+
+    for (const code of ['12_015_CURSOR', '12_020_CURSOR', '12_027_STREAM', '12_028_STREAM']) {
+      const c = describeAiError({ status: 400, code, message: 'after 必须为整数' })
+      expect(c.kind).toBe('validation')
+      expect(c.title).toContain('after')
+      expect(c.autoRetry).toBe(false)
+    }
+  })
+
+  it('401 12_030_SESSION / 12_031_SESSION 专属提示并触发会话刷新/清理标记', () => {
+    const s30 = describeAiError({ status: 401, code: '12_030_SESSION', message: '会话不可用' })
+    expect(s30.kind).toBe('scope_forbidden')
+    expect(s30.title).toContain('12_030_SESSION')
+    expect(s30.reloadConversation).toBe(true)
+
+    const s31 = describeAiError({ status: 401, code: '12_031_SESSION', message: '会话不可用' })
+    expect(s31.kind).toBe('scope_forbidden')
+    expect(s31.title).toContain('12_031_SESSION')
+    expect(s31.reloadConversation).toBe(true)
+  })
+
+  it('012 title/summary 超长 422 与未确认 409 区分；017/022 reason 422 与归属失效区分；026/016/021 ANSWER_INVALID 保留评价文字', () => {
+    const tLen = describeAiError({ status: 422, code: '12_012_TICKET_CONFIRM', message: '标题不超过 160 字符、摘要不超过 2000 字符' })
+    expect(tLen.kind).toBe('validation')
+    expect(tLen.title).toContain('超长')
+    expect(tLen.keepInput).toBe(true)
+    expect(describeAiError({ status: 409, code: '12_012_TICKET_CONFIRM', message: '请勾选确认' }).kind).toBe('confirm_required')
+
+    const r17 = describeAiError({ status: 422, code: '12_017_CHAT_SCOPE', message: '接管原因必填且不超过 300 字符' })
+    expect(r17.kind).toBe('validation')
+    expect(r17.title).toBe('转人工原因不符合要求')
+    expect(r17.reloadConversation).toBe(false)
+
+    const scope17 = describeAiError({ status: 422, code: '12_017_CHAT_SCOPE', message: '会话不可访问或权限已失效' })
+    expect(scope17.kind).toBe('scope_forbidden')
+    expect(scope17.reloadConversation).toBe(true)
+
+    for (const code of ['12_026_ANSWER_INVALID', '12_016_ANSWER_INVALID', '12_021_ANSWER_INVALID']) {
+      const a = describeAiError({ status: 422, code, message: '消息不存在或不可评价' })
+      expect(a.kind).toBe('validation')
+      expect(a.title).toBe('该回答当前不可评价')
+      expect(a.hint).toContain('不会透露他人')
+      expect(a.hint).toContain('评价文字已保留')
+      expect(a.reloadConversation).toBe(true)
+    }
+  })
+})

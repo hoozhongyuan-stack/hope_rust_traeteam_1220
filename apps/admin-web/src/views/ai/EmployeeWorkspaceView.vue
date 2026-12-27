@@ -16,8 +16,8 @@ import {
 } from '@/lib/aiRules'
 import { G14_RESOURCES, stateLabel } from '@/lib/aiCatalog'
 import {
-  applyHistoryItems, applySseFrame, bubbleText, createStreamState, historyAfterSeq, resetStreamState,
-  streamAfterCursor, type ChatBubble,
+  applyHistoryItems, applySseFrame, bubbleText, createStreamState, historyAfterSeq, resetStreamCursor,
+  resetStreamState, streamAfterCursor, type ChatBubble,
 } from '@/lib/aiStream'
 import AiErrorAlert from '@/components/ai/AiErrorAlert.vue'
 import AiCitationPanel from '@/components/ai/AiCitationPanel.vue'
@@ -92,6 +92,12 @@ async function openContextConversation() {
     const res = await createContextConversation(payload)
     const cid = String(res.data.conversation_id || res.data.id || '')
     if (!isUuid(cid)) throw new Error('服务端未返回会话 ID')
+    contextRefMap[cid] = {
+      resource: String(payload.resource),
+      object_id: String(payload.object_id),
+      source_version: Number(payload.source_version),
+      field_keys: [...payload.field_keys],
+    }
     ElMessage.success('已基于授权字段开启业务上下文会话')
     g14Open.value = false
     await openConversation(cid, { reset: true })
@@ -180,6 +186,12 @@ const inputText = computed({
 const fileIdsText = ref('')
 const sending = ref(false)
 const sendError = ref<unknown | null>(null)
+const sendNotice = ref('')
+const streamError = ref<unknown | null>(null)
+const composerBlocked = ref(false)
+// 087 上下文会话引用快照（仅存 resource/object_id/source_version/field_keys，不存字段明文）
+const contextRefMap = reactive<Record<string, { resource: string; object_id: string; source_version: number; field_keys: string[] }>>({})
+const contextRefInfo = computed(() => contextRefMap[convId.value] || null)
 const sendCompareRows = ref<Array<{ field: string; label: string; mine: string; theirs: string }>>([])
 const messageListEl = ref<HTMLElement | null>(null)
 
@@ -189,7 +201,9 @@ const remainingChars = computed(() => 8000 - charLength(inputText.value))
 const composerDisabledReason = computed(() => {
   if (!convId.value) return '请先开启或选择一个员工会话后再提问。'
   if (!can('api.12.024')) return '当前账号缺少 api.12.024（员工发消息）权限，输入框已禁用。'
-  if (convState.value === 'closed') return '会话已结束（state=closed），不能继续发送消息。'
+  if (convState.value === 'closed') return '会话已结束（state=closed），不能继续发送消息；草稿已保留供复制到新会话。'
+  if (detailError.value) return '会话详情加载失败或访问权限已失效（401/403），已暂停发送以保护上下文数据。'
+  if (composerBlocked.value) return '上下文原单版本或读取权限已变化（调岗/转交/撤权），该旧会话不可继续发送；草稿已保留供复制到新会话。'
   if (convState.value === 'human') return '会话正在人工接管中；当前服务端不会触发模型推理，如需模型回复请待会话交回机器人。'
   return ''
 })
@@ -283,6 +297,14 @@ async function syncHistory() {
     scrollToBottom()
   } catch (e) {
     historyError.value = e
+    const info = describeAiErrorLocal(e)
+    if (info.clearSessionView || info.kind === 'context_changed') {
+      streamAbort?.abort()
+      streamAbort = null
+      streamRunning.value = false
+      resetStreamState(streamState)
+      streamStatus.value = '会话访问范围或权限已失效，已停止增量同步与实时流并隐藏原会话内容'
+    }
   } finally {
     syncInFlight.value = false
   }
@@ -303,6 +325,7 @@ async function connectStream(opts: { background?: boolean } = {}) {
   const controller = new AbortController()
   streamAbort = controller
   streamRunning.value = true
+  streamError.value = null
   streamStatus.value = `正在按 after=${streamAfterCursor(streamState) || '0（首连）'} 拉取增量事件（API-12-029）…`
   let frameCount = 0
   try {
@@ -318,6 +341,28 @@ async function connectStream(opts: { background?: boolean } = {}) {
     streamStatus.value = `实时流本轮同步完成（接收 ${frameCount} 帧，after 游标已推进至 ${streamAfterCursor(streamState) || '—'}），已按 seq 对齐权威正文与引用。`
   } catch (e) {
     if (controller.signal.aborted) return
+    const errInfo = describeAiErrorLocal(e)
+    const rawCode = String((e as { code?: unknown })?.code || '')
+    const rawStatus = Number((e as { status?: unknown })?.status || 0)
+    if (errInfo.kind === 'chat_ended' || (rawStatus === 409 && rawCode === '12_029_STREAM')) {
+      // 会话已关闭：SSE 409 STREAM 为终态，绝不自动重连
+      streamError.value = e
+      convState.value = 'closed'
+      streamStatus.value = '会话已结束（409 STREAM），实时流订阅已终止且系统不会自动重连'
+      return
+    }
+    if (errInfo.kind === 'cursor' || rawStatus === 400) {
+      // after 参数非法（400）：不重试同一非法游标，等待用户重置游标
+      streamError.value = e
+      streamStatus.value = 'after 游标参数无效（400），已停止自动重连；请点击「重置游标并同步」重新对齐'
+      return
+    }
+    if (errInfo.clearSessionView || errInfo.kind === 'context_changed') {
+      streamError.value = e
+      resetStreamState(streamState)
+      streamStatus.value = '会话访问权限或上下文已失效，已停止实时流与自动补拉并隐藏原会话内容'
+      return
+    }
     streamStatus.value = `实时流中断（${(e as Error).message || '网络错误'}），不重复发送消息、不重复计费；正在以当前游标安全重连并补拉…`
     // 有限次数自动重连：沿用 after 事件游标 + lastMessageSeq 补拉，绝不重发 024
     for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -350,6 +395,14 @@ function manualReconnect() {
   void connectStream()
 }
 
+async function resetStreamCursorAndReload() {
+  if (!convId.value) return
+  streamError.value = null
+  resetStreamCursor(streamState)
+  await syncHistory()
+  await connectStream({ background: true })
+}
+
 function clearConversationView() {
   streamAbort?.abort()
   streamAbort = null
@@ -369,14 +422,17 @@ async function openConversation(id: string, opts: { reset?: boolean; knownRowVer
     return
   }
   openError.value = null
-  const switching = cid !== convId.value
-  if (switching || opts.reset) {
+  {
     streamAbort?.abort()
     streamAbort = null
+    streamRunning.value = false
     resetStreamState(streamState)
     sendError.value = null
+    sendNotice.value = ''
+    streamError.value = null
     historyError.value = null
     detailError.value = null
+    composerBlocked.value = false
     welcomeNote.value = ''
     citationTarget.value = null
   }
@@ -390,8 +446,18 @@ async function openConversation(id: string, opts: { reset?: boolean; knownRowVer
     applyDetail(res.row, res.etagVersion)
     detailError.value = null
     if (!opts.knownRowVersion && res.row.row_version) convRowVersion.value = Number(res.row.row_version)
+    const qObjId = String(route.query.object_id || '')
+    if (String(route.query.conversation_id || route.query.conv || '') === cid && route.query.resource && qObjId && !contextRefMap[cid]) {
+      contextRefMap[cid] = {
+        resource: String(route.query.resource),
+        object_id: qObjId,
+        source_version: Number(route.query.source_version || 1),
+        field_keys: String(route.query.field_keys || '').split(',').map((s) => s.trim()).filter(Boolean),
+      }
+    }
   } catch (e) {
     if (token !== activeConvToken) return
+    resetStreamState(streamState)
     detailError.value = e
     return
   } finally {
@@ -400,7 +466,12 @@ async function openConversation(id: string, opts: { reset?: boolean; knownRowVer
   if (token !== activeConvToken) return
   await syncHistory()
   void connectStream({ background: true })
-  router.replace({ path: '/ai/workspace', query: { ...route.query, conversation_id: cid, conv: undefined } }).catch(() => {})
+  // AdminLayout <router-view :key="route.fullPath#..."> 在 query 变化时会整页重挂载并丢失会话内草稿/提示；用 replaceState 仅镜像深链地址
+  const params = new URLSearchParams(window.location.search)
+  params.set('conversation_id', cid)
+  params.delete('conv')
+  const qs = params.toString()
+  window.history.replaceState(window.history.state ?? null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`)
 }
 
 async function onRefreshKeepInput() {
@@ -412,6 +483,7 @@ async function onRefreshKeepInput() {
 
 async function sendMessage() {
   sendError.value = null
+  sendNotice.value = ''
   sendCompareRows.value = []
   if (composerDisabledReason.value) {
     sendError.value = { status: 0, code: 'LOCAL_VALIDATION', message: composerDisabledReason.value }
@@ -437,8 +509,14 @@ async function sendMessage() {
     } else if (convRowVersion.value !== null) {
       convRowVersion.value = convRowVersion.value + 1
     }
-    if (res.data.state) convState.value = String(res.data.state)
-    // 发送是同步完成的：先按 after 游标消费 029 事件帧增量渲染，再用 025 对齐完整 body 与 citations
+    // 注意：024 响应里的 state 是消息状态（如 done），不是会话状态；会话状态一律从 032 详情刷新，避免把会话误置为 done
+    await refreshDetail()
+    if (!res.data.route) {
+      sendNotice.value = convState.value === 'human'
+        ? '消息已作为人工会话留言留存（未调用模型、不计费）。'
+        : '消息已按留言留存：当前会话待坐席受理（waiting，fallback=leave_message）或处于人工通道，本次未触发 AI 模型调用、不产生模型费用。'
+    }
+    // 发送是同步完成的：先按 after 游标消费 029 事件帧增量渲染，再用 025 对齐完整 body 与引用
     await connectStream({ background: true })
     await loadMyConversations()
   } catch (e) {
@@ -446,6 +524,18 @@ async function sendMessage() {
     const enriched = enrichBudgetError(e)
     sendError.value = enriched
     const info = describeAiErrorLocal(enriched)
+    if (info.kind === 'chat_ended') {
+      convState.value = 'closed'
+      streamAbort?.abort()
+      streamAbort = null
+      streamRunning.value = false
+      streamStatus.value = '会话已结束（409 CHAT_ENDED），实时流已停止且不会自动重连'
+    }
+    if (info.kind === 'context_changed') {
+      // 原单快照版本变化或读取权限收回：禁用发送并保留当前上下文/引用横幅与草稿供核对；
+      // 不在此处立即调 032（087 快照失效时 032 会返回 401 12_032_SESSION 清空视图，掩盖本次发送的具体原因）
+      composerBlocked.value = true
+    }
     if (info.kind === 'stale_version' && convId.value) {
       const submitted = { body: payload.body, IfMatch: convRowVersion.value }
       try {
@@ -758,10 +848,28 @@ onBeforeUnmount(() => {
           <div v-if="convId" class="stream-status-bar" data-test="ws-stream-status">
             <span>{{ streamStatus }}</span>
             <span class="mono">已处理消息 seq≤{{ streamState.lastMessageSeq }} · 事件游标 {{ streamState.lastEventCursor || '—' }} · 重连 {{ lastReconnectCount }} 次</span>
+            <el-button size="small" link type="primary" data-test="ws-reset-cursor-btn" @click="resetStreamCursorAndReload">重置游标并同步</el-button>
           </div>
 
+          <el-alert
+            v-if="contextRefInfo"
+            type="info"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 10px"
+            data-test="ws-context-ref-banner"
+          >
+            <template #title>
+              087 上下文引用快照：{{ contextRefInfo.resource }} / {{ contextRefInfo.object_id }} · 源版本 v{{ contextRefInfo.source_version }} · 授权字段：{{ contextRefInfo.field_keys.join('、') }}
+            </template>
+            <p style="margin: 4px 0 0; font-size: 12px">
+              服务端仅保存引用与源版本快照（记录 ai.context.created 事件），不落字段明文值；每次读取/发送均实时重验原单权限与版本（会话响应 no-store）。若调岗、转交、撤权或原单 row_version 更新，旧会话读取返回 401/422、发送返回 403/422，系统将隐藏旧会话内容并拒绝调用模型。
+            </p>
+          </el-alert>
           <AiErrorAlert v-if="detailError" :error="detailError" style="margin-bottom: 10px" @retry="openConversation(convId)" @close="detailError = null" />
-          <AiErrorAlert v-if="historyError" :error="historyError" style="margin-bottom: 10px" @retry="syncHistory" @reset-cursor="syncHistory" @close="historyError = null" />
+          <AiErrorAlert v-if="historyError" :error="historyError" style="margin-bottom: 10px" @retry="syncHistory" @reset-cursor="resetStreamCursorAndReload" @close="historyError = null" />
+          <AiErrorAlert v-if="streamError" :error="streamError" style="margin-bottom: 10px" data-test="ws-stream-error" @reset-cursor="resetStreamCursorAndReload" @close="streamError = null" />
+          <el-alert v-if="sendNotice" :title="sendNotice" type="info" :closable="true" show-icon style="margin-bottom: 10px" data-test="ws-send-notice" @close="sendNotice = ''" />
           <AiErrorAlert
             v-if="sendError"
             :error="sendError"
