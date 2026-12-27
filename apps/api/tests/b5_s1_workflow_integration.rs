@@ -114,6 +114,10 @@ impl<'a> Req<'a> {
         self.site = Some(s);
         self
     }
+    fn header(mut self, n: &str, v: &str) -> Self {
+        self.headers.push((n.to_string(), v.to_string()));
+        self
+    }
     async fn send(self, app: &Router) -> Resp {
         let mut builder = Request::builder()
             .method(self.method)
@@ -891,7 +895,7 @@ async fn it_10_01_template_version_publish_and_records() {
         Method::POST,
         &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
         Some(json!({})),
-        Some(1),
+        Some(2),
     )
     .await;
     assert_eq!(paus.status, 200, "{}", paus.body);
@@ -902,7 +906,7 @@ async fn it_10_01_template_version_publish_and_records() {
         Method::POST,
         &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a05"),
         Some(json!({})),
-        Some(2),
+        Some(3),
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.body);
@@ -913,7 +917,7 @@ async fn it_10_01_template_version_publish_and_records() {
         Method::POST,
         &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a03"),
         Some(json!({})),
-        Some(3),
+        Some(4),
     )
     .await;
     assert_eq!(disv.status, 200, "{}", disv.body);
@@ -1954,6 +1958,18 @@ async fn it_10_04_delegation_cc_pause_execution_and_selfreview_pause() {
     .await;
     assert_eq!(retry.status, 200, "{}", retry.body);
     assert_eq!(retry.data()["state"], "success");
+    let (db_exec_rv, db_attempts): (i64, i32) =
+        sqlx::query_as("SELECT row_version, attempts FROM wf_execution WHERE id = $1")
+            .bind(exec_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        retry.data()["row_version"].as_i64().unwrap(),
+        db_exec_rv,
+        "013 响应 row_version 须与库内最新一致"
+    );
+    assert_eq!(db_attempts, 2, "单次重试仅增加一次 attempts");
     let locked4: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
         .bind(v4)
         .fetch_one(&env.pool)
@@ -2022,7 +2038,7 @@ async fn it_10_04_delegation_cc_pause_execution_and_selfreview_pause() {
         &actors.admin.token,
         Method::POST,
         &format!("/api/v1/staff/approval-executions/{exec5}/verify"),
-        Some(json!({"evidence_id": ev, "business_ref": "ct_version:ok"})),
+        Some(json!({"evidence_id": ev, "business_ref": format!("ct_version:{v5}")})),
         Some(exec5_rv),
     )
     .await;
@@ -2192,6 +2208,1408 @@ async fn it_10_04_delegation_cc_pause_execution_and_selfreview_pause() {
     .await;
     assert_eq!(term7.status, 200, "{}", term7.body);
     assert_eq!(term7.data()["state"], "terminated");
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix_if_match_template_and_version_endpoints() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let tpl = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        "/api/v1/staff/workflow-templates",
+        Some(json!({"code": format!("IFM-{}", env.suffix), "name": "If-Match 校验", "resource": "ct_version", "action": "sm0303-1-a03", "owner_id": actors.designer.employee_id})),
+        None,
+    )
+    .await;
+    assert_eq!(tpl.status, 200, "{}", tpl.body);
+    let tid = Uuid::parse_str(tpl.data()["template_id"].as_str().unwrap()).unwrap();
+    let version_body = json!({
+        "priority": 20, "criteria": {}, "form_spec": {},
+        "nodes": [
+            {"code": "start", "kind": "start", "assignees": {}},
+            {"code": "approve", "kind": "approve", "mode": "all", "assignees": {"employee_ids": [actors.approvers[0].employee_id.to_string(), actors.approvers[1].employee_id.to_string()]}, "timeout_minutes": 120},
+            {"code": "end", "kind": "end", "assignees": {}}
+        ],
+        "edges": [
+            {"from": "start", "to": "approve", "priority": 1, "is_default": true},
+            {"from": "approve", "to": "end", "priority": 1, "is_default": true}
+        ],
+        "starts_at": "2026-01-01T00:00:00Z", "ends_at": null
+    });
+    // 002 缺 If-Match -> 428；非法 -> 422；旧版本 -> 412
+    let missing = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+    )
+    .bearer(Some(&actors.designer.token))
+    .body(version_body.clone())
+    .idem_opt(Some(&key()))
+    .send(&env.app)
+    .await;
+    assert_eq!(missing.status, 428, "{}", missing.body);
+    assert_eq!(missing.body["code"], "VERSION_REQUIRED");
+    let malformed = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+    )
+    .bearer(Some(&actors.designer.token))
+    .body(version_body.clone())
+    .idem_opt(Some(&key()))
+    .header("if-match", "not-a-number")
+    .send(&env.app)
+    .await;
+    assert_eq!(malformed.status, 422, "{}", malformed.body);
+    assert_eq!(malformed.body["code"], "INVALID_FIELD");
+    let stale = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(version_body.clone()),
+        Some(999),
+    )
+    .await;
+    assert_eq!(stale.status, 412, "{}", stale.body);
+    assert_eq!(stale.body["code"], "STALE_VERSION");
+    let ver = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(version_body),
+        Some(1),
+    )
+    .await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    let vid = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
+
+    // 003 模拟版本校验
+    let sample = json!({"sample": {"dept_id": env.dept_id, "amount": "100.00", "entity_id": env.entity_id, "applicant_id": actors.applicant.account_id}});
+    let sim_stale = call(
+        &env,
+        &actors.tester.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/simulate"),
+        Some(sample.clone()),
+        Some(999),
+    )
+    .await;
+    assert_eq!(sim_stale.status, 412, "{}", sim_stale.body);
+    assert_eq!(sim_stale.body["code"], "STALE_VERSION");
+    let sim = call(
+        &env,
+        &actors.tester.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/simulate"),
+        Some(sample),
+        Some(1),
+    )
+    .await;
+    assert_eq!(sim.status, 200, "{}", sim.body);
+    let sim_id = Uuid::parse_str(sim.data()["simulation_id"].as_str().unwrap()).unwrap();
+
+    // 004 发布版本校验
+    let pub_stale = call(
+        &env,
+        &actors.reviewer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/publish"),
+        Some(json!({"simulation_id": sim_id, "reason": "旧版本"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(pub_stale.status, 412, "{}", pub_stale.body);
+    assert_eq!(pub_stale.body["code"], "STALE_VERSION");
+    let pub_ok = call(
+        &env,
+        &actors.reviewer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/publish"),
+        Some(json!({"simulation_id": sim_id, "reason": "发布"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(pub_ok.status, 200, "{}", pub_ok.body);
+
+    // 015/016 模板启停版本校验（a01 停用，a02 启用）
+    let tpl_dis_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-template/{tid}/sm1001-1-a01"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(tpl_dis_stale.status, 412, "{}", tpl_dis_stale.body);
+    let tpl_dis = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-template/{tid}/sm1001-1-a01"),
+        Some(json!({})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(tpl_dis.status, 200, "{}", tpl_dis.body);
+    let tpl_ena_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-template/{tid}/sm1001-1-a02"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(tpl_ena_stale.status, 412, "{}", tpl_ena_stale.body);
+    let tpl_ena = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-template/{tid}/sm1001-1-a02"),
+        Some(json!({})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(tpl_ena.status, 200, "{}", tpl_ena.body);
+
+    // 017/018/019 版本流转版本校验（发布后 row_version=2）
+    let p_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(p_stale.status, 412, "{}", p_stale.body);
+    let p_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
+        Some(json!({})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(p_ok.status, 200, "{}", p_ok.body);
+    let r_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a05"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(r_stale.status, 412, "{}", r_stale.body);
+    let r_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a05"),
+        Some(json!({})),
+        Some(3),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", r_ok.body);
+    let d_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a03"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(d_stale.status, 412, "{}", d_stale.body);
+    let d_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a03"),
+        Some(json!({})),
+        Some(4),
+    )
+    .await;
+    assert_eq!(d_ok.status, 200, "{}", d_ok.body);
+    assert_eq!(d_ok.data()["state"], "disabled");
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix_if_match_task_instance_delegation_cc() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, true).await;
+    let (_, vid) = create_flow(&env, &actors, "ct_version", "sm0303-1-a03", "all", 21, true).await;
+
+    // 007/008/010/050 旧版本拒绝
+    let (_, v1) = seed_contract_version(&env, "100.00", "review").await;
+    let sub = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v1,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    let inst = Uuid::parse_str(sub.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t0, _rv0) = task_for(&env, inst, actors.approvers[0].employee_id).await;
+    let d_stale = decide(
+        &env,
+        &actors.approvers[0].token,
+        t0,
+        999,
+        "approve",
+        "旧版本",
+    )
+    .await;
+    assert_eq!(d_stale.status, 412, "{}", d_stale.body);
+    assert_eq!(d_stale.body["code"], "STALE_VERSION");
+    let route_stale = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-tasks/{t0}/route"),
+        Some(json!({"mode": "transfer", "employee_id": actors.approvers[1].employee_id, "reason": "转办"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(route_stale.status, 412, "{}", route_stale.body);
+    let wd_stale = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/withdraw"),
+        Some(json!({"reason": "撤回"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(wd_stale.status, 412, "{}", wd_stale.body);
+    let rem_stale = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/reminders"),
+        Some(json!({"message": "催办"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(rem_stale.status, 412, "{}", rem_stale.body);
+    let wd_ok = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst}/withdraw"),
+        Some(json!({"reason": "撤回"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(wd_ok.status, 200, "{}", wd_ok.body);
+    assert_eq!(wd_ok.data()["state"], "withdrawn");
+
+    // 011 补正旧版本拒绝
+    let (_, v2) = seed_contract_version(&env, "100.00", "review").await;
+    let sub2 = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v2,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst2 = Uuid::parse_str(sub2.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t2, rv2) = task_for(&env, inst2, actors.approvers[0].employee_id).await;
+    let ret = decide(
+        &env,
+        &actors.approvers[0].token,
+        t2,
+        rv2,
+        "return",
+        "退回补正",
+    )
+    .await;
+    assert_eq!(ret.status, 200, "{}", ret.body);
+    let inst2_rv: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let supp_stale = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst2}/supplement"),
+        Some(json!({"form": {"note": "补充"}})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(supp_stale.status, 412, "{}", supp_stale.body);
+    let supp_ok = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst2}/supplement"),
+        Some(json!({"form": {"note": "补充"}})),
+        Some(inst2_rv),
+    )
+    .await;
+    assert_eq!(supp_ok.status, 200, "{}", supp_ok.body);
+
+    // 020/021 挂起恢复与终止旧版本拒绝
+    let pause = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
+        Some(json!({})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(pause.status, 200, "{}", pause.body);
+    let inst2_rv2: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let res_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a05"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(res_stale.status, 412, "{}", res_stale.body);
+    let res_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a05"),
+        Some(json!({})),
+        Some(inst2_rv2),
+    )
+    .await;
+    assert_eq!(res_ok.status, 200, "{}", res_ok.body);
+    let inst2_rv3: i64 = sqlx::query_scalar("SELECT row_version FROM wf_instance WHERE id = $1")
+        .bind(inst2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let term_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a11"),
+        Some(json!({"reason": "终止"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(term_stale.status, 412, "{}", term_stale.body);
+    let term_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-instance/{inst2}/sm1006-1-a11"),
+        Some(json!({"reason": "终止"})),
+        Some(inst2_rv3),
+    )
+    .await;
+    assert_eq!(term_ok.status, 200, "{}", term_ok.body);
+
+    // 053 撤销委托旧版本拒绝
+    let delegatee = create_staff(&env, "delegatee", "wf_approver", None).await;
+    let del = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::POST,
+        "/api/v1/staff/delegations",
+        Some(json!({"to_id": delegatee.employee_id, "scope": {"resources": ["ct_version"]}, "max_amount": "5000.00", "starts_at": "2026-01-01T00:00:00Z", "ends_at": "2026-12-31T00:00:00Z"})),
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 200, "{}", del.body);
+    let del_id = Uuid::parse_str(del.data()["delegation_id"].as_str().unwrap()).unwrap();
+    let rev_stale = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-delegation/{del_id}/sm1008-1-a03"),
+        Some(json!({"reason": "撤销"})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(rev_stale.status, 412, "{}", rev_stale.body);
+    let rev_ok = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-delegation/{del_id}/sm1008-1-a03"),
+        Some(json!({"reason": "撤销"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(rev_ok.status, 200, "{}", rev_ok.body);
+
+    // 055 抄送已读旧版本拒绝（先恢复版本并产生已审批实例与抄送）
+    let resume_v = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a05"),
+        Some(json!({})),
+        Some(3),
+    )
+    .await;
+    assert_eq!(resume_v.status, 200, "{}", resume_v.body);
+    let (_, v3) = seed_contract_version(&env, "100.00", "review").await;
+    let sub3 = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v3,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst3 = Uuid::parse_str(sub3.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t3a, rv3a) = task_for(&env, inst3, actors.approvers[0].employee_id).await;
+    let (t3b, rv3b) = task_for(&env, inst3, actors.approvers[1].employee_id).await;
+    assert_eq!(
+        decide(
+            &env,
+            &actors.approvers[0].token,
+            t3a,
+            rv3a,
+            "approve",
+            "同意"
+        )
+        .await
+        .status,
+        200
+    );
+    let fin3 = decide(
+        &env,
+        &actors.approvers[1].token,
+        t3b,
+        rv3b,
+        "approve",
+        "同意",
+    )
+    .await;
+    assert_eq!(fin3.status, 200, "{}", fin3.body);
+    let cc = actors.cc.as_ref().unwrap();
+    let cc_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM wf_cc WHERE instance_id = $1 AND recipient_id = $2 LIMIT 1",
+    )
+    .bind(inst3)
+    .bind(cc.account_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let read_stale = call(
+        &env,
+        &cc.token,
+        Method::POST,
+        &format!("/api/v1/staff/cc/{cc_id}/read"),
+        Some(json!({})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(read_stale.status, 412, "{}", read_stale.body);
+    let read_ok = call(
+        &env,
+        &cc.token,
+        Method::POST,
+        &format!("/api/v1/staff/cc/{cc_id}/read"),
+        Some(json!({})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(read_ok.status, 200, "{}", read_ok.body);
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix_task_visibility_records_authz_and_052_cursor() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let supervisor = create_staff(&env, "supervisor01", "wf_supervisor", None).await;
+    let (_, _vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "all",
+        30,
+        false,
+    )
+    .await;
+    let (_, v1) = seed_contract_version(&env, "100.00", "review").await;
+    let sub = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v1,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(sub.status, 200, "{}", sub.body);
+    let inst = Uuid::parse_str(sub.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t0, _) = task_for(&env, inst, actors.approvers[0].employee_id).await;
+
+    // 044 非宽权限审批人查看本人待办详情不再 404
+    let detail = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-task/{t0}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(
+        detail.data()["instance_id"].as_str().unwrap(),
+        inst.to_string()
+    );
+    assert!(detail.data().get("node_name").is_some());
+    let other_detail = call(
+        &env,
+        &actors.approvers[1].token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-task/{t0}"),
+        None,
+        None,
+    )
+    .await;
+    let outsider = create_staff(&env, "outsider", "wf_approver", None).await;
+    let outsider_detail = call(
+        &env,
+        &outsider.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-task/{t0}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(outsider_detail.status, 404, "{}", outsider_detail.body);
+    assert_eq!(outsider_detail.body["code"], "10_044_HIDDEN");
+    assert_eq!(other_detail.status, 200, "{}", other_detail.body);
+    // 列表按 instance_id 过滤（wf_task 无该列）
+    let list_task = call(
+        &env,
+        &actors.approvers[0].token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-task?instance_id={inst}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(list_task.status, 200, "{}", list_task.body);
+    assert_eq!(list_task.data()["items"].as_array().unwrap().len(), 1);
+
+    // 无权限访问 /records/* 返回 403 而非 500
+    for (token, resource, expect_forbidden) in [
+        (&supervisor.token, "wf-template", true),
+        (&actors.approvers[0].token, "wf-template", true),
+        (&actors.approvers[0].token, "wf-instance", true),
+        (&actors.approvers[0].token, "wf-delegation", true),
+    ] {
+        let r = call(
+            &env,
+            token,
+            Method::GET,
+            &format!("/api/v1/staff/records/{resource}"),
+            None,
+            None,
+        )
+        .await;
+        assert_ne!(r.status, 500, "{resource}: {}", r.body);
+        if expect_forbidden {
+            assert_eq!(r.status, 403, "{resource}: {}", r.body);
+        }
+    }
+    for (token, resource) in [
+        (&supervisor.token, "wf-instance"),
+        (&supervisor.token, "wf-delegation"),
+        (&supervisor.token, "wf-attachment"),
+        (&actors.approvers[0].token, "wf-attachment"),
+    ] {
+        let r = call(
+            &env,
+            token,
+            Method::GET,
+            &format!("/api/v1/staff/records/{resource}"),
+            None,
+            None,
+        )
+        .await;
+        assert_ne!(r.status, 500, "{resource}: {}", r.body);
+        assert_eq!(r.status, 200, "{resource}: {}", r.body);
+    }
+    let tpl_detail = call(
+        &env,
+        &supervisor.token,
+        Method::GET,
+        &format!("/api/v1/staff/records/wf-template/{}", Uuid::new_v4()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(tpl_detail.status, 403, "{}", tpl_detail.body);
+
+    // 052 游标按 created_at 翻页，不受 updated_at 影响
+    let mut insts = vec![inst];
+    for _ in 0..2 {
+        let (_, v) = seed_contract_version(&env, "100.00", "review").await;
+        let s = submit_approval(
+            &env,
+            &actors.applicant.token,
+            "ct_version",
+            v,
+            "sm0303-1-a03",
+            1,
+        )
+        .await;
+        assert_eq!(s.status, 200, "{}", s.body);
+        insts.push(Uuid::parse_str(s.data()["instance_id"].as_str().unwrap()).unwrap());
+    }
+    let base = fixed_now();
+    // 三个实例按 created_at 升序：inst0 < inst1 < inst2；updated_at 故意与 created_at 逆序
+    for (idx, iid) in insts.iter().enumerate() {
+        let created = base + chrono::Duration::minutes(idx as i64 * 5);
+        let updated = base - chrono::Duration::minutes((idx as i64 + 1) * 30);
+        sqlx::query("UPDATE wf_instance SET created_at = $2, updated_at = $3 WHERE id = $1")
+            .bind(iid)
+            .bind(created)
+            .bind(updated)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+    }
+    let page1 = call(
+        &env,
+        &actors.applicant.token,
+        Method::GET,
+        "/api/v1/staff/me/applications?limit=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page1.status, 200, "{}", page1.body);
+    let items1 = page1.data()["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 2);
+    let ids1: Vec<String> = items1
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids1[0], insts[2].to_string());
+    assert_eq!(ids1[1], insts[1].to_string());
+    let cursor = page1.body["page"]["next_cursor"]
+        .as_str()
+        .expect("next_cursor")
+        .to_string();
+    let encoded_cursor = cursor.replace('+', "%2B").replace(':', "%3A");
+    let page2 = call(
+        &env,
+        &actors.applicant.token,
+        Method::GET,
+        &format!("/api/v1/staff/me/applications?limit=2&cursor={encoded_cursor}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page2.status, 200, "{}", page2.body);
+    let items2 = page2.data()["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1, "{}", page2.body);
+    assert_eq!(items2[0]["id"].as_str().unwrap(), insts[0].to_string());
+    assert_eq!(page2.body["page"]["has_more"], false);
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix_verify_execution_real_and_unknown() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let (_, _vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "all",
+        31,
+        false,
+    )
+    .await;
+    let ready_file = seed_file(&env, "verify-proof").await;
+    let isolated_file = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sys_file (id, logical_no, revision, object_key, original_name, byte_size, media_type, digest, security_class, status, owner_id, created_at, updated_at) VALUES ($1, $2, 1, $3, 'isolated.pdf', 16, 'application/pdf', 'sha256:test', 'private', 'isolated', $4, $5, $5)",
+    )
+    .bind(isolated_file)
+    .bind(format!("F-iso-{isolated_file}"))
+    .bind(format!("db://files/{isolated_file}"))
+    .bind(env.admin_account_id)
+    .bind(env.now)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // 场景 A：业务已办，执行项 unknown
+    let (_, v1) = seed_contract_version(&env, "100.00", "review").await;
+    let sub1 = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v1,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst1 = Uuid::parse_str(sub1.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t1a, rv1a) = task_for(&env, inst1, actors.approvers[0].employee_id).await;
+    let (t1b, rv1b) = task_for(&env, inst1, actors.approvers[1].employee_id).await;
+    assert_eq!(
+        decide(
+            &env,
+            &actors.approvers[0].token,
+            t1a,
+            rv1a,
+            "approve",
+            "同意"
+        )
+        .await
+        .status,
+        200
+    );
+    let fin1 = decide(
+        &env,
+        &actors.approvers[1].token,
+        t1b,
+        rv1b,
+        "approve",
+        "同意",
+    )
+    .await;
+    assert_eq!(fin1.status, 200, "{}", fin1.body);
+    let exec1 = Uuid::parse_str(fin1.data()["execution_ids"][0].as_str().unwrap()).unwrap();
+    // running 状态不可核实
+    sqlx::query(
+        "UPDATE wf_execution SET state = 'running', row_version = row_version + 1 WHERE id = $1",
+    )
+    .bind(exec1)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (_, running_rv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_execution WHERE id = $1")
+            .bind(exec1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let verify_running = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v1}")})),
+        Some(running_rv),
+    )
+    .await;
+    assert_eq!(verify_running.status, 422, "{}", verify_running.body);
+    assert_eq!(verify_running.body["code"], "10_012_STATE");
+    // 置 unknown
+    sqlx::query("UPDATE wf_execution SET state = 'unknown', business_ref = NULL, row_version = row_version + 1 WHERE id = $1")
+        .bind(exec1)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (_, exec1_rv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_execution WHERE id = $1")
+            .bind(exec1)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    // 不存在的凭据文件 -> 409 业务码，非外键 500
+    let verify_missing_file = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": Uuid::new_v4(), "business_ref": format!("ct_version:{v1}")})),
+        Some(exec1_rv),
+    )
+    .await;
+    assert_eq!(
+        verify_missing_file.status, 409,
+        "{}",
+        verify_missing_file.body
+    );
+    assert_eq!(verify_missing_file.body["code"], "10_012_PROOF_CONFLICT");
+    // 凭据文件非 ready -> 409
+    let verify_bad_file = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": isolated_file, "business_ref": format!("ct_version:{v1}")})),
+        Some(exec1_rv),
+    )
+    .await;
+    assert_eq!(verify_bad_file.status, 409, "{}", verify_bad_file.body);
+    assert_eq!(verify_bad_file.body["code"], "10_012_PROOF_CONFLICT");
+    // 错误业务凭据 -> 409
+    let verify_wrong_ref = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": "ct_version:forged"})),
+        Some(exec1_rv),
+    )
+    .await;
+    assert_eq!(verify_wrong_ref.status, 409, "{}", verify_wrong_ref.body);
+    assert_eq!(verify_wrong_ref.body["code"], "10_012_PROOF_CONFLICT");
+    // 旧版本 -> 412
+    let verify_stale = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v1}")})),
+        Some(999),
+    )
+    .await;
+    assert_eq!(verify_stale.status, 412, "{}", verify_stale.body);
+    assert_eq!(verify_stale.body["code"], "STALE_VERSION");
+    // 正确凭据核实成功
+    let verify_ok = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v1}")})),
+        Some(exec1_rv),
+    )
+    .await;
+    assert_eq!(verify_ok.status, 200, "{}", verify_ok.body);
+    assert_eq!(verify_ok.data()["state"], "success");
+    assert_eq!(verify_ok.data()["action_code"], "sm1014-1-a04");
+    assert_eq!(
+        verify_ok.data()["row_version"].as_i64().unwrap(),
+        exec1_rv + 1
+    );
+    let verify_again = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec1}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v1}")})),
+        Some(exec1_rv + 1),
+    )
+    .await;
+    assert_eq!(verify_again.status, 422, "{}", verify_again.body);
+    assert_eq!(verify_again.body["code"], "10_012_STATE");
+
+    // 场景 B：业务未办，unknown -> failed
+    let (_, v2) = seed_contract_version(&env, "100.00", "review").await;
+    let sub2 = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v2,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst2 = Uuid::parse_str(sub2.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t2a, rv2a) = task_for(&env, inst2, actors.approvers[0].employee_id).await;
+    let (t2b, rv2b) = task_for(&env, inst2, actors.approvers[1].employee_id).await;
+    assert_eq!(
+        decide(
+            &env,
+            &actors.approvers[0].token,
+            t2a,
+            rv2a,
+            "approve",
+            "同意"
+        )
+        .await
+        .status,
+        200
+    );
+    let fin2 = decide(
+        &env,
+        &actors.approvers[1].token,
+        t2b,
+        rv2b,
+        "approve",
+        "同意",
+    )
+    .await;
+    let exec2 = Uuid::parse_str(fin2.data()["execution_ids"][0].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE ct_version SET state = 'review', approval_id = NULL WHERE id = $1")
+        .bind(v2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE wf_execution SET state = 'unknown', business_ref = NULL, row_version = row_version + 1 WHERE id = $1")
+        .bind(exec2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (_, exec2_rv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_execution WHERE id = $1")
+            .bind(exec2)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let verify_claim = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec2}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v2}")})),
+        Some(exec2_rv),
+    )
+    .await;
+    assert_eq!(verify_claim.status, 409, "{}", verify_claim.body);
+    assert_eq!(verify_claim.body["code"], "10_012_PROOF_CONFLICT");
+    let verify_failed = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec2}/verify"),
+        Some(json!({"evidence_id": ready_file})),
+        Some(exec2_rv),
+    )
+    .await;
+    assert_eq!(verify_failed.status, 200, "{}", verify_failed.body);
+    assert_eq!(verify_failed.data()["state"], "failed");
+    assert_eq!(verify_failed.data()["action_code"], "sm1014-1-a06");
+
+    // 场景 C：013 重试命中归属不明分支落 unknown，且响应 row_version/attempts 正确
+    let (_, v3) = seed_contract_version(&env, "100.00", "review").await;
+    let sub3 = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v3,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst3 = Uuid::parse_str(sub3.data()["instance_id"].as_str().unwrap()).unwrap();
+    let (t3a, rv3a) = task_for(&env, inst3, actors.approvers[0].employee_id).await;
+    let (t3b, rv3b) = task_for(&env, inst3, actors.approvers[1].employee_id).await;
+    assert_eq!(
+        decide(
+            &env,
+            &actors.approvers[0].token,
+            t3a,
+            rv3a,
+            "approve",
+            "同意"
+        )
+        .await
+        .status,
+        200
+    );
+    let fin3 = decide(
+        &env,
+        &actors.approvers[1].token,
+        t3b,
+        rv3b,
+        "approve",
+        "同意",
+    )
+    .await;
+    let exec3 = Uuid::parse_str(fin3.data()["execution_ids"][0].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE wf_execution SET state = 'failed', attempts = 1, last_error = 'prior', business_ref = NULL, completed_at = NULL, row_version = row_version + 1 WHERE id = $1")
+        .bind(exec3)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ct_version SET state = 'locked', approval_id = NULL, row_version = 1 WHERE id = $1",
+    )
+    .bind(v3)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (_, exec3_rv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_execution WHERE id = $1")
+            .bind(exec3)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let retry_unknown = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec3}/retry"),
+        Some(json!({"reason": "重试核实归属"})),
+        Some(exec3_rv),
+    )
+    .await;
+    assert_eq!(retry_unknown.status, 200, "{}", retry_unknown.body);
+    assert_eq!(retry_unknown.data()["state"], "unknown");
+    let (db_state, db_rv, db_attempts): (String, i64, i32) =
+        sqlx::query_as("SELECT state, row_version, attempts FROM wf_execution WHERE id = $1")
+            .bind(exec3)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_state, "unknown");
+    assert_eq!(retry_unknown.data()["row_version"].as_i64().unwrap(), db_rv);
+    assert_eq!(db_attempts, 2);
+    let retry_again = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec3}/retry"),
+        Some(json!({"reason": "未知不可重试"})),
+        Some(db_rv),
+    )
+    .await;
+    assert_eq!(retry_again.status, 422, "{}", retry_again.body);
+    assert_eq!(retry_again.body["code"], "10_013_RESULT_UNKNOWN");
+    // 归属不明时核实冲突；归属修正后可核实成功
+    let verify_ambiguous = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec3}/verify"),
+        Some(json!({"evidence_id": ready_file})),
+        Some(db_rv),
+    )
+    .await;
+    assert_eq!(verify_ambiguous.status, 409, "{}", verify_ambiguous.body);
+    assert_eq!(verify_ambiguous.body["code"], "10_012_PROOF_CONFLICT");
+    sqlx::query("UPDATE ct_version SET approval_id = $2 WHERE id = $1")
+        .bind(v3)
+        .bind(inst3)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let verify_resolved = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/approval-executions/{exec3}/verify"),
+        Some(json!({"evidence_id": ready_file, "business_ref": format!("ct_version:{v3}")})),
+        Some(db_rv),
+    )
+    .await;
+    assert_eq!(verify_resolved.status, 200, "{}", verify_resolved.body);
+    assert_eq!(verify_resolved.data()["state"], "success");
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn b5_s1_fix_018_node_fields_publish_and_sequential_remind() {
+    let env = TestEnv::setup().await;
+    let actors = setup_actors(&env, 2, false).await;
+    let tpl = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        "/api/v1/staff/workflow-templates",
+        Some(json!({"code": format!("NODE-{}", env.suffix), "name": "节点字段与 018", "resource": "ct_version", "action": "sm0303-1-a03", "owner_id": actors.designer.employee_id})),
+        None,
+    )
+    .await;
+    assert_eq!(tpl.status, 200, "{}", tpl.body);
+    let tid = Uuid::parse_str(tpl.data()["template_id"].as_str().unwrap()).unwrap();
+    let form_spec = json!({"controls": [{"code": "amount", "label": "金额"}, {"code": "note", "label": "说明"}], "editable": ["note"], "required": ["amount"]});
+    let nodes_ok = json!([
+        {"code": "start", "kind": "start", "name": "开始", "assignees": {}},
+        {"code": "approve", "kind": "approve", "name": "财务审批", "mode": "all", "assignees": {"employee_ids": [actors.approvers[0].employee_id.to_string(), actors.approvers[1].employee_id.to_string()]}, "field_modes": {"amount": "masked", "note": "hidden"}, "timeout_minutes": 120},
+        {"code": "end", "kind": "end", "name": "结束", "assignees": {}}
+    ]);
+    let edges = json!([
+        {"from": "start", "to": "approve", "priority": 1, "is_default": true},
+        {"from": "approve", "to": "end", "priority": 1, "is_default": true}
+    ]);
+    // 002 节点名称与字段级权限可持久化
+    let ver = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(json!({"priority": 40, "criteria": {}, "form_spec": form_spec, "nodes": nodes_ok, "edges": edges, "starts_at": "2026-01-01T00:00:00Z", "ends_at": null})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(ver.status, 200, "{}", ver.body);
+    let vid = Uuid::parse_str(ver.data()["version_id"].as_str().unwrap()).unwrap();
+    let ed = call(
+        &env,
+        &actors.designer.token,
+        Method::GET,
+        &format!("/api/v1/staff/workflow-versions/{vid}/editor"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ed.status, 200, "{}", ed.body);
+    let approve_node = ed.data()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "approve")
+        .unwrap();
+    assert_eq!(approve_node["name"], "财务审批");
+    assert_eq!(approve_node["field_modes"]["amount"], "masked");
+    assert_eq!(approve_node["field_modes"]["note"], "hidden");
+    // field_modes 引用未声明字段 -> 422 业务码
+    let bad_fm = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(json!({
+            "priority": 40, "criteria": {}, "form_spec": form_spec,
+            "nodes": [
+                {"code": "start", "kind": "start", "assignees": {}},
+                {"code": "approve", "kind": "approve", "assignees": {"employee_ids": [actors.approvers[0].employee_id.to_string()]}, "field_modes": {"ghost": "full"}},
+                {"code": "end", "kind": "end", "assignees": {}}
+            ],
+            "edges": edges,
+            "starts_at": "2026-01-01T00:00:00Z", "ends_at": null
+        })),
+        Some(1),
+    )
+    .await;
+    assert_eq!(bad_fm.status, 422, "{}", bad_fm.body);
+    assert_eq!(bad_fm.body["code"], "10_002_GRAPH_INVALID");
+    // 0 个审批节点：可存草稿，但模拟不通过且发布拒绝
+    let ver_zero = call(
+        &env,
+        &actors.designer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-templates/{tid}/versions"),
+        Some(json!({
+            "priority": 41, "criteria": {}, "form_spec": {},
+            "nodes": [
+                {"code": "start", "kind": "start", "assignees": {}},
+                {"code": "end", "kind": "end", "assignees": {}}
+            ],
+            "edges": [{"from": "start", "to": "end", "priority": 1, "is_default": true}],
+            "starts_at": "2026-01-01T00:00:00Z", "ends_at": null
+        })),
+        Some(1),
+    )
+    .await;
+    assert_eq!(ver_zero.status, 200, "{}", ver_zero.body);
+    let vid_zero = Uuid::parse_str(ver_zero.data()["version_id"].as_str().unwrap()).unwrap();
+    let sample = json!({"sample": {"dept_id": env.dept_id, "amount": "100.00", "entity_id": env.entity_id, "applicant_id": actors.applicant.account_id}});
+    let sim_zero = call(
+        &env,
+        &actors.tester.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid_zero}/simulate"),
+        Some(sample.clone()),
+        Some(1),
+    )
+    .await;
+    assert_eq!(sim_zero.status, 200, "{}", sim_zero.body);
+    assert_eq!(sim_zero.data()["passed"], false);
+    let sim_zero_id = Uuid::parse_str(sim_zero.data()["simulation_id"].as_str().unwrap()).unwrap();
+    let pub_zero = call(
+        &env,
+        &actors.reviewer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid_zero}/publish"),
+        Some(json!({"simulation_id": sim_zero_id, "reason": "零审批节点"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(pub_zero.status, 422, "{}", pub_zero.body);
+    assert_eq!(pub_zero.body["code"], "10_004_GRAPH_INVALID");
+
+    // 正常发布后：018 paused -> disabled 走 A04
+    let sim = call(
+        &env,
+        &actors.tester.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/simulate"),
+        Some(sample),
+        Some(1),
+    )
+    .await;
+    assert_eq!(sim.status, 200, "{}", sim.body);
+    let sim_id = Uuid::parse_str(sim.data()["simulation_id"].as_str().unwrap()).unwrap();
+    let pub_ok = call(
+        &env,
+        &actors.reviewer.token,
+        Method::POST,
+        &format!("/api/v1/staff/workflow-versions/{vid}/publish"),
+        Some(json!({"simulation_id": sim_id, "reason": "发布"})),
+        Some(1),
+    )
+    .await;
+    assert_eq!(pub_ok.status, 200, "{}", pub_ok.body);
+    let pause = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a02"),
+        Some(json!({})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(pause.status, 200, "{}", pause.body);
+    let disable_paused = call(
+        &env,
+        &actors.admin.token,
+        Method::POST,
+        &format!("/api/v1/staff/actions/wf-version/{vid}/sm1002-1-a03"),
+        Some(json!({})),
+        Some(3),
+    )
+    .await;
+    assert_eq!(disable_paused.status, 200, "{}", disable_paused.body);
+    assert_eq!(disable_paused.data()["state"], "disabled");
+    assert_eq!(disable_paused.data()["action_code"], "sm1002-1-a04");
+
+    // 串签：sequential 节点严格逐个激活
+    let (_, _seq_vid) = create_flow(
+        &env,
+        &actors,
+        "ct_version",
+        "sm0303-1-a03",
+        "sequential",
+        42,
+        false,
+    )
+    .await;
+    let (_, vseq) = seed_contract_version(&env, "100.00", "review").await;
+    let sub_seq = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        vseq,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    assert_eq!(sub_seq.status, 200, "{}", sub_seq.body);
+    let inst_seq = Uuid::parse_str(sub_seq.data()["instance_id"].as_str().unwrap()).unwrap();
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = $1 AND t.state = 'pending'",
+    )
+    .bind(inst_seq)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 1, "串签仅激活首位审批人");
+    let (s0, rv_s0) = task_for(&env, inst_seq, actors.approvers[0].employee_id).await;
+    let pending_second: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = $1 AND t.assignee_id = $2 AND t.state = 'pending'",
+    )
+    .bind(inst_seq)
+    .bind(actors.approvers[1].employee_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_second, 0);
+    let d_s0 = decide(
+        &env,
+        &actors.approvers[0].token,
+        s0,
+        rv_s0,
+        "approve",
+        "串签同意",
+    )
+    .await;
+    assert_eq!(d_s0.status, 200, "{}", d_s0.body);
+    assert_eq!(d_s0.data()["state"], "processing");
+    let (s1, rv_s1) = task_for(&env, inst_seq, actors.approvers[1].employee_id).await;
+    let d_s1 = decide(
+        &env,
+        &actors.approvers[1].token,
+        s1,
+        rv_s1,
+        "approve",
+        "串签同意",
+    )
+    .await;
+    assert_eq!(d_s1.status, 200, "{}", d_s1.body);
+    assert_eq!(d_s1.data()["state"], "approved");
+    let locked: String = sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1")
+        .bind(vseq)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(locked, "locked");
+
+    // 050 催办 30 分钟冷却（同实例同节点轮次）
+    let (_, v_rem) = seed_contract_version(&env, "100.00", "review").await;
+    let sub_rem = submit_approval(
+        &env,
+        &actors.applicant.token,
+        "ct_version",
+        v_rem,
+        "sm0303-1-a03",
+        1,
+    )
+    .await;
+    let inst_rem = Uuid::parse_str(sub_rem.data()["instance_id"].as_str().unwrap()).unwrap();
+    let rem1 = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst_rem}/reminders"),
+        Some(json!({"message": "请尽快处理"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(rem1.status, 200, "{}", rem1.body);
+    assert!(rem1.data()["retry_at"].is_string());
+    let rem2 = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst_rem}/reminders"),
+        Some(json!({"message": "再次催办"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(rem2.status, 429, "{}", rem2.body);
+    assert_eq!(rem2.body["code"], "10_050_REMIND_LIMIT");
+    assert!(rem2.headers.get("retry-after").is_some());
+    sqlx::query("UPDATE wf_action SET happened_at = $2 - interval '31 minutes' WHERE instance_id = $1 AND action = 'remind'")
+        .bind(inst_rem)
+        .bind(env.now)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let rem3 = call(
+        &env,
+        &actors.applicant.token,
+        Method::POST,
+        &format!("/api/v1/staff/approvals/{inst_rem}/reminders"),
+        Some(json!({"message": "冷却后催办"})),
+        Some(2),
+    )
+    .await;
+    assert_eq!(rem3.status, 200, "{}", rem3.body);
 
     env.cleanup().await;
 }

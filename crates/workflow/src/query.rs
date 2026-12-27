@@ -19,6 +19,7 @@ type TaskEnrichRow = (
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
     Option<Uuid>,
+    Option<Uuid>,
 );
 
 type MyCcRow = (
@@ -130,9 +131,7 @@ async fn authorize_list(
         customer_id: principal.customer_id,
         ..Default::default()
     };
-    hope_iam::authorize_or_deny(pool, "", principal, &target, resource, action, now)
-        .await
-        .map_err(ApiError::internal)?;
+    hope_iam::authorize_or_deny(pool, "", principal, &target, resource, action, now).await?;
     has_wide(pool, principal, resource, action, now).await
 }
 
@@ -140,35 +139,66 @@ fn parse_uuid_filter(v: &str, code: &str, name: &str) -> AppResult<Uuid> {
     Uuid::parse_str(v).map_err(|_| err(422, code, &format!("筛选参数 {name} 非法")))
 }
 
-fn scope_clause(resource: &str, wide: bool, alias: &str, idx: usize) -> Option<String> {
+fn scope_clause(resource: &str, wide: bool, alias: &str) -> Option<String> {
     if wide {
         return None;
     }
-    let acct = format!("${idx}");
-    let emp_idx = idx + 1;
     Some(match resource {
-        "wf_template" => format!("{alias}.owner_id = ${emp_idx}"),
+        "wf_template" => format!("{alias}.owner_id = {{emp}}"),
         "wf_version" => format!(
-            "{alias}.owner_id = ${emp_idx} OR EXISTS (SELECT 1 FROM wf_template t WHERE t.id = {alias}.template_id AND t.owner_id = ${emp_idx})"
+            "{alias}.owner_id = {{emp}} OR EXISTS (SELECT 1 FROM wf_template t WHERE t.id = {alias}.template_id AND t.owner_id = {{emp}})"
         ),
-        "wf_node" | "wf_edge" | "wf_simulation" => format!(
-            "EXISTS (SELECT 1 FROM wf_version v JOIN wf_template t ON t.id = v.template_id WHERE v.id = {alias}.version_id AND (v.owner_id = ${emp_idx} OR t.owner_id = ${emp_idx}))"
+        "wf_node" | "wf_simulation" => format!(
+            "EXISTS (SELECT 1 FROM wf_version v JOIN wf_template t ON t.id = v.template_id WHERE v.id = {alias}.version_id AND (v.owner_id = {{emp}} OR t.owner_id = {{emp}}))"
+        ),
+        "wf_edge" => format!(
+            "EXISTS (SELECT 1 FROM wf_edge e JOIN wf_node n ON n.id = e.from_id JOIN wf_version v ON v.id = n.version_id JOIN wf_template t ON t.id = v.template_id WHERE e.id = {alias}.id AND (v.owner_id = {{emp}} OR t.owner_id = {{emp}}))"
         ),
         "wf_instance" => format!(
-            "{alias}.applicant_id = {acct} OR EXISTS (SELECT 1 FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = {alias}.id AND t.assignee_id = ${emp_idx})"
+            "{alias}.applicant_id = {{acct}} OR EXISTS (SELECT 1 FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = {alias}.id AND t.assignee_id = {{emp}})"
         ),
         "wf_step" => format!(
-            "EXISTS (SELECT 1 FROM wf_instance i WHERE i.id = {alias}.instance_id AND (i.applicant_id = {acct} OR EXISTS (SELECT 1 FROM wf_task t WHERE t.step_id = {alias}.id AND t.assignee_id = ${emp_idx})))"
+            "EXISTS (SELECT 1 FROM wf_instance i WHERE i.id = {alias}.instance_id AND (i.applicant_id = {{acct}} OR EXISTS (SELECT 1 FROM wf_task t WHERE t.step_id = {alias}.id AND t.assignee_id = {{emp}})))"
         ),
         "wf_task" => format!(
-            "{alias}.assignee_id = ${emp_idx} OR EXISTS (SELECT 1 FROM wf_step s JOIN wf_instance i ON i.id = s.instance_id WHERE s.id = {alias}.step_id AND i.applicant_id = {acct})"
+            "{alias}.assignee_id = {{emp}} OR EXISTS (SELECT 1 FROM wf_step s JOIN wf_instance i ON i.id = s.instance_id WHERE s.id = {alias}.step_id AND i.applicant_id = {{acct}})"
         ),
-        "wf_cc" => format!("{alias}.recipient_id = {acct}"),
-        "wf_delegation" => format!("{alias}.from_id = ${emp_idx} OR {alias}.to_id = ${emp_idx}"),
+        "wf_cc" => format!("{alias}.recipient_id = {{acct}}"),
+        "wf_delegation" => format!("{alias}.from_id = {{emp}} OR {alias}.to_id = {{emp}}"),
         _ => format!(
-            "EXISTS (SELECT 1 FROM wf_instance i WHERE i.id = {alias}.instance_id AND (i.applicant_id = {acct} OR EXISTS (SELECT 1 FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = i.id AND t.assignee_id = ${emp_idx})))"
+            "EXISTS (SELECT 1 FROM wf_instance i WHERE i.id = {alias}.instance_id AND (i.applicant_id = {{acct}} OR EXISTS (SELECT 1 FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = i.id AND t.assignee_id = {{emp}})))"
         ),
     })
+}
+
+fn push_scope_clause(
+    qb: &mut QueryBuilder<Postgres>,
+    clause: &str,
+    account_id: Uuid,
+    employee_id: Option<Uuid>,
+) {
+    let mut rest = clause;
+    loop {
+        let next_acct = rest.find("{acct}");
+        let next_emp = rest.find("{emp}");
+        let (pos, is_acct) = match (next_acct, next_emp) {
+            (None, None) => {
+                qb.push(rest);
+                break;
+            }
+            (Some(a), Some(e)) if a < e => (a, true),
+            (Some(a), None) => (a, true),
+            (_, Some(e)) => (e, false),
+        };
+        qb.push(&rest[..pos]);
+        if is_acct {
+            qb.push_bind(account_id);
+            rest = &rest[pos + "{acct}".len()..];
+        } else {
+            qb.push_bind(employee_id);
+            rest = &rest[pos + "{emp}".len()..];
+        }
+    }
 }
 
 fn filter_whitelist(resource: &str) -> &'static [&'static str] {
@@ -264,10 +294,15 @@ pub async fn list_records(
     };
     let mut qb: QueryBuilder<Postgres> =
         QueryBuilder::new(format!("SELECT to_jsonb(x) FROM {resource} x WHERE TRUE"));
-    if let Some(clause) = scope_clause(resource, wide, "x", 1) {
-        qb.push(" AND (").push(clause).push(")");
-        qb.push_bind(principal.account_id);
-        qb.push_bind(principal.employee_id);
+    if let Some(clause) = scope_clause(resource, wide, "x") {
+        qb.push(" AND (");
+        push_scope_clause(
+            &mut qb,
+            &clause,
+            principal.account_id,
+            principal.employee_id,
+        );
+        qb.push(")");
     }
     // 固定筛选字段
     for key in allowed {
@@ -293,6 +328,12 @@ pub async fn list_records(
                 } else {
                     qb.push(format!(" AND x.{key} = ")).push_bind(b);
                 }
+            }
+            "instance_id" if resource == "wf_task" => {
+                let u = parse_uuid_filter(val, &format!("{prefix}_FILTER"), key)?;
+                qb.push(" AND EXISTS (SELECT 1 FROM wf_step s WHERE s.id = x.step_id AND s.instance_id = ")
+                    .push_bind(u)
+                    .push(")");
             }
             "owner_id" | "template_id" | "version_id" | "object_id" | "applicant_id"
             | "instance_id" | "node_id" | "step_id" | "assignee_id" | "recipient_id"
@@ -418,14 +459,16 @@ async fn enrich_item(resource: &str, item: &mut Value, wide: bool, now: DateTime
 
 async fn enrich_task(pool: &PgPool, item: &mut Value, task_id: Uuid) {
     let row: Option<TaskEnrichRow> = sqlx::query_as(
-        "SELECT n.name, i.number, i.resource, i.submitted_at, s.due_at, i.applicant_id FROM wf_task t JOIN wf_step s ON s.id = t.step_id JOIN wf_node n ON n.id = s.node_id JOIN wf_instance i ON i.id = s.instance_id WHERE t.id = $1",
+        "SELECT n.name, i.number, i.resource, i.submitted_at, s.due_at, i.applicant_id, s.instance_id FROM wf_task t JOIN wf_step s ON s.id = t.step_id JOIN wf_node n ON n.id = s.node_id JOIN wf_instance i ON i.id = s.instance_id WHERE t.id = $1",
     )
     .bind(task_id)
     .fetch_optional(pool)
     .await
     .ok()
     .flatten();
-    if let Some((node_name, number, resource, submitted_at, due_at, applicant_id)) = row {
+    if let Some((node_name, number, resource, submitted_at, due_at, applicant_id, instance_id)) =
+        row
+    {
         let applicant = match applicant_id {
             Some(a) => applicant_label(pool, a)
                 .await
@@ -435,6 +478,7 @@ async fn enrich_task(pool: &PgPool, item: &mut Value, task_id: Uuid) {
         if let Some(obj) = item.as_object_mut() {
             obj.insert("node_name".into(), json!(node_name));
             obj.insert("instance_number".into(), json!(number));
+            obj.insert("instance_id".into(), json!(instance_id));
             obj.insert(
                 "business_label".into(),
                 json!(resource.map(|r| format!("审批事项 {r}"))),
@@ -468,6 +512,19 @@ pub async fn get_record(
             "记录不存在或无权查看",
         ));
     };
+    if resource == "wf_task" {
+        // wf_task 表无 instance_id 列：可见性判断前先从所属步骤补齐实例归属
+        let task_instance: Option<Uuid> = sqlx::query_scalar(
+            "SELECT s.instance_id FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE t.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::internal)?;
+        if let (Some(iid), Some(obj)) = (task_instance, item.as_object_mut()) {
+            obj.insert("instance_id".into(), json!(iid));
+        }
+    }
     if !wide {
         let visible = match resource {
             "wf_template" => item.get("owner_id").and_then(Value::as_str) == principal.employee_id.map(|e| e.to_string()).as_deref(),
@@ -489,16 +546,31 @@ pub async fn get_record(
                 .map_err(ApiError::internal)?;
                 owner || template_owner
             }
-            "wf_node" | "wf_edge" | "wf_simulation" => {
-                sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM wf_version v JOIN wf_template t ON t.id = v.template_id WHERE v.id = (SELECT version_id FROM wf_node WHERE id = $1) AND (v.owner_id = $2 OR t.owner_id = $2))",
-                )
-                .bind(id)
-                .bind(principal.employee_id)
-                .fetch_one(pool)
-                .await
-                .unwrap_or(false)
+            "wf_node" | "wf_simulation" => {
+                let version_id = item
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                match version_id {
+                    Some(vid) => sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM wf_version v JOIN wf_template t ON t.id = v.template_id WHERE v.id = $1 AND (v.owner_id = $2 OR t.owner_id = $2))",
+                    )
+                    .bind(vid)
+                    .bind(principal.employee_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(false),
+                    None => false,
+                }
             }
+            "wf_edge" => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM wf_edge e JOIN wf_node n ON n.id = e.from_id JOIN wf_version v ON v.id = n.version_id JOIN wf_template t ON t.id = v.template_id WHERE e.id = $1 AND (v.owner_id = $2 OR t.owner_id = $2))",
+            )
+            .bind(id)
+            .bind(principal.employee_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false),
             _ => {
                 // 通过实例归属/任务办理人判断
                 let instance_id = item.get("instance_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
@@ -597,8 +669,7 @@ pub async fn list_my_tasks(
         ..Default::default()
     };
     hope_iam::authorize_or_deny(pool, "", principal, &target, "wf_task", "list_pending", now)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     let Some(emp) = principal.employee_id else {
         return Ok((Vec::new(), false, None));
     };
@@ -694,10 +765,9 @@ pub async fn list_my_applications(
         ..Default::default()
     };
     hope_iam::authorize_or_deny(pool, "", principal, &target, "wf_instance", "list_me", now)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id', id, 'instance_id', id, 'number', number, 'resource', resource, 'object_id', object_id, 'action', action, 'state', state, 'submitted_at', submitted_at, 'ended_at', ended_at, 'row_version', row_version, 'updated_at', updated_at) FROM wf_instance WHERE applicant_id = $1 AND ($2::text IS NULL OR state = $2) AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) ORDER BY created_at DESC, id DESC LIMIT $5",
+        "SELECT jsonb_build_object('id', id, 'instance_id', id, 'number', number, 'resource', resource, 'object_id', object_id, 'action', action, 'state', state, 'submitted_at', submitted_at, 'ended_at', ended_at, 'row_version', row_version, 'created_at', created_at, 'updated_at', updated_at) FROM wf_instance WHERE applicant_id = $1 AND ($2::text IS NULL OR state = $2) AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) ORDER BY created_at DESC, id DESC LIMIT $5",
     )
     .bind(principal.account_id)
     .bind(params.get("state"))
@@ -711,7 +781,7 @@ pub async fn list_my_applications(
     let items: Vec<Value> = rows.into_iter().take(limit as usize).collect();
     let next_cursor = if has_more {
         items.last().and_then(|v| {
-            let ts = v.get("updated_at")?.as_str()?;
+            let ts = v.get("created_at")?.as_str()?;
             let id = v.get("id")?.as_str()?;
             Some(format!("{ts}|{id}"))
         })
@@ -760,9 +830,7 @@ pub async fn list_my_cc(
         site_id: principal.site_id,
         ..Default::default()
     };
-    hope_iam::authorize_or_deny(pool, "", principal, &target, "wf_cc", "list_me", now)
-        .await
-        .map_err(ApiError::internal)?;
+    hope_iam::authorize_or_deny(pool, "", principal, &target, "wf_cc", "list_me", now).await?;
     let rows: Vec<MyCcRow> = sqlx::query_as(
         "SELECT c.id, c.instance_id, i.number, i.resource, c.event_key, c.sent_at, c.read_at, c.row_version, i.applicant_id FROM wf_cc c JOIN wf_instance i ON i.id = c.instance_id WHERE c.recipient_id = $1 AND ($2::bool IS NULL OR ($2 AND c.read_at IS NOT NULL) OR (NOT $2 AND c.read_at IS NULL)) AND ($3::timestamptz IS NULL OR (c.sent_at, c.id) < ($3, $4)) ORDER BY c.sent_at DESC, c.id DESC LIMIT $5",
     )

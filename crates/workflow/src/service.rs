@@ -62,9 +62,13 @@ pub struct NodeReq {
     pub code: String,
     pub kind: String,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
     pub assignees: Value,
+    #[serde(default)]
+    pub field_modes: Option<Value>,
     #[serde(default)]
     pub timeout_minutes: Option<i64>,
 }
@@ -199,6 +203,17 @@ pub struct RemindReq {
 
 pub fn err(status: u16, code: &str, msg: &str) -> ApiError {
     ApiError::new(status, code, msg)
+}
+
+fn stale_version(current: i64) -> ApiError {
+    ApiError::stale_version().with_details(json!({"current_row_version": current}))
+}
+
+fn require_version(expected: i64, actual: i64) -> AppResult<()> {
+    if expected != actual {
+        return Err(stale_version(actual));
+    }
+    Ok(())
 }
 
 pub fn require_text(field: &str, v: &str, min: usize, max: usize) -> AppResult<()> {
@@ -394,6 +409,7 @@ pub async fn create_version(
     ctx: &WriteCtx<'_>,
     template_id: Uuid,
     req: &CreateVersionReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let template = sqlx::query_as::<_, (String, String, bool, i64)>(
         "SELECT resource, action, active, row_version FROM wf_template WHERE id = $1 FOR UPDATE",
@@ -403,10 +419,15 @@ pub async fn create_version(
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(ApiError::not_found)?;
+    require_version(expected, template.3)?;
     if req.starts_at >= req.ends_at.unwrap_or(DateTime::<Utc>::MAX_UTC) {
         return Err(ApiError::invalid_field("ends_at", "截止时间须晚于生效时间"));
     }
     validate_graph(&req.nodes, &req.edges)?;
+    let declared_fields = form_field_codes(&req.form_spec);
+    for n in &req.nodes {
+        validate_node_extensions(n, &declared_fields)?;
+    }
     let revision: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(revision), 0) + 1 FROM wf_version WHERE template_id = $1",
     )
@@ -441,15 +462,28 @@ pub async fn create_version(
         let vote_mode = n.mode.as_deref();
         let minutes = n.timeout_minutes.unwrap_or(1440).max(1);
         let days = format!("{:.6}", minutes as f64 / 1440.0);
+        let node_name = n
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(n.code.trim());
+        let field_modes = n
+            .field_modes
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let nid: Uuid = sqlx::query_scalar(
-            "INSERT INTO wf_node (version_id, code, name, kind, vote_mode, assignee_spec, field_modes, deadline_days, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb,$7::numeric,$8,$8) RETURNING id",
+            "INSERT INTO wf_node (version_id, code, name, kind, vote_mode, assignee_spec, field_modes, deadline_days, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$9) RETURNING id",
         )
         .bind(version_id)
         .bind(n.code.trim())
-        .bind(n.code.trim())
+        .bind(node_name)
         .bind(kind)
         .bind(vote_mode)
         .bind(&n.assignees)
+        .bind(&field_modes)
         .bind(&days)
         .bind(ctx.now)
         .fetch_one(&mut **tx)
@@ -487,6 +521,93 @@ pub async fn create_version(
     Ok(
         json!({"version_id": version_id, "id": version_id, "revision": revision, "row_version": 1, "history_id": history_id}),
     )
+}
+
+fn form_field_codes(form_spec: &Value) -> std::collections::HashSet<String> {
+    fn collect(v: &Value, out: &mut std::collections::HashSet<String>) {
+        match v {
+            Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        Value::String(s) => {
+                            if !s.trim().is_empty() {
+                                out.insert(s.trim().to_string());
+                            }
+                        }
+                        Value::Object(map) => {
+                            for key in ["code", "key", "field", "name"] {
+                                if let Some(s) = map.get(key).and_then(Value::as_str)
+                                    && !s.trim().is_empty()
+                                {
+                                    out.insert(s.trim().to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for key in ["controls", "fields", "items", "editable", "required"] {
+                    if let Some(inner) = map.get(key) {
+                        collect(inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    collect(form_spec, &mut out);
+    out
+}
+
+fn validate_node_extensions(
+    n: &NodeReq,
+    declared: &std::collections::HashSet<String>,
+) -> AppResult<()> {
+    if let Some(name) = &n.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 100 {
+            return Err(err(422, "10_002_GRAPH_INVALID", "节点名称须为 1～100 字"));
+        }
+    }
+    if let Some(fm) = &n.field_modes
+        && !fm.is_null()
+    {
+        let Some(map) = fm.as_object() else {
+            return Err(err(
+                422,
+                "10_002_GRAPH_INVALID",
+                "field_modes 须为字段码到权限模式的对象",
+            ));
+        };
+        for (field, mode) in map {
+            if !declared.contains(field) {
+                return Err(err(
+                    422,
+                    "10_002_GRAPH_INVALID",
+                    &format!("field_modes 字段 {field} 未在 form_spec 声明"),
+                ));
+            }
+            let Some(m) = mode.as_str() else {
+                return Err(err(
+                    422,
+                    "10_002_GRAPH_INVALID",
+                    "field_modes 取值须为 full/masked/hidden",
+                ));
+            };
+            if !matches!(m, "full" | "masked" | "hidden") {
+                return Err(err(
+                    422,
+                    "10_002_GRAPH_INVALID",
+                    "field_modes 取值须为 full/masked/hidden",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_graph(nodes: &[NodeReq], edges: &[EdgeReq]) -> AppResult<()> {
@@ -615,7 +736,7 @@ async fn resolve_candidates(
             .filter_map(|s| Uuid::parse_str(s).ok())
         {
             let mut accs: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT DISTINCT b.account_id FROM iam_binding b WHERE b.role_id = $1 AND b.revoked_at IS NULL AND b.starts_at <= $2 AND (b.ends_at IS NULL OR b.ends_at > $2)",
+                "SELECT DISTINCT b.account_id FROM iam_binding b WHERE b.role_id = $1 AND b.revoked_at IS NULL AND b.starts_at <= $2 AND (b.ends_at IS NULL OR b.ends_at > $2) ORDER BY b.account_id",
             )
             .bind(rid)
             .bind(now)
@@ -661,44 +782,58 @@ async fn resolve_candidates(
     Ok(out)
 }
 
+async fn insert_task_for_candidate(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    instance_id: Uuid,
+    step_id: Uuid,
+    node: &(Uuid, String, String, Option<String>, Value),
+    assignee: Uuid,
+    delegation_id: Option<Uuid>,
+) -> AppResult<Uuid> {
+    let node_code = &node.1;
+    let kind = if node.2 == "handle" { "handle" } else { "vote" };
+    let task_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO wf_task (step_id, principal_id, assignee_id, delegation_id, kind, selection, state, assigned_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'{}'::jsonb,'pending',$6,$6,$6) RETURNING id",
+    )
+    .bind(step_id)
+    .bind(assignee)
+    .bind(assignee)
+    .bind(delegation_id)
+    .bind(kind)
+    .bind(ctx.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if let Some(acc) = employee_account(tx, assignee).await? {
+        let _ = sqlx::query(
+            "INSERT INTO desk_todo (object_type, object_id, node_key, round_no, account_id, title, urgency, status, created_at, updated_at) VALUES ('wf_instance',$1,$2,1,$3,$4,1,'open',$5,$5) ON CONFLICT (object_type, object_id, node_key, round_no, account_id) DO NOTHING",
+        )
+        .bind(instance_id)
+        .bind(format!("wf_step:{step_id}"))
+        .bind(acc)
+        .bind(format!("待审批任务 {node_code}"))
+        .bind(ctx.now)
+        .execute(&mut **tx)
+        .await;
+    }
+    Ok(task_id)
+}
+
 async fn insert_tasks_for_step(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     instance_id: Uuid,
     step_id: Uuid,
     node: &(Uuid, String, String, Option<String>, Value),
-    applicant_employee: Option<Uuid>,
-    resource: &str,
+    candidates: Vec<(Uuid, Option<Uuid>)>,
 ) -> AppResult<Vec<Uuid>> {
-    let candidates = resolve_candidates(tx, node, applicant_employee, ctx.now, resource).await?;
     let mut ids = Vec::new();
     for (assignee, delegation_id) in candidates {
-        let kind = if node.2 == "handle" { "handle" } else { "vote" };
-        let task_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO wf_task (step_id, principal_id, assignee_id, delegation_id, kind, selection, state, assigned_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'{}'::jsonb,'pending',$6,$6,$6) RETURNING id",
-        )
-        .bind(step_id)
-        .bind(assignee)
-        .bind(assignee)
-        .bind(delegation_id)
-        .bind(kind)
-        .bind(ctx.now)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
+        let task_id =
+            insert_task_for_candidate(tx, ctx, instance_id, step_id, node, assignee, delegation_id)
+                .await?;
         ids.push(task_id);
-        if let Some(acc) = employee_account(tx, assignee).await? {
-            let _ = sqlx::query(
-                "INSERT INTO desk_todo (object_type, object_id, node_key, round_no, account_id, title, urgency, status, created_at, updated_at) VALUES ('wf_instance',$1,$2,1,$3,$4,1,'open',$5,$5) ON CONFLICT (object_type, object_id, node_key, round_no, account_id) DO NOTHING",
-            )
-            .bind(instance_id)
-            .bind(format!("wf_step:{step_id}"))
-            .bind(acc)
-            .bind(format!("待审批任务 {}", node.1))
-            .bind(ctx.now)
-            .execute(&mut **tx)
-            .await;
-        }
     }
     Ok(ids)
 }
@@ -735,16 +870,45 @@ async fn dispatch_node(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let tasks = insert_tasks_for_step(
-        tx,
-        ctx,
-        instance_id,
-        step_id,
-        &node,
-        applicant_employee,
-        &resource,
-    )
-    .await?;
+    let candidates = resolve_candidates(tx, &node, applicant_employee, ctx.now, &resource).await?;
+    if candidates.is_empty() {
+        sqlx::query("UPDATE wf_step SET state = 'pending', updated_at = $2 WHERE id = $1")
+            .bind(step_id)
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+        return Ok(None);
+    }
+    if node.3.as_deref() == Some("sequential") {
+        // 串签：仅激活首位候选人，其余候选人队列写入 required_branches 待前序同意后逐个激活
+        let queue: Vec<Value> = candidates
+            .iter()
+            .map(|(assignee, delegation_id)| {
+                json!({"assignee": assignee, "delegation_id": delegation_id})
+            })
+            .collect();
+        sqlx::query("UPDATE wf_step SET required_branches = $2, updated_at = $3 WHERE id = $1")
+            .bind(step_id)
+            .bind(json!({"queue": queue, "next": 1}))
+            .bind(ctx.now)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+        let (assignee, delegation_id) = candidates[0];
+        insert_task_for_candidate(
+            tx,
+            ctx,
+            instance_id,
+            step_id,
+            &node,
+            assignee,
+            delegation_id,
+        )
+        .await?;
+        return Ok(Some(step_id));
+    }
+    let tasks = insert_tasks_for_step(tx, ctx, instance_id, step_id, &node, candidates).await?;
     if tasks.is_empty() {
         sqlx::query("UPDATE wf_step SET state = 'pending', updated_at = $2 WHERE id = $1")
             .bind(step_id)
@@ -867,6 +1031,7 @@ pub async fn simulate(
     ctx: &WriteCtx<'_>,
     version_id: Uuid,
     req: &SimulateReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let sample = &req.sample;
     for key in ["dept_id", "amount", "entity_id", "applicant_id"] {
@@ -874,15 +1039,16 @@ pub async fn simulate(
             return Err(err(422, "10_003_SAMPLE_INCOMPLETE", "样本缺少关键字段"));
         }
     }
-    let version: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT template_id, state FROM wf_version WHERE id = $1")
+    let version: Option<(Uuid, String, i64)> =
+        sqlx::query_as("SELECT template_id, state, row_version FROM wf_version WHERE id = $1")
             .bind(version_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
-    let Some((template_id, _state)) = version else {
+    let Some((template_id, _state, row_version)) = version else {
         return Err(ApiError::not_found());
     };
+    require_version(expected, row_version)?;
     let template_resource: String =
         sqlx::query_scalar("SELECT resource FROM wf_template WHERE id = $1")
             .bind(template_id)
@@ -909,9 +1075,12 @@ pub async fn simulate(
     };
     let mut trace = Vec::new();
     let mut issues = Vec::new();
+    if !nodes.iter().any(|n| n.2 == "approve") {
+        issues.push("流程至少包含一个审批节点".to_string());
+    }
     let mut current = Some(start.0);
     let mut visited = std::collections::HashSet::new();
-    let mut passed = true;
+    let mut passed = issues.is_empty();
     while let Some(node_id) = current {
         if !visited.insert(node_id) {
             issues.push("流程图存在环路".to_string());
@@ -981,6 +1150,7 @@ pub async fn publish(
     ctx: &WriteCtx<'_>,
     version_id: Uuid,
     req: &PublishReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 300)?;
     let row: Option<(Uuid, i32, String, Uuid, i32, i64, i32)> = sqlx::query_as(
@@ -998,8 +1168,23 @@ pub async fn publish(
     if state != "draft" {
         return Err(err(422, "10_004_STATE", "仅草稿版本可发布"));
     }
+    require_version(expected, row_version)?;
     if Some(owner_id) == ctx.principal.employee_id {
         return Err(err(409, "10_004_MATCH_CONFLICT", "复核人与编制人须分离"));
+    }
+    let has_approve: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wf_node WHERE version_id = $1 AND kind = 'approve')",
+    )
+    .bind(version_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if !has_approve {
+        return Err(err(
+            422,
+            "10_004_GRAPH_INVALID",
+            "流程版本至少包含一个审批节点",
+        ));
     }
     let sim: Option<(bool, DateTime<Utc>, i64)> = sqlx::query_as(
         "SELECT passed, created_at, row_version FROM wf_simulation WHERE id = $1 AND version_id = $2",
@@ -1027,16 +1212,19 @@ pub async fn publish(
         ));
     }
     let rv = row_version + 1;
-    sqlx::query(
-        "UPDATE wf_version SET state = 'published', reviewer_id = $2, updated_at = $3, row_version = $4 WHERE id = $1",
+    let updated = sqlx::query(
+        "UPDATE wf_version SET state = 'published', reviewer_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND row_version = $4",
     )
     .bind(version_id)
     .bind(ctx.principal.employee_id.ok_or_else(|| ApiError::forbidden("缺少有效员工任职"))?)
     .bind(ctx.now)
-    .bind(rv)
+    .bind(expected)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(row_version));
+    }
     let history_id = audit(
         tx,
         ctx,
@@ -1225,7 +1413,57 @@ async fn finalize_approved(
     Ok(vec![execution_id])
 }
 
+enum ExecFailure {
+    Failed(&'static str, String),
+    Unknown(&'static str, String),
+}
+
+struct ExecOutcome<'a> {
+    state_before: &'a str,
+    next_state: &'a str,
+    attempts: i32,
+    last_error: Option<&'a str>,
+    business_ref: Option<&'a str>,
+}
+
+async fn set_execution_outcome(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &WriteCtx<'_>,
+    execution_id: Uuid,
+    outcome: ExecOutcome<'_>,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE wf_execution SET state = $2, attempts = $3, last_error = $4, business_ref = COALESCE($5, business_ref), completed_at = CASE WHEN $2 = 'success' THEN $6 ELSE completed_at END, updated_at = $6, row_version = row_version + 1 WHERE id = $1",
+    )
+    .bind(execution_id)
+    .bind(outcome.next_state)
+    .bind(outcome.attempts)
+    .bind(outcome.last_error)
+    .bind(outcome.business_ref)
+    .bind(ctx.now)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let action_code = match outcome.next_state {
+        "success" => "wf_execution.sm1014-1-a03",
+        "failed" => "wf_execution.sm1014-1-a05",
+        _ => "wf_execution.sm1014-1-a07",
+    };
+    audit(
+        tx,
+        ctx,
+        action_code,
+        "wf_execution",
+        Some(execution_id),
+        Some(json!({"state": outcome.state_before, "attempts": outcome.attempts})),
+        Some(json!({"state": outcome.next_state, "last_error": outcome.last_error, "business_ref": outcome.business_ref})),
+    )
+    .await?;
+    Ok(())
+}
+
 /// 执行并核实一条 wf_execution：统一消费审批 + 更新原单（支持合同版本/变更与工单商务确认）。
+/// 明确失败落 failed；结果无法判定（如重试时原单已处于目标态但归属不明、命令未注册处理器）落 unknown 待 012 核实。
 pub async fn run_execution(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
@@ -1243,6 +1481,13 @@ pub async fn run_execution(
     };
     if state == "success" {
         return Ok("success");
+    }
+    if state == "unknown" {
+        // 未知结果只能通过 012 核实，禁止执行器自动重跑
+        return Ok("unknown");
+    }
+    if state == "failed" {
+        return Ok("failed");
     }
     let inst: Option<ExecutionInstRow> = sqlx::query_as(
         "SELECT resource, object_id, source_version, action, form_snapshot, state, applicant_id, consumed_at, number, decided_at FROM wf_instance WHERE id = $1 FOR UPDATE",
@@ -1272,38 +1517,49 @@ pub async fn run_execution(
     let spec = hope_iam::binding::spec_for(&resource, &action)
         .ok_or_else(|| err(422, "10_006_ACTION_NOT_REGISTERED", "审批绑定不在白名单"))?;
     let Some(command) = spec.wf_execution_command else {
-        return Ok(if state == "success" {
-            "success"
-        } else if state == "failed" {
-            "failed"
-        } else {
-            "pending"
-        });
+        return Ok("pending");
+    };
+    let next_attempts = if state == "running" {
+        attempts
+    } else {
+        attempts + 1
     };
     // 原单版本与快照校验
     if let Some(cur) = business_row_version(tx, spec.binding_resource, object_id).await?
         && cur != source_version
     {
-        sqlx::query("UPDATE wf_execution SET state = 'failed', attempts = attempts + 1, last_error = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-            .bind(execution_id)
-            .bind("SOURCE_STALE: 原单版本已变化")
-            .bind(ctx.now)
-            .execute(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
+        set_execution_outcome(
+            tx,
+            ctx,
+            execution_id,
+            ExecOutcome {
+                state_before: &state,
+                next_state: "failed",
+                attempts: next_attempts,
+                last_error: Some("SOURCE_STALE: 原单版本已变化"),
+                business_ref: None,
+            },
+        )
+        .await?;
         return Ok("failed");
     }
     if !spec.required_snapshot_fields.is_empty() {
         let Some(current) =
             hope_iam::binding::snapshot_for(tx, spec.binding_resource, object_id).await?
         else {
-            sqlx::query("UPDATE wf_execution SET state = 'failed', attempts = attempts + 1, last_error = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                .bind(execution_id)
-                .bind("SNAPSHOT_MISSING: 原单不存在")
-                .bind(ctx.now)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
+            set_execution_outcome(
+                tx,
+                ctx,
+                execution_id,
+                ExecOutcome {
+                    state_before: &state,
+                    next_state: "failed",
+                    attempts: next_attempts,
+                    last_error: Some("SNAPSHOT_MISSING: 原单不存在"),
+                    business_ref: None,
+                },
+            )
+            .await?;
             return Ok("failed");
         };
         if let Err(msg) = hope_iam::binding::compare_snapshot_fields(
@@ -1311,97 +1567,185 @@ pub async fn run_execution(
             &current,
             spec.required_snapshot_fields,
         ) {
-            sqlx::query("UPDATE wf_execution SET state = 'failed', attempts = attempts + 1, last_error = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                .bind(execution_id)
-                .bind(format!("SNAPSHOT_MISMATCH: {msg}"))
-                .bind(ctx.now)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
+            let err_text = format!("SNAPSHOT_MISMATCH: {msg}");
+            set_execution_outcome(
+                tx,
+                ctx,
+                execution_id,
+                ExecOutcome {
+                    state_before: &state,
+                    next_state: "failed",
+                    attempts: next_attempts,
+                    last_error: Some(&err_text),
+                    business_ref: None,
+                },
+            )
+            .await?;
             return Ok("failed");
         }
     }
     let mut business_ref: Option<String> = None;
-    let result = match command {
+    let result: Result<(), ExecFailure> = match command {
         "contract.version.approve" => {
             let rv = business_row_version(tx, "ct_version", object_id).await?;
             if rv != Some(source_version) {
-                Err(("SOURCE_STALE", "合同版本版本已变化"))
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "合同版本版本已变化".into(),
+                ))
             } else {
-                let cur_state: Option<String> =
-                    sqlx::query_scalar("SELECT state FROM ct_version WHERE id = $1 FOR UPDATE")
-                        .bind(object_id)
-                        .fetch_optional(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                if cur_state.as_deref() != Some("review") {
-                    Err(("SOURCE_STALE", "合同版本不在待审状态"))
-                } else {
-                    sqlx::query("UPDATE ct_version SET state = 'locked', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                        .bind(object_id)
-                        .bind(instance_id)
-                        .bind(ctx.now)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                    business_ref = Some(format!("ct_version:{object_id}"));
-                    Ok(())
+                let cur: Option<(String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT state, approval_id FROM ct_version WHERE id = $1 FOR UPDATE",
+                )
+                .bind(object_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                match cur {
+                    None => Err(ExecFailure::Failed("SOURCE_STALE", "合同版本不存在".into())),
+                    Some((st, aid)) if st == "locked" => {
+                        if aid == Some(instance_id) {
+                            business_ref = Some(format!("ct_version:{object_id}"));
+                            Ok(())
+                        } else if state == "running" {
+                            Err(ExecFailure::Unknown(
+                                "AMBIGUOUS_RESULT",
+                                "合同版本已锁定但审批归属不明，须人工核实".into(),
+                            ))
+                        } else {
+                            Err(ExecFailure::Failed(
+                                "SOURCE_STALE",
+                                "合同版本不在待审状态".into(),
+                            ))
+                        }
+                    }
+                    Some((st, _)) if st != "review" => Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "合同版本不在待审状态".into(),
+                    )),
+                    Some(_) => {
+                        sqlx::query("UPDATE ct_version SET state = 'locked', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
+                            .bind(object_id)
+                            .bind(instance_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        business_ref = Some(format!("ct_version:{object_id}"));
+                        Ok(())
+                    }
                 }
             }
         }
         "contract.change.approve" => {
             let rv = business_row_version(tx, "ct_change", object_id).await?;
             if rv != Some(source_version) {
-                Err(("SOURCE_STALE", "合同变更版本已变化"))
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "合同变更版本已变化".into(),
+                ))
             } else {
-                let cur_status: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM ct_change WHERE id = $1 FOR UPDATE")
-                        .bind(object_id)
-                        .fetch_optional(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                if cur_status.as_deref() != Some("review") {
-                    Err(("SOURCE_STALE", "合同变更不在待审状态"))
-                } else {
-                    sqlx::query("UPDATE ct_change SET status = 'signing', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                        .bind(object_id)
-                        .bind(instance_id)
-                        .bind(ctx.now)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                    business_ref = Some(format!("ct_change:{object_id}"));
-                    Ok(())
+                let cur: Option<(String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT status, approval_id FROM ct_change WHERE id = $1 FOR UPDATE",
+                )
+                .bind(object_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                match cur {
+                    None => Err(ExecFailure::Failed("SOURCE_STALE", "合同变更不存在".into())),
+                    Some((st, aid)) if st == "signing" => {
+                        if aid == Some(instance_id) {
+                            business_ref = Some(format!("ct_change:{object_id}"));
+                            Ok(())
+                        } else if state == "running" {
+                            Err(ExecFailure::Unknown(
+                                "AMBIGUOUS_RESULT",
+                                "合同变更已签署但审批归属不明，须人工核实".into(),
+                            ))
+                        } else {
+                            Err(ExecFailure::Failed(
+                                "SOURCE_STALE",
+                                "合同变更不在待审状态".into(),
+                            ))
+                        }
+                    }
+                    Some((st, _)) if st != "review" => Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "合同变更不在待审状态".into(),
+                    )),
+                    Some(_) => {
+                        sqlx::query("UPDATE ct_change SET status = 'signing', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
+                            .bind(object_id)
+                            .bind(instance_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        business_ref = Some(format!("ct_change:{object_id}"));
+                        Ok(())
+                    }
                 }
             }
         }
         "ticket.charge.approve" => {
             let rv = business_row_version(tx, "svc_charge", object_id).await?;
             if rv != Some(source_version) {
-                Err(("SOURCE_STALE", "工单商务确认版本已变化"))
+                Err(ExecFailure::Failed(
+                    "SOURCE_STALE",
+                    "工单商务确认版本已变化".into(),
+                ))
             } else {
-                let cur_status: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM svc_charge WHERE id = $1 FOR UPDATE")
-                        .bind(object_id)
-                        .fetch_optional(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                if cur_status.as_deref() != Some("pending") {
-                    Err(("SOURCE_STALE", "工单商务确认不在待审批状态"))
-                } else {
-                    sqlx::query("UPDATE svc_charge SET status = 'offered', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                        .bind(object_id)
-                        .bind(instance_id)
-                        .bind(ctx.now)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(ApiError::internal)?;
-                    business_ref = Some(format!("svc_charge:{object_id}"));
-                    Ok(())
+                let cur: Option<(String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT status, approval_id FROM svc_charge WHERE id = $1 FOR UPDATE",
+                )
+                .bind(object_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(ApiError::internal)?;
+                match cur {
+                    None => Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "工单商务确认不存在".into(),
+                    )),
+                    Some((st, aid)) if st == "offered" => {
+                        if aid == Some(instance_id) {
+                            business_ref = Some(format!("svc_charge:{object_id}"));
+                            Ok(())
+                        } else if state == "running" {
+                            Err(ExecFailure::Unknown(
+                                "AMBIGUOUS_RESULT",
+                                "工单商务确认已报价但审批归属不明，须人工核实".into(),
+                            ))
+                        } else {
+                            Err(ExecFailure::Failed(
+                                "SOURCE_STALE",
+                                "工单商务确认不在待审批状态".into(),
+                            ))
+                        }
+                    }
+                    Some((st, _)) if st != "pending" => Err(ExecFailure::Failed(
+                        "SOURCE_STALE",
+                        "工单商务确认不在待审批状态".into(),
+                    )),
+                    Some(_) => {
+                        sqlx::query("UPDATE svc_charge SET status = 'offered', approval_id = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
+                            .bind(object_id)
+                            .bind(instance_id)
+                            .bind(ctx.now)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        business_ref = Some(format!("svc_charge:{object_id}"));
+                        Ok(())
+                    }
                 }
             }
         }
-        _ => Ok(()),
+        _ => Err(ExecFailure::Unknown(
+            "EXECUTOR_NOT_REGISTERED",
+            format!("执行命令 {command} 未注册处理器，结果未知"),
+        )),
     };
     match result {
         Ok(()) => {
@@ -1416,34 +1760,54 @@ pub async fn run_execution(
                 .await?;
             }
             let _ = number;
-            sqlx::query("UPDATE wf_execution SET state = 'success', attempts = attempts + 1, business_ref = $2, completed_at = $3, last_error = NULL, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                .bind(execution_id)
-                .bind(business_ref.clone())
-                .bind(ctx.now)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
-            audit(
+            set_execution_outcome(
                 tx,
                 ctx,
-                "wf_execution.sm1014-1-a03",
-                "wf_execution",
-                Some(execution_id),
-                Some(json!({"state": state, "attempts": attempts})),
-                Some(json!({"state": "success", "business_ref": business_ref.clone(), "command": command})),
+                execution_id,
+                ExecOutcome {
+                    state_before: &state,
+                    next_state: "success",
+                    attempts: next_attempts,
+                    last_error: None,
+                    business_ref: business_ref.as_deref(),
+                },
             )
             .await?;
             Ok("success")
         }
-        Err((code, msg)) => {
-            sqlx::query("UPDATE wf_execution SET state = 'failed', attempts = attempts + 1, last_error = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1")
-                .bind(execution_id)
-                .bind(format!("{code}: {msg}"))
-                .bind(ctx.now)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
+        Err(ExecFailure::Failed(code, msg)) => {
+            let err_text = format!("{code}: {msg}");
+            set_execution_outcome(
+                tx,
+                ctx,
+                execution_id,
+                ExecOutcome {
+                    state_before: &state,
+                    next_state: "failed",
+                    attempts: next_attempts,
+                    last_error: Some(&err_text),
+                    business_ref: None,
+                },
+            )
+            .await?;
             Ok("failed")
+        }
+        Err(ExecFailure::Unknown(code, msg)) => {
+            let err_text = format!("{code}: {msg}");
+            set_execution_outcome(
+                tx,
+                ctx,
+                execution_id,
+                ExecOutcome {
+                    state_before: &state,
+                    next_state: "unknown",
+                    attempts: next_attempts,
+                    last_error: Some(&err_text),
+                    business_ref: None,
+                },
+            )
+            .await?;
+            Ok("unknown")
         }
     }
 }
@@ -1622,6 +1986,7 @@ pub async fn decide(
     ctx: &WriteCtx<'_>,
     task_id: Uuid,
     req: &DecideReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let task: Option<(Uuid, Uuid, Uuid, Option<Uuid>, String, i64)> = sqlx::query_as(
         "SELECT step_id, principal_id, assignee_id, delegation_id, state, row_version FROM wf_task WHERE id = $1 FOR UPDATE",
@@ -1630,7 +1995,8 @@ pub async fn decide(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let Some((step_id, _principal_id, assignee_id, delegation_id, task_state, _rv)) = task else {
+    let Some((step_id, _principal_id, assignee_id, delegation_id, task_state, task_rv)) = task
+    else {
         return Err(ApiError::not_found());
     };
     if task_state != "pending" {
@@ -1643,6 +2009,7 @@ pub async fn decide(
     if me_emp != assignee_id {
         return Err(ApiError::forbidden("非当前任务办理人"));
     }
+    require_version(expected, task_rv)?;
     let step: Option<(Uuid, i32, Uuid)> = sqlx::query_as(
         "SELECT instance_id, round_no, node_id FROM wf_step WHERE id = $1 FOR UPDATE",
     )
@@ -1733,13 +2100,19 @@ pub async fn decide(
     if opinion.chars().count() > 1000 {
         return Err(ApiError::invalid_field("opinion", "意见不超过 1000 字"));
     }
-    // 标记任务完成
-    sqlx::query("UPDATE wf_task SET state = 'done', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1")
-        .bind(task_id)
-        .bind(ctx.now)
-        .execute(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
+    // 标记任务完成（条件更新原版本，防并发覆盖）
+    let updated_task = sqlx::query(
+        "UPDATE wf_task SET state = 'done', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3",
+    )
+    .bind(task_id)
+    .bind(ctx.now)
+    .bind(expected)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if updated_task.rows_affected() == 0 {
+        return Err(stale_version(task_rv));
+    }
     // 记录审批轨迹
     let action_code = match decision {
         "approve" => "sm1006-1-a06",
@@ -1890,6 +2263,72 @@ pub async fn decide(
                     json!({"instance_id": instance_id, "state": "processing", "execution_ids": execution_ids}),
                 );
             }
+            if vote_mode == "sequential" {
+                // 串签：前序候选人同意后仅激活下一位候选人，队列耗尽才推进节点
+                let branches: Option<Value> =
+                    sqlx::query_scalar("SELECT required_branches FROM wf_step WHERE id = $1")
+                        .bind(step_id)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                if let Some(obj) = branches.as_ref().and_then(Value::as_object) {
+                    let queue = obj
+                        .get("queue")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let start_next = obj.get("next").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let mut next_idx = start_next;
+                    while next_idx < queue.len() {
+                        let assignee = queue[next_idx]
+                            .get("assignee")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok());
+                        let delegation_id = queue[next_idx]
+                            .get("delegation_id")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok());
+                        next_idx += 1;
+                        let Some(assignee) = assignee else { continue };
+                        if !employee_active(tx, assignee).await? {
+                            continue;
+                        }
+                        insert_task_for_candidate(
+                            tx,
+                            ctx,
+                            instance_id,
+                            step_id,
+                            &node,
+                            assignee,
+                            delegation_id,
+                        )
+                        .await?;
+                        sqlx::query(
+                            "UPDATE wf_step SET required_branches = jsonb_set(COALESCE(required_branches, '{}'::jsonb), '{next}', to_jsonb($2::int)), updated_at = $3 WHERE id = $1",
+                        )
+                        .bind(step_id)
+                        .bind(next_idx as i32)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                        return Ok(
+                            json!({"instance_id": instance_id, "state": "processing", "execution_ids": execution_ids}),
+                        );
+                    }
+                    if next_idx > start_next {
+                        sqlx::query(
+                            "UPDATE wf_step SET required_branches = jsonb_set(COALESCE(required_branches, '{}'::jsonb), '{next}', to_jsonb($2::int)), updated_at = $3 WHERE id = $1",
+                        )
+                        .bind(step_id)
+                        .bind(next_idx as i32)
+                        .bind(ctx.now)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    }
+                }
+            }
             sqlx::query("UPDATE wf_step SET state = 'approved', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1")
                 .bind(step_id)
                 .bind(ctx.now)
@@ -1954,6 +2393,7 @@ pub async fn route_task(
     ctx: &WriteCtx<'_>,
     task_id: Uuid,
     req: &RouteReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 300)?;
     if !matches!(req.mode.as_str(), "transfer" | "add_sign") {
@@ -1970,7 +2410,7 @@ pub async fn route_task(
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
-    let Some((step_id, principal_id, assignee_id, _delegation_id, state, _rv)) = task else {
+    let Some((step_id, principal_id, assignee_id, _delegation_id, state, task_rv)) = task else {
         return Err(ApiError::not_found());
     };
     if state != "pending" {
@@ -1983,6 +2423,7 @@ pub async fn route_task(
     if me_emp != assignee_id {
         return Err(ApiError::forbidden("非当前任务办理人"));
     }
+    require_version(expected, task_rv)?;
     if !employee_active(tx, req.employee_id).await? {
         return Err(err(422, "10_008_ROUTE_INVALID", "目标人员不可承接"));
     }
@@ -2012,12 +2453,18 @@ pub async fn route_task(
         ));
     }
     let new_task_id: Uuid = if req.mode == "transfer" {
-        sqlx::query("UPDATE wf_task SET state = 'transferred', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1")
-            .bind(task_id)
-            .bind(ctx.now)
-            .execute(&mut **tx)
-            .await
-            .map_err(ApiError::internal)?;
+        let moved = sqlx::query(
+            "UPDATE wf_task SET state = 'transferred', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3",
+        )
+        .bind(task_id)
+        .bind(ctx.now)
+        .bind(expected)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if moved.rows_affected() == 0 {
+            return Err(stale_version(task_rv));
+        }
         sqlx::query_scalar(
             "INSERT INTO wf_task (step_id, principal_id, assignee_id, prior_id, kind, selection, state, assigned_at, created_at, updated_at) VALUES ($1,$2,$3,$4,'vote','{}'::jsonb,'pending',$5,$5,$5) RETURNING id",
         )
@@ -2149,6 +2596,7 @@ pub async fn revoke_delegation(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &ReasonReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 500)?;
     let row: Option<DelegationRecordRow> = sqlx::query_as(
@@ -2185,16 +2633,20 @@ pub async fn revoke_delegation(
     } else {
         "sm1008-1-a04"
     };
+    require_version(expected, rv)?;
     let new_rv = rv + 1;
-    sqlx::query(
-        "UPDATE wf_delegation SET revoked_at = $2, updated_at = $2, row_version = $3 WHERE id = $1",
+    let updated = sqlx::query(
+        "UPDATE wf_delegation SET revoked_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3",
     )
     .bind(id)
     .bind(ctx.now)
-    .bind(new_rv)
+    .bind(expected)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     let history_id = audit(
         tx,
         ctx,
@@ -2216,6 +2668,7 @@ pub async fn withdraw(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &ReasonReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 300)?;
     let row: Option<(Uuid, String, i64)> = sqlx::query_as(
@@ -2237,6 +2690,7 @@ pub async fn withdraw(
         "paused" => "sm1006-1-a10",
         _ => return Err(err(409, "10_010_DECISION_FINAL", "审批已终结，不可撤回")),
     };
+    require_version(expected, rv)?;
     let released: i64 = sqlx::query_scalar(
         "WITH inv AS (UPDATE wf_task SET state = 'invalid', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE state = 'pending' AND step_id IN (SELECT id FROM wf_step WHERE instance_id = $1 AND state IN ('pending','processing')) RETURNING 1) SELECT COUNT(*) FROM inv",
     )
@@ -2258,13 +2712,16 @@ pub async fn withdraw(
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-    sqlx::query("UPDATE wf_instance SET state = 'withdrawn', ended_at = $2, updated_at = $2, row_version = $3 WHERE id = $1")
+    let withdrawn = sqlx::query("UPDATE wf_instance SET state = 'withdrawn', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3")
         .bind(id)
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    if withdrawn.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     sqlx::query("UPDATE desk_todo SET status = 'done', updated_at = $2 WHERE object_type = 'wf_instance' AND object_id = $1 AND status = 'open'")
         .bind(id)
         .bind(ctx.now)
@@ -2305,6 +2762,7 @@ pub async fn supplement(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &SupplementReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let row: Option<SupplementRow> = sqlx::query_as(
         "SELECT applicant_id, state, version_id, resource, object_id, source_version, action, form_snapshot, row_version FROM wf_instance WHERE id = $1 FOR UPDATE",
@@ -2333,6 +2791,7 @@ pub async fn supplement(
     if state != "return" {
         return Err(err(422, "10_011_STATE", "仅退补状态可提交补正"));
     }
+    require_version(expected, rv)?;
     let spec = hope_iam::binding::spec_for(&resource, &action)
         .ok_or_else(|| err(422, "10_006_ACTION_NOT_REGISTERED", "审批绑定不在白名单"))?;
     // 关键字段变化须重新申请（金额/主体/账户/权益等）
@@ -2389,13 +2848,16 @@ pub async fn supplement(
         .fetch_optional(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-    sqlx::query("UPDATE wf_instance SET state = 'processing', updated_at = $2, row_version = $3 WHERE id = $1")
+    let resumed = sqlx::query("UPDATE wf_instance SET state = 'processing', updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3")
         .bind(id)
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    if resumed.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     let applicant_emp = employee_of_account(tx, applicant_id).await?;
     if let Some(node_id) = last_node {
         let dispatched = dispatch_node(tx, ctx, id, node_id, round_no, applicant_emp).await?;
@@ -2448,6 +2910,7 @@ pub async fn resume_instance(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
+    expected: i64,
 ) -> AppResult<Value> {
     let row: Option<(String, i64)> =
         sqlx::query_as("SELECT state, row_version FROM wf_instance WHERE id = $1 FOR UPDATE")
@@ -2461,6 +2924,7 @@ pub async fn resume_instance(
     if state != "paused" {
         return Err(err(422, "10_020_STATE", "仅挂起状态可恢复"));
     }
+    require_version(expected, rv)?;
     let applicant_id: Uuid =
         sqlx::query_scalar("SELECT applicant_id FROM wf_instance WHERE id = $1")
             .bind(id)
@@ -2474,13 +2938,16 @@ pub async fn resume_instance(
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-    sqlx::query("UPDATE wf_instance SET state = 'processing', updated_at = $2, row_version = $3 WHERE id = $1")
+    let resumed = sqlx::query("UPDATE wf_instance SET state = 'processing', updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3")
         .bind(id)
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    if resumed.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     let round_no: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(round_no), 0) + 1 FROM wf_step WHERE instance_id = $1",
     )
@@ -2550,6 +3017,7 @@ pub async fn terminate_instance(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &ReasonReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 500)?;
     let row: Option<(String, i64)> =
@@ -2567,6 +3035,7 @@ pub async fn terminate_instance(
         "paused" => "sm1006-1-a13",
         _ => return Err(err(422, "10_021_STATE", "当前状态不可终止")),
     };
+    require_version(expected, rv)?;
     sqlx::query("UPDATE wf_task SET state = 'invalid', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE state = 'pending' AND step_id IN (SELECT id FROM wf_step WHERE instance_id = $1 AND state IN ('pending','processing'))")
         .bind(id)
         .bind(ctx.now)
@@ -2586,13 +3055,16 @@ pub async fn terminate_instance(
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-    sqlx::query("UPDATE wf_instance SET state = 'terminated', ended_at = $2, updated_at = $2, row_version = $3 WHERE id = $1")
+    let terminated = sqlx::query("UPDATE wf_instance SET state = 'terminated', ended_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3")
         .bind(id)
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    if terminated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     sqlx::query("UPDATE desk_todo SET status = 'done', updated_at = $2 WHERE object_type = 'wf_instance' AND object_id = $1 AND status = 'open'")
         .bind(id)
         .bind(ctx.now)
@@ -2633,6 +3105,7 @@ pub async fn template_action(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action: &str,
+    expected: i64,
 ) -> AppResult<Value> {
     let act = action.to_ascii_lowercase();
     let row: Option<(bool, i64)> =
@@ -2655,17 +3128,21 @@ pub async fn template_action(
             "当前状态无适用边",
         )
     })?;
+    require_version(expected, rv)?;
     let next_active = edge.to == "true";
-    sqlx::query(
-        "UPDATE wf_template SET active = $2, updated_at = $3, row_version = $4 WHERE id = $1",
+    let updated = sqlx::query(
+        "UPDATE wf_template SET active = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND row_version = $4",
     )
     .bind(id)
     .bind(next_active)
     .bind(ctx.now)
-    .bind(rv + 1)
+    .bind(expected)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     let history_id = audit(
         tx,
         ctx,
@@ -2682,11 +3159,14 @@ pub async fn template_action(
 }
 
 /// API-10-017/018/019 版本流转（SM1002-1 A02/A03/A04/A05）
+/// 018 同源互斥：API 固定尾码 a03 按锁定行状态路由 A03（published→disabled）或 A04（paused→disabled）；
+/// a04 作为兼容别名映射至同一权限点 api.10.018。
 pub async fn version_action(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
     action: &str,
+    expected: i64,
 ) -> AppResult<Value> {
     let act = action.to_ascii_lowercase();
     let row: Option<(String, i64)> =
@@ -2698,21 +3178,41 @@ pub async fn version_action(
     let Some((state, rv)) = row else {
         return Err(ApiError::not_found());
     };
-    let edge = defs::edge(defs::SM1002_EDGES, &state, &act)
-        .ok_or_else(|| err(422, "10_018_STATE", "当前状态无适用边"))?;
-    if edge.code == "sm1002-1-a01" {
-        return Err(err(422, "10_018_STATE", "发布须走发布接口"));
+    let state_code = if act == "sm1002-1-a02" {
+        "10_017_STATE"
+    } else if act == "sm1002-1-a05" {
+        "10_019_STATE"
+    } else {
+        "10_018_STATE"
+    };
+    let edge = match act.as_str() {
+        "sm1002-1-a02" => defs::edge(defs::SM1002_EDGES, &state, "sm1002-1-a02"),
+        "sm1002-1-a05" => defs::edge(defs::SM1002_EDGES, &state, "sm1002-1-a05"),
+        "sm1002-1-a03" | "sm1002-1-a04" => match state.as_str() {
+            "published" => defs::edge(defs::SM1002_EDGES, "published", "sm1002-1-a03"),
+            "paused" => defs::edge(defs::SM1002_EDGES, "paused", "sm1002-1-a04"),
+            _ => None,
+        },
+        _ => None,
     }
-    sqlx::query(
-        "UPDATE wf_version SET state = $2, updated_at = $3, row_version = $4 WHERE id = $1",
+    .ok_or_else(|| err(422, state_code, "当前状态无适用边"))?;
+    if edge.code == "sm1002-1-a01" {
+        return Err(err(422, state_code, "发布须走发布接口"));
+    }
+    require_version(expected, rv)?;
+    let updated = sqlx::query(
+        "UPDATE wf_version SET state = $2, updated_at = $3, row_version = row_version + 1 WHERE id = $1 AND row_version = $4",
     )
     .bind(id)
     .bind(edge.to)
     .bind(ctx.now)
-    .bind(rv + 1)
+    .bind(expected)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     if edge.code == "sm1002-1-a02" {
         // 紧急暂停：逐单挂起受影响实例
         let inst_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -2735,11 +3235,11 @@ pub async fn version_action(
     let history_id = audit(
         tx,
         ctx,
-        &format!("wf_version.{act}"),
+        &format!("wf_version.{}", edge.code),
         "wf_version",
         Some(id),
         Some(json!({"state": state})),
-        Some(json!({"state": edge.to})),
+        Some(json!({"state": edge.to, "requested_action": act})),
     )
     .await?;
     Ok(
@@ -2747,12 +3247,13 @@ pub async fn version_action(
     )
 }
 
-/// API-10-050 催办
+/// API-10-050 催办（同一实例当前节点轮次 30 分钟冷却）
 pub async fn remind(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &RemindReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let row: Option<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT applicant_id, state, row_version FROM wf_instance WHERE id = $1 FOR UPDATE",
@@ -2781,6 +3282,7 @@ pub async fn remind(
     if !matches!(state.as_str(), "processing" | "paused" | "return") {
         return Err(err(422, "10_050_STATE", "实例已终结，无需催办"));
     }
+    require_version(expected, rv)?;
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM wf_task t JOIN wf_step s ON s.id = t.step_id WHERE s.instance_id = $1 AND t.state = 'pending'",
     )
@@ -2788,6 +3290,35 @@ pub async fn remind(
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
+    if pending == 0 {
+        return Err(err(409, "10_050_NO_PENDING", "当前没有待办可催办"));
+    }
+    let current_step: Option<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, round_no FROM wf_step WHERE instance_id = $1 AND state IN ('pending','processing') ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let step_id = current_step.as_ref().map(|s| s.0);
+    let round_no = current_step.as_ref().map(|s| s.1);
+    let last_remind: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT happened_at FROM wf_action WHERE instance_id = $1 AND action = 'remind' AND ($2::uuid IS NULL OR changed_fields->>'step_id' = $2::text) ORDER BY happened_at DESC, id DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(step_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let cooldown = chrono::Duration::minutes(30);
+    let retry_at = last_remind.map(|t| t + cooldown);
+    if let Some(retry_at) = retry_at
+        && retry_at > ctx.now
+    {
+        let secs = (retry_at - ctx.now).num_seconds().max(1);
+        return Err(err(429, "10_050_REMIND_LIMIT", "催办冷却中，请稍后再试")
+            .with_details(json!({"retry_after_secs": secs, "retry_at": retry_at})));
+    }
     let action_id = insert_action(
         tx,
         ctx,
@@ -2798,9 +3329,10 @@ pub async fn remind(
         },
         "remind",
         req.message.as_deref(),
-        json!({"reminded": pending}),
+        json!({"reminded": pending, "step_id": step_id, "round_no": round_no}),
     )
     .await?;
+    let next_retry_at = ctx.now + cooldown;
     let history_id = audit(
         tx,
         ctx,
@@ -2808,20 +3340,113 @@ pub async fn remind(
         "wf_instance",
         Some(id),
         None,
-        Some(json!({"reminded": pending, "action_id": action_id})),
+        Some(json!({"reminded": pending, "action_id": action_id, "retry_at": next_retry_at})),
     )
     .await?;
-    Ok(
-        json!({"id": id, "instance_id": id, "reminded": pending, "row_version": rv, "history_id": history_id, "action_id": action_id}),
-    )
+    Ok(json!({
+        "id": id,
+        "instance_id": id,
+        "reminded": pending,
+        "row_version": rv,
+        "accepted_at": ctx.now,
+        "retry_at": next_retry_at,
+        "history_id": history_id,
+        "action_id": action_id
+    }))
 }
 
-/// API-10-012 核实执行项（SM1014-1 A03/A04/A06）
+enum VerifyOutcome {
+    Applied(String),
+    NotApplied,
+    Conflict(String),
+}
+
+/// 按资源类型注册真实结果核实器：读取原单当前业务结果并与审批实例归属比对。
+async fn verify_business_result(
+    tx: &mut Transaction<'_, Postgres>,
+    verifier_spec: &str,
+    resource: &str,
+    object_id: Uuid,
+    instance_id: Uuid,
+) -> AppResult<VerifyOutcome> {
+    let expected_resource = match verifier_spec {
+        "contract_version_verifier" => "ct_version",
+        "contract_change_verifier" => "ct_change",
+        "ticket_charge_verifier" => "svc_charge",
+        _ => return Err(err(422, "10_012_GUARD", "未注册的执行结果核实器")),
+    };
+    if resource != expected_resource {
+        return Err(err(422, "10_012_GUARD", "核实器与审批资源类型不匹配"));
+    }
+    match verifier_spec {
+        "contract_version_verifier" => {
+            let row: Option<(String, Option<Uuid>)> =
+                sqlx::query_as("SELECT state, approval_id FROM ct_version WHERE id = $1")
+                    .bind(object_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            Ok(match row {
+                None => VerifyOutcome::Conflict("原单合同版本不存在".into()),
+                Some((st, aid)) if st == "locked" => {
+                    if aid == Some(instance_id) {
+                        VerifyOutcome::Applied(format!("ct_version:{object_id}"))
+                    } else {
+                        VerifyOutcome::Conflict("原单已由其他审批锁定".into())
+                    }
+                }
+                Some(_) => VerifyOutcome::NotApplied,
+            })
+        }
+        "contract_change_verifier" => {
+            let row: Option<(String, Option<Uuid>)> =
+                sqlx::query_as("SELECT status, approval_id FROM ct_change WHERE id = $1")
+                    .bind(object_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            Ok(match row {
+                None => VerifyOutcome::Conflict("原单合同变更不存在".into()),
+                Some((st, aid)) if st == "signing" => {
+                    if aid == Some(instance_id) {
+                        VerifyOutcome::Applied(format!("ct_change:{object_id}"))
+                    } else {
+                        VerifyOutcome::Conflict("原单变更已由其他审批办理".into())
+                    }
+                }
+                Some(_) => VerifyOutcome::NotApplied,
+            })
+        }
+        "ticket_charge_verifier" => {
+            let row: Option<(String, Option<Uuid>)> =
+                sqlx::query_as("SELECT status, approval_id FROM svc_charge WHERE id = $1")
+                    .bind(object_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            Ok(match row {
+                None => VerifyOutcome::Conflict("原单工单商务确认不存在".into()),
+                Some((st, aid)) if st == "offered" => {
+                    if aid == Some(instance_id) {
+                        VerifyOutcome::Applied(format!("svc_charge:{object_id}"))
+                    } else {
+                        VerifyOutcome::Conflict("原单商务确认已由其他审批办理".into())
+                    }
+                }
+                Some(_) => VerifyOutcome::NotApplied,
+            })
+        }
+        _ => Err(err(422, "10_012_GUARD", "未注册的执行结果核实器")),
+    }
+}
+
+/// API-10-012 核实执行项（仅 state=unknown；SM1014-1 A04 unknown->success / A06 unknown->failed）
 pub async fn verify_execution(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &VerifyReq,
+    expected: i64,
 ) -> AppResult<Value> {
     let row: Option<(Uuid, String, i64, Option<String>)> = sqlx::query_as(
         "SELECT instance_id, state, row_version, business_ref FROM wf_execution WHERE id = $1 FOR UPDATE",
@@ -2833,60 +3458,121 @@ pub async fn verify_execution(
     let Some((instance_id, state, rv, existing_ref)) = row else {
         return Err(ApiError::not_found());
     };
-    let (resource, action): (String, String) =
-        sqlx::query_as("SELECT resource, action FROM wf_instance WHERE id = $1")
+    if state != "unknown" {
+        return Err(err(
+            422,
+            "10_012_STATE",
+            "仅结果未知（unknown）的执行项可核实",
+        ));
+    }
+    require_version(expected, rv)?;
+    let inst: Option<(String, String, Uuid, String)> =
+        sqlx::query_as("SELECT resource, action, object_id, state FROM wf_instance WHERE id = $1")
             .bind(instance_id)
-            .fetch_one(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
+    let Some((resource, action, object_id, inst_state)) = inst else {
+        return Err(ApiError::not_found());
+    };
+    if inst_state != "approved" {
+        return Err(err(422, "10_012_STATE", "审批实例未通过，不可核实执行项"));
+    }
     let spec = hope_iam::binding::spec_for(&resource, &action)
         .ok_or_else(|| err(422, "10_012_GUARD", "审批绑定不在白名单"))?;
-    if spec.verifier_spec.is_none() {
+    let Some(verifier_spec) = spec.verifier_spec else {
         return Err(err(
             422,
             "10_012_GUARD",
             "该执行命令未声明核实器，禁止人工直接置成功",
         ));
+    };
+    let provided_ref = match req.business_ref.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if s.chars().count() > 120 {
+                return Err(ApiError::invalid_field(
+                    "business_ref",
+                    "业务凭据不超过 120 字",
+                ));
+            }
+            Some(s.to_string())
+        }
+        _ => None,
+    };
+    // 校验凭据文件存在且状态 ready，避免不存在/失效凭据触发外键 500
+    let file_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM sys_file WHERE id = $1")
+            .bind(req.evidence_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    match file_status.as_deref() {
+        None => {
+            return Err(err(409, "10_012_PROOF_CONFLICT", "凭据文件不存在或无效"));
+        }
+        Some("ready") => {}
+        Some(_) => {
+            return Err(err(409, "10_012_PROOF_CONFLICT", "凭据文件状态不可用"));
+        }
     }
-    if let (Some(old), Some(new_ref)) = (&existing_ref, &req.business_ref)
+    if let (Some(old), Some(new_ref)) = (&existing_ref, &provided_ref)
         && !old.is_empty()
         && old != new_ref
     {
         return Err(err(409, "10_012_PROOF_CONFLICT", "凭据与实际办理结果冲突"));
     }
-    let next = match state.as_str() {
-        "running" => "success",
-        "unknown" => {
-            // 凭据缺失时视为未办 -> failed；有凭据证明已办 -> success
-            if req
-                .business_ref
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                "success"
-            } else {
-                "failed"
-            }
+    let outcome =
+        verify_business_result(tx, verifier_spec, &resource, object_id, instance_id).await?;
+    let (next, final_ref, code) = match outcome {
+        VerifyOutcome::Conflict(msg) => {
+            return Err(err(409, "10_012_PROOF_CONFLICT", &msg));
         }
-        "success" | "failed" => return Err(err(422, "10_012_STATE", "当前执行状态不可核实")),
-        _ => return Err(err(422, "10_012_STATE", "当前执行状态不可核实")),
+        VerifyOutcome::Applied(canonical) => {
+            if let Some(p) = &provided_ref
+                && p != &canonical
+            {
+                return Err(err(
+                    409,
+                    "10_012_PROOF_CONFLICT",
+                    "业务凭据与实际办理结果冲突",
+                ));
+            }
+            ("success", Some(canonical), "sm1014-1-a04")
+        }
+        VerifyOutcome::NotApplied => {
+            if provided_ref.is_some() {
+                return Err(err(
+                    409,
+                    "10_012_PROOF_CONFLICT",
+                    "业务凭据声称已办但原单尚未办理",
+                ));
+            }
+            ("failed", None, "sm1014-1-a06")
+        }
     };
-    let code = match (state.as_str(), next) {
-        ("unknown", "success") => "sm1014-1-a04",
-        ("unknown", "failed") => "sm1014-1-a06",
-        _ => "sm1014-1-a03",
-    };
-    sqlx::query("UPDATE wf_execution SET state = $2, evidence_id = $3, business_ref = COALESCE($4, business_ref), completed_at = CASE WHEN $2 = 'success' THEN $5 ELSE completed_at END, updated_at = $5, row_version = $6 WHERE id = $1")
+    let updated = sqlx::query("UPDATE wf_execution SET state = $2, evidence_id = $3, business_ref = COALESCE($4, business_ref), completed_at = CASE WHEN $2 = 'success' THEN $5 ELSE completed_at END, updated_at = $5, row_version = row_version + 1 WHERE id = $1 AND row_version = $6")
         .bind(id)
         .bind(next)
         .bind(req.evidence_id)
-        .bind(req.business_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(final_ref.as_deref())
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
-    let history_id = audit(tx, ctx, &format!("wf_execution.{code}"), "wf_execution", Some(id), Some(json!({"state": state})), Some(json!({"state": next, "evidence_id": req.evidence_id, "business_ref": req.business_ref}))).await?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
+    let history_id = audit(
+        tx,
+        ctx,
+        &format!("wf_execution.{code}"),
+        "wf_execution",
+        Some(id),
+        Some(json!({"state": state, "business_ref": existing_ref})),
+        Some(json!({"state": next, "evidence_id": req.evidence_id, "business_ref": final_ref})),
+    )
+    .await?;
     Ok(
         json!({"id": id, "execution_id": id, "state": next, "row_version": rv + 1, "action_code": code, "history_id": history_id}),
     )
@@ -2898,6 +3584,7 @@ pub async fn retry_execution(
     ctx: &WriteCtx<'_>,
     id: Uuid,
     req: &RetryReq,
+    expected: i64,
 ) -> AppResult<Value> {
     require_text("reason", &req.reason, 1, 300)?;
     let row: Option<(Uuid, String, i64)> = sqlx::query_as(
@@ -2916,6 +3603,7 @@ pub async fn retry_execution(
     if state != "failed" {
         return Err(err(422, "10_013_STATE", "仅明确失败项可重试"));
     }
+    require_version(expected, rv)?;
     let inst: Option<(String, Uuid, i64, String, String)> = sqlx::query_as(
         "SELECT resource, object_id, source_version, action, state FROM wf_instance WHERE id = $1",
     )
@@ -2934,26 +3622,37 @@ pub async fn retry_execution(
     {
         return Err(err(409, "10_013_SOURCE_STALE", "原授权版本已失效"));
     }
-    sqlx::query("UPDATE wf_execution SET state = 'running', attempts = attempts + 1, last_error = NULL, updated_at = $2, row_version = $3 WHERE id = $1")
-        .bind(id)
-        .bind(ctx.now)
-        .bind(rv + 1)
-        .execute(&mut **tx)
-        .await
-        .map_err(ApiError::internal)?;
+    let started = sqlx::query(
+        "UPDATE wf_execution SET state = 'running', attempts = attempts + 1, last_error = NULL, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3",
+    )
+    .bind(id)
+    .bind(ctx.now)
+    .bind(expected)
+    .execute(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    if started.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     audit(
         tx,
         ctx,
         "wf_execution.sm1014-1-a02",
         "wf_execution",
         Some(id),
-        Some(json!({"state": "failed"})),
+        Some(json!({"state": "failed", "row_version": rv})),
         Some(json!({"state": "running", "reason": req.reason.trim()})),
     )
     .await?;
-    let final_state = run_execution(tx, ctx, id).await?;
+    let _ = run_execution(tx, ctx, id).await?;
+    let (final_state, final_rv): (String, i64) =
+        sqlx::query_as("SELECT state, row_version FROM wf_execution WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
     Ok(
-        json!({"id": id, "execution_id": id, "state": final_state, "row_version": rv + 1, "action_code": "sm1014-1-a02"}),
+        json!({"id": id, "execution_id": id, "state": final_state, "row_version": final_rv, "action_code": "sm1014-1-a02"}),
     )
 }
 
@@ -2962,6 +3661,7 @@ pub async fn mark_cc_read(
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     id: Uuid,
+    expected: i64,
 ) -> AppResult<Value> {
     let row: Option<(Uuid, Option<DateTime<Utc>>, i64)> = sqlx::query_as(
         "SELECT recipient_id, read_at, row_version FROM wf_cc WHERE id = $1 FOR UPDATE",
@@ -2976,6 +3676,7 @@ pub async fn mark_cc_read(
     if recipient_id != ctx.principal.account_id {
         return Err(err(404, "10_055_HIDDEN", "抄送不存在或无权查看"));
     }
+    require_version(expected, rv)?;
     if read_at.is_some() {
         // 幂等：不覆盖首次 read_at
         let history_id = audit(
@@ -2992,13 +3693,16 @@ pub async fn mark_cc_read(
             json!({"id": id, "read_at": read_at, "read_state": "read", "row_version": rv, "history_id": history_id}),
         );
     }
-    sqlx::query("UPDATE wf_cc SET read_at = $2, updated_at = $2, row_version = $3 WHERE id = $1")
+    let updated = sqlx::query("UPDATE wf_cc SET read_at = $2, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND row_version = $3")
         .bind(id)
         .bind(ctx.now)
-        .bind(rv + 1)
+        .bind(expected)
         .execute(&mut **tx)
         .await
         .map_err(ApiError::internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(stale_version(rv));
+    }
     let history_id = audit(
         tx,
         ctx,
