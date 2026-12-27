@@ -1049,7 +1049,7 @@ pub async fn context_conversation(
         action,
         "ai_conversation",
         None,
-        chat::create_context_conversation(&mut tx, &wctx, &body).await
+        chat::create_context_conversation(&state.pool, &mut tx, &wctx, &body).await
     );
     let id = data
         .get("id")

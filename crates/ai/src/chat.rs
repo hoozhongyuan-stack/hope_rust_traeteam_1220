@@ -4,7 +4,7 @@ use hope_core::{ApiError, AppResult, Principal};
 use hope_iam::WriteCtx;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::access::{self, ConversationInfo};
@@ -281,41 +281,26 @@ fn resource_columns(resource: &str) -> Option<(&'static str, &'static [&'static 
     })
 }
 
-fn resource_permission_prefix(resource: &str) -> &'static str {
-    if resource.starts_with("crm_") {
-        "crm"
-    } else if resource.starts_with("ct_") {
-        "ct"
-    } else if resource.starts_with("pm_") {
-        "pm"
-    } else if resource.starts_with("svc_") {
-        "svc"
-    } else {
-        "cms"
-    }
-}
-
+/// 与模块 02/03/04/05 规则种子对齐：资源为实际表名（如 `crm_customer`），
+/// 动作 `read`/`list` 或 `*` 命中读权（通配资源 `*` 同样生效）。
 async fn has_resource_read(
     tx: &mut Transaction<'_, Postgres>,
     principal: &Principal,
-    prefix: &str,
+    resource: &str,
     now: DateTime<Utc>,
 ) -> AppResult<bool> {
     let rules = hope_iam::load_rules_in(tx, principal.account_id, principal.member_id, now).await?;
     Ok(rules.iter().any(|r| {
         r.effect == hope_core::Effect::Allow
-            && (r.resource == prefix || r.resource == "*")
-            && (r.action == "*"
-                || r.action.contains(".read")
-                || r.action.contains("read")
-                || r.action.contains("051")
-                || r.action.contains("001"))
+            && (r.resource == resource || r.resource == "*")
+            && matches!(r.action.as_str(), "*" | "read" | "list")
             && r.starts_at <= now
             && r.ends_at.is_none_or(|e| e > now)
     }))
 }
 
 pub async fn create_context_conversation(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     req: &ContextConversationReq,
@@ -337,8 +322,7 @@ pub async fn create_context_conversation(
             return Err(err(403, "12_087_FIELD_DENIED", "请求字段不在已发布映射内"));
         }
     }
-    let prefix = resource_permission_prefix(&req.resource);
-    if !has_resource_read(tx, ctx.principal, prefix, ctx.now).await? {
+    if !has_resource_read(tx, ctx.principal, table, ctx.now).await? {
         return Err(err(403, "12_087_FIELD_DENIED", "缺少原单读取权限"));
     }
     let cols = req
@@ -360,10 +344,41 @@ pub async fn create_context_conversation(
     if current_ver != req.source_version {
         return Err(err(409, "12_087_SOURCE_CHANGED", "原单已变更"));
     }
+    // 逐对象鉴权：按正式规则种子校验原单数据范围、站点/主体隔离与字段模式
+    let target = match hope_iam::load_target(pool, table, req.object_id, ctx.now).await {
+        Ok(t) => t,
+        Err(e) if e.status == 404 => {
+            return Err(err(409, "12_087_SOURCE_CHANGED", "原单不存在或已变更"));
+        }
+        Err(e) => return Err(e),
+    };
+    let decision =
+        hope_iam::authorize(pool, ctx.principal, &target, table, "read", ctx.now).await?;
+    if !decision.allowed {
+        return Err(err(403, "12_087_FIELD_DENIED", "缺少原单读取权限"));
+    }
+    for f in &req.field_keys {
+        if matches!(
+            hope_core::field_mode(&decision.fields, f),
+            Some("hidden" | "deny")
+        ) {
+            return Err(err(
+                403,
+                "12_087_FIELD_DENIED",
+                "请求字段不可读取或禁止传递",
+            ));
+        }
+    }
     let mut snapshot = serde_json::Map::new();
     for f in &req.field_keys {
+        let mode = hope_core::field_mode(&decision.fields, f);
         let v: Option<String> = row.try_get(f.as_str()).ok().flatten();
-        snapshot.insert(f.clone(), json!(v));
+        let val = if mode == Some("masked") {
+            v.map(|_| "***".to_string())
+        } else {
+            v
+        };
+        snapshot.insert(f.clone(), json!(val));
     }
     let subject = json!({
         "resource": req.resource,
@@ -511,23 +526,25 @@ async fn reserve_quota(
         let cap: BigDecimal = r.try_get("cap").map_err(db)?;
         let used: BigDecimal = r.try_get("used").map_err(db)?;
         let reserved: BigDecimal = r.try_get("reserved").map_err(db)?;
-        let unit_code: String = r.try_get("unit").unwrap_or_else(|_| "count".to_string());
-        let unit = BigDecimal::from(1);
-        if used.clone() + reserved.clone() + unit.clone() > cap {
-            // REQ-12：409 正文非破坏补充已用/上限/预占数值，供无 064 权限的访客/客户会话页直接展示（状态码与 code 不变）
+        let unit: String = r.try_get("unit").map_err(db)?;
+        let unit_step = BigDecimal::from(1);
+        if used.clone() + reserved.clone() + unit_step.clone() > cap {
+            let used_s = used.to_string();
+            let cap_s = cap.to_string();
+            let reserved_s = reserved.to_string();
             return Err(err(
                 409,
                 format!("{code}_BUDGET_EXHAUSTED"),
-                format!("用量额度已耗尽（已用 {used} / 上限 {cap} {unit_code}，预占 {reserved}），暂停自动应答"),
+                format!(
+                    "用量额度已耗尽，暂停自动应答（used={used_s}，reserved={reserved_s}，cap={cap_s}，unit={unit}）"
+                ),
             )
             .with_details(json!({
                 "quota": {
-                    "quota_id": qid,
-                    "scope_key": scopes,
-                    "used": used.to_string(),
-                    "cap": cap.to_string(),
-                    "reserved": reserved.to_string(),
-                    "unit": unit_code,
+                    "used": used_s,
+                    "cap": cap_s,
+                    "reserved": reserved_s,
+                    "unit": unit,
                 }
             })));
         }
