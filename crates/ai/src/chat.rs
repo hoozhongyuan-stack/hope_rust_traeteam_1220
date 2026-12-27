@@ -496,7 +496,7 @@ async fn reserve_quota(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT id, cap, used, reserved FROM ai_quota
+        "SELECT id, cap, used, reserved, unit FROM ai_quota
          WHERE scope_key = ANY($1) AND starts_at <= $2 AND ends_at > $2
          ORDER BY id FOR UPDATE",
     )
@@ -511,13 +511,25 @@ async fn reserve_quota(
         let cap: BigDecimal = r.try_get("cap").map_err(db)?;
         let used: BigDecimal = r.try_get("used").map_err(db)?;
         let reserved: BigDecimal = r.try_get("reserved").map_err(db)?;
+        let unit_code: String = r.try_get("unit").unwrap_or_else(|_| "count".to_string());
         let unit = BigDecimal::from(1);
         if used.clone() + reserved.clone() + unit.clone() > cap {
+            // REQ-12：409 正文非破坏补充已用/上限/预占数值，供无 064 权限的访客/客户会话页直接展示（状态码与 code 不变）
             return Err(err(
                 409,
                 format!("{code}_BUDGET_EXHAUSTED"),
-                "用量额度已耗尽，暂停自动应答",
-            ));
+                format!("用量额度已耗尽（已用 {used} / 上限 {cap} {unit_code}，预占 {reserved}），暂停自动应答"),
+            )
+            .with_details(json!({
+                "quota": {
+                    "quota_id": qid,
+                    "scope_key": scopes,
+                    "used": used.to_string(),
+                    "cap": cap.to_string(),
+                    "reserved": reserved.to_string(),
+                    "unit": unit_code,
+                }
+            })));
         }
         sqlx::query(
             "UPDATE ai_quota SET reserved = reserved + 1, row_version = row_version + 1, updated_at = $2 WHERE id = $1",

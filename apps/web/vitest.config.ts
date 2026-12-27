@@ -58,6 +58,7 @@ export default defineConfig({
         'server/utils/portal-projects.ts',
         'server/utils/knowledge-http.ts',
         'server/utils/knowledge-public.ts',
+        'server/utils/ai-bff.ts',
         'server/utils/knowledge-portal.ts',
         'app/components/**/*.vue',
       ],
@@ -73,6 +74,12 @@ export default defineConfig({
           statements: 92,
           branches: 88,
           functions: 95,
+        },
+        'server/utils/ai-bff.ts': {
+          lines: 85,
+          statements: 85,
+          branches: 80,
+          functions: 90,
         },
         'server/utils/knowledge-*.ts': {
           lines: 88,

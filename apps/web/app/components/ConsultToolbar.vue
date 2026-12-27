@@ -9,12 +9,14 @@ const props = withDefaults(
     formId?: string
     consultEnabled?: boolean
     pagePath?: string
+    aiAssistantHref?: string
   }>(),
   {
     contacts: undefined,
     formId: '',
     consultEnabled: true,
     pagePath: '/',
+    aiAssistantHref: '/ai-assistant',
   },
 )
 
@@ -81,6 +83,10 @@ onBeforeUnmount(() => {
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.6 8.6 0 0 1-3.6-.8L3 20l1-4.9A8.5 8.5 0 1 1 21 11.5z" /></svg>
         <span>在线咨询</span>
       </button>
+      <a :href="aiAssistantHref" aria-label="打开官网智能咨询（AI）" data-test="consult-ai-entry">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 4.6L19 9l-4 3.4.9 5.1L12 15l-3.9 2.5.9-5.1L5 9l5.1-1.4z" /></svg>
+        <span>智能咨询</span>
+      </a>
       <a href="/contact?intent=demo" aria-label="预约演示">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M8 3v4M16 3v4M3 10h18" /></svg>
         <span>预约演示</span>
@@ -100,6 +106,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <nav class="h5-bottom-bar" aria-label="移动端快捷操作栏">
+      <a :href="aiAssistantHref" class="btn btn-outline" data-test="consult-h5-ai-entry">智能咨询</a>
       <button type="button" class="btn btn-outline" @click="openDialog">在线咨询</button>
       <a href="/contact?intent=demo" class="btn btn-primary">预约演示</a>
       <button type="button" class="btn btn-secondary" style="flex: 0.6 !important" aria-label="返回顶部" @click="backToTop">顶部</button>

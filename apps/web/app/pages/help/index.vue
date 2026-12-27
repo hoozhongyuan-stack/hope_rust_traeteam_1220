@@ -384,6 +384,10 @@ const queryParam = computed(() => (typeof route.query.query === 'string' ? route
 const productIdParam = computed(() => (typeof route.query.product_id === 'string' ? route.query.product_id : ''))
 const portalHref = safeHref('/portal/help') || '/portal/help'
 const homeHref = safeHref('/') || '/'
+const aiAssistantHref = computed(() => {
+  const ch = typeof route.query.channel === 'string' ? route.query.channel.trim() : ''
+  return ch && /^[0-9a-f-]{36}$/i.test(ch) ? `/ai-assistant?channel=${encodeURIComponent(ch)}` : '/ai-assistant'
+})
 </script>
 
 <template>
@@ -394,6 +398,7 @@ const homeHref = safeHref('/') || '/'
         <nav class="kb-public-nav" aria-label="帮助中心导航">
           <a :href="homeHref">返回官网首页</a>
           <a href="/products">产品与方案</a>
+          <a :href="aiAssistantHref" data-test="help-ai-nav-link">官网智能咨询</a>
           <a :href="portalHref">客户帮助中心</a>
         </nav>
       </div>
@@ -458,6 +463,7 @@ const homeHref = safeHref('/') || '/'
           <h2>没有找到答案？</h2>
           <p>可返回官网产品页了解功能详情，或联系在线客服获取人工支持。已购买服务的客户可登录客户帮助中心查看专属资料。</p>
           <div class="kb-tips-links">
+            <a :href="aiAssistantHref" data-test="help-ai-tips-link">官网智能咨询（AI）</a>
             <a href="/contact">联系官网客服</a>
             <a :href="portalHref">登录客户帮助中心</a>
           </div>

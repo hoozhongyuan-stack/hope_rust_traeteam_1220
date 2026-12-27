@@ -13,6 +13,7 @@ import { MODULE6_S2_PAGES } from '@/lib/financeS2Catalog'
 import { MODULE6_S3_PAGES } from '@/lib/financeS3Catalog'
 import { MODULE10_PAGES } from '@/lib/workflowCatalog'
 import { MODULE11_PAGES } from '@/lib/knowledgeCatalog'
+import { AI_ADMIN_PAGES } from '@/lib/aiCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -154,6 +155,16 @@ const MENU_GROUPS: MenuGroup[] = [
       uiCode: p.uiCode,
       path: p.path,
       anyPerms: ['API-09-087', 'API-01-083'],
+    })),
+  },
+  {
+    title: 'AI 智能体',
+    items: AI_ADMIN_PAGES.map((p) => ({
+      title: p.shortTitle,
+      uiCode: p.uiCode,
+      path: p.path,
+      anyPerms: [...p.anyPermissions],
+      staffOnly: true,
     })),
   },
 ]

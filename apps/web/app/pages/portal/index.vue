@@ -38,6 +38,7 @@ const sessionData = ((sessionRes?.data || {}) as Record<string, unknown>) || {}
           <a href="/portal/tickets" class="btn btn-primary btn-sm" data-test="portal-home-tickets-link">我的工单（UI-05-01）</a>
           <a href="/portal/tickets/new" class="btn btn-outline btn-sm" data-test="portal-home-ticket-new-link">提交报障（UI-05-02）</a>
           <a href="/portal/invoices" class="btn btn-outline btn-sm" data-test="portal-home-invoices-link">我的发票（UI-06-11）</a>
+          <a href="/portal/ai-assistant" class="btn btn-primary btn-sm" data-test="portal-home-ai-link">智能服务（AI）</a>
         </div>
       </div>
     </main>

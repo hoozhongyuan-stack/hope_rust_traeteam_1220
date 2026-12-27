@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // UI-11-07 客户帮助中心首页（API-11-015 检索；SSR 仅出无私有数据壳；私有数据仅在客户端核验会话后加载）
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   describeKbError,
   normalizeKbSearchItems,
@@ -26,6 +26,11 @@ const route = useRoute()
 const router = useRouter()
 
 const ctx = useKbPortalContext()
+
+const aiAssistantHref = computed(() => {
+  const ch = typeof route.query.channel === 'string' ? route.query.channel.trim() : ''
+  return ch && /^[0-9a-f-]{36}$/i.test(ch) ? `/portal/ai-assistant?channel=${encodeURIComponent(ch)}` : '/portal/ai-assistant'
+})
 
 const queryInput = ref('')
 const productInput = ref('')
@@ -233,6 +238,7 @@ onBeforeUnmount(() => {
         <a href="/portal" class="kb-portal-brand">客户中心 · 帮助中心</a>
         <nav class="kb-portal-nav" aria-label="客户中心导航">
           <a href="/portal">客户工作台</a>
+          <a href="/portal/ai-assistant" data-test="portal-help-ai-nav">智能服务</a>
           <a href="/portal/tickets">我的工单</a>
           <a href="/portal/tickets/new">提交工单</a>
         </nav>
@@ -260,6 +266,7 @@ onBeforeUnmount(() => {
           <h1>客户帮助中心</h1>
           <p>按当前企业与站点授权检索可查看的帮助资料，跨企业资料不会互相泄露。</p>
         </div>
+        <a :href="aiAssistantHref" class="kb-btn-outline kb-ai-entry" data-test="portal-help-ai-entry">客户智能服务与转工单</a>
       </div>
 
       <div v-if="ctx.contextsError.value && !ctx.contexts.value.length" class="kb-context-retry" role="alert">
@@ -356,6 +363,18 @@ onBeforeUnmount(() => {
   padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px));
   display: grid;
   gap: 18px;
+}
+.kb-portal-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.kb-ai-entry {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
 }
 .kb-portal-title-row h1 {
   font-size: 26px;

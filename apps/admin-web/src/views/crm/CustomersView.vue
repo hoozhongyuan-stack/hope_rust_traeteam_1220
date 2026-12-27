@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useSessionStore } from '@/stores/session'
 import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusPill from '@/components/StatusPill.vue'
@@ -23,7 +24,23 @@ import { formatDateTime, localInputToRfc3339, toLocalInputValue } from '@/lib/ti
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const ctx = provideB2Context()
+
+// G14（API-12-087）：带客户档案字段码与 row_version 进入员工智能工作区，由用户在工作区确认渠道与字段后再提交（不自动扣额度）
+function openCustomerG14() {
+  const c = detailCustomer.value
+  if (!c) return
+  void router.push({
+    path: '/ai/workspace',
+    query: {
+      resource: 'crm_customer',
+      object_id: str(c, 'id'),
+      source_version: String(c.row_version || 1),
+      field_keys: 'name,lifecycle,industry,region',
+    },
+  })
+}
 
 const customers = ref<Row[]>([])
 const loading = ref(true)
@@ -541,6 +558,7 @@ async function submitCustTransition() {
             <el-button size="small" plain @click="router.push({ path: '/crm/follows', query: { customer: str(detailCustomer, 'id'), create: '1' } })">写跟进</el-button>
             <el-button size="small" plain @click="router.push({ path: '/crm/opportunities', query: { customer: str(detailCustomer, 'id'), create: '1' } })">建商机</el-button>
             <el-button size="small" plain @click="router.push({ path: '/crm/quotes', query: { customer: str(detailCustomer, 'id') } })">新报价</el-button>
+            <el-button v-if="session.can('api.12.087')" size="small" type="primary" plain data-test="customer-g14-ai-btn" @click="openCustomerG14">从本记录问 AI</el-button>
             <el-button size="small" plain disabled title="合同起草属模块 03 B3，未开放">建合同（B3 未开放）</el-button>
             <ActionButton rule-id="customer.protect" label="申请保护" plain @click="openProtect" />
             <el-button v-if="canAnyCustomerTransition" size="small" type="warning" plain data-test="open-cust-trans-btn" @click="openCustTransitions">五维状态流转</el-button>
