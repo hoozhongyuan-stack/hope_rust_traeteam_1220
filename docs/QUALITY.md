@@ -1907,3 +1907,54 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
 - **遗留观察项**：① `wf_supervisor` 缺 022/023/036/037（均 403）、有 015～019/027/041，仍按 §25.4 判最小权限设计/观察项，不改权限；② 055 重复已读响应首/次时间戳纳秒 vs 微秒格式差异（数据库 `read_at` 未变，非覆盖）；③ 未覆盖项同 §25.5（未跑独立浏览器 E2E、真实 Worker/外部执行器、性能压测、56 API×全角色穷举；012 仍以 SQL 预置 unknown/`sys_file` 前置）。
 - **CI**：远端 GitHub Actions run `52076416126`（`https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/52076416126`）终态 **success / completed**，`headSha=2e8c38cc2463a09ee70262e9e18b48e9cd8c7fa4`、`headBranch=b5/frontend`，4 个 job（探测业务目录、文档与基线检查、Rust、Node）全部 success，与本地独立门禁一致。
 - **状态**：按指令只修改 `docs/PROGRESS.md` B5-S1 后端与前端两行并转「已验收」（未动其他行）；本轮未修改被测实现、未合并 main、未打 tag、未部署。复审证据归档 `/home/trae/b5-s1-rereview-evidence/`（`probe.py`、`probe-results.json`、`probe-rereview2.log`、`api.log`、`cargo-test.log`、`clippy.log`、`gate-docs-migration.log`、`admin-web-*.log`）。
+
+## 26 B5 S2 模块 11 企业知识库前后端独立验收（首验 4 类阻断；2026-12-27 复验通过）
+
+- **验收对象**：`b5/frontend-s2` 提交 `cd4ed4b173ecc963b7c0140c2dec37a4f36fa747`（普通合并 `b5/backend-s2` `157295cd234f4bbb6b4a35ffedde07b23e676456`，合并提交 `709a1e83e54b11a6867a029456bbb6a61cdb60bd`；前端适配 `1d72c8d9187f9234dddb496e3542cf08de4d0c68`；CI 超时修复 `a85eb914eae492f631a50800c16b8061de1d0d4f`）。验收时远端分支头 `826173c9731ff777b075414aeb249780a46af516` 为 `cd4ed4b` 的子提交，`git diff --name-only cd4ed4b 826173c` 仅新增 `evidence/b5-s2-partG/` 18 个证据文件（16 张截图 + 2 个 JSON），非证据文件差异为 0，代码树与 `cd4ed4b` 完全一致。范围 `docs/PRODUCT.md` §12 模块 11（UI-11-01～08 常态 8 页、API-11-001～073 共 73 项、10 组状态机 48 边、15 张 `kb_*` 表）与 `docs/TECH.md` §21；13 份 V1.0 正式需求 `SHA256SUMS.txt` 13/13 通过。
+- **验收人/日期**：05 独立质量与安全，2026-12-27（北京时间）。
+- **首验（2026-12-27 早先轮次，未改文档）**：独立主探针 400 项断言 **389 通过 / 11 失败**，归并 4 类阻断（B-1 非管理员记录接口缺对象级行范围 8 项、B-2 互链泄露无权目标标题 2 项、B-3 API-11-011 接受草稿修订办结 1 项、B-4 远端 CI run `52112993202` 失败）；另有 4 项观察（分块解析即 ready、070 用 `sys_file.byte_size` 致 hyper panic、036 `result` 落 reason、模块 10 `wf_node.assignee_spec=NULL` 触发 500）。
+
+### 26.1 复验结论
+
+**通过，0 新阻断；B-1～B-4 全部关闭，B5-S2 后端与前端两行转「已验收」。** 用首验同一套独立环境、独立探针与门禁在 `cd4ed4b` 代码树（分支头 `826173c` 仅增证据文件）上重跑：
+
+1. **独立主探针 412/412 通过、0 失败**（首验 400 项中 389 通过 / 11 失败；本轮按新契约加严并新增 12 项断言），**API 覆盖 73/73（001～073 无缺项）**，**`B5M11-01～26` 共 26/26 场景均有断言**，重点分组 `GATE-08` 12 项、`链接` 8 项、`feedback` 7 项、`附件` 14 项、`分级隔离` 29 项、`撤权先于清索引` 18 项全通过，耗时 66.5s，证据 `/home/trae/b5-s2-qa-evidence/logs/reverify-probe.log`、`probes/result.json`。
+2. **补充探针 12/12 通过**（首验 11/11），覆盖模板绑定空间送审生成 `approval_id`、`028/029` 双轨守卫 `409 11_028/029_GUARD`、自审阻断与独立审核双向，并新增 `wf_node.assignee_spec=NULL` 送审不再 500 的观察项复验，证据 `logs/reverify-probe-supp.log`、`probes/result-supp.json`。
+3. **本地门禁全部通过**：`check_docs.py` 与 13/13 校验和 rc=0；`cargo fmt --check` / `cargo clippy --workspace --all-targets --all-features -- -D warnings` / `cargo build --workspace --all-targets` rc=0；`cargo test --workspace` **136 项通过、0 失败、0 忽略**；`pnpm install --frozen-lockfile` / `pnpm -r typecheck` / `pnpm -r test` / `pnpm -r build` rc=0（`admin-web` 55 文件 541 用例、`web` 32 文件 345 用例全过）。
+4. **迁移、回退与账号分离通过**：`qa_b5s2_mig` 连续两次迁移幂等（27 条）；`qa_b5s2_rb` 回退演练 27→26→27，`kb_reviewer` 的 `api.11.072` 规则回退后 0、重放后恢复，`kb_revision.external/human_checked` 列回退后 0 列、重放后 2 列；`check-separation` 输出 `migrator=hope_migrator runtime=hope_runtime runtime_ddl=false violations=0` / `account separation ok`；运行账号读 `_sqlx_migrations` 被拒（`permission denied`）。
+5. **远端 CI**：最新 run `52129741199`（`https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/52129741199`）终态 **success / completed**，`headSha=826173c9731ff777b075414aeb249780a46af516`、`headBranch=b5/frontend-s2`，4 个 job（探测业务目录、文档与基线检查、Rust、Node）全部 success。`cd4ed4b` 对应 run `52129610724` 因随后 push `826173c`（仅证据文件）被自动取消（cancelled），最新成功 run 的代码树与 `cd4ed4b` 完全一致。
+
+### 26.2 独立环境与复验范围
+
+- **环境**：Rust stable `rustc 1.100.1 (20ddd0171 2026-11-25)` / cargo 1.100.1（`RUSTUP_TOOLCHAIN=stable`，C 链接器 `/home/trae/cc`）；Node `v24.24.0`、pnpm `10.12.4`（`/home/trae/node24/bin`）；全新隔离 PostgreSQL 18.7 集群 `127.0.0.1:55511`（库 `qa_b5s2` 主验收、`qa_b5s2_mig` 幂等、`qa_b5s2_rb` 回退演练；角色 `hope_migrator` 与 `hope_runtime` 分离）。
+- **服务与夹具**：`hope-api` 以运行账号 `hope_runtime` 绑定 `127.0.0.1:18095`，`hope-worker` `WORKER_INTERVAL_SECS=2` 同库运行，日志 `logs/reverify-hope-api.log`、`logs/reverify-hope-worker.log`；合成夹具 `fixtures.sql` 固定 UUID，经真实 API 完成 73 项接口与 26 个场景调用，全部证据在 `/home/trae/b5-s2-qa-evidence/`（`logs/reverify-*.log`、`probes/probe.py`、`probes/probe_supp.py`）。
+- **门禁日志**：`logs/reverify-docs.log`、`logs/reverify-sha.log`、`logs/reverify-rust-build.log`、`logs/reverify-rust-test.log`、`logs/reverify-node-gates.log`、`logs/reverify-mig-rollback.log`。
+
+### 26.3 首验阻断项关闭复核（B-1～B-4）
+
+- **B-1 行范围（`055/058/041/021/049/053/054`；首验 8 条断言全部关闭并加严为 12 条 GATE-08 断言）**：
+  - `021`：`kb_editor`（非空间 owner）PATCH 他人空间 `space_COND` 返回 **404 `11_021_HIDDEN`** 且 `kb_space.name` 未改；
+  - `055/058`：`kb_editor` 读他人私有空间 `055` 返回 **404 `11_055_HIDDEN`**，读他人私有修订 `058` 返回 **404 `11_058_HIDDEN`**；
+  - `041`：`kb_editor` 空间列表只含授权范围（实测排除私有 `PRIV`、创建者 `CRE`、范围 `SCOPE`、客户 `CUS`、受限 `RES/RES2`），同时包含内部空间 `INT`（双向断言）；
+  - 显式 deny 优先：`kbdeny` 具备 `kb_admin` 角色、`S_RES` 角色 allow 策略且被账户 deny 命中——`058` 读受限修订 **404 `11_058_HIDDEN`**、`055` 读受限空间 **404 `11_055_HIDDEN`**、`041` 列表排除 `S_RES` 且含 `INT`、`021` 改受限空间被拒 **404 `11_021_HIDDEN`** 且名称未改；
+  - `049/063`：`kb_reviewer` 列表仅 `owner_id=本人`（他人 0 条），读他人分派复核详情 **404 `11_063_HIDDEN`**；
+  - `053/054`：`kb_maintainer` 使用记录仅本人/所管空间（他人 0 条），`kb_editor` 反馈列表仅本人/所管空间（他人空间 0 条）。
+- **B-2 互链脱敏（`051/065`）**：`kbdeny` 读取含无权目标 `E_secret` 的修订链接列表，目标链接 **`target_title=null`、`target_available=false`** 且响应全文无「私有资料」；可读目标 `E_vis` 仍返回标题「可见目标条目」且 `target_available=true`；`065` 源可读目标无权返回 **200 且 `target_title=null`/`target_available=false`**；在 `S_RES` 新建含互链的已核准修订后，`kbdeny` 读该链接 `065` 返回 **404 `11_065_HIDDEN`**（含目标标题零泄露），`051` 源修订列表返回 200 空列表；不存在链接 UUID 与无权限源同为 **404 `11_065_HIDDEN`** 反枚举一致；目标归档后 `target_available=false` 且 `target_title=null`。
+- **B-3 `011` 办结版本门槛**：关联草稿（draft）修订办结返回 **422 `11_011_REVISION_NOT_APPROVED`** 且 `state=processing`、`reply` 空、`row_version` 不变；送审进入 `reviewing` 后再次办结仍 **422 `11_011_REVISION_NOT_APPROVED`** 且保持 `processing`/版本不变；经 `029` 独立审核为 `approved` 后同一修订办结 **200** 转 `closed`、`resolved_revision_id` 落库且 `row_version` 仅 +1；已核准 `int_r1` 办结 200、合并环 422 `11_011_MERGE_LOOP`。
+- **B-4 CI 终态**：见 §26.1 第 5 项，最新 run `52129741199` **success / completed**，4 个 job 全部 success；`cd4ed4b` 的 run 因证据提交被取消，已在 §26.1 说明代码树一致。
+
+### 26.4 03 观察项处置复核
+
+1. **分块解析后 `pending`、`031` 核实才 `ready`（成立）**：`Worker` 将附件解析为 `parsed` 后 `kb_chunk.index_state` 实测为 `pending`（分块数 >0，未核实前 `018` 检索零召回）；`031` 核实通过后同一 `attachment_id` 分块变为 `ready`。`crates/knowledge/src/worker.rs` 已删除解析即置 ready 逻辑，改由 `crates/knowledge/src/service.rs` `action_attachment` 在核实事务内 `pending->ready`。
+2. **`070` 取 blob 实际长度（成立）**：将 `sys_file.byte_size` 改为实际 blob 长度 +100 后调用 `070`，响应 **200**、`Content-Length` 等于 blob 实际字节数（63）且正文完整，无 500/panic/断流；随后恢复元数据。`apps/api/src/handlers/knowledge.rs` 已改为 `att.content.len()` 设置 `CONTENT_LENGTH`。
+3. **`036` `result` 保留 reason（理由成立）**：正式 [docs/PRODUCT.md](PRODUCT.md) §12 UI-11-04 明确「`API-11-036` 下架：`reason` 必填，后端落 `result` 并联动撤销发布」。实测 `036` 返回 200，`kb_review.state=removed`、`result='内容过时下架'`（与提交 reason 一致）、`completed_at` 非空，并联动撤回该修订全部 active 发布与公开检索 0 召回；探针已由「result 非空」加严为精确等于 reason 文本。
+4. **模块 10 `assignee_spec=NULL` 不再 500（成立）**：SQL 将 `wf_node` 的 start/approve 节点 `assignee_spec` 置 NULL，模板绑定空间 `008` 送审返回 **200 `state=reviewing` 且生成 `approval_id`**（不再 `INTERNAL` 500），随后 `028/029` 仍返回 `409 11_028/029_GUARD`；补充探针 **12/12** 通过。`crates/workflow/src/service.rs` 对 `wf_node.assignee_spec` 改按 `Option<Value>` 解码并兜底 `{}`，新建节点 null 强制 `{}`。
+
+### 26.5 遗留观察、未测项、CI 与状态
+
+- **遗留观察项（非阻断）**：
+  1. 平台级 `record_rejection` 对匿名公开请求的拒绝审计在 `014` 盗用员工 `usage_id` 场景日志出现 1 次 `ERROR failed to write denied audit event ... sys_audit_account_id_fkey`（首验同现，非本轮返修新增）；业务响应正确为 **422 `11_014_USAGE_SCOPE`**、无状态变更与数据泄露，建议平台审计后续处理匿名主体落审计的账户外键问题。
+  2. `UI-11-09`（`kb_embedding/pgvector`）按范围外不注册路由/菜单、不调用 `039/071`：静态核对 `apps/admin-web/src/router/knowledgeRoutes.ts`、`knowledgeCatalog.ts`、`apiKnowledge.ts` 无路由无入口，`knowledgeRoutes.spec.ts` 中 404 通配与菜单不包含断言随 55 文件 541 用例通过；未单独运行浏览器 E2E（04 截图仅作参考，不作为放行依据）。
+  3. 未测项：未做性能压测（`B5-BLK-04` 未批）；`B5-BLK-02` 附件上传/绑定链路按批准口径继续禁用，公开/门户下载与 `binding_id:null` 已实测；未对 73 项 API × 全部角色/筛选穷举（重点行范围、互链、审核双轨、撤权清索引、幂等并发、导入/复核主链路已覆盖）。
+- **CI**：最新 run `52129741199`（`https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/52129741199`）终态 **success / completed**，`headSha=826173c9731ff777b075414aeb249780a46af516`、`headBranch=b5/frontend-s2`，4 个 job 全部 success；`cd4ed4b` run `52129610724` 为 `cancelled`（被仅增证据的 `826173c` 取代），代码树无差异。
+- **状态**：按指令新增本节并只修改 `docs/PROGRESS.md` B5-S2 后端与前端两行状态为「已验收」（未动其他行）；本轮未修改被测实现、未合并 main、未打 tag、未部署。复验证据归档 `/home/trae/b5-s2-qa-evidence/`（首验与复验探针、结果 JSON、`logs/reverify-*.log`）。
