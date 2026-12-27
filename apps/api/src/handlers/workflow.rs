@@ -35,11 +35,22 @@ fn self_target(resource: &'static str, principal: &Principal, id: Uuid) -> Targe
     }
 }
 
-fn require_if_match(headers: &HeaderMap) -> ApiResult<()> {
-    if if_match(headers).is_none() {
-        return Err(ApiErr::new("", ApiError::version_required()));
+fn require_if_match(headers: &HeaderMap) -> ApiResult<i64> {
+    let raw = if_match(headers).ok_or_else(|| ApiErr::new("", ApiError::version_required()))?;
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let value: i64 = trimmed.parse().map_err(|_| {
+        ApiErr::new(
+            "",
+            ApiError::invalid_field("If-Match", "If-Match 须为正整数版本号"),
+        )
+    })?;
+    if value < 1 {
+        return Err(ApiErr::new(
+            "",
+            ApiError::invalid_field("If-Match", "If-Match 须为正整数版本号"),
+        ));
     }
-    Ok(())
+    Ok(value)
 }
 
 fn id_of(data: &Value, keys: &[&str]) -> Uuid {
@@ -118,7 +129,7 @@ pub async fn create_version(
     ApiJson(body): ApiJson<CreateVersionReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_version", &principal, id);
     authorize_target(
         &state,
@@ -146,7 +157,7 @@ pub async fn create_version(
         action,
         "wf_version",
         None,
-        service::create_version(&mut tx, &wctx, id, &body).await
+        service::create_version(&mut tx, &wctx, id, &body, expected).await
     );
     let vid = id_of(&data, &["version_id", "id"]);
     finish_write_snapshot(
@@ -173,7 +184,7 @@ pub async fn simulate(
     ApiJson(body): ApiJson<SimulateReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_simulation", &principal, id);
     authorize_target(
         &state,
@@ -201,7 +212,7 @@ pub async fn simulate(
         action,
         "wf_simulation",
         None,
-        service::simulate(&mut tx, &wctx, id, &body).await
+        service::simulate(&mut tx, &wctx, id, &body, expected).await
     );
     let sid = id_of(&data, &["simulation_id", "id"]);
     finish_write_snapshot(
@@ -228,7 +239,7 @@ pub async fn publish(
     ApiJson(body): ApiJson<PublishReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_version", &principal, id);
     authorize_target(
         &state,
@@ -256,7 +267,7 @@ pub async fn publish(
         &action,
         "wf_version",
         Some(id),
-        service::publish(&mut tx, &wctx, id, &body).await
+        service::publish(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -387,7 +398,7 @@ pub async fn decide(
     ApiJson(body): ApiJson<DecideReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_task", &principal, id);
     authorize_target(&state, &req_id, &principal, &target, "wf_task", "decide").await?;
     let action = "wf_task.decide";
@@ -407,7 +418,7 @@ pub async fn decide(
         action,
         "wf_task",
         Some(id),
-        service::decide(&mut tx, &wctx, id, &body).await
+        service::decide(&mut tx, &wctx, id, &body, expected).await
     );
     let iid = id_of(&data, &["instance_id"]);
     finish_write_snapshot(
@@ -435,7 +446,7 @@ pub async fn route_task(
     ApiJson(body): ApiJson<RouteReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_task", &principal, id);
     authorize_target(&state, &req_id, &principal, &target, "wf_task", "route").await?;
     let action = "wf_task.route";
@@ -455,7 +466,7 @@ pub async fn route_task(
         action,
         "wf_task",
         Some(id),
-        service::route_task(&mut tx, &wctx, id, &body).await
+        service::route_task(&mut tx, &wctx, id, &body, expected).await
     );
     let tid = id_of(&data, &["task_id", "id"]);
     finish_write_snapshot(
@@ -535,7 +546,7 @@ pub async fn revoke_delegation(
     ApiJson(body): ApiJson<ReasonReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_delegation", &principal, id);
     authorize_target(
         &state,
@@ -563,7 +574,7 @@ pub async fn revoke_delegation(
         action,
         "wf_delegation",
         Some(id),
-        service::revoke_delegation(&mut tx, &wctx, id, &body).await
+        service::revoke_delegation(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -589,7 +600,7 @@ pub async fn withdraw(
     ApiJson(body): ApiJson<ReasonReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_instance", &principal, id);
     authorize_target(
         &state,
@@ -617,7 +628,7 @@ pub async fn withdraw(
         action,
         "wf_instance",
         Some(id),
-        service::withdraw(&mut tx, &wctx, id, &body).await
+        service::withdraw(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -643,7 +654,7 @@ pub async fn supplement(
     ApiJson(body): ApiJson<SupplementReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_instance", &principal, id);
     authorize_target(
         &state,
@@ -671,7 +682,7 @@ pub async fn supplement(
         action,
         "wf_instance",
         Some(id),
-        service::supplement(&mut tx, &wctx, id, &body).await
+        service::supplement(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -697,7 +708,7 @@ pub async fn verify_execution(
     ApiJson(body): ApiJson<VerifyReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_execution", &principal, id);
     authorize_target(
         &state,
@@ -725,7 +736,7 @@ pub async fn verify_execution(
         action,
         "wf_execution",
         Some(id),
-        service::verify_execution(&mut tx, &wctx, id, &body).await
+        service::verify_execution(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -751,7 +762,7 @@ pub async fn retry_execution(
     ApiJson(body): ApiJson<RetryReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_execution", &principal, id);
     authorize_target(
         &state,
@@ -779,7 +790,7 @@ pub async fn retry_execution(
         action,
         "wf_execution",
         Some(id),
-        service::retry_execution(&mut tx, &wctx, id, &body).await
+        service::retry_execution(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -804,7 +815,7 @@ pub async fn transition_template(
     Path((id, act)): Path<(Uuid, String)>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let act = act.to_ascii_lowercase();
     if !matches!(act.as_str(), "sm1001-1-a01" | "sm1001-1-a02") {
         return Err(map_err(
@@ -832,7 +843,7 @@ pub async fn transition_template(
         &action,
         "wf_template",
         Some(id),
-        service::template_action(&mut tx, &wctx, id, &act).await
+        service::template_action(&mut tx, &wctx, id, &act, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -857,7 +868,7 @@ pub async fn transition_version(
     Path((id, act)): Path<(Uuid, String)>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let act = act.to_ascii_lowercase();
     if !matches!(
         act.as_str(),
@@ -868,9 +879,15 @@ pub async fn transition_version(
             ApiError::state_conflict("10_018_STATE", "当前状态无适用边"),
         ));
     }
+    // API-10-018 固定权限点/尾码为 sm1002-1-a03；a04 为同源互斥别名，映射至同一权限点。
+    let perm_act = if act == "sm1002-1-a04" {
+        "sm1002-1-a03"
+    } else {
+        act.as_str()
+    };
     let target = self_target("wf_version", &principal, id);
-    authorize_target(&state, &req_id, &principal, &target, "wf_version", &act).await?;
-    let action = format!("wf_version.transition:{act}");
+    authorize_target(&state, &req_id, &principal, &target, "wf_version", perm_act).await?;
+    let action = format!("wf_version.transition:{perm_act}");
     let payload = json!({});
     let mut tx = match start_write(&state, &principal, &action, &headers, &payload)
         .await
@@ -888,7 +905,7 @@ pub async fn transition_version(
         &action,
         "wf_version",
         Some(id),
-        service::version_action(&mut tx, &wctx, id, &act).await
+        service::version_action(&mut tx, &wctx, id, &act, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -913,7 +930,7 @@ pub async fn resume_instance(
     Path(id): Path<Uuid>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_instance", &principal, id);
     authorize_target(
         &state,
@@ -942,7 +959,7 @@ pub async fn resume_instance(
         action,
         "wf_instance",
         Some(id),
-        service::resume_instance(&mut tx, &wctx, id).await
+        service::resume_instance(&mut tx, &wctx, id, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -968,7 +985,7 @@ pub async fn terminate_instance(
     ApiJson(body): ApiJson<ReasonReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_instance", &principal, id);
     authorize_target(
         &state,
@@ -996,7 +1013,7 @@ pub async fn terminate_instance(
         action,
         "wf_instance",
         Some(id),
-        service::terminate_instance(&mut tx, &wctx, id, &body).await
+        service::terminate_instance(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -1022,6 +1039,7 @@ pub async fn remind(
     ApiJson(body): ApiJson<RemindReq>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_instance", &principal, id);
     authorize_target(
         &state,
@@ -1049,7 +1067,7 @@ pub async fn remind(
         action,
         "wf_instance",
         Some(id),
-        service::remind(&mut tx, &wctx, id, &body).await
+        service::remind(&mut tx, &wctx, id, &body, expected).await
     );
     finish_write_snapshot(
         &state,
@@ -1153,7 +1171,7 @@ pub async fn mark_cc_read(
     Path(id): Path<Uuid>,
 ) -> ApiResult {
     let req_id = ctx.request_id;
-    require_if_match(&headers)?;
+    let expected = require_if_match(&headers)?;
     let target = self_target("wf_cc", &principal, id);
     authorize_target(&state, &req_id, &principal, &target, "wf_cc", "read_mark").await?;
     let action = "wf_cc.read_mark";
@@ -1174,7 +1192,7 @@ pub async fn mark_cc_read(
         action,
         "wf_cc",
         Some(id),
-        service::mark_cc_read(&mut tx, &wctx, id).await
+        service::mark_cc_read(&mut tx, &wctx, id, expected).await
     );
     finish_write_snapshot(
         &state,
