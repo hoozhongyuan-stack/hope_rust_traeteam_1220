@@ -11,6 +11,7 @@ import { TICKET_STAFF_PAGES } from '@/lib/ticketCatalog'
 import { MODULE6_PAGES } from '@/lib/financeCatalog'
 import { MODULE6_S2_PAGES } from '@/lib/financeS2Catalog'
 import { MODULE6_S3_PAGES } from '@/lib/financeS3Catalog'
+import { MODULE10_PAGES } from '@/lib/workflowCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -128,6 +129,16 @@ const MENU_GROUPS: MenuGroup[] = [
       path: p.path,
       perm: p.permission,
       anyPerms: p.anyPermissions && p.anyPermissions.length ? p.anyPermissions : undefined,
+      staffOnly: true,
+    })),
+  },
+  {
+    title: '审批中心',
+    items: MODULE10_PAGES.map((p) => ({
+      title: p.title,
+      uiCode: p.uiCode,
+      path: p.path,
+      anyPerms: p.anyPermissions,
       staffOnly: true,
     })),
   },
