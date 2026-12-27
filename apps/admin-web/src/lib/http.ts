@@ -151,7 +151,7 @@ export async function apiRequest<T = unknown>(
   method: string,
   path: string,
   options: ApiRequestOptions = {},
-): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string; page?: { has_more?: boolean; next_cursor?: string | null } }> {
+): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string; page?: { has_more?: boolean; next_cursor?: string | null; total?: number | null } }> {
   const upperMethod = method.toUpperCase()
   const write = isWriteMethod(upperMethod)
   const csrfExempt = CSRF_EXEMPT_PATHS.includes(path)
@@ -283,6 +283,10 @@ export async function apiRequest<T = unknown>(
       ? {
           has_more: Boolean((pageRaw as Record<string, unknown>).has_more),
           next_cursor: typeof (pageRaw as Record<string, unknown>).next_cursor === 'string' ? ((pageRaw as Record<string, unknown>).next_cursor as string) : null,
+          // API-11-073 我的收藏返回过滤后可见总数 page.total；仅在服务端下发数字时条件附带，保持无 total 接口返回形状不变
+          ...(typeof (pageRaw as Record<string, unknown>).total === 'number'
+            ? { total: (pageRaw as Record<string, unknown>).total as number }
+            : {}),
         }
       : undefined
 

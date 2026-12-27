@@ -12,6 +12,7 @@ import { MODULE6_PAGES } from '@/lib/financeCatalog'
 import { MODULE6_S2_PAGES } from '@/lib/financeS2Catalog'
 import { MODULE6_S3_PAGES } from '@/lib/financeS3Catalog'
 import { MODULE10_PAGES } from '@/lib/workflowCatalog'
+import { MODULE11_PAGES } from '@/lib/knowledgeCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -131,6 +132,10 @@ const MENU_GROUPS: MenuGroup[] = [
       anyPerms: p.anyPermissions && p.anyPermissions.length ? p.anyPermissions : undefined,
       staffOnly: true,
     })),
+  },
+  {
+    title: '企业知识库',
+    items: MODULE11_PAGES.map((p) => ({ title: p.title, uiCode: p.uiCode, path: p.path, anyPerms: p.anyPermissions, staffOnly: p.staffOnly })),
   },
   {
     title: '审批中心',
