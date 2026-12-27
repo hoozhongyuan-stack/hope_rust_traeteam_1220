@@ -369,9 +369,9 @@ export const resumeWfInstance = (id: string, instanceRowVersion: number) =>
 export const terminateWfInstance = (id: string, reason: string, instanceRowVersion: number) =>
   callWrite(`/api/v1/staff/actions/wf-instance/${requirePathId(id, '实例 ID')}/sm1006-1-a11`, { reason }, requireRowVersion(instanceRowVersion), 'wf.instance.a11')
 
-/** API-10-050 催办（api.10.050，无 If-Match 强制；RemindReq 字段名为 message 而非 reason） */
-export async function remindWfInstance(instanceId: string, message: string | null): Promise<WfDetailResult> {
-  return callWrite(`/api/v1/staff/approvals/${requirePathId(instanceId, '实例 ID')}/reminders`, { message: message && message.trim() ? message.trim() : null }, undefined, 'wf.instance.remind')
+/** API-10-050 催办（api.10.050，fa77e36 起强制 If-Match 实例 row_version；RemindReq 字段名为 message 而非 reason；30 分钟冷却 429 带 Retry-After） */
+export async function remindWfInstance(instanceId: string, message: string | null, instanceRowVersion: number): Promise<WfDetailResult> {
+  return callWrite(`/api/v1/staff/approvals/${requirePathId(instanceId, '实例 ID')}/reminders`, { message: message && message.trim() ? message.trim() : null }, requireRowVersion(instanceRowVersion), 'wf.instance.remind')
 }
 
 /** API-10-055 抄送标记已读（补口 api.10.055，需 If-Match 抄送 row_version，无 body，重复调用不改写首次 read_at） */

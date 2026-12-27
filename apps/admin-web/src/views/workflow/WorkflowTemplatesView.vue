@@ -34,17 +34,24 @@ import {
   wfPerm,
 } from '@/lib/workflowCatalog'
 import {
+  WF_FIELD_MODE_LABELS,
+  WF_FIELD_MODE_VALUES,
   buildCreateVersionBody,
+  cleanNodeFieldModes,
   cursorNavCanPrev,
   cursorNavInit,
   cursorNavNext,
   cursorNavPrev,
   cursorNavReset,
+  declaredFormFieldCodes,
   defaultEdgeDraft,
   defaultGraphDraft,
   defaultNodeDraft,
+  describeWfError,
   formatDateTime,
   graphDraftFromEditorPayload,
+  isStaleVersionError,
+  isUuid,
   shortUuid,
   validateWfGraph,
   type GraphValidationResult,
@@ -305,7 +312,23 @@ async function openEdgeDetail(row: Record<string, unknown>) {
 }
 
 // ---------- 无列表权限时的按 ID 操作降级（如 wf_supervisor 仅有 015–019 权限） ----------
-const directIds = reactive({ templateId: '', versionId: '' })
+const directIds = reactive({ templateId: '', versionId: '', templateRv: undefined as number | undefined, versionRv: undefined as number | undefined })
+
+function askDirectStateAction(kind: '015' | '016' | '017' | '018' | '019') {
+  const isTpl = kind === '015' || kind === '016'
+  const id = (isTpl ? directIds.templateId : directIds.versionId).trim()
+  const rv = isTpl ? directIds.templateRv : directIds.versionRv
+  if (!isUuid(id)) {
+    ElMessage.warning(`请输入有效的${isTpl ? '模板' : '版本'} UUID`)
+    return
+  }
+  if (typeof rv !== 'number' || !Number.isSafeInteger(rv) || rv < 1) {
+    ElMessage.warning('请输入已知的当前对象正整数 row_version（后端 015–019 强制校验 If-Match；无 036/037 权限时可在触发 412 后自动采用服务端返回版本号）')
+    return
+  }
+  const label = isTpl ? '按服务端模板当前 active 校验' : '按服务端版本当前 state 校验'
+  askStateAction(kind, id, rv, label)
+}
 
 // ---------- 新建模板（001） ----------
 const tplDialogVisible = ref(false)
@@ -383,22 +406,35 @@ async function submitCreateTemplate() {
 const stateDialogVisible = ref(false)
 const stateDialogSaving = ref(false)
 const stateDialogError = ref<unknown>(null)
+const stateDialogCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const stateDialogRefreshNotice = ref('')
+const stateDialogServerRv = ref<number | null>(null)
 const stateDialogAction = ref<{ kind: '015' | '016' | '017' | '018' | '019'; id: string; title: string; version: number; fromLabel: string; toLabel: string; note: string } | null>(null)
 const stateDialogConfirmed = ref(false)
 const stateDialogReason = ref('')
 
+function tplActiveLabel(active: unknown): string {
+  if (active === true || active === 'true') return '启用中（active=true）'
+  if (active === false || active === 'false') return '已停用（active=false）'
+  return String(active || '未知')
+}
+
 function askStateAction(kind: '015' | '016' | '017' | '018' | '019', id: string, version: number, currentLabel: string) {
+  const fromLabel = kind === '015' || kind === '016' ? tplActiveLabel(currentLabel) : currentLabel
   const map = {
     '015': { title: '停用流程模板（SM1001-1-A01）', fromLabel: currentLabel, toLabel: '停用（阻止新申请）', note: '停用后新申请不再匹配该模板；存量在途实例不自动改变状态。' },
     '016': { title: '恢复流程模板（SM1001-1-A02）', fromLabel: currentLabel, toLabel: '启用', note: '恢复后模板重新参与有效已发布版本的匹配。' },
     '017': { title: '紧急暂停版本（SM1002-1-A02，级联 A04）', fromLabel: currentLabel, toLabel: '紧急暂停（paused）', note: '会将该版本 processing 状态的实例级联挂起并写入 wf_pause 异常时段。请确认风险依据。' },
-    '018': { title: '停用流程版本（018 同源路由 A03/A04）', fromLabel: currentLabel, toLabel: '已停用（disabled）', note: '统一调用 API-10-018（尾码 sm1002-1-a03），前端不自行拼 A04 尾码。' },
-    '019': { title: '恢复暂停版本（SM1002-1-A05）', fromLabel: currentLabel, toLabel: '已发布（published）', note: '恢复后重新开放匹配（后端当前不额外重算优先级冲突，请确认无同级冲突）。' },
+    '018': { title: '停用流程版本（018 同源路由 A03/A04）', fromLabel: currentLabel, toLabel: '已停用（disabled）', note: '前端统一调用 API-10-018（固定尾码 sm1002-1-a03），后端按锁定行状态解析：published → disabled 执行 sm1002-1-a03，paused → disabled 派生执行 sm1002-1-a04，响应 action_code 返回实际执行边码。' },
+    '019': { title: '恢复暂停版本（SM1002-1-A05）', fromLabel: currentLabel, toLabel: '已发布（published）', note: '恢复后重新开放匹配（后端恢复时重算同级优先级冲突，若冲突将返回 409 并回滚状态，请确认无冲突）。' },
   }[kind]
-  stateDialogAction.value = { kind, id, version, title: map.title, fromLabel: map.fromLabel, toLabel: map.toLabel, note: map.note }
+  stateDialogAction.value = { kind, id, version, title: map.title, fromLabel: fromLabel || map.fromLabel, toLabel: map.toLabel, note: map.note }
   stateDialogConfirmed.value = false
   stateDialogReason.value = ''
   stateDialogError.value = null
+  stateDialogCompareRows.value = []
+  stateDialogRefreshNotice.value = ''
+  stateDialogServerRv.value = null
   stateDialogVisible.value = true
 }
 
@@ -408,12 +444,15 @@ async function executeStateAction() {
   stateDialogSaving.value = true
   stateDialogError.value = null
   try {
+    let actionCode = ''
     if (a.kind === '015') await disableWfTemplate(a.id, a.version)
     else if (a.kind === '016') await enableWfTemplate(a.id, a.version)
-    else if (a.kind === '017') await pauseWfVersion(a.id, a.version)
-    else if (a.kind === '018') await disableWfVersion(a.id, a.version)
-    else if (a.kind === '019') await resumeWfVersion(a.id, a.version)
-    ElMessage.success(`${a.title.split('（')[0]}操作成功`)
+    else {
+      const res = a.kind === '017' ? await pauseWfVersion(a.id, a.version) : a.kind === '018' ? await disableWfVersion(a.id, a.version) : await resumeWfVersion(a.id, a.version)
+      const ac = (res.data as Record<string, unknown>)?.action_code
+      if (ac) actionCode = String(ac)
+    }
+    ElMessage.success(`${a.title.split('（')[0]}操作成功${actionCode ? `（服务端实际执行边码 action_code=${actionCode}）` : ''}`)
     stateDialogVisible.value = false
     await Promise.all([refreshSelectedTemplateDetail(), loadVersions(true)])
     if (selectedVersion.value) {
@@ -421,9 +460,81 @@ async function executeStateAction() {
       if (refreshed) await selectVersion(refreshed)
     }
   } catch (e) {
-    stateDialogError.value = e
+    stateRefreshReset(e)
   } finally {
     stateDialogSaving.value = false
+  }
+}
+
+function stateRefreshReset(e: unknown) {
+  stateDialogError.value = e
+  stateDialogRefreshNotice.value = ''
+  if (isStaleVersionError(e)) {
+    const rv = describeWfError(e).currentRowVersion
+    if (typeof rv === 'number') stateDialogServerRv.value = rv
+    const localRv = stateDialogAction.value?.version
+    stateDialogCompareRows.value = [
+      { field: 'If-Match 原版本 row_version', before: `本地提交 row_version=${localRv ?? '—'}`, after: rv !== undefined ? `服务端当前 row_version=${rv}` : '服务端版本已变更', critical: true },
+      { field: '本次拟执行动作', before: `${stateDialogAction.value?.kind || ''}（目标：${stateDialogAction.value?.toLabel || ''}）`, after: '请点击「以最新版为基础重新编辑」刷新当前状态', critical: false },
+    ]
+  } else {
+    stateDialogCompareRows.value = []
+  }
+}
+
+async function handleStateDialogRefresh() {
+  const a = stateDialogAction.value
+  if (!a) return
+  stateDialogSaving.value = true
+  try {
+    let nextRv: number | null = null
+    let nextFrom = a.fromLabel
+    let fromRead = false
+    const isTpl = a.kind === '015' || a.kind === '016'
+    if ((isTpl && can(wfPerm(36))) || (!isTpl && can(wfPerm(37)))) {
+      try {
+        const res = isTpl ? await getWfTemplate(a.id) : await getWfVersion(a.id)
+        const d = res.data as Record<string, unknown>
+        nextRv = Number(d.row_version) || null
+        nextFrom = isTpl ? tplActiveLabel(d.active) : (metaOf(WF_VERSION_STATE_META, String(d.state || '')).label || String(d.state || a.fromLabel))
+        fromRead = true
+        versions.value = versions.value.map((x) => (x.id === a.id ? { ...x, row_version: Number(d.row_version || x.row_version) } : x))
+        if (selectedTemplate.value && selectedTemplate.value.id === a.id) {
+          selectedTemplate.value = { ...selectedTemplate.value, ...d }
+        }
+      } catch {
+        // 详情读取失败时回退使用 412 响应 details.current_row_version
+      }
+    }
+    if (nextRv === null && stateDialogServerRv.value !== null) {
+      nextRv = stateDialogServerRv.value
+      nextFrom = `未读取详情（无读取权限或读取失败），版本号取自 412 响应；请自行核对当前状态（412 说明原状态边仍可用）`
+    }
+    if (nextRv === null) {
+      stateDialogRefreshNotice.value = ''
+      ElMessage.warning('未能获取服务端最新 row_version，请在下方手动核对填写最新 row_version 后重新勾选确认。')
+      return
+    }
+    stateDialogAction.value = { ...a, version: nextRv, fromLabel: nextFrom }
+    stateDialogConfirmed.value = false
+    stateDialogCompareRows.value = [
+      { field: '已刷新 If-Match row_version', before: `原提交 row_version=${a.version}`, after: `当前弹窗将使用 row_version=${stateDialogAction.value?.version}`, critical: true },
+      { field: '当前服务端状态', before: a.fromLabel, after: stateDialogAction.value?.fromLabel, critical: true },
+    ]
+    stateDialogRefreshNotice.value = fromRead
+      ? '已拉取服务端最新 row_version 与状态（未自动重提）。请重新核对「当前状态 → 目标状态」，重新勾选确认框后手动点击「确认执行」。'
+      : `已采用 412 响应 details.current_row_version=${nextRv} 更新 If-Match（未自动重提，未调用无权限的 036/037 接口）。请核对当前状态后重新勾选确认并手动执行。`
+  } finally {
+    stateDialogSaving.value = false
+  }
+}
+
+function onStateDialogManualRv(v: number | undefined) {
+  if (!stateDialogAction.value || typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) return
+  if (stateDialogAction.value.version !== v) {
+    stateDialogAction.value = { ...stateDialogAction.value, version: v }
+    stateDialogConfirmed.value = false
+    stateDialogRefreshNotice.value = `已手动设置 If-Match row_version=${v}，确认勾选已重置，请重新核对后勾选并手动提交。`
   }
 }
 
@@ -441,6 +552,53 @@ const canEditGraph = computed(() => can(wfPerm(2)))
 const editorViewMode = ref<'three' | 'linear'>('three')
 const selectedEditorNodeIdx = ref(0)
 let lastEditorReload: (() => Promise<void>) | null = null
+const editorCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const editorRefreshNotice = ref('')
+
+const editorDeclaredFields = computed(() => {
+  try {
+    return declaredFormFieldCodes(JSON.parse((editorGraph.value.formSpecJson || '').trim() || '{}'))
+  } catch {
+    return [] as string[]
+  }
+})
+
+const editorFieldModeRows = computed(() => {
+  const n = selectedEditorNode.value
+  if (!n) return [] as Array<{ field: string; mode: string }>
+  const keys = new Set<string>([...editorDeclaredFields.value, ...Object.keys(n.fieldModes || {})])
+  return Array.from(keys)
+    .sort()
+    .map((field) => ({ field, mode: n.fieldModes?.[field] ?? '' }))
+})
+
+function setNodeFieldMode(field: string, mode: string) {
+  const n = selectedEditorNode.value
+  if (!n) return
+  const next = cleanNodeFieldModes(n.fieldModes)
+  if (!mode) delete next[field]
+  else next[field] = mode
+  n.fieldModes = next
+  rerunPrecheck()
+}
+
+function buildEditorCompareRows(serverTplRv?: number): Array<{ field: string; before: unknown; after: unknown; critical: boolean }> {
+  const nodes = editorGraph.value.nodes
+  return [
+    {
+      field: 'If-Match 模板版本（wf_template.row_version）',
+      before: `本地缓存 row_version=${editorTemplateRowVersion.value}`,
+      after: serverTplRv !== undefined ? `服务端当前 row_version=${serverTplRv}` : '待重新读取服务端模板版本',
+      critical: true,
+    },
+    {
+      field: '本地节点草稿数 / 审批节点数',
+      before: `${nodes.length} / ${nodes.filter((n) => n.kind === 'approve').length}（含 name 与 field_modes）`,
+      after: '本地画布修改（保留不覆盖、不自动提交）',
+      critical: false,
+    },
+  ]
+}
 
 function nodeRoleText(node: { roleIds: string[] }) {
   return node.roleIds.join(', ')
@@ -468,7 +626,10 @@ function openEditorFresh() {
   editorGraph.value = g
   editorValidation.value = validateWfGraph(g)
   editorError.value = null
-  editorSourceNote.value = '新建版本草稿（002）'
+  editorCompareRows.value = []
+  editorRefreshNotice.value = ''
+  lastEditorReload = null
+  editorSourceNote.value = '新建版本草稿（002，节点 name 与 field_modes 真实落库）'
   highlightCodes.value = []
   editorDrawerVisible.value = true
 }
@@ -478,6 +639,8 @@ async function openEditorFromVersion(row: VerRow) {
   lastEditorReload = () => openEditorFromVersion(row)
   editorLoading.value = true
   editorError.value = null
+  editorCompareRows.value = []
+  editorRefreshNotice.value = ''
   const frozenNote = row.state !== 'draft' ? '；已发布/冻结定义只读载入，修改后将通过 002 另存为新版本草稿，原版本与在途实例保持原版' : ''
   editorSourceNote.value = `重开流程设计 G27：来源版本 ${row.id}（revision ${row.revision}，当前状态 ${row.state}）${frozenNote}`
   try {
@@ -504,7 +667,37 @@ async function openEditorFromVersion(row: VerRow) {
 
 function retryEditorLoad() {
   if (lastEditorReload) void lastEditorReload()
-  else if (editorError.value) submitCreateVersion()
+  else editorError.value = null
+}
+
+async function handleEditorRefresh() {
+  if (isStaleVersionError(editorError.value)) {
+    const t = selectedTemplate.value
+    if (!t) return
+    editorLoading.value = true
+    try {
+      const freshRv = can(wfPerm(36))
+        ? Number((await getWfTemplate(String(t.id))).data.row_version || editorTemplateRowVersion.value)
+        : await (async () => {
+            await loadTemplates(true)
+            const found = templates.value.find((x) => x.id === t.id)
+            return found ? Number(found.row_version || editorTemplateRowVersion.value) : null
+          })()
+      if (freshRv !== null) {
+        editorTemplateRowVersion.value = freshRv
+        editorCompareRows.value = buildEditorCompareRows(freshRv)
+        editorRefreshNotice.value = `已重新读取模板最新 row_version=${freshRv}（非硬编码）。本地画布节点、连线、name 与 field_modes 修改全部保留，未自动提交；请核对上方双栏后手动点击「保存为新版本（002）」。`
+      } else {
+        ElMessage.warning('未能自动定位模板最新 row_version，请重新选择模板后再手动提交。')
+      }
+    } catch (err) {
+      ElMessage.error(`重新读取模板最新版本号失败：${(err as Error)?.message || err}`)
+    } finally {
+      editorLoading.value = false
+    }
+    return
+  }
+  retryEditorLoad()
 }
 
 function copyLocalDraftJson() {
@@ -648,11 +841,13 @@ async function submitCreateVersion() {
     const body = buildCreateVersionBody(editorGraph.value)
     const tplRv = editorTemplateRowVersion.value
     await createWfVersion(t.id, body, tplRv)
-    ElMessage.success('流程版本已保存为草稿（可前往「模拟路径与发布」执行模拟与独立复核）')
+    ElMessage.success('流程版本已保存为草稿（节点 name 与 field_modes 已真实落库；可前往「模拟路径与发布」执行模拟与独立复核）')
     editorDrawerVisible.value = false
     await loadVersions(true)
   } catch (e) {
+    editorRefreshNotice.value = ''
     editorError.value = e
+    editorCompareRows.value = isStaleVersionError(e) ? buildEditorCompareRows(describeWfError(e).currentRowVersion) : []
   } finally {
     editorSaving.value = false
   }
@@ -715,29 +910,32 @@ onMounted(async () => {
       <template #header>按对象 ID 执行已授权状态操作（服务端强制校验当前状态与权限）</template>
       <el-form inline label-position="top">
         <el-form-item label="模板 UUID（015 停用 / 016 恢复）">
-          <el-input v-model="directIds.templateId" style="width: 320px" placeholder="输入模板 id UUID" />
+          <el-input v-model="directIds.templateId" style="width: 300px" placeholder="输入模板 id UUID" data-test="direct-template-id" />
         </el-form-item>
-        <el-form-item label="模板当前状态">
-          <el-select model-value="true" style="width: 150px" disabled><el-option label="启用中（true）" value="true" /><el-option label="已停用（false）" value="false" /></el-select>
-        </el-form-item>
-        <el-form-item label=" " >
-          <div>
-            <el-button v-if="can('api.10.015')" size="small" type="warning" plain @click="askStateAction('015', directIds.templateId, 1, 'true')">停用 015</el-button>
-            <el-button v-if="can('api.10.016')" size="small" type="success" plain @click="askStateAction('016', directIds.templateId, 1, 'false')">恢复 016</el-button>
-          </div>
-        </el-form-item>
-        <el-form-item label="版本 UUID（017 紧停 / 018 停用 / 019 恢复）">
-          <el-input v-model="directIds.versionId" style="width: 320px" placeholder="输入版本 id UUID" />
+        <el-form-item label="模板当前 row_version">
+          <el-input-number v-model="directIds.templateRv" :min="1" style="width: 150px" placeholder="row_version" data-test="direct-template-rv" />
         </el-form-item>
         <el-form-item label=" ">
           <div>
-            <el-button v-if="can('api.10.017')" size="small" type="danger" plain @click="askStateAction('017', directIds.versionId, 1, 'published')">紧停 017</el-button>
-            <el-button v-if="can('api.10.018')" size="small" type="danger" plain @click="askStateAction('018', directIds.versionId, 1, 'published')">停用 018</el-button>
-            <el-button v-if="can('api.10.019')" size="small" type="success" plain @click="askStateAction('019', directIds.versionId, 1, 'paused')">恢复 019</el-button>
+            <el-button v-if="can('api.10.015')" size="small" type="warning" plain data-test="direct-015" @click="askDirectStateAction('015')">停用 015</el-button>
+            <el-button v-if="can('api.10.016')" size="small" type="success" plain data-test="direct-016" @click="askDirectStateAction('016')">恢复 016</el-button>
+          </div>
+        </el-form-item>
+        <el-form-item label="版本 UUID（017 紧停 / 018 停用 / 019 恢复）">
+          <el-input v-model="directIds.versionId" style="width: 300px" placeholder="输入版本 id UUID" data-test="direct-version-id" />
+        </el-form-item>
+        <el-form-item label="版本当前 row_version">
+          <el-input-number v-model="directIds.versionRv" :min="1" style="width: 150px" placeholder="row_version" data-test="direct-version-rv" />
+        </el-form-item>
+        <el-form-item label=" ">
+          <div>
+            <el-button v-if="can('api.10.017')" size="small" type="danger" plain data-test="direct-017" @click="askDirectStateAction('017')">紧停 017</el-button>
+            <el-button v-if="can('api.10.018')" size="small" type="danger" plain data-test="direct-018" @click="askDirectStateAction('018')">停用 018</el-button>
+            <el-button v-if="can('api.10.019')" size="small" type="success" plain data-test="direct-019" @click="askDirectStateAction('019')">恢复 019</el-button>
           </div>
         </el-form-item>
       </el-form>
-      <p class="muted small">注：后端 015–019 仅校验 If-Match 存在性（内部以服务端行锁控制并发），未传具体版本值时使用 1 仅作占位；正式列表加载时一律使用行内真实 row_version。</p>
+      <p class="muted small">注：后端 015–019 强制校验 If-Match 等于对象当前 row_version（不一致返回 412 STALE_VERSION 及 details.current_row_version；无适用状态边先返回 422）。请填写已知的 row_version；若因并发变更触发 412，点击「以最新版为基础重新编辑」可自动采用服务端返回的最新版本号（无 036/037 权限时不调用详情接口、不自动重提，需重新勾选确认）。</p>
     </el-card>
 
     <div class="master-grid" v-loading="listLoading && templates.length > 0">
@@ -967,13 +1165,19 @@ onMounted(async () => {
     <!-- 状态迁移确认弹窗 -->
     <el-dialog v-model="stateDialogVisible" :title="stateDialogAction?.title || '状态确认'" width="620px" :close-on-click-modal="!stateDialogSaving">
       <template v-if="stateDialogAction">
-        <WfErrorAlert v-if="stateDialogError" :error="stateDialogError" @close="stateDialogError = null" @refresh="executeStateAction" />
+        <WfErrorAlert v-if="stateDialogError" :error="stateDialogError" :compare-rows="stateDialogCompareRows.length ? stateDialogCompareRows : null" @close="stateDialogError = null" @retry="executeStateAction" @refresh="handleStateDialogRefresh" @discard="stateDialogError = null" />
+        <el-alert v-if="stateDialogRefreshNotice" class="mt8" type="success" :closable="false" show-icon :title="stateDialogRefreshNotice" data-test="state-refresh-notice" />
         <el-descriptions :column="1" border size="small">
           <el-descriptions-item label="目标对象 ID"><code>{{ stateDialogAction.id }}</code></el-descriptions-item>
           <el-descriptions-item label="当前状态 → 目标状态">{{ stateDialogAction.fromLabel }} → {{ stateDialogAction.toLabel }}</el-descriptions-item>
           <el-descriptions-item label="影响说明">{{ stateDialogAction.note }}</el-descriptions-item>
-          <el-descriptions-item label="If-Match / 幂等">将携带 If-Match（行内 row_version）与 Idempotency-Key，重复提交返回原结果</el-descriptions-item>
+          <el-descriptions-item label="If-Match / 幂等">将携带 If-Match（row_version）与 Idempotency-Key；版本不一致返回 412，状态不适用返回 422</el-descriptions-item>
         </el-descriptions>
+        <el-form label-position="top" class="mt8" @submit.prevent>
+          <el-form-item label="本次提交 If-Match 版本号 row_version（可手动核对调整；修改后需重新勾选确认）">
+            <el-input-number :model-value="stateDialogAction.version" :min="1" data-test="state-dialog-manual-rv" @update:model-value="onStateDialogManualRv" />
+          </el-form-item>
+        </el-form>
         <el-alert type="info" :closable="false" class="mt12"
           title="后端接口入参说明：015–020 后端 handler 不解析 Body（不接收 reason），本次确认仅作前端防误触留痕与操作人自我确认；服务端将记录操作者、动作码与前后状态审计。" />
         <el-form label-position="top" class="mt12">
@@ -1005,7 +1209,8 @@ onMounted(async () => {
           </div>
         </div>
 
-        <WfErrorAlert v-if="editorError" :error="editorError" @close="editorError = null" @retry="editorError && editorSourceNote.startsWith('重开') ? retryEditorLoad() : submitCreateVersion()" @refresh="retryEditorLoad" />
+        <WfErrorAlert v-if="editorError" :error="editorError" :compare-rows="editorCompareRows.length ? editorCompareRows : null" :compare-source-note="editorSourceNote" @close="editorError = null" @retry="editorError && editorSourceNote.startsWith('重开') ? retryEditorLoad() : submitCreateVersion()" @refresh="handleEditorRefresh" @discard="editorError = null" />
+        <el-alert v-if="editorRefreshNotice" class="mb12" type="success" :closable="false" show-icon :title="editorRefreshNotice" data-test="editor-refresh-notice" />
         <el-alert v-if="!canEditGraph" type="info" :closable="false" show-icon class="mb12" title="只读浏览模式（当前账号无 api.10.002 版本编制权限）" description="按权限规则已隐藏属性编辑与保存按钮，可浏览节点/连线、运行本地预检并复制本地草稿 JSON。" />
 
         <el-card v-if="canEditGraph" shadow="never" class="mb12">
@@ -1025,8 +1230,8 @@ onMounted(async () => {
               <el-form-item label="匹配条件 criteria（JSON 对象，原样落库）">
                 <el-input v-model="editorGraph.criteriaJson" type="textarea" :rows="2" />
               </el-form-item>
-              <el-form-item label="表单规范 form_spec（JSON 对象，原样落库）">
-                <el-input v-model="editorGraph.formSpecJson" type="textarea" :rows="2" />
+              <el-form-item label="表单规范 form_spec（JSON 对象，原样落库；字段码供 field_modes 声明校验）">
+                <el-input v-model="editorGraph.formSpecJson" type="textarea" :rows="2" data-test="editor-form-spec" @input="rerunPrecheck" />
               </el-form-item>
             </div>
           </el-form>
@@ -1114,8 +1319,8 @@ onMounted(async () => {
                     <el-form-item label="节点编码 code（≤48，唯一）">
                       <el-input v-model="selectedEditorNode.code" placeholder="如 approve_1" @input="rerunPrecheck" />
                     </el-form-item>
-                    <el-form-item label="节点名称（本地辅助展示；后端暂以 code 落库）">
-                      <el-input v-model="selectedEditorNode.name" maxlength="100" />
+                    <el-form-item label="节点名称 name（1～100 字，002 真实落库）">
+                      <el-input v-model="selectedEditorNode.name" maxlength="100" show-word-limit data-test="node-name-input" @input="rerunPrecheck" />
                     </el-form-item>
                     <el-form-item label="节点类型 kind">
                       <el-select v-model="selectedEditorNode.kind" @change="onNodeKindChange(selectedEditorNode)">
@@ -1143,11 +1348,36 @@ onMounted(async () => {
                       <el-button size="small" type="danger" plain :disabled="selectedEditorNode.kind === 'start'" @click="removeNode(selectedEditorNodeIdx); selectedEditorNodeIdx = 0">删除此节点</el-button>
                     </el-form-item>
                   </div>
+                  <el-form-item label="字段权限 field_modes（键须在 form_spec 声明；取值 full / masked / hidden）">
+                    <div style="width: 100%" data-test="node-field-modes">
+                      <div v-if="editorFieldModeRows.length" style="display: flex; flex-direction: column; gap: 6px">
+                        <div v-for="r in editorFieldModeRows" :key="r.field" style="display: flex; align-items: center; gap: 8px">
+                          <code class="small" style="min-width: 90px; flex: 1; overflow: hidden; text-overflow: ellipsis" :title="r.field">{{ r.field }}</code>
+                          <el-select
+                            :model-value="r.mode"
+                            size="small"
+                            style="width: 200px"
+                            data-test="node-field-mode-select"
+                            :data-field="r.field"
+                            @update:model-value="(v: string | undefined) => setNodeFieldMode(r.field, v || '')"
+                          >
+                            <el-option label="默认（不设置）" value="" />
+                            <el-option v-for="fm in WF_FIELD_MODE_VALUES" :key="fm" :label="WF_FIELD_MODE_LABELS[fm]" :value="fm" />
+                          </el-select>
+                        </div>
+                      </div>
+                      <div v-else class="small muted" data-test="node-field-modes-empty">
+                        当前 form_spec 未声明字段码。在上方 form_spec 的 fields / controls / items / editable / required 数组中声明字段码（如 {"fields":["amount","tax"]}）后，即可在此为该字段配置 full / masked / hidden。
+                      </div>
+                      <div class="small muted mt4">非空配置随 002 以 field_modes 对象提交并由后端强校验（未声明字段码返回 422 10_002_GRAPH_INVALID）。</div>
+                    </div>
+                  </el-form-item>
                 </el-form>
               </template>
               <template v-else>
                 <el-descriptions :column="1" border size="small">
                   <el-descriptions-item label="编码 / 名称">{{ selectedEditorNode.code }} / {{ selectedEditorNode.name }}</el-descriptions-item>
+                  <el-descriptions-item label="字段权限 field_modes">{{ Object.keys(selectedEditorNode.fieldModes || {}).length ? JSON.stringify(selectedEditorNode.fieldModes) : '未单独设置' }}</el-descriptions-item>
                   <el-descriptions-item label="类型">{{ selectedEditorNode.kind }}</el-descriptions-item>
                   <el-descriptions-item label="表决模式">{{ selectedEditorNode.mode || '—' }}</el-descriptions-item>
                   <el-descriptions-item label="指定员工规则数">{{ selectedEditorNode.employeeIds.length }}</el-descriptions-item>
@@ -1165,7 +1395,12 @@ onMounted(async () => {
           <el-table :data="canvasFlowItems" size="small" border :row-class-name="linearRowClass">
             <el-table-column label="#" width="60"><template #default="{ row }">{{ row.idx + 1 }}</template></el-table-column>
             <el-table-column label="节点编码" min-width="110"><template #default="{ row }"><code>{{ row.code || '(空)' }}</code></template></el-table-column>
-            <el-table-column label="名称 / 类型" min-width="130"><template #default="{ row }">{{ row.n.name }}（{{ WF_NODE_KIND_LABELS[row.n.kind] || row.n.kind }}）</template></el-table-column>
+            <el-table-column label="名称 / 类型" min-width="150">
+              <template #default="{ row }">
+                <div>{{ row.n.name }}（{{ WF_NODE_KIND_LABELS[row.n.kind] || row.n.kind }}）</div>
+                <div v-if="Object.keys(row.n.fieldModes || {}).length" class="small muted mono">field_modes: {{ JSON.stringify(row.n.fieldModes) }}</div>
+              </template>
+            </el-table-column>
             <el-table-column label="模式 / 处理人规则" min-width="150">
               <template #default="{ row }">{{ row.n.mode || '—' }} · 员工 {{ row.n.employeeIds.length }} / 角色 {{ row.n.roleIds.length }}</template>
             </el-table-column>

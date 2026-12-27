@@ -209,6 +209,10 @@ const evidenceLoading = ref(false)
 const evidenceNote = ref('')
 
 const verifyConflict = computed(() => toErrorLike(verifyError.value).code === '10_012_PROOF_CONFLICT')
+const verifyConflictDescription = computed(() => {
+  const msg = String((verifyError.value as { message?: string } | null)?.message || '')
+  return `${msg}（执行状态仍保持 unknown，您手输的 business_ref 已保留。常见原因：凭据非 sys_file 中 status=ready 文件；原单已办但 business_ref 与规范编号 <resource>:<object_id> 不一致；原单未办却填了非空 business_ref；原单已被其他审批锁定。）`
+})
 const verifyCompareRows = computed<FieldDiff[]>(() => [
   { field: 'row_version（行版本）', before: `本地提交 If-Match="${verifyLocalRv.value}"`, after: `服务端最新 row_version=${verifyFreshRv.value}`, critical: true },
   { field: 'state（执行状态）', before: verifyLocalState.value, after: detail.value?.state ?? verifyLocalState.value, critical: false },
@@ -303,15 +307,17 @@ async function submitVerify() {
     const res = await verifyWfExecution(row.id, verifyEvidenceId.value.trim(), verifyBusinessRef.value.trim() || null, verifyFreshRv.value)
     const nextState = String(res.data.state || '')
     verifyVisible.value = false
+    // 012 响应仅含 id/state/row_version/action_code；留空由服务端回填 business_ref 时须重读 049 详情取库内权威值展示
+    await loadDetailById(row.id, false)
+    const resolvedRef = String((res.data as Record<string, unknown>).business_ref || detail.value?.business_ref || verifyBusinessRef.value.trim() || '—')
     pageNotice.value = {
       type: nextState === 'success' ? 'success' : 'warning',
       text: nextState === 'success'
-        ? `核实完成（SM1014-1-A04 unknown → success，已核实验实成功）。业务编号：${verifyBusinessRef.value.trim() || '—'}`
+        ? `核实完成（SM1014-1-A04 unknown → success，核实器确认原单已由本审批办理）。服务端确认的业务凭据 business_ref：${resolvedRef}`
         : nextState === 'failed'
-          ? '核实完成：未填写业务编号 business_ref，服务端按「凭据缺失视为未办」将状态置为 failed（SM1014-1-A06）。后续可由原模块经办人评估重试。'
+          ? '核实完成：核实器确认原单尚未办理且未提供已办 business_ref，服务端已将状态落为 failed（SM1014-1-A06，未伪造已办回执）。后续可由原模块经办人评估重试。'
           : `核实返回状态：${nextState}（动作码 ${String(res.data.action_code || '')}）`,
     }
-    await loadDetailById(row.id, false)
   } catch (e) {
     verifyError.value = e
     const code = toErrorLike(e).code
@@ -390,7 +396,7 @@ async function submitRetry() {
     retryReason.value = ''
     pageNotice.value = {
       type: returnedState === 'success' ? 'success' : 'warning',
-      text: `重试请求已执行（服务端在当前事务同步调用执行器，返回 state=${returnedState}，返回 row_version=${returnedRv}，注意响应版本字段未包含 run_execution 内部递增，下面已自动重读 049 取真实最新值）。`,
+      text: `重试请求已执行（服务端同步调用执行器后返回最新状态 state=${returnedState}、row_version=${returnedRv}，本页已自动重读 049 核对完整详情）。`,
     }
     await loadDetailById(row.id, false)
   } catch (e) {
@@ -630,7 +636,7 @@ onMounted(() => {
             </template>
             <template v-else-if="detail.state === 'failed'">
               <el-button v-if="can('api.10.013')" type="danger" :disabled="!canOpenRetry" data-test="btn-open-retry" @click="openRetry">失败重试（013）</el-button>
-              <el-button v-if="can('api.10.012')" size="small" disabled title="012 核实仅对 unknown（或受控 running）开放，failed 不可直接核实">failed 不可直接核实</el-button>
+              <el-button v-if="can('api.10.012')" size="small" disabled title="012 核实仅对 unknown 状态开放，failed 不可直接核实（如需重新执行请走 013 重试）">failed 不可直接核实</el-button>
             </template>
             <template v-else-if="detail.state === 'running'">
               <el-button v-if="can('api.10.012')" disabled title="按 TBD-93 保守冻结口径本页仅处理 unknown，running 等待执行器超时转 unknown 后再核实">执行中暂不可人工核实（012 保守口径）</el-button>
@@ -657,8 +663,8 @@ onMounted(() => {
         </el-descriptions>
 
         <!-- 10_012_PROOF_CONFLICT：弹窗内红条，保留手输 business_ref 不关闭弹窗 -->
-        <el-alert v-if="verifyConflict" type="error" :closable="false" show-icon class="mb12" title="凭据与业务记录冲突，状态未变更" data-test="verify-conflict-banner"
-          description="您填写的 business_ref 与该执行项已有回执不一致（409 10_012_PROOF_CONFLICT）。执行状态仍保持 unknown 未变，您手输的 business_ref 已保留供比对差异；请核对业务系统真实回执编号或重新选择正确凭据。" />
+        <el-alert v-if="verifyConflict" type="error" :closable="false" show-icon class="mb12" title="凭据或业务真实结果冲突，状态保持 unknown 未变更（409）" data-test="verify-conflict-banner"
+          :description="verifyConflictDescription" />
 
         <WfErrorAlert
           v-else-if="verifyError"
@@ -676,9 +682,9 @@ onMounted(() => {
           :title="`该资源 ${currentResourceSpec.resource} 未声明 verifier_spec`"
           description="服务端 012 将拒绝人工核实并返回 422 10_012_GUARD（防「只写凭据不办业务」假闭环）。" />
 
-        <el-alert type="warning" :closable="false" class="mb12"
-          title="后端 012 实际判定规则（如实告知）：unknown 状态下，填写非空 business_ref → 判 success（A04 核实验实）；不填 business_ref → 判 failed（A06 核实失败）。running 状态 → success（A03）。"
-          description="012 正式 Body 仅有 evidence_id* 与 business_ref（≤120），没有 reason 参数，本弹窗不要求填写 reason 也不向接口发送 reason。" />
+        <el-alert type="info" :closable="false" class="mb12"
+          title="后端 012 核实器真实判定规则（fa77e36 起，不再凭非空 business_ref 放行）："
+          description="① 仅限执行项 state=unknown 且所属审批实例 state=approved（其余一律 422 10_012_STATE）。② evidence_id 必须是 sys_file 中 status=ready 的真实文件（不存在/非 ready 返回 409，不再报 500）。③ 服务端调用 verifier_spec 核实器读取原单真实结果：原单已由本审批办理时，business_ref 若填写须与规范编号（格式 <resource>:<object_id>，如 ct_version:<原单UUID>）完全一致（否则 409），留空则由服务端自动回填规范编号并置 success（A04）；原单尚未办理时必须不填 business_ref（填写则 409），此时落 failed（A06）。未配置核实器的资源拒绝核实（422 10_012_GUARD）。012 正式 Body 仅有 evidence_id* 与 business_ref（≤120），不含 reason。" />
 
         <el-form label-position="top" @submit.prevent>
           <el-form-item label="业务结果凭据文件 evidence_id（必填 UUID，外键关联 sys_file.id；不支持随意编造 UUID）" required :error="evidenceIdError">
@@ -689,8 +695,8 @@ onMounted(() => {
           </el-form-item>
           <p v-if="evidenceNote" class="muted small mb12">{{ evidenceNote }}</p>
 
-          <el-form-item label="实际业务编号 business_ref（选填 ≤120；注意上述 unknown 无 business_ref 会判 failed 的后端规则）" :error="businessRefError">
-            <el-input v-model="verifyBusinessRef" maxlength="120" show-word-limit placeholder="如财务银行回单流水号、业务系统单据编号" data-test="verify-business-ref" />
+          <el-form-item label="业务凭据编号 business_ref（选填 ≤120；须与核实器查到的真实结果匹配，不确定可留空由服务端回填）" :error="businessRefError">
+            <el-input v-model="verifyBusinessRef" maxlength="120" show-word-limit placeholder="规范格式 <resource>:<object_id>（如 ct_version:<UUID>）；原单未办时必须留空" data-test="verify-business-ref" />
           </el-form-item>
           <el-checkbox v-model="verifyChecked" data-test="verify-confirm-check">本人已完成线下/业务系统核实，确认所附凭据对应本执行项与原单（伪造或张冠李戴将被拒绝并记入审计）</el-checkbox>
         </el-form>

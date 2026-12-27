@@ -108,7 +108,7 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     configureHttpSession(null)
   })
 
-  it('001～013 写接口 URL、方法、If-Match 与请求体字段严格白名单（B5-BLK-02 不发 file_ids，Node 不发 name/field_modes）', async () => {
+  it('001～013 写接口 URL、方法、If-Match 与请求体字段严格白名单（fa77e36 起 Node 发送 name 与非空 field_modes，B5-BLK-02 不发 file_ids）', async () => {
     await createWfTemplate({ code: 'T1', name: '模板1', resource: 'ct_version', action: 'sm0303-1-a03', owner_id: U2 })
     let c = lastCall(fetchMock)
     expect(c.method).toBe('POST')
@@ -119,15 +119,18 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     await expect(createWfTemplate({ code: 'T1', name: '模板1', resource: 'ct_version', action: 'sm0303-1-a03', owner_id: 'bad' })).rejects.toThrow(/owner_id/)
 
     const draft = defaultGraphDraft()
-    draft.nodes[0].name = '本地辅助名'
+    draft.formSpecJson = '{"fields":["amount"]}'
+    draft.nodes[0].name = '发起节点'
+    draft.nodes[0].fieldModes = { amount: 'full' }
     const vbody = buildCreateVersionBody(draft)
     await createWfVersion(U1, vbody, 4)
     c = lastCall(fetchMock)
     expect(c.url).toBe(`/api/v1/staff/workflow-templates/${U1}/versions`)
     expect(c.headers['If-Match']).toBe('"4"')
     const nodes = c.body?.nodes as Array<Record<string, unknown>>
-    expect(nodes[0]).not.toHaveProperty('name')
-    expect(nodes[0]).not.toHaveProperty('field_modes')
+    expect(nodes[0]).toHaveProperty('name', '发起节点')
+    expect(nodes[0]).toHaveProperty('field_modes', { amount: 'full' })
+    expect(Object.keys(nodes[0]).sort()).toEqual(['code', 'field_modes', 'kind', 'name'].sort())
     expect(c.body).toHaveProperty('starts_at')
     expect(c.body).toHaveProperty('ends_at', null)
 
@@ -262,13 +265,35 @@ describe('REQ-10 API-10-001～056 HTTP 契约（If-Match、幂等键、白名单
     expect(c.headers['If-Match']).toBe('"2"')
     expect(c.body).toBeNull()
 
-    await remindWfInstance(U1, '  请尽快处理  ')
+    await remindWfInstance(U1, '  请尽快处理  ', 7)
     c = lastCall(fetchMock)
     expect(c.url).toBe(`/api/v1/staff/approvals/${U1}/reminders`)
-    expect(c.headers['If-Match']).toBe('"1"')
+    expect(c.headers['If-Match']).toBe('"7"')
     expect(c.body).toEqual({ message: '请尽快处理' })
-    await remindWfInstance(U1, null)
+    await remindWfInstance(U1, null, 2)
     expect(lastCall(fetchMock).body).toEqual({ message: null })
+    expect(lastCall(fetchMock).headers['If-Match']).toBe('"2"')
+  })
+
+  it('fa77e36：http 基座保留错误响应 details 与 Retry-After 头（供 412 current_row_version 与 429 冷却解析）', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonRes(
+        { request_id: 'req-rv', code: '10_050_REMIND_LIMIT', message: '催办过于频繁', status: 'failed', details: { retry_after_secs: 1500, retry_at: '2026-12-27T14:00:00Z' } },
+        429,
+        { 'Retry-After': '1500' },
+      ),
+    )
+    const err429 = await remindWfInstance(U1, '催办', 3).catch((e) => e)
+    expect(err429).toBeInstanceOf(ApiClientError)
+    expect(err429).toMatchObject({ status: 429, code: '10_050_REMIND_LIMIT', retryAfter: '1500', details: { retry_after_secs: 1500, retry_at: '2026-12-27T14:00:00Z' } })
+
+    fetchMock.mockResolvedValueOnce(
+      jsonRes({ request_id: 'req-stale', code: 'STALE_VERSION', message: '版本已过期', status: 'failed', details: { current_row_version: 9 } }, 412),
+    )
+    const err412 = await simulateWfVersion(U2, { dept_id: U3, amount: '10.00', entity_id: U1, applicant_id: U3 }, 2).catch((e) => e)
+    expect(err412).toBeInstanceOf(ApiClientError)
+    expect(err412).toMatchObject({ status: 412, code: 'STALE_VERSION', details: { current_row_version: 9 } })
+    expect(err412.retryAfter).toBeUndefined()
   })
 
   it('列表与详情 URL、游标分页 page 解析、记录筛选白名单与非法参数拦截', async () => {

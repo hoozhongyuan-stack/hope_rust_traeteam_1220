@@ -360,18 +360,17 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(w.text()).toContain('转交/加签目标不合规')
   })
 
-  it('UI-10-05：非宽权限本人任务 044 返回 10_044_HIDDEN 时沿用 014 pending 上下文继续办理（后端 044 缺口适配）', async () => {
+  it('UI-10-05：fa77e36 普通审批人 044 正常返回 200 详情可办理；044 返回 404 10_044_HIDDEN 时如实展示错误不伪装', async () => {
     setPerms(['api.10.014', 'api.10.044', 'api.10.007'])
-    const row = { id: TASK_ID, instance_id: INST_ID, state: 'pending', row_version: 4, instance_number: 'WF-HIDDEN' }
+    const row = { id: TASK_ID, instance_id: INST_ID, state: 'pending', row_version: 4, instance_number: 'WF-044-OK', node_name: '一级审批' }
     vi.mocked(listMyWfTasks).mockResolvedValue(pageOf([row]))
-    vi.mocked(getWfTask).mockRejectedValue(apiErr(404, '10_044_HIDDEN', '记录不存在或无权查看'))
+    vi.mocked(getWfTask).mockResolvedValue({ data: { ...row, instance_number: 'WF-044-OK' } } as never)
     const w = await mountView(ApprovalTasksView, '/approval/tasks')
     await clickBtnByText(w, '办理')
+    expect(getWfTask).toHaveBeenCalledWith(TASK_ID)
     expect(w.findAll('[data-test="wf-error-alert"]').some((a) => a.attributes('data-error-code') === '10_044_HIDDEN')).toBe(false)
-    // 014 明确为 pending 且未锁定 -> 仍可发起 007（服务端 007 强校验本人办理人）
     expect((w.get('[data-test="decide-approve"]').element as HTMLButtonElement).disabled).toBe(false)
 
-    // 007 成功后本地锁定，随后 044 仍 hidden -> 转只读并禁用按钮
     vi.mocked(decideWfTask).mockResolvedValueOnce({ data: { state: 'approved' } } as never)
     await w.get('[data-test="decide-opinion"]').setValue('同意办理')
     await clickBtn(w, '[data-test="decide-approve"]')
@@ -379,6 +378,69 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     await clickBtn(w, '[data-test="confirm-decide"]')
     expect(decideWfTask).toHaveBeenCalledWith(TASK_ID, 'approve', '同意办理', 4)
     expect((w.get('[data-test="decide-approve"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 场景 2：044 真实返回 404 10_044_HIDDEN -> 如实渲染错误提示，不再谎称后端缺陷
+    const w2 = await mountView(ApprovalTasksView, '/approval/tasks')
+    vi.mocked(getWfTask).mockRejectedValue(apiErr(404, '10_044_HIDDEN', '记录不存在或无权查看'))
+    await clickBtnByText(w2, '办理')
+    expect(w2.findAll('[data-test="wf-error-alert"]').some((a) => a.attributes('data-error-code') === '10_044_HIDDEN')).toBe(true)
+  })
+
+  it('UI-10-05：fa77e36 催办 050 带实例 row_version，成功进入 30 分钟冷却；429 10_050_REMIND_LIMIT 显示冷却警示且不自动重试', async () => {
+    setPerms(['api.10.014', 'api.10.044', 'api.10.041', 'api.10.050'])
+    const row = { id: TASK_ID, instance_id: INST_ID, state: 'pending', row_version: 2, instance_number: 'WF-REMIND' }
+    vi.mocked(listMyWfTasks).mockResolvedValue(pageOf([row]))
+    vi.mocked(getWfTask).mockResolvedValue({ data: row } as never)
+    vi.mocked(getWfInstance).mockResolvedValue({ data: { id: INST_ID, state: 'processing', row_version: 6 } } as never)
+    vi.mocked(remindWfInstance)
+      .mockResolvedValueOnce({ data: { reminded: 1, action_id: TASK_ID, action_code: 'sm1009-1-a02', row_version: 6, retry_at: new Date(Date.now() + 1700_000).toISOString() } } as never)
+
+    const w = await mountView(ApprovalTasksView, '/approval/tasks')
+    await clickBtnByText(w, '办理')
+    await setByTest(w, 'remind-message', '请优先处理')
+    await clickBtn(w, '[data-test="btn-remind"]')
+    expect(remindWfInstance).toHaveBeenCalledWith(INST_ID, '请优先处理', 6)
+    expect(w.find('[data-test="remind-cooldown-text"]').exists()).toBe(true)
+    expect((w.get('[data-test="btn-remind"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(w.text()).toContain('30 分钟冷却')
+
+    // 手动输入其他实例（未冷却）触发服务端真实 429，带 retryAfter 进入冷却
+    vi.mocked(getWfInstance).mockResolvedValue({ data: { id: TASK_ID, state: 'processing', row_version: 3 } } as never)
+    await setByTest(w, 'remind-instance-id', TASK_ID)
+    vi.mocked(remindWfInstance).mockRejectedValueOnce(Object.assign(apiErr(429, '10_050_REMIND_LIMIT', '30 分钟内已催办'), { retryAfter: '900', details: { retry_after_secs: 900 } }))
+    await clickBtn(w, '[data-test="btn-remind"]')
+    expect(remindWfInstance).toHaveBeenCalledTimes(2)
+    const errAlert = w.findAll('[data-test="wf-error-alert"]').find((a) => a.attributes('data-error-code') === '10_050_REMIND_LIMIT')
+    expect(errAlert).toBeTruthy()
+    expect(errAlert!.text()).toContain('900')
+    expect((w.get('[data-test="btn-remind"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('UI-10-02：fa77e36 003 模拟返回真实 412 STALE_VERSION 时展示双栏，点击以最新版为基础仅刷新版本不自动重跑模拟', async () => {
+    setPerms(['api.10.003', 'api.10.026', 'api.10.037'])
+    const staleVer = { id: VER_ID, template_id: TPL_ID, revision: 1, state: 'draft', priority: 20, owner_id: U_SELF_EMP, row_version: 1 }
+    const freshVer = { ...staleVer, row_version: 2 }
+    vi.mocked(getWfVersion).mockResolvedValueOnce({ data: staleVer } as never).mockResolvedValue({ data: freshVer } as never)
+    vi.mocked(listWfSimulations).mockResolvedValue(pageOf([]))
+    vi.mocked(simulateWfVersion).mockRejectedValueOnce(
+      new ApiClientError(412, 'STALE_VERSION', '原版本已失效', 'req-412', [], undefined, { current_row_version: 2 }),
+    )
+    const w = await mountView(WorkflowSimulationView, '/approval/simulation', { version_id: VER_ID, template_id: TPL_ID })
+    await setByPlaceholder(w, '部门 UUID', U_EMP_OTHER)
+    await setByPlaceholder(w, '主体 UUID', U_EMP_OTHER)
+    await clickBtn(w, '[data-test="run-simulate"]')
+    expect(simulateWfVersion).toHaveBeenCalledTimes(1)
+    const alert = w.findAll('[data-test="wf-error-alert"]').find((a) => a.attributes('data-error-code') === 'STALE_VERSION')
+    expect(alert).toBeTruthy()
+    expect(alert!.text()).toContain('row_version=2')
+
+    const refreshBtn = alert!.findAll('button').find((b) => b.text().includes('以最新版为基础重新编辑'))!
+    await refreshBtn.trigger('click')
+    await flushPromises()
+    expect(vi.mocked(getWfVersion).mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(simulateWfVersion).toHaveBeenCalledTimes(1) // 未自动重跑
+    expect(w.find('[data-test="sim-refresh-notice"]').exists()).toBe(true)
+    expect(w.findAll('input').some((i) => (i.element as HTMLInputElement).value === '6000.00')).toBe(true)
   })
 
   // ---------- UI-10-04 我的申请与补正 ----------
@@ -577,6 +639,32 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(w.text()).toContain('已被其他复核人核实完毕')
   })
 
+  it('UI-10-08：012 核实成功响应不含 business_ref 时，留空提交后重读 049 展示服务端回填的规范 business_ref', async () => {
+    setPerms(['api.10.035', 'api.10.049', 'api.10.012'])
+    const store: Record<string, Record<string, unknown>> = {
+      [EXEC_UNKNOWN]: { id: EXEC_UNKNOWN, instance_id: INST_ID, state: 'unknown', row_version: 1, operation_key: 'op-bref', business_ref: null },
+    }
+    vi.mocked(listWfExecutions).mockResolvedValue(pageOf([store[EXEC_UNKNOWN]]) as never)
+    vi.mocked(getWfExecution).mockImplementation(async () => ({ data: { ...store[EXEC_UNKNOWN] } } as never))
+    vi.mocked(listWfAttachments).mockResolvedValue(pageOf([]))
+    vi.mocked(verifyWfExecution).mockImplementation(async () => {
+      store[EXEC_UNKNOWN].state = 'success'
+      store[EXEC_UNKNOWN].business_ref = `ct_version:${OBJ_ID}`
+      store[EXEC_UNKNOWN].row_version = 2
+      // 后端 012 实际返回结构：不含 business_ref
+      return { data: { id: EXEC_UNKNOWN, execution_id: EXEC_UNKNOWN, state: 'success', row_version: 2, action_code: 'sm1014-1-a04' } } as never
+    })
+
+    const w = await mountView(WorkflowExecutionsView, '/approval/executions', { execution_id: EXEC_UNKNOWN })
+    await clickBtn(w, '[data-test="btn-open-verify"]')
+    await setByTest(w, 'verify-evidence-input', FILE_ID)
+    await checkByTest(w, 'verify-confirm-check')
+    await clickBtn(w, '[data-test="btn-submit-verify"]')
+    expect(verifyWfExecution).toHaveBeenCalledWith(EXEC_UNKNOWN, FILE_ID, null, 1)
+    expect(w.get('[data-test="exec-page-notice"]').text()).toContain(`ct_version:${OBJ_ID}`)
+    expect(w.get('[data-test="exec-page-notice"]').text()).not.toContain('business_ref：—')
+  })
+
   it('UI-10-08：013 遇 10_013_RESULT_UNKNOWN 切换引导卡并可转 012；遇 10_013_SOURCE_STALE 关闭弹窗提示原单已变', async () => {
     setPerms(['api.10.035', 'api.10.049', 'api.10.012', 'api.10.013'])
     const row = { id: EXEC_FAILED, instance_id: INST_ID, state: 'failed', row_version: 4, operation_key: 'op-fail' }
@@ -629,6 +717,43 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
   })
 
   // ---------- UI-10-02 模拟路径与发布 ----------
+  it('UI-10-01：节点 name 与已声明 field_modes 可编辑并随 002 提交，未声明 field_modes 字段本地预检拦截', async () => {
+    setPerms(['api.10.022', 'api.10.002', 'api.10.023', 'api.10.036', 'api.10.051', 'api.10.037'])
+    const tpl = { id: TPL_ID, code: 'TPL-FM', name: '字段权限模板', resource: 'ct_version', action: 'sm0303-1-a03', active: true, owner_id: U_SELF_EMP, row_version: 5 }
+    vi.mocked(listWfTemplates).mockResolvedValue(pageOf([tpl]))
+    vi.mocked(getWfTemplate).mockResolvedValue({ data: tpl } as never)
+    vi.mocked(listWfVersions).mockResolvedValue(pageOf([]))
+    vi.mocked(createWfVersion).mockResolvedValue({ data: { id: VER_ID } } as never)
+
+    const w = await mountView(WorkflowTemplatesView, '/approval/templates', { template_id: TPL_ID })
+    await clickBtn(w, '[data-test="open-editor-fresh"]')
+    await w.get('[data-node-code="approve_1"]').trigger('click')
+    await flushPromises()
+    await setByTest(w, 'node-name-input', '总经理特批')
+    await setByTest(w, 'editor-form-spec', '{"fields":["amount"]}')
+
+    const selects = w.findAll('[data-test="node-field-mode-select"]')
+    expect(selects.length).toBeGreaterThanOrEqual(1)
+    // 选择 amount 的 field mode 为 masked（原生 select 或组件 update）
+    const amountSelect = w.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('dataField') === 'amount' || s.attributes('data-field') === 'amount')
+    expect(amountSelect).toBeTruthy()
+    amountSelect!.vm.$emit('update:modelValue', 'masked')
+    await flushPromises()
+
+    // 给审批节点选人使其可保存
+    const empSelect = w.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('multiple') === true)!
+    empSelect.vm.$emit('update:modelValue', [U_EMP_OTHER])
+    empSelect.vm.$emit('change', [U_EMP_OTHER])
+    await flushPromises()
+    expect((w.get('[data-test="submit-create-version"]').element as HTMLButtonElement).disabled).toBe(false)
+    await clickBtn(w, '[data-test="submit-create-version"]')
+    expect(createWfVersion).toHaveBeenCalledTimes(1)
+    const [, body] = vi.mocked(createWfVersion).mock.calls[0]
+    const nodes = body.nodes as Array<Record<string, unknown>>
+    expect(nodes[1].name).toBe('总经理特批')
+    expect(nodes[1].field_modes).toEqual({ amount: 'masked' })
+  })
+
   it('UI-10-02：样本缺关键字段本地标 LOCAL_VALIDATION 不伪造假服务端码且不发 003；通过后填入 004 发布候选', async () => {
     setPerms(['api.10.003', 'api.10.004', 'api.10.026', 'api.10.037'])
     const verRow = { id: VER_ID, template_id: TPL_ID, revision: 1, state: 'draft', priority: 20, owner_id: U_SELF_EMP, row_version: 3 }
@@ -666,7 +791,7 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
   })
 
   // ---------- UI-10-01 流程模板与编排 ----------
-  it('UI-10-01：三栏画布/线性清单切换，审批节点未配人时断路禁保存 002；补齐后提交且 Node 不含 name/field_modes', async () => {
+  it('UI-10-01：三栏画布/线性清单切换，审批节点未配人时断路禁保存 002；预检展示节点与字段权限校验', async () => {
     setPerms(['api.10.022', 'api.10.002', 'api.10.023', 'api.10.036', 'api.10.051', 'api.10.037'])
     const tpl = { id: TPL_ID, code: 'TPL-UI10', name: '合同审批模板', resource: 'ct_version', action: 'sm0303-1-a03', active: true, owner_id: U_SELF_EMP, row_version: 8 }
     vi.mocked(listWfTemplates).mockResolvedValue(pageOf([tpl]))
@@ -730,7 +855,8 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(tid).toBe(TPL_ID)
     expect(rv).toBe(9) // 模板 row_version，非版本 row_version
     const nodes = body.nodes as Array<Record<string, unknown>>
-    expect(nodes[1]).not.toHaveProperty('name')
+    expect(nodes[1]).toHaveProperty('name')
+    expect(nodes[1]).not.toHaveProperty('field_modes')
     expect(nodes[1]).toMatchObject({ code: 'ap1', kind: 'approve', mode: 'any', assignees: { employee_ids: [U_EMP_OTHER] } })
 
     // 051 加载失败（10_051_INCOMPLETE）时保留本地画布
@@ -751,5 +877,43 @@ describe('模块 10 八个页面关键交互与错误分支（REQ-10 / UI-10-01�
     expect(createWfTemplate).toHaveBeenCalledTimes(1)
     expect(w.text()).toContain('编码重复')
     expect(w.text()).not.toContain('同一 Idempotency-Key 被用于不同请求内容')
+  })
+
+  it('UI-10-01：无 022/036/037 的 wf_supervisor 通过按 ID 入口执行 015–019：412 后采用服务端返回版本号且不自动重提', async () => {
+    setPerms(['api.10.015', 'api.10.016', 'api.10.017', 'api.10.018', 'api.10.019'])
+    const staleErr = new ApiClientError(412, 'STALE_VERSION', '版本不一致', 'req-412', [], undefined, { current_row_version: 4 })
+    vi.mocked(pauseWfVersion).mockRejectedValueOnce(staleErr).mockResolvedValueOnce({ data: { id: VER_ID, state: 'paused', action_code: 'sm1002-1-a02' } } as never)
+    const w = await mountView(WorkflowTemplatesView, '/approval/templates')
+
+    // 不填 row_version 直接点按按钮：本地拦截，不发请求（不硬编码 1）
+    await setByTest(w, 'direct-version-id', VER_ID)
+    await clickBtn(w, '[data-test="direct-017"]')
+    expect(pauseWfVersion).not.toHaveBeenCalled()
+    expect(w.find('[data-test="confirm-state-action"]').exists()).toBe(false)
+
+    // 填入旧版本 2 后先弹确认框，勾选确认提交 -> 后端真实 412（current_row_version=4）
+    await w.get('[data-test="direct-version-rv"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 2)
+    await flushPromises()
+    await clickBtn(w, '[data-test="direct-017"]')
+    expect(pauseWfVersion).not.toHaveBeenCalled()
+    await checkByTest(w, 'state-confirm-checkbox')
+    await clickBtn(w, '[data-test="confirm-state-action"]')
+    expect(pauseWfVersion).toHaveBeenCalledWith(VER_ID, 2)
+    expect(w.get('[data-test="wf-error-alert"]').attributes('data-error-code')).toBe('STALE_VERSION')
+
+    // 点击「以最新版为基础重新编辑」：无 036/037 权限，不调用 getWfVersion，直接采用 412 details.current_row_version=4，且不自动重提
+    vi.mocked(getWfVersion).mockClear()
+    await clickBtnByText(w, '以最新版为基础重新编辑')
+    expect(getWfVersion).not.toHaveBeenCalled()
+    expect(pauseWfVersion).toHaveBeenCalledTimes(1)
+    expect(w.get('[data-test="state-refresh-notice"]').text()).toContain('current_row_version=4')
+    expect((w.get('[data-test="confirm-state-action"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 重新勾选确认后手动执行 -> 携带最新 row_version=4 成功
+    await checkByTest(w, 'state-confirm-checkbox')
+    await clickBtn(w, '[data-test="confirm-state-action"]')
+    expect(pauseWfVersion).toHaveBeenCalledTimes(2)
+    expect(pauseWfVersion).toHaveBeenLastCalledWith(VER_ID, 4)
+    expect(getWfTemplate).not.toHaveBeenCalled()
   })
 })

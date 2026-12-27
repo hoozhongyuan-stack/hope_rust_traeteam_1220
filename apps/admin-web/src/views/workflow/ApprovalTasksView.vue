@@ -27,9 +27,10 @@ import {
   cursorNavNext,
   cursorNavPrev,
   cursorNavReset,
+  describeWfError,
   formatDateTime,
   isDelegateStaleError,
-  isHiddenErrorCode,
+  isStaleVersionError,
   isUuid,
   shortUuid,
   toErrorLike,
@@ -203,30 +204,14 @@ async function loadTaskWorkbench(taskId: string) {
       selectedTask.value = { ...(selectedTask.value || {}), ...res.data }
     }
   } catch (e) {
-    const info = toErrorLike(e)
-    if (isHiddenErrorCode(info.code, info.status)) {
-      // 后端 query.rs 在判可见性时尚未补 wf_task.instance_id，导致非宽权限办理人本人 044 恒返回 10_044_HIDDEN（已上报契约缺口）。
-      // 014 已返回权威 state=pending 与 row_version，此处保留 014 上下文允许发起 007/008（服务端 007 强校验 me_emp==assignee_id），仅已锁定办结任务转只读。
-      const keepPending = Boolean(selectedTask.value) && !isTaskLocked(taskId) && selectedTask.value?.state === 'pending'
-      const nextState = keepPending ? 'pending' : 'done'
-      selectedTask.value = selectedTask.value
-        ? { ...selectedTask.value, state: nextState }
-        : { id: taskId, state: nextState }
-      taskDetailError.value = null
-      if (keepPending) {
-        ElMessage.warning('任务详情（044）暂不可见（后端 10_044_HIDDEN 缺口已上报），已沿用 014 待办行的状态与版本继续办理，提交时由后端 007 严格核验本人办理资格')
-      } else {
-        ElMessage.info('任务详情（044）返回不可见且任务已办结，工作台已切换为只读')
-      }
-    } else {
-      taskDetailError.value = e
-    }
+    // fa77e36 起后端按任务归属判定 044 可见性：本人任务正常 200；非本人/越权或已被清理返回 404 10_044_HIDDEN，如实展示不伪装
+    taskDetailError.value = e
   } finally {
     taskDetailLoading.value = false
   }
 
   const instId = String(selectedTask.value?.instance_id || '')
-  // 仅在有 api.10.041 权限时尝试读取实例快照；无权限时明确提示快照内联缺口
+  // 仅在有 api.10.041 权限时尝试读取实例快照；无权限时说明快照获取边界
   if (instId && can(wfPerm(41))) {
     snapshotLoading.value = true
     try {
@@ -241,7 +226,7 @@ async function loadTaskWorkbench(taskId: string) {
       snapshotLoading.value = false
     }
   } else {
-    snapshotNote.value = '当前账号未授实例详情权限（api.10.041），且后端 014/044 未内联 form_snapshot（快照字段内联契约缺口已上报），此处展示任务上下文摘要。'
+    snapshotNote.value = '当前账号未授实例详情权限（api.10.041），014/044 返回的字段不含表单快照 form_snapshot，此处展示任务上下文摘要；办理结果由服务端读取原单快照裁决。'
   }
 
   if (instId && can(wfPerm(32))) {
@@ -272,6 +257,19 @@ async function reloadCurrentTaskStatus() {
   }
 }
 
+async function refreshDecideLatest() {
+  const tid = selectedTaskId.value
+  await reloadCurrentTaskStatus()
+  if (selectedTask.value && String(selectedTask.value.id) === String(tid)) {
+    decideFreshRv.value = Number(selectedTask.value.row_version || decideFreshRv.value)
+    decideCompareRows.value = [
+      { field: 'If-Match 任务 row_version', before: '已刷新为最新值', after: `当前将使用 row_version=${decideFreshRv.value}（任务状态 ${selectedTask.value.state}）`, critical: true },
+      { field: '本地意见 opinion', before: opinion.value || '（空意见）', after: '已保留', critical: false },
+    ]
+    ElMessage.info(`已重读服务端最新任务 row_version=${decideFreshRv.value}，本地意见已保留，未自动重提；请核对后重新手动发起决定。`)
+  }
+}
+
 // ---------- 审批决定（007） ----------
 const opinion = ref('')
 const opinionError = ref('')
@@ -280,7 +278,8 @@ const decideConfirmed = ref(false)
 const deciding = ref(false)
 const decideError = ref<unknown>(null)
 const pendingDecision = ref<'approve' | 'reject' | 'return'>('approve')
-let decideFreshRv = 1
+const decideFreshRv = ref(1)
+const decideCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
 
 function requestDecide(d: 'approve' | 'reject' | 'return') {
   decideError.value = null
@@ -302,7 +301,7 @@ function requestDecide(d: 'approve' | 'reject' | 'return') {
   }
   pendingDecision.value = d
   decideConfirmed.value = false
-  decideFreshRv = Number(t.row_version || 1)
+  decideFreshRv.value = Number(t.row_version || 1)
   decideDialogVisible.value = true
 }
 
@@ -314,7 +313,7 @@ async function confirmDecide() {
   const tid = String(t.id)
   const d = pendingDecision.value
   const op = opinion.value.trim() ? opinion.value.trim() : null
-  const rv = decideFreshRv
+  const rv = decideFreshRv.value
   preservedOpinion = opinion.value
   lastDecideRetry = () => doDecide(tid, d, op, rv)
   await doDecide(tid, d, op, rv)
@@ -335,6 +334,16 @@ async function doDecide(taskId: string, d: 'approve' | 'reject' | 'return', op: 
     addLock(taskId)
   } catch (e) {
     decideError.value = e
+    if (isStaleVersionError(e)) {
+      const srv = describeWfError(e).currentRowVersion
+      decideCompareRows.value = [
+        { field: 'If-Match 任务 row_version', before: `本地提交 row_version=${rv}`, after: srv !== undefined ? `服务端当前 row_version=${srv}` : '待重新读取 044 获取', critical: true },
+        { field: '本次拟决定', before: `${d}（${WF_DECISION_LABELS[d] || d}）`, after: '本地决定与意见（保留不覆盖）', critical: false },
+        { field: '本地意见 opinion', before: opinion.value || '（空意见）', after: '保留在下方文本框，绝不丢失', critical: false },
+      ]
+    } else {
+      decideCompareRows.value = []
+    }
     decideDialogVisible.value = false
     const code = toErrorLike(e).code
     if (code === '10_007_TASK_DECIDED' || code === '10_007_SELF_REVIEW') {
@@ -381,7 +390,8 @@ const routeEmployeeId = ref('')
 const routeReason = ref('')
 const routeSaving = ref(false)
 const routeError = ref<unknown>(null)
-let routeFreshRv = 1
+const routeFreshRv = ref(1)
+const routeCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
 
 function openRoute(mode: 'transfer' | 'add_sign') {
   const t = selectedTask.value
@@ -390,7 +400,8 @@ function openRoute(mode: 'transfer' | 'add_sign') {
   routeEmployeeId.value = ''
   routeReason.value = ''
   routeError.value = null
-  routeFreshRv = Number(t.row_version || 1)
+  routeCompareRows.value = []
+  routeFreshRv.value = Number(t.row_version || 1)
   routeDialogVisible.value = true
 }
 
@@ -407,7 +418,7 @@ async function submitRoute() {
   const mode = routeMode.value
   const emp = routeEmployeeId.value.trim()
   const reason = routeReason.value.trim()
-  const rv = routeFreshRv
+  const rv = routeFreshRv.value
   lastRouteRetry = () => doRoute(tid, mode, emp, reason, rv)
   await doRoute(tid, mode, emp, reason, rv)
 }
@@ -422,8 +433,32 @@ async function doRoute(taskId: string, mode: 'transfer' | 'add_sign', emp: strin
     await Promise.all([loadMyTasks(false), loadTaskWorkbench(taskId)])
   } catch (e) {
     routeError.value = e
+    if (isStaleVersionError(e)) {
+      const srv = describeWfError(e).currentRowVersion
+      routeCompareRows.value = [
+        { field: 'If-Match 任务 row_version', before: `本地 row_version=${rv}`, after: srv !== undefined ? `服务端当前 row_version=${srv}` : '待刷新 044', critical: true },
+        { field: '目标员工 employee_id', before: emp, after: '本地输入已保留（不自动重提）', critical: false },
+        { field: '原因 reason', before: reason, after: '本地输入已保留', critical: false },
+      ]
+    } else {
+      routeCompareRows.value = []
+    }
   } finally {
     routeSaving.value = false
+  }
+}
+
+async function handleRouteRefresh() {
+  const tid = String(selectedTask.value?.id || '')
+  if (!tid) return
+  await loadTaskWorkbench(tid)
+  if (selectedTask.value) {
+    routeFreshRv.value = Number(selectedTask.value.row_version || routeFreshRv.value)
+    routeCompareRows.value = [
+      { field: 'If-Match 任务 row_version', before: '原缓存版本已过期', after: `已刷新为 row_version=${routeFreshRv.value}（状态 ${selectedTask.value.state}）`, critical: true },
+      { field: '目标员工 / 原因', before: `${routeEmployeeId.value || '—'} / ${routeReason.value || '—'}`, after: '本地输入已保留', critical: false },
+    ]
+    ElMessage.info('已重读任务最新 row_version，转交/加签输入已保留，未自动重提；请核对后手动再次确认。')
   }
 }
 
@@ -435,9 +470,32 @@ const remindError = ref<unknown>(null)
 const remindResult = ref<Record<string, unknown> | null>(null)
 const nowTick = ref(Date.now())
 const remindCooldownUntil = ref(0)
+const remindCooldownTarget = ref('')
+const remindServerRvCache = ref<Record<string, number>>({})
+const remindManualRv = ref('')
+const remindCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const remindNotice = ref('')
 let remindTimer: ReturnType<typeof setInterval> | null = null
 
-const remindRemainSec = computed(() => Math.max(0, Math.ceil((remindCooldownUntil.value - nowTick.value) / 1000)))
+const remindRemainSec = computed(() => {
+  if (!remindTargetId.value || remindCooldownTarget.value !== remindTargetId.value) return 0
+  return Math.max(0, Math.ceil((remindCooldownUntil.value - nowTick.value) / 1000))
+})
+
+const remindCooldownText = computed(() => {
+  const s = remindRemainSec.value
+  if (s <= 0) return ''
+  const m = Math.floor(s / 60)
+  const rest = s % 60
+  return m > 0 ? `${m} 分 ${rest} 秒` : `${rest} 秒`
+})
+
+function applyRemindCooldown(target: string, untilMs: number) {
+  nowTick.value = Date.now()
+  remindCooldownTarget.value = target
+  remindCooldownUntil.value = untilMs
+  startRemindTicker()
+}
 
 function startRemindTicker() {
   if (remindTimer) return
@@ -453,9 +511,21 @@ function startRemindTicker() {
 const remindTargetId = computed(() => (remindInstanceId.value.trim() || String(selectedTask.value?.instance_id || '')))
 
 let lastRemindRetry: (() => Promise<void>) | null = null
+
+async function resolveInstanceRowVersion(target: string): Promise<number | null> {
+  if (can(wfPerm(41))) {
+    const inst = await getWfInstance(target)
+    return Number(inst.data.row_version || 0) || null
+  }
+  const manual = Number(remindManualRv.value.trim())
+  if (Number.isSafeInteger(manual) && manual > 0) return manual
+  return null
+}
+
 async function submitRemind() {
   if (remindSending.value || remindRemainSec.value > 0) return
   remindError.value = null
+  remindNotice.value = ''
   const target = remindTargetId.value
   if (!isUuid(target)) {
     remindError.value = Object.assign(new Error('请提供合法的审批实例 UUID 以发送催办'), { code: 'INVALID_FIELD', status: 422 })
@@ -466,24 +536,76 @@ async function submitRemind() {
     return
   }
   const msg = remindMessage.value.trim() || null
-  lastRemindRetry = () => doRemind(target, msg)
+  lastRemindRetry = () => submitRemind()
   await doRemind(target, msg)
 }
+
 async function doRemind(target: string, msg: string | null) {
   if (remindSending.value) return
   remindSending.value = true
   remindError.value = null
+  remindNotice.value = ''
+  let usedRv = 0
   try {
-    const res = await remindWfInstance(target, msg)
+    const rv = await resolveInstanceRowVersion(target)
+    if (!rv) {
+      remindError.value = Object.assign(
+        new Error('后端 050 现强制校验 If-Match = 实例 row_version。当前账号无 api.10.041 实例详情权限，无法自动读取实例版本号，请在下方「实例 row_version」输入已知版本（或先用 1 提交，服务端返回 412 时会给出 details.current_row_version，点击「以最新版为基础重新编辑」自动填入后再手动重试）。'),
+        { code: '10_050_INSTANCE_RV_REQUIRED', status: 422 },
+      )
+      return
+    }
+    usedRv = rv
+    const res = await remindWfInstance(target, msg, rv)
     remindResult.value = res.data
-    nowTick.value = Date.now()
-    remindCooldownUntil.value = Date.now() + 60_000
-    startRemindTicker()
-    ElMessage.success(`催办已发送并记录动作（触达 ${res.data.reminded ?? '—'} 个待办任务）`)
+    const retryAtMs = res.data.retry_at ? Date.parse(String(res.data.retry_at)) : NaN
+    const until = !Number.isNaN(retryAtMs) && retryAtMs > Date.now() ? retryAtMs : Date.now() + 30 * 60_000
+    applyRemindCooldown(target, until)
+    remindNotice.value = `服务端催办成功（200）：触达待办 ${String(res.data.reminded ?? '—')} 个，动作码 ${String(res.data.action_code || 'sm1009-1-a02')}，row_version=${String(res.data.row_version ?? rv)}；下次可催办时间 retry_at=${res.data.retry_at ? formatDateTime(String(res.data.retry_at)) : '30 分钟后'}。`
+    ElMessage.success(`催办已发送（服务端冷却至 ${res.data.retry_at ? formatDateTime(String(res.data.retry_at)) : '30 分钟后'}）`)
   } catch (e) {
     remindError.value = e
+    const info = toErrorLike(e)
+    const vw = describeWfError(e)
+    if (info.status === 429 && info.code === '10_050_REMIND_LIMIT') {
+      const secs = vw.retryAfterSecs ?? 1800
+      const retryAtMs = vw.retryAt ? Date.parse(vw.retryAt) : NaN
+      const until = !Number.isNaN(retryAtMs) && retryAtMs > Date.now() ? retryAtMs : Date.now() + secs * 1000
+      applyRemindCooldown(target, until)
+    } else if (isStaleVersionError(e) && vw.currentRowVersion !== undefined) {
+      remindCompareRows.value = [
+        { field: 'If-Match 实例 row_version', before: `本次提交 row_version=${usedRv}`, after: `服务端当前 row_version=${vw.currentRowVersion}（来自 412 details.current_row_version）`, critical: true },
+        { field: '催办留言 message', before: msg || '（空留言）', after: '本地留言已保留（不自动重提）', critical: false },
+      ]
+    } else {
+      remindCompareRows.value = []
+    }
   } finally {
     remindSending.value = false
+  }
+}
+
+async function handleRemindRefresh() {
+  const target = remindTargetId.value
+  const cachedOrServer = remindCompareRows.value.length ? describeWfError(remindError.value).currentRowVersion : undefined
+  if (can(wfPerm(41)) && isUuid(target)) {
+    try {
+      const fresh = await getWfInstance(target)
+      const rv = Number(fresh.data.row_version || 0)
+      remindManualRv.value = String(rv)
+      remindNotice.value = `已通过 041 重新读取服务端最新实例 row_version=${rv}（本地留言已保留，未自动发送催办），请手动再次点击「发送催办（050）」。`
+      remindError.value = null
+      return
+    } catch {
+      // fall through to current_row_version backfill
+    }
+  }
+  if (cachedOrServer !== undefined) {
+    remindManualRv.value = String(cachedOrServer)
+    remindNotice.value = `已按 412 服务端返回的 details.current_row_version 填入实例 row_version=${cachedOrServer}（未自动提交）。请手动再次点击「发送催办（050）」，若处于 30 分钟冷却期内服务端将返回 429 与 Retry-After。`
+    remindError.value = null
+  } else {
+    remindError.value = null
   }
 }
 
@@ -711,7 +833,7 @@ onUnmounted(() => {
               title="自审回避提示（后端强制裁决）"
               description="审批人与申请人不得为同一人（同账号或同员工）。前端仅作提醒，最终由服务端 10_007_SELF_REVIEW / 候选过滤强制拦截；若被拦截本页将锁定办理按钮并保留您的意见供复制。" />
 
-            <WfErrorAlert v-if="decideError" :error="decideError" @close="decideError = null" @retry="() => lastDecideRetry && lastDecideRetry()" @refresh="reloadCurrentTaskStatus" />
+            <WfErrorAlert v-if="decideError" :error="decideError" :compare-rows="decideCompareRows.length ? decideCompareRows : null" @close="decideError = null" @retry="() => lastDecideRetry && lastDecideRetry()" @refresh="refreshDecideLatest" @discard="decideError = null" />
 
             <!-- 自审/并发已办锁定提示 -->
             <el-card v-if="isSelfReviewError || isTaskDecidedError || (isTaskLocked(selectedTaskId) && !decideResult)" shadow="never" class="lock-card mt12">
@@ -761,22 +883,26 @@ onUnmounted(() => {
         <!-- 催办（050） -->
         <el-card shadow="never" class="mt12">
           <template #header><span>催办审批（API-10-050 · api.10.050 · RemindReq.message）</span></template>
-          <WfErrorAlert v-if="remindError" :error="remindError" @close="remindError = null" @retry="() => lastRemindRetry && lastRemindRetry()" />
+          <WfErrorAlert v-if="remindError" :error="remindError" :compare-rows="remindCompareRows.length ? remindCompareRows : null" @close="remindError = null" @retry="() => lastRemindRetry && lastRemindRetry()" @refresh="handleRemindRefresh" @discard="remindError = null" />
+          <el-alert v-if="remindNotice" class="mb8" type="success" :closable="false" show-icon :title="remindNotice" data-test="remind-notice" />
           <el-form label-position="top" size="small">
             <el-form-item label="目标实例 instance_id（留空则催办当前选中任务的实例）">
-              <el-input v-model="remindInstanceId" :placeholder="selectedTask?.instance_id ? `当前实例：${selectedTask.instance_id}` : '输入实例 UUID'" clearable />
+              <el-input v-model="remindInstanceId" :placeholder="selectedTask?.instance_id ? `当前实例：${selectedTask.instance_id}` : '输入实例 UUID'" clearable data-test="remind-instance-id" />
+            </el-form-item>
+            <el-form-item v-if="!can(wfPerm(41))" label="实例 row_version（050 If-Match 必填；无 041 详情权限时需手工填写）">
+              <el-input v-model="remindManualRv" placeholder="填入实例当前 row_version（正整数，默认 1）" clearable data-test="remind-manual-rv" />
             </el-form-item>
             <el-form-item label="催办留言 message（选填，后端字段名为 message，映射写入动作记录 opinion）">
-              <el-input v-model="remindMessage" maxlength="500" placeholder="如：请优先处理本月回款相关审批" />
+              <el-input v-model="remindMessage" maxlength="500" placeholder="如：请优先处理本月回款相关审批" data-test="remind-message" />
             </el-form-item>
             <div class="btn-group">
               <el-button type="warning" plain :loading="remindSending" :disabled="!can('api.10.050') || remindSending || remindRemainSec > 0" data-test="btn-remind" @click="submitRemind">
-                {{ remindRemainSec > 0 ? `催办冷却中（${remindRemainSec}s）` : '发送催办（050）' }}
+                {{ remindRemainSec > 0 ? `催办冷却中（${remindCooldownText}）` : '发送催办（050）' }}
               </el-button>
-              <span v-if="remindRemainSec > 0" class="muted small">客户端防连点倒计时（60s），服务端实际频率策略以服务端返回为准</span>
+              <span v-if="remindRemainSec > 0" class="muted small" data-test="remind-cooldown-text">服务端 30 分钟冷却倒计时中（{{ remindCooldownText }}），冷却期内不可重复催办同一实例当前轮次。</span>
             </div>
           </el-form>
-          <div v-if="remindResult" class="mt8 small muted">最近催办结果：触达待办数 <strong>{{ remindResult.reminded }}</strong> · 动作 ID <code>{{ remindResult.action_id }}</code></div>
+          <div v-if="remindResult" class="mt8 small muted">最近催办结果：触达待办数 <strong>{{ remindResult.reminded }}</strong> · 动作 ID <code>{{ remindResult.action_id }}</code><span v-if="remindResult.retry_at"> · retry_at={{ formatDateTime(String(remindResult.retry_at)) }}</span></div>
         </el-card>
 
         <!-- 附件关联元数据（032/046） -->
@@ -807,7 +933,7 @@ onUnmounted(() => {
 
     <!-- 决定确认弹窗 -->
     <el-dialog v-model="decideDialogVisible" :title="`确认审批决定：${WF_DECISION_LABELS[pendingDecision]}（API-10-007）`" width="620px" :close-on-click-modal="!deciding">
-      <WfErrorAlert v-if="decideError" :error="decideError" @close="decideError = null" @retry="() => lastDecideRetry && lastDecideRetry()" @refresh="reloadCurrentTaskStatus" />
+      <WfErrorAlert v-if="decideError" :error="decideError" :compare-rows="decideCompareRows.length ? decideCompareRows : null" @close="decideError = null" @retry="() => lastDecideRetry && lastDecideRetry()" @refresh="refreshDecideLatest" @discard="decideError = null" />
       <el-descriptions :column="1" border size="small">
         <el-descriptions-item label="任务 ID"><code>{{ selectedTask?.id }}</code></el-descriptions-item>
         <el-descriptions-item label="单号 / 节点">{{ selectedTask?.instance_number || '—' }} · {{ selectedTask?.node_name || '—' }}</el-descriptions-item>
@@ -827,7 +953,7 @@ onUnmounted(() => {
 
     <!-- 转交/加签弹窗 -->
     <el-dialog v-model="routeDialogVisible" :title="routeMode === 'transfer' ? '转交审批任务（API-10-008）' : '加签审批办理（API-10-008）'" width="560px" :close-on-click-modal="!routeSaving">
-      <WfErrorAlert v-if="routeError" :error="routeError" @close="routeError = null" @retry="submitRoute" />
+      <WfErrorAlert v-if="routeError" :error="routeError" :compare-rows="routeCompareRows.length ? routeCompareRows : null" @close="routeError = null" @retry="submitRoute" @refresh="handleRouteRefresh" @discard="routeError = null" />
       <el-form label-position="top">
         <el-form-item label="目标任务 / 当前 If-Match 版本">
           <span><code>{{ selectedTask?.id }}</code> · row_version = <strong>{{ routeFreshRv }}</strong></span>

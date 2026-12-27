@@ -22,6 +22,7 @@ import {
   cursorNavReset,
   deriveDelegationValidity,
   formatDateTime,
+  isStaleVersionError,
   isUuid,
   objLabel,
   shortUuid,
@@ -204,6 +205,7 @@ const revokeError = ref<unknown>(null)
 const revokeReason = ref('')
 const revokeTarget = ref<{ id: string; row_version: number; label: string; validity: string; from_id?: string } | null>(null)
 const revokeConfirmed = ref(false)
+const revokeCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
 
 function openRevoke(row?: Record<string, unknown>) {
   if (row) {
@@ -224,8 +226,45 @@ function openRevoke(row?: Record<string, unknown>) {
   }
   revokeReason.value = ''
   revokeError.value = null
+  revokeCompareRows.value = []
   revokeConfirmed.value = false
   revokeVisible.value = true
+}
+
+async function handleRevokeRefresh() {
+  const t = revokeTarget.value
+  if (!t) return
+  try {
+    let freshRv: number | null = null
+    if (can(wfPerm(43))) {
+      const d = await getWfDelegation(t.id)
+      freshRv = Number(d.data.row_version || 0) || null
+    } else {
+      await loadList(false)
+      const found = rows.value.find((r) => String(r.id) === String(t.id))
+      if (found) freshRv = Number(found.row_version || 0) || null
+    }
+    if (freshRv === null && can(wfPerm(29))) {
+      // 当前筛选视角可能不含该委托，按 ID 直查列表接口
+      const res = await listWfDelegations({ id: t.id }, { limit: 10 })
+      const found = res.items.find((r) => String(r.id) === String(t.id))
+      if (found) freshRv = Number(found.row_version || 0) || null
+    }
+    if (freshRv === null) {
+      ElMessage.warning('当前账号权限下未能读取该委托的最新 row_version，请手动核对列表或关闭弹窗后重试。')
+      return
+    }
+    revokeTarget.value = { ...t, row_version: freshRv }
+    byIdRowVersion.value = freshRv
+    revokeCompareRows.value = [
+      { field: 'If-Match 委托 row_version', before: '原缓存版本已过期', after: `已刷新为 row_version=${freshRv}`, critical: true },
+      { field: '撤销原因 reason', before: revokeReason.value || '—', after: '本地原因已保留（未自动重提）', critical: false },
+    ]
+    revokeError.value = null
+    ElMessage.info(`已重新读取委托最新 row_version=${freshRv}（撤销原因已保留，未自动重提），请重新勾选确认后手动提交。`)
+  } catch (e) {
+    revokeError.value = e
+  }
 }
 
 let lastRevokeRetry: (() => Promise<void>) | null = null
@@ -253,6 +292,14 @@ async function doRevoke(id: string, reason: string, rv: number) {
     await loadList(false)
   } catch (e) {
     revokeError.value = e
+    if (isStaleVersionError(e)) {
+      revokeCompareRows.value = [
+        { field: 'If-Match 委托 row_version', before: `本地 row_version=${rv}`, after: '委托已被并发修改（点击「以最新版为基础重新编辑」刷新）', critical: true },
+        { field: '撤销原因 reason', before: reason, after: '本地原因已保留（不自动重提）', critical: false },
+      ]
+    } else {
+      revokeCompareRows.value = []
+    }
   } finally {
     revokeSaving.value = false
   }
@@ -455,7 +502,7 @@ onMounted(() => {
 
     <!-- 撤销委托弹窗（053） -->
     <el-dialog v-model="revokeVisible" title="撤销限时委托（API-10-053 · 同源承载 A03/A04）" width="580px" :close-on-click-modal="!revokeSaving">
-      <WfErrorAlert v-if="revokeError" :error="revokeError" @close="revokeError = null" @retry="() => lastRevokeRetry && lastRevokeRetry()" />
+      <WfErrorAlert v-if="revokeError" :error="revokeError" :compare-rows="revokeCompareRows.length ? revokeCompareRows : null" @close="revokeError = null" @retry="() => lastRevokeRetry && lastRevokeRetry()" @refresh="handleRevokeRefresh" @discard="revokeError = null" />
       <template v-if="revokeTarget">
         <el-descriptions :column="1" border size="small" class="mb12">
           <el-descriptions-item label="目标委托">{{ revokeTarget.label }}</el-descriptions-item>

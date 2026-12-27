@@ -46,8 +46,9 @@ describe('UI-10 通用错误提示组件 WfErrorAlert（REQ-10 / TECH §21 错�
   })
 
   it('412 无对照行时展示占位说明，428 VERSION_REQUIRED 主按钮触发 refresh', async () => {
-    const w412 = mountAlert({ error: { status: 412, code: 'STALE_VERSION' } })
+    const w412 = mountAlert({ error: { status: 412, code: 'STALE_VERSION', details: { current_row_version: 7 } } })
     expect(w412.find('[data-test="stale-compare-empty"]').exists()).toBe(true)
+    expect(w412.find('[data-test="stale-compare-empty"]').text()).toContain('7')
     await w412.findAll('button').find((b) => b.text().includes('以最新版为基础重新编辑'))!.trigger('click')
     expect(w412.emitted('refresh')).toHaveLength(1)
 

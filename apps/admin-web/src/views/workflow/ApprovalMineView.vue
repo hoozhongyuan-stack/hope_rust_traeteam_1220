@@ -29,8 +29,10 @@ import {
   cursorNavNext,
   cursorNavPrev,
   cursorNavReset,
+  describeWfError,
   diffSupplementAgainstSnapshot,
   formatDateTime,
+  isStaleVersionError,
   isUuid,
   objLabel,
   parseJsonRecord,
@@ -223,13 +225,15 @@ const withdrawVisible = ref(false)
 const withdrawSaving = ref(false)
 const withdrawError = ref<unknown>(null)
 const withdrawReason = ref('')
-let withdrawFreshRv = 1
+const withdrawFreshRv = ref(1)
+const withdrawCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
 const withdrawReasonErr = computed(() => (withdrawReason.value ? validateReasonText(withdrawReason.value, '撤回原因', 300) : null))
 
 async function openWithdraw(row?: Record<string, unknown>) {
   if (row) await selectInstance(row)
   withdrawReason.value = ''
   withdrawError.value = null
+  withdrawCompareRows.value = []
   // 打开弹窗即重读 041 以取得服务端最新 row_version
   if (can(wfPerm(41))) {
     try {
@@ -239,7 +243,7 @@ async function openWithdraw(row?: Record<string, unknown>) {
       withdrawError.value = e
     }
   }
-  withdrawFreshRv = Number(detail.value?.row_version || currentRowVersion)
+  withdrawFreshRv.value = Number(detail.value?.row_version || currentRowVersion)
   withdrawVisible.value = true
 }
 
@@ -252,7 +256,7 @@ async function submitWithdraw() {
     return
   }
   const id = String(detail.value?.id || selectedId.value)
-  const rv = withdrawFreshRv
+  const rv = withdrawFreshRv.value
   const reason = withdrawReason.value.trim()
   lastWithdrawRetry = () => doWithdraw(id, reason, rv)
   await doWithdraw(id, reason, rv)
@@ -267,8 +271,35 @@ async function doWithdraw(id: string, reason: string, rv: number) {
     await afterMutationSuccess('申请已撤回（已关闭剩余待办任务与补正时段）')
   } catch (e) {
     withdrawError.value = e
+    if (isStaleVersionError(e)) {
+      const srv = describeWfError(e).currentRowVersion
+      withdrawCompareRows.value = [
+        { field: 'If-Match 实例 row_version', before: `本地 row_version=${rv}`, after: srv !== undefined ? `服务端当前 row_version=${srv}` : '待刷新', critical: true },
+        { field: '撤回原因 reason', before: reason, after: '本地原因已保留（不自动重提）', critical: false },
+      ]
+    } else {
+      withdrawCompareRows.value = []
+    }
   } finally {
     withdrawSaving.value = false
+  }
+}
+
+async function refreshWithdrawLatest() {
+  try {
+    if (can(wfPerm(41))) {
+      const d = await getWfInstance(String(detail.value?.id || selectedId.value))
+      detail.value = d.data
+    }
+    withdrawFreshRv.value = Number(detail.value?.row_version || withdrawFreshRv.value)
+    withdrawCompareRows.value = [
+      { field: 'If-Match 实例 row_version', before: '原提交版本已过期', after: `已刷新为最新 row_version=${withdrawFreshRv.value}（当前状态 ${detail.value?.state || '—'}）`, critical: true },
+      { field: '撤回原因 reason', before: withdrawReason.value || '—', after: '本地原因已保留', critical: false },
+    ]
+    withdrawError.value = null
+    ElMessage.info(`已读取最新实例 row_version=${withdrawFreshRv.value}（撤回原因已保留，未自动重提），请核对后手动再次点击「确认撤回」。`)
+  } catch (e) {
+    withdrawError.value = e
   }
 }
 
@@ -279,13 +310,15 @@ const suppError = ref<unknown>(null)
 const suppFormText = ref('')
 const suppRestoredNotice = ref('')
 let suppOriginalForm: Record<string, unknown> = {}
-let suppFreshRv = 1
+const suppFreshRv = ref(1)
+const suppCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
 let suppInstanceId = ''
 let suppSourceVersion = 1
 
 async function openSupplement(row?: Record<string, unknown>) {
   if (row) await selectInstance(row)
   suppError.value = null
+  suppCompareRows.value = []
   suppRestoredNotice.value = ''
   if (can(wfPerm(41))) {
     try {
@@ -299,7 +332,7 @@ async function openSupplement(row?: Record<string, unknown>) {
   const priorForm = snap.form && typeof snap.form === 'object' && !Array.isArray(snap.form) ? { ...(snap.form as Record<string, unknown>) } : {}
   suppOriginalForm = { ...priorForm }
   suppFormText.value = JSON.stringify(Object.keys(priorForm).length > 0 ? priorForm : { supplement_note: '' }, null, 2)
-  suppFreshRv = Number(detail.value?.row_version || currentRowVersion)
+  suppFreshRv.value = Number(detail.value?.row_version || currentRowVersion)
   suppInstanceId = String(detail.value?.id || selectedId.value)
   suppSourceVersion = Number(detail.value?.source_version || 1)
   suppVisible.value = true
@@ -344,13 +377,40 @@ async function doSupplement(formObj: Record<string, unknown>) {
   suppSaving.value = true
   suppError.value = null
   try {
-    await supplementWfApproval(suppInstanceId, formObj, suppFreshRv)
+    await supplementWfApproval(suppInstanceId, formObj, suppFreshRv.value)
     suppVisible.value = false
     await afterMutationSuccess('补正已提交，实例已重新进入审批中（return → processing）')
   } catch (e) {
     suppError.value = e
+    if (isStaleVersionError(e)) {
+      const srv = describeWfError(e).currentRowVersion
+      suppCompareRows.value = [
+        { field: 'If-Match 实例 row_version', before: `本地 row_version=${suppFreshRv.value}`, after: srv !== undefined ? `服务端当前 row_version=${srv}` : '待刷新 041', critical: true },
+        { field: '本地补正表单 form（关键差异）', before: suppDiffs.value.map((d) => `${d.field}: ${objLabel(d.before)} → ${objLabel(d.after)}`).join('；') || '（无字段差异）', after: '本地输入保留，绝不自动合并', critical: true },
+      ]
+    } else {
+      suppCompareRows.value = []
+    }
   } finally {
     suppSaving.value = false
+  }
+}
+
+async function refreshSupplementLatest() {
+  try {
+    if (can(wfPerm(41))) {
+      const d = await getWfInstance(String(suppInstanceId || detail.value?.id || selectedId.value))
+      detail.value = d.data
+    }
+    suppFreshRv.value = Number(detail.value?.row_version || suppFreshRv.value)
+    suppCompareRows.value = [
+      { field: 'If-Match 实例 row_version', before: '已更新为最新版本号', after: `row_version=${suppFreshRv.value}（服务端最新快照见左侧「原单快照字段」表）`, critical: true },
+      { field: '本地补正表单 form', before: suppFormText.value.slice(0, 160), after: '完整保留在右侧编辑框，未合并、未重提', critical: false },
+    ]
+    suppError.value = null
+    ElMessage.info('已读取服务端最新实例 row_version 与快照（左侧只读表已更新），您的本地补正表单完整保留在右侧，请对照差异后手动再次提交。')
+  } catch (e) {
+    suppError.value = e
   }
 }
 
@@ -728,7 +788,7 @@ onMounted(() => {
 
     <!-- 撤回弹窗 -->
     <el-dialog v-model="withdrawVisible" title="撤回审批申请（API-10-010 · api.10.010）" width="560px" :close-on-click-modal="!withdrawSaving">
-      <WfErrorAlert v-if="withdrawError" :error="withdrawError" @close="withdrawError = null" @retry="() => lastWithdrawRetry && lastWithdrawRetry()" @refresh="openWithdraw()" />
+      <WfErrorAlert v-if="withdrawError" :error="withdrawError" :compare-rows="withdrawCompareRows.length ? withdrawCompareRows : null" @close="withdrawError = null" @retry="() => lastWithdrawRetry && lastWithdrawRetry()" @refresh="refreshWithdrawLatest" @discard="withdrawError = null" />
       <el-alert type="warning" :closable="false" class="mb12"
         title="撤回将原子关闭当前剩余待办任务并终结实例"
         description="撤回后实例进入终态（withdrawn），不能补正复活；如仍需审批，请撤回后重新发起新申请（prior_id 可关联原实例）。" />
@@ -751,10 +811,12 @@ onMounted(() => {
       <WfErrorAlert
         v-if="suppError"
         :error="suppError"
+        :compare-rows="suppCompareRows.length ? suppCompareRows : null"
         @close="suppError = null"
         @retry="() => lastSuppRetry && lastSuppRetry()"
         @restore-fields="onRestoreCriticalFields"
-        @refresh="openSupplement()"
+        @refresh="refreshSupplementLatest"
+        @discard="suppError = null"
       />
       <el-alert v-if="suppRestoredNotice" type="warning" :closable="false" class="mb12" :title="suppRestoredNotice" />
 

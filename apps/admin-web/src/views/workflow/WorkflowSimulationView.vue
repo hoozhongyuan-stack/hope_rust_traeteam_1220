@@ -23,7 +23,9 @@ import {
   cursorNavNext,
   cursorNavPrev,
   cursorNavReset,
+  describeWfError,
   formatDateTime,
+  isStaleVersionError,
   isUuid,
   shortUuid,
   WfLocalValidationError,
@@ -141,6 +143,47 @@ async function refreshSelectedVersion() {
   } catch (e) {
     pageError.value = e
   }
+}
+
+const simCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const simRefreshNotice = ref('')
+const pubCompareRows = ref<Array<{ field: string; before: unknown; after: unknown; critical: boolean }>>([])
+const pubRefreshNotice = ref('')
+
+function buildSimCompareRows(serverRv?: number): Array<{ field: string; before: unknown; after: unknown; critical: boolean }> {
+  return [
+    {
+      field: 'If-Match 版本 row_version',
+      before: `本地缓存 row_version=${selectedVersion.value?.row_version ?? '—'}`,
+      after: serverRv !== undefined ? `服务端当前 row_version=${serverRv}` : '待重新读取服务端版本号',
+      critical: true,
+    },
+    {
+      field: '本地模拟样本 sample（amount / applicant_id）',
+      before: `${sAmount.value} / ${sApplicantId.value || '—'}`,
+      after: '本地输入样本（保留不覆盖）',
+      critical: false,
+    },
+  ]
+}
+
+async function handleSimRefresh() {
+  await refreshSelectedVersion()
+  simCompareRows.value = buildSimCompareRows(Number(selectedVersion.value?.row_version || 0) || undefined)
+  const localRvNote = describeWfError(simError.value).currentRowVersion
+  simRefreshNotice.value = `已读取服务端最新版本 row_version=${selectedVersion.value?.row_version ?? '—'}${localRvNote !== undefined ? `（412 返回服务端版本号为 ${localRvNote}）` : ''}（未自动重新执行模拟）。样本输入已保留，请核对后手动点击「执行模拟（003）」。`
+  simError.value = null
+}
+
+async function handlePubRefresh() {
+  await refreshSelectedVersion()
+  pubCompareRows.value = [
+    { field: 'If-Match 版本 row_version', before: '原提交版本号已过期', after: `已刷新为服务端最新 row_version=${selectedVersion.value?.row_version ?? '—'}`, critical: true },
+    { field: '当前版本状态 state', before: '见此前提交时状态', after: `${selectedVersion.value?.state || '—'}（仅 draft 可发布）`, critical: true },
+  ]
+  pubConfirmed.value = false
+  pubRefreshNotice.value = '已读取服务端最新版本 row_version 与状态（未自动重新发布）。若版本仍为草稿，请重新勾选复核确认后手动点击「确认发布」；若已被他人发布或状态变更，请关闭本弹窗。'
+  pubError.value = null
 }
 
 const canQueryTemplatesUi = computed(() => can(wfPerm(22)) && can(wfPerm(23)))
@@ -267,7 +310,9 @@ async function executeSimulate(sample: Record<string, unknown>) {
     }
     await loadSimHistory(true)
   } catch (e) {
+    simRefreshNotice.value = ''
     simError.value = e
+    simCompareRows.value = isStaleVersionError(e) ? buildSimCompareRows(describeWfError(e).currentRowVersion) : []
   } finally {
     simRunning.value = false
   }
@@ -442,7 +487,17 @@ async function executePublish() {
       selectedVersion.value = { ...v, state: String(res.data.state || 'published'), row_version: typeof res.data.row_version === 'number' ? res.data.row_version : v.row_version + 1 }
     }
   } catch (e) {
+    pubRefreshNotice.value = ''
     pubError.value = e
+    if (isStaleVersionError(e)) {
+      const rv = describeWfError(e).currentRowVersion
+      pubCompareRows.value = [
+        { field: 'If-Match 版本 row_version', before: `提交时 row_version=${selectedVersion.value?.row_version ?? '—'}`, after: rv !== undefined ? `服务端当前 row_version=${rv}` : '服务端版本已变更', critical: true },
+        { field: '依据模拟 simulation_id', before: pubForm.simulation_id || '—', after: '本地发布依据保留（不自动重提）', critical: false },
+      ]
+    } else {
+      pubCompareRows.value = []
+    }
   } finally {
     pubRunning.value = false
   }
@@ -543,7 +598,8 @@ function retryLastPub() {
             </template>
             <el-input v-else v-model="sampleText" type="textarea" :rows="7" class="mb8" />
 
-            <WfErrorAlert v-if="simError" :error="simError" @close="simError = null" @retry="retryLastSim" />
+            <WfErrorAlert v-if="simError" :error="simError" :compare-rows="simCompareRows.length ? simCompareRows : null" @close="simError = null" @retry="retryLastSim" @refresh="handleSimRefresh" @discard="simError = null" />
+            <el-alert v-if="simRefreshNotice" class="mb8" type="success" :closable="true" show-icon :title="simRefreshNotice" data-test="sim-refresh-notice" />
             <el-button v-if="can('api.10.003')" type="primary" :loading="simRunning" :disabled="simRunning" data-test="run-simulate" @click="runSimulate">执行模拟（003）</el-button>
             <span v-else class="muted small">当前账号无模拟权限（api.10.003），仅可查看历史模拟记录或执行复核发布。</span>
           </el-col>
@@ -653,7 +709,8 @@ function retryLastPub() {
         </template>
         <el-alert v-else type="info" :closable="false" title="当前账号未具备 api.10.004 发布复核权限" description="发布按钮按权限点隐藏。请切换独立复核角色账号（服务端权限点含 wf_version:publish）执行发布；本页可正常进行模拟测试。" />
 
-        <WfErrorAlert v-if="pubError" :error="pubError" class="mt12" @close="pubError = null" @retry="retryLastPub" @refresh="refreshSelectedVersion" />
+        <WfErrorAlert v-if="pubError" :error="pubError" class="mt12" :compare-rows="pubCompareRows.length ? pubCompareRows : null" @close="pubError = null" @retry="retryLastPub" @refresh="handlePubRefresh" @discard="pubError = null" />
+        <el-alert v-if="pubRefreshNotice" class="mt12" type="success" :closable="true" show-icon :title="pubRefreshNotice" data-test="pub-refresh-notice" />
 
         <el-result v-if="pubResult" icon="success" title="版本发布成功（SM1002-1-A01）" :sub-title="`版本 ID：${selectedVersion.id} · 新 row_version：${pubResult.row_version ?? selectedVersion.row_version} · 审计记录 history_id：${pubResult.history_id || '—'}`">
           <template #extra>
@@ -696,7 +753,8 @@ function retryLastPub() {
     </el-drawer>
 
     <el-dialog v-model="pubDialogVisible" title="确认发布流程版本（API-10-004）" width="600px" :close-on-click-modal="!pubRunning">
-      <WfErrorAlert v-if="pubError" :error="pubError" @close="pubError = null" @retry="retryLastPub" @refresh="refreshSelectedVersion" />
+      <WfErrorAlert v-if="pubError" :error="pubError" :compare-rows="pubCompareRows.length ? pubCompareRows : null" @close="pubError = null" @retry="retryLastPub" @refresh="handlePubRefresh" @discard="pubError = null" />
+      <el-alert v-if="pubRefreshNotice" class="mt12" type="success" :closable="true" show-icon :title="pubRefreshNotice" data-test="pub-refresh-notice" />
       <el-descriptions :column="1" border size="small">
         <el-descriptions-item label="版本 ID">{{ selectedVersion?.id }}</el-descriptions-item>
         <el-descriptions-item label="版本状态 / priority">{{ selectedVersion?.state }} / {{ selectedVersion?.priority }}</el-descriptions-item>
@@ -704,7 +762,7 @@ function retryLastPub() {
         <el-descriptions-item label="依据模拟 simulation_id">{{ pubForm.simulation_id }}</el-descriptions-item>
         <el-descriptions-item label="发布原因">{{ pubForm.reason }}</el-descriptions-item>
       </el-descriptions>
-      <el-alert type="warning" :closable="false" class="mt12" title="发布属于敏感配置变更：提交后即刻参与新申请匹配，并写入不可篡改审计事件。" />
+      <el-alert type="warning" :closable="false" class="mt12" title="发布属于敏感配置变更：提交后即刻参与新申请匹配，并写入不可篡改审计事件。服务端强制要求版本至少包含 1 个「审批（approve）」节点（否则 422 10_004_GRAPH_INVALID）。" />
       <el-checkbox v-model="pubConfirmed" class="mt12">本人确认已完成独立复核并批准发布（后端将校验编制/复核分离与优先级冲突）</el-checkbox>
       <template #footer>
         <el-button :disabled="pubRunning" @click="pubDialogVisible = false">取消</el-button>

@@ -16,6 +16,8 @@ export class ApiClientError extends Error {
     public readonly requestId?: string,
     public readonly issues: FieldIssue[] = [],
     public readonly etag?: string,
+    public readonly details?: Record<string, unknown>,
+    public readonly retryAfter?: string,
   ) {
     super(message)
     this.name = 'ApiClientError'
@@ -247,6 +249,8 @@ export async function apiRequest<T = unknown>(
       requestId,
       parseIssues(body?.errors),
       etagVersion !== undefined ? `"${etagVersion}"` : response.headers.get('etag') || undefined,
+      body && body.details && typeof body.details === 'object' && !Array.isArray(body.details) ? (body.details as Record<string, unknown>) : undefined,
+      response.headers.get('retry-after') || undefined,
     )
     if (response.status === 403 && err.code === 'CSRF_FAILED' && write && !csrfExempt && !options._csrfRetried && bridge?.recoverCsrf) {
       // 中间件在进入业务前拦截 CSRF_FAILED，可安全地重新获取新会话 CSRF 并用同一幂等键重试一次。

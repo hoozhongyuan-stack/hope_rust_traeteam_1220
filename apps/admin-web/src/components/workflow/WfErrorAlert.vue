@@ -31,7 +31,7 @@ const isVersionRequired = computed(() => Boolean(view.value && (view.value.statu
 const alertType = computed(() => {
   const v = view.value
   if (!v) return 'info'
-  if (isStaleConflict.value) return 'warning'
+  if (isStaleConflict.value || v.code === '10_050_REMIND_LIMIT') return 'warning'
   if (v.actionKind === 'retry-network' || v.code === '10_011_RESTART_REQUIRED' || v.code === '10_012_PROOF_CONFLICT' || v.code === '10_013_RESULT_UNKNOWN') return 'warning'
   if (v.isLocal) return 'info'
   return 'error'
@@ -83,7 +83,7 @@ function hasDiff(row: FieldDiff): boolean {
     <el-alert :type="alertType" :closable="!view.isLocal" show-icon @close="emit('close')">
       <template #title>
         <div class="wf-error-title">
-          <strong>{{ isStaleConflict ? '数据已被他人修改（412 版本冲突对照）' : view.title }}</strong>
+          <strong>{{ isStaleConflict ? `数据已被他人修改（412 STALE_VERSION 版本冲突对照${view.currentRowVersion ? ` · 服务端当前 row_version=${view.currentRowVersion}` : ''}）` : view.title }}</strong>
           <el-tag size="small" type="info" effect="plain" class="ml8">{{ view.code }}</el-tag>
           <el-tag v-if="view.status" size="small" type="info" effect="plain">HTTP {{ view.status }}</el-tag>
         </div>
@@ -108,7 +108,7 @@ function hasDiff(row: FieldDiff): boolean {
               </template>
             </el-table-column>
           </el-table>
-          <div v-else class="small muted mb8" data-test="stale-compare-empty">暂未附带字段级对照行，请点击下方「以最新版为基础重新编辑」拉取服务端最新详情值对照。</div>
+          <div v-else class="small muted mb8" data-test="stale-compare-empty">暂未附带字段级对照行<span v-if="view.currentRowVersion">（服务端当前 row_version={{ view.currentRowVersion }}）</span>，请点击下方「以最新版为基础重新编辑」拉取服务端最新详情值对照。</div>
           <div class="wf-error-actions mt6">
             <el-button size="small" type="primary" plain data-test="stale-use-latest" @click="emit('refresh')">以最新版为基础重新编辑</el-button>
             <el-button size="small" data-test="stale-discard" @click="emit('discard'); emit('close')">放弃本次修改</el-button>

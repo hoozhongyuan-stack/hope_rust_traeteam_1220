@@ -305,14 +305,69 @@ export function buildMyCcQuery(
 
 // ---------- 流程图编排模型、预检与 002 载荷转换 ----------
 
+export type WfFieldMode = 'full' | 'masked' | 'hidden'
+
+export const WF_FIELD_MODE_VALUES: readonly WfFieldMode[] = ['full', 'masked', 'hidden']
+
+export const WF_FIELD_MODE_LABELS: Record<WfFieldMode, string> = {
+  full: '完整显示（full）',
+  masked: '脱敏显示（masked）',
+  hidden: '隐藏（hidden）',
+}
+
 export interface WfNodeDraft {
   code: string
   name: string
+  fieldModes: Record<string, string>
   kind: string
   mode: string
   employeeIds: string[]
   roleIds: string[]
   timeoutMinutes: number | null
+}
+
+/**
+ * 与后端 form_field_codes 对齐：递归收集 form_spec 中 controls/fields/items/editable/required
+ * 下数组元素的字符串或 code/key/field/name 字段码，供 002 field_modes 键白名单本地预检。
+ */
+export function declaredFormFieldCodes(formSpec: unknown): string[] {
+  const out = new Set<string>()
+  const collect = (v: unknown): void => {
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === 'string') {
+          const s = item.trim()
+          if (s) out.add(s)
+        } else if (item && typeof item === 'object') {
+          const map = item as Record<string, unknown>
+          for (const key of ['code', 'key', 'field', 'name']) {
+            const s = map[key]
+            if (typeof s === 'string' && s.trim()) {
+              out.add(s.trim())
+              break
+            }
+          }
+        }
+      }
+    } else if (v && typeof v === 'object') {
+      const map = v as Record<string, unknown>
+      for (const key of ['controls', 'fields', 'items', 'editable', 'required']) {
+        if (map[key] !== undefined) collect(map[key])
+      }
+    }
+  }
+  collect(formSpec)
+  return Array.from(out).sort()
+}
+
+export function cleanNodeFieldModes(raw: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw || {})) {
+    const key = k.trim()
+    const val = String(v ?? '').trim()
+    if (key && val) out[key] = val
+  }
+  return out
 }
 
 export interface WfEdgeDraft {
@@ -358,6 +413,7 @@ export function defaultNodeDraft(code: string, kind: string, name?: string): WfN
   return {
     code,
     name: name || code,
+    fieldModes: {},
     kind,
     mode: kind === 'approve' ? 'all' : '',
     employeeIds: [],
@@ -413,6 +469,13 @@ export function validateWfGraph(draft: WfGraphDraft): GraphValidationResult {
   const cycleNodes: string[] = []
   const topoOrder: string[] = []
 
+  let declaredFieldSet = new Set<string>()
+  try {
+    declaredFieldSet = new Set(declaredFormFieldCodes(JSON.parse((draft.formSpecJson || '').trim() || '{}')))
+  } catch {
+    declaredFieldSet = new Set<string>()
+  }
+
   const codeToNode = new Map<string, WfNodeDraft>()
   draft.nodes.forEach((n, idx) => {
     const code = (n.code || '').trim()
@@ -430,6 +493,22 @@ export function validateWfGraph(draft: WfGraphDraft): GraphValidationResult {
     }
     if (!WF_NODE_KINDS.includes(n.kind as (typeof WF_NODE_KINDS)[number])) {
       errors.push({ level: 'error', kind: 'invalid_kind', message: `节点 ${code} 类型 ${n.kind} 不在允许闭集内`, nodeCodes: [code], edgeIndexes: [] })
+    }
+    const rawName = n.name === undefined || n.name === null ? '' : String(n.name)
+    const nm = rawName.trim()
+    if (rawName.length > 0 && !nm) {
+      errors.push({ level: 'error', kind: 'node_name_blank', message: `节点 ${code} 的名称 name 不能全为空白字符（后端要求 1～100 字）`, nodeCodes: [code], edgeIndexes: [], field: 'name' })
+    } else if (Array.from(nm).length > 100) {
+      errors.push({ level: 'error', kind: 'node_name_too_long', message: `节点 ${code} 名称 name 超过 100 字上限（当前 ${Array.from(nm).length} 字）`, nodeCodes: [code], edgeIndexes: [], field: 'name' })
+    }
+    const fm = cleanNodeFieldModes(n.fieldModes)
+    for (const [field, mode] of Object.entries(fm)) {
+      if (!WF_FIELD_MODE_VALUES.includes(mode as WfFieldMode)) {
+        errors.push({ level: 'error', kind: 'field_mode_value', message: `节点 ${code} 字段 ${field} 的 field_modes 取值 "${mode}" 非法，仅允许 full / masked / hidden`, nodeCodes: [code], edgeIndexes: [], field: 'field_modes' })
+      }
+      if (declaredFieldSet.size === 0 || !declaredFieldSet.has(field)) {
+        errors.push({ level: 'error', kind: 'field_mode_undeclared', message: `节点 ${code} 的 field_modes 字段 "${field}" 未在 form_spec 声明（请先在 form_spec 的 fields/controls/items 等键声明该字段码）`, nodeCodes: [code], edgeIndexes: [], field: 'field_modes' })
+      }
     }
     if (n.kind === 'approve') {
       const emp = n.employeeIds.filter(Boolean)
@@ -634,13 +713,17 @@ export function validateWfGraph(draft: WfGraphDraft): GraphValidationResult {
     }
   }
 
-  warnings.push({
-    level: 'warning',
-    kind: 'name_field_modes_contract',
-    message: '后端 NodeReq 当前启用 deny_unknown_fields（仅接收 code/kind/mode/assignees/timeout_minutes），节点名称仅以本地编排辅助展示，保存后节点名由后端按 code 落库；字段级编辑权限 field_modes 暂不落库。',
-    nodeCodes: [],
-    edgeIndexes: [],
-  })
+  const approveCount = draft.nodes.filter((n) => n.kind === 'approve').length
+  if (approveCount === 0) {
+    warnings.push({
+      level: 'warning',
+      kind: 'no_approve_node',
+      message: '当前流程未包含「审批（approve）」节点：002 允许保存草稿，但 003 模拟不会给出通过结果且 004 发布将被后端强制拒绝（422 10_004_GRAPH_INVALID）。请至少添加 1 个审批节点后再走模拟与发布。',
+      nodeCodes: [],
+      edgeIndexes: [],
+      field: 'nodes',
+    })
+  }
 
   return { ok: errors.length === 0, errors, warnings, topoOrder, cycleNodes }
 }
@@ -657,7 +740,13 @@ export function buildCreateVersionBody(draft: WfGraphDraft): Record<string, unkn
     criteria,
     form_spec: formSpec,
     nodes: draft.nodes.map((n) => {
-      const node: Record<string, unknown> = { code: n.code.trim(), kind: n.kind }
+      const node: Record<string, unknown> = {
+        code: n.code.trim(),
+        kind: n.kind,
+        name: (n.name || '').trim() || n.code.trim(),
+      }
+      const fm = cleanNodeFieldModes(n.fieldModes)
+      if (Object.keys(fm).length > 0) node.field_modes = fm
       if (n.kind === 'approve' && n.mode) node.mode = n.mode
       const employeeIds = n.employeeIds.map((s) => s.trim()).filter(Boolean)
       const roleIds = n.roleIds.map((s) => s.trim()).filter(Boolean)
@@ -704,9 +793,13 @@ export function graphDraftFromEditorPayload(payload: Record<string, unknown>): W
     const spec = (n.assignee_spec || {}) as Record<string, unknown>
     const emp = Array.isArray(spec.employee_ids) ? (spec.employee_ids as unknown[]).map(String) : []
     const roles = Array.isArray(spec.role_ids) ? (spec.role_ids as unknown[]).map(String) : []
+    const rawFm = n.field_modes && typeof n.field_modes === 'object' && !Array.isArray(n.field_modes) ? (n.field_modes as Record<string, unknown>) : {}
+    const fieldModes: Record<string, string> = {}
+    for (const [k, v] of Object.entries(rawFm)) fieldModes[k] = String(v ?? '')
     return {
       code,
       name: String(n.name || code),
+      fieldModes,
       kind: String(n.kind || 'approve'),
       mode: String(n.vote_mode || (n.kind === 'approve' ? 'all' : '')),
       employeeIds: emp,
@@ -982,14 +1075,20 @@ export interface WfErrorView {
   requestId?: string
   fieldKey?: string
   isLocal: boolean
+  /** 412 STALE_VERSION 时后端 details.current_row_version 返回的服务端当前行版本 */
+  currentRowVersion?: number
+  /** 429 10_050_REMIND_LIMIT 时解析自 details.retry_after_secs 或 Retry-After 头的秒数 */
+  retryAfterSecs?: number
+  retryAt?: string
 }
 
 const CODE_RULES: Record<string, { title: string; hint: string; action?: WfErrorView['actionKind']; fieldKey?: string }> = {
   '10_001_ACTION_NOT_REGISTERED': { title: '审批绑定未在白名单登记', hint: '模板绑定的 resource / action 未通过 ApprovalBindingSpec 白名单校验，请改用下拉中的正式资源与动作。', fieldKey: 'action' },
-  '10_002_GRAPH_INVALID': { title: '流程图结构校验未通过', hint: '节点编码须唯一非空、必须含开始与结束节点、连线端点须存在、审批节点须配置人员/角色且全图无环。请根据字段/节点定位修改后重试。', fieldKey: 'graph' },
+  '10_002_GRAPH_INVALID': { title: '流程图结构或节点扩展字段校验未通过（422）', hint: '后端要求：节点 code 唯一非空、含开始与结束节点、连线端点存在且全图无环；节点 name 提供时须为 1～100 字；field_modes 须为对象，键必须在 form_spec 中声明、取值仅允许 full / masked / hidden。请按服务端具体原因定位修改后重试。', fieldKey: 'graph' },
   '10_002_PATH_AMBIGUOUS': { title: '流程路径不唯一（多出口歧义）', hint: '同一节点存在多条非默认的无条件出口，无法确定下一步路由。请为分支补充条件或为其中之一标记「默认出口」。', action: 'none', fieldKey: 'edges' },
   '10_003_SAMPLE_INCOMPLETE': { title: '模拟样本关键字段不完整', hint: '模拟样本必须同时包含非空的 dept_id、amount（金额不可为 null）、entity_id、applicant_id（申请人账号 UUID）。', fieldKey: 'sample' },
   '10_004_STATE': { title: '当前版本状态不允许发布', hint: '仅「草稿（draft）」状态的版本可发布。若版本已发布或已停用，请基于新版本复制后重走模拟与复核。', fieldKey: 'state' },
+  '10_004_GRAPH_INVALID': { title: '发布被拦截：流程须至少包含 1 个审批节点', hint: '后端 004 发布强制校验版本至少包含 1 个「审批（approve）」节点（002 草稿允许暂存无审批节点的编排，003 模拟该项不通过，但发布一律拒绝）。请回到「流程模板与编排」为该模板新增审批节点并另存新版本，重新模拟通过后再发布。', action: 'refresh-version', fieldKey: 'nodes' },
   '10_004_MATCH_CONFLICT': { title: '发布冲突（编制复核同人/优先级冲突）', hint: '复核发布人不能与该模板的编制人（owner_id）为同一员工，或版本匹配优先级 priority 不高于同资源已发布版本。请由独立复核人操作或调大版本优先级。' },
   '10_004_STALE_SIMULATION': { title: '模拟结果失效或未通过', hint: '发布必须基于当前版本在 30 天内生成且 passed=true 的模拟记录。请重新执行模拟后再提交发布。', fieldKey: 'simulation_id' },
   '10_005_NO_TEMPLATE': { title: '无匹配的已发布流程', hint: '该业务资源与动作当前没有处于有效期内、已发布且模板启用的流程版本。请联系流程管理员/设计人完成配置与发布。' },
@@ -1008,19 +1107,21 @@ const CODE_RULES: Record<string, { title: string; hint: string; action?: WfError
   '10_011_RESTART_REQUIRED': { title: '关键字段或源单版本已变更，不可走补正', hint: '补正触发 10_011_RESTART_REQUIRED 有两种原因：①补正 form 改动了该资源 required_snapshot_fields 中的关键字段（可用「还原关键字段」改回原快照值后仅补正非关键说明）；②原业务单据 source_version 已在审批期间被外部修改（此类情况还原表单也无法补正，须撤回后重新发起申请）。下方已展示快照比对差异供您判断。', action: 'restore-fields' },
   '10_005_NO_TEMPLATE_LAUNCH': { title: '无匹配的已发布流程', hint: '该业务资源与动作当前无可用已发布流程版本。请联系流程管理员/设计人完成模板创建、模拟与复核发布后再发起。' },
   '10_011_STATE': { title: '当前实例不在可补正状态', hint: '仅「待补正（return）」状态的实例可执行补正提交。若已被并发撤回/补正，请刷新实例状态。', action: 'refresh-version' },
-  '10_012_GUARD': { title: '该执行类型未配置业务核实器（禁止假闭环）', hint: '后端仅对声明了 verifier_spec 的执行类型（如合同版本 ct_version、工单收费 svc_charge）开放凭据核实；其他类型不允许仅凭上传凭据直接把执行项置为成功。', fieldKey: 'evidence_id' },
-  '10_012_PROOF_CONFLICT': { title: '凭据与业务记录冲突，状态未变更', hint: '填写的业务编号 business_ref 与该执行项已有回执冲突。请核对业务系统中的真实回执编号；执行状态保持 unknown 未变，您手输的内容已保留供比对。', fieldKey: 'business_ref' },
-  '10_012_STATE': { title: '当前执行状态不允许人工核实', hint: '后端仅允许对 unknown 或 running 状态的执行项执行核实；pending/failed/success 状态不可核实（若并发核实已完成，请刷新查看最新状态）。', action: 'refresh-version' },
+  '10_012_GUARD': { title: '执行项未配置有效业务核实器（422 禁止假闭环）', hint: '后端仅对声明了 verifier_spec 核实器的白名单资源开放核实（contract_version_verifier 对应 ct_version、contract_change_verifier 对应 ct_change、ticket_charge_verifier 对应 svc_charge）；未声明核实器或核实器与资源类型不匹配时拒绝人工置成功。', action: 'none', fieldKey: 'evidence_id' },
+  '10_012_PROOF_CONFLICT': { title: '凭据或业务真实结果冲突，状态未变更（409）', hint: '后端核实器已读取原单真实结果，本次核实被拒绝的常见原因：① 凭据文件 evidence_id 在 sys_file 不存在或 status 非 ready（隔离/失效/编造 UUID）；② 原单已由本审批办理时，填写的 business_ref 与规范编号（格式 <resource>:<object_id>，如 ct_version:<原单UUID>）不一致；③ 原单尚未办理时却填写了非空 business_ref（声称已办但未办）；④ 原单已被其他审批锁定/办理（归属冲突）。执行状态保持 unknown 不变，已保留您填写的内容供比对修改。', action: 'none', fieldKey: 'business_ref' },
+  '10_012_STATE': { title: '当前状态不允许 012 核实（422 仅限 unknown）', hint: '后端 012 仅接受执行项 state="unknown" 且所属审批实例 state="approved" 的记录：running / pending / failed / success 一律返回 422 10_012_STATE；若执行项仍为 unknown 但仍报此码，说明所属审批实例尚未通过或已非 approved，请先核对实例状态。', action: 'refresh-version' },
   '10_013_RESULT_UNKNOWN': { title: '执行结果尚未确认，禁止盲目重试', hint: '结果未知（unknown）时盲目重试可能造成重复扣款/重复入账，服务端已强制拒绝（422 10_013_RESULT_UNKNOWN）。请改由复核人点击「核实」确认业务实际结果。', action: 'go-verify' },
   '10_013_SOURCE_STALE': { title: '原业务单据版本已变化或状态失效，禁止重试', hint: '原单自审批通过后 row_version 已变更，原批准参数不再有效。系统不提供「忽略版本强制重试」开关，请在原业务模块核对原单或重新发起审批。', action: 'route-mine' },
   '10_013_STATE': { title: '当前执行状态不允许重试', hint: '仅「执行失败（failed）」且所属审批实例仍为「已通过（approved）」的执行项可重试。请刷新执行项状态。', action: 'refresh-version' },
   '10_015_STATE': { title: '模板启停状态不适用', hint: '目标模板可能已处于目标启停状态或版本冲突，请刷新模板列表后再操作。', action: 'refresh-version' },
-  '10_018_STATE': { title: '版本状态不允许该停用边（后端同源路由缺陷）', hint: '若当前版本为「紧急暂停（paused）」：后端 018 在鉴权后未将 a03 映射为 A04（paused→disabled），导致返回 10_018_STATE；而传 a04 又因目录无 wf_version:sm1002-1-a04 权限点而 403。已作为契约/后端缺口上报，前端不自行拼尾码绕过。', action: 'refresh-version' },
+  '10_018_STATE': { title: '当前版本状态不允许执行 018 停用（422）', hint: '018（固定尾码 sm1002-1-a03）按版本锁定行状态解析状态机边：published → disabled 执行 sm1002-1-a03，paused → disabled 自动执行 sm1002-1-a04（同源权限 api.10.018，响应 action_code 为实际执行边码）。当前版本不在 published 或 paused 状态（如已为 disabled 或仍为 draft），请刷新版本列表确认最新状态。', action: 'refresh-version' },
   '10_020_STATE': { title: '仅挂起状态实例可恢复', hint: '仅「已挂起（paused）」状态的实例可执行恢复操作，请刷新实例状态。', action: 'refresh-version' },
   '10_021_STATE': { title: '当前实例状态不可终止', hint: '仅「审批中（processing）」「待补正（return）」「已挂起（paused）」状态可终止，终态实例不可再终止。', action: 'refresh-version' },
   '10_014_DELEGATE': { title: '检测到失效委托关联的未办任务', hint: '您的待办中存在由已撤销或已到期委托派生的任务，服务端拒绝返回混合列表。可清除筛选刷新重试；若仍 409，说明失效任务尚未被关闭，请通知流程管理员处理（已记录为后端口径风险）。', action: 'reset-filter' },
   '10_050_STATE': { title: '实例已终结，无需催办', hint: '当前实例已不在审批中/待补正/挂起状态（如已通过、已撤回或已终止），无需催办。', action: 'refresh-version' },
-  '10_050_REMIND_LIMIT': { title: '催办过于频繁，请稍后再试', hint: '触发催办频率限制，请稍候片刻后手动重试。' },
+  '10_050_NO_PENDING': { title: '当前没有待办任务可催办（409）', hint: '服务端检查该实例当前已无 state="pending" 的待办任务（可能已被并发办理或流转），本次未发送催办。请刷新实例进度查看最新审批状态。', action: 'refresh-version' },
+  '10_050_INSTANCE_RV_REQUIRED': { title: '缺少实例 row_version，未发送 050 催办', hint: '后端 050 强制 If-Match = 实例 wf_instance.row_version。当前账号无 api.10.041 实例详情权限，无法自动读取实例版本号。请在输入框填写已知实例 row_version（正整数）；若填 1 后返回 412，页面会给出服务端 details.current_row_version，点击「以最新版为基础重新编辑」即可自动填入，再由您手动重试。', action: 'none', fieldKey: 'instance_row_version' },
+  '10_050_REMIND_LIMIT': { title: '催办冷却中（30 分钟冷却限制，429）', hint: '同一实例当前节点轮次在 30 分钟内只允许催办 1 次。请在冷却结束后手动重试，冷却期间请勿连续点击（服务端响应含 Retry-After 与 retry_after_secs）。', action: 'none' },
   '10_053_STATE': { title: '该委托当前状态不可撤销', hint: '仅「待生效（planned）」或「生效中（active）」的委托可提前撤销；已到期或已撤销的委托无需再操作。', action: 'refresh-version' },
   '10_053_HIDDEN': { title: '该委托记录不可见或不属于您可撤销范围', hint: '服务端对非本人或非授权撤销请求统一按 404 隐藏，不泄露他人委托存在性。请刷新列表。', action: 'clear-hidden' },
   '10_055_HIDDEN': { title: '该抄送不存在或不属于您的账号', hint: '抄送已读仅限接收人本人操作（按 account_id 比对），非本人或不存在返回 404。', action: 'clear-hidden' },
@@ -1041,7 +1142,7 @@ const CODE_RULES: Record<string, { title: string; hint: string; action?: WfError
   '10_019_EVIDENCE': { title: '版本恢复缺少必要凭据（422）', hint: '服务端要求提供有效凭据。受 B5-BLK-02 阻断影响前端暂停附件绑定，请联系流程主管处理。' },
   '10_020_EVIDENCE': { title: '实例恢复缺少必要凭据（422）', hint: '服务端要求提供有效凭据。受 B5-BLK-02 阻断影响前端暂停附件绑定，请联系流程主管处理。' },
   '10_021_EVIDENCE': { title: '实例终止缺少必要凭据（422）', hint: '服务端要求提供有效凭据。受 B5-BLK-02 阻断影响前端暂停附件绑定，请联系流程主管处理。' },
-  STALE_VERSION: { title: '原版本已失效（412 乐观并发冲突）', hint: '您编辑期间对象已被他人修改。请点击「刷新最新版本数据」查看服务端最新值与本地待提交内容的双栏对比，确认差异后手动重新提交，切勿盲目覆盖。', action: 'refresh-version' },
+  STALE_VERSION: { title: '原版本已失效（412 STALE_VERSION 乐观并发冲突）', hint: '您编辑期间对象已被他人修改（If-Match 原版本与服务端当前 row_version 不一致）。请查看下方「本地待提交值 vs 服务端最新值」双栏对照，选择「以最新版为基础重新编辑」重读最新版本号后由您手动重新提交，或放弃本次修改；系统绝不自动合并重提。', action: 'refresh-version' },
   KEY_CONFLICT: { title: '幂等键冲突（KEY_CONFLICT）', hint: '同一 Idempotency-Key 被用于不同请求内容（模板编号重复亦由后端复用 KEY_CONFLICT 返回「模板编号已存在」）。若修改了参数，请点击重新发起以生成新幂等键；若原内容未变，请勿担心重复入账（同键同参服务端返回首次结果）。' },
 }
 
@@ -1077,7 +1178,17 @@ function normalizeIssues(raw: unknown): WfIssueItem[] {
     .filter((x): x is WfIssueItem => x !== null && Boolean(x.message || x.field))
 }
 
-export function toErrorLike(err: unknown): { status: number; code: string; message: string; issues: WfIssueItem[]; requestId?: string; field?: string; isLocal: boolean } {
+export function toErrorLike(err: unknown): {
+  status: number
+  code: string
+  message: string
+  issues: WfIssueItem[]
+  requestId?: string
+  field?: string
+  isLocal: boolean
+  details?: Record<string, unknown>
+  retryAfter?: string
+} {
   if (err instanceof WfLocalValidationError) {
     return { status: 0, code: err.code, message: err.message, issues: err.field ? [{ field: err.field, message: err.message }] : [], field: err.field, isLocal: true }
   }
@@ -1087,6 +1198,9 @@ export function toErrorLike(err: unknown): { status: number; code: string; messa
     const code = typeof o.code === 'string' && o.code ? o.code : (status === 0 ? 'NETWORK_ERROR' : `HTTP_${status}`)
     const issues = normalizeIssues(o.issues || o.errors)
     const msg = String(o.message ?? o.error ?? (status === 0 ? '网络异常或请求未完成' : '请求失败'))
+    const details = o.details && typeof o.details === 'object' && !Array.isArray(o.details) ? (o.details as Record<string, unknown>) : undefined
+    const retryRaw = o.retryAfter ?? o.retry_after
+    const retryAfter = typeof retryRaw === 'string' && retryRaw.trim() ? retryRaw.trim() : typeof retryRaw === 'number' ? String(retryRaw) : undefined
     return {
       status,
       code,
@@ -1095,9 +1209,34 @@ export function toErrorLike(err: unknown): { status: number; code: string; messa
       requestId: o.requestId ? String(o.requestId) : o.request_id ? String(o.request_id) : undefined,
       field: issues.find((i) => i.field)?.field,
       isLocal: code === 'CSRF_REQUIRED_LOCAL' || code === 'LOCAL_VALIDATION',
+      details,
+      retryAfter,
     }
   }
   return { status: 0, code: 'NETWORK_ERROR', message: err instanceof Error ? err.message : '网络异常或请求未完成', issues: [], isLocal: false }
+}
+
+export function parseWfRetryAfterSecs(e: { details?: Record<string, unknown>; retryAfter?: string }): number | undefined {
+  const fromDetails = e.details?.retry_after_secs
+  if (fromDetails !== undefined && fromDetails !== null && fromDetails !== '') {
+    const n = Number(fromDetails)
+    if (Number.isFinite(n) && n >= 0) return Math.max(1, Math.ceil(n))
+  }
+  if (e.retryAfter) {
+    const trimmed = e.retryAfter.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed)
+      if (Number.isFinite(n) && n >= 0) return Math.max(1, n)
+    }
+    const asDate = Date.parse(trimmed)
+    if (!Number.isNaN(asDate)) return Math.max(1, Math.ceil((asDate - Date.now()) / 1000))
+  }
+  return undefined
+}
+
+export function isStaleVersionError(err: unknown): boolean {
+  const e = toErrorLike(err)
+  return e.status === 412 || e.code === 'STALE_VERSION'
 }
 
 export function describeWfError(err: unknown, context?: { resource?: string }): WfErrorView {
@@ -1140,9 +1279,9 @@ export function describeWfError(err: unknown, context?: { resource?: string }): 
     } else if (isHiddenErrorCode(e.code, e.status)) {
       rule = { title: '目标不存在或当前账号不可见（404 反枚举）', hint: `服务端返回 ${e.code}。目标记录可能不存在、已被删除/并发关闭，或您不在其可见范围（申请人/参与办理人/本人接收人）。系统不区分「不存在」与「无权限」以避免探测他人单据。建议关闭详情并刷新列表。`, action: 'clear-hidden' }
     } else if (e.status === 429) {
-      rule = { title: '请求过于频繁（429 限流）', hint: '请稍后片刻再手动重试，不要连续点击按钮。' }
+      rule = { title: '请求过于频繁（429 限流）', hint: '请按 Retry-After 提示稍后手动重试，不要连续点击按钮。' }
     } else if (e.status === 500 || e.code === 'INTERNAL') {
-      rule = { title: '服务端返回内部错误（500 INTERNAL）', hint: '未返回业务成功。已知后端差异：wf-* 记录读写接口（022–049）在鉴权拒绝时会将内部 403 包装为 500 INTERNAL；此外若编排数据触发未前置拦截的数据库约束也可能报 500。请确认具备对应 api.10.* 权限并点击「刷新最新数据」核对是否已落库，切勿重复新建。', action: 'refresh-version' }
+      rule = { title: '服务端返回内部错误（500 INTERNAL）', hint: '服务端未返回业务成功（/records/* 鉴权拒绝按契约应返回 403、行范围不可见返回对应 10_0xx_HIDDEN，若遇到 500 请记录下方 request_id 联系管理员排查）。请先点击刷新核对目标是否已落库或状态是否已变化，切勿盲目重复新建或重复提交。', action: 'refresh-version' }
     } else if (e.status >= 503) {
       rule = { title: `服务暂不可用（${e.status}）`, hint: '服务或依赖暂时不可用。请先刷新查询确认业务对象当前状态，未确认前请勿重复提交新建。', action: 'refresh-version' }
     } else if (e.status === 409) {
@@ -1154,19 +1293,45 @@ export function describeWfError(err: unknown, context?: { resource?: string }): 
     }
   }
 
+  let hint =
+    e.code === 'INVALID_FIELD' && issues.length === 0 && e.message && e.message !== '请求失败'
+      ? `${e.message}（已保留已填写内容，未写入数据）`
+      : rule.hint || e.message
+
+  const serverReasonCodes = new Set(['10_002_GRAPH_INVALID', '10_004_GRAPH_INVALID', '10_012_PROOF_CONFLICT', '10_012_STATE'])
+  if (serverReasonCodes.has(e.code) && e.message && e.message !== '请求失败' && !hint.includes(e.message)) {
+    hint = `${hint}\n服务端具体原因：${e.message}`
+  }
+  if (e.status === 412 || e.code === 'STALE_VERSION') {
+    const rv = Number(e.details?.current_row_version)
+    if (Number.isSafeInteger(rv) && rv > 0) {
+      hint += `\n服务端当前 row_version = ${rv}（取自响应 details.current_row_version）。`
+    }
+  }
+  const retryAfterSecs = e.code === '10_050_REMIND_LIMIT' || e.status === 429 ? parseWfRetryAfterSecs(e) : undefined
+  if (e.code === '10_050_REMIND_LIMIT') {
+    const retryAt = typeof e.details?.retry_at === 'string' ? e.details.retry_at : undefined
+    if (retryAfterSecs !== undefined) {
+      hint += `\n服务端 Retry-After / retry_after_secs：${retryAfterSecs} 秒（约 ${Math.ceil(retryAfterSecs / 60)} 分钟）${retryAt ? `，预计可重试时间 ${formatDateTime(retryAt)}` : ''}。冷却结束后按钮将自动恢复可点，请手动再次提交。`
+    } else if (retryAt) {
+      hint += `\n服务端预计可重试时间：${formatDateTime(retryAt)}。`
+    }
+  }
+
+  const currentRvRaw = Number(e.details?.current_row_version)
   return {
     status: e.status,
     code: e.code,
     title: rule.title,
-    hint:
-      e.code === 'INVALID_FIELD' && issues.length === 0 && e.message && e.message !== '请求失败'
-        ? `${e.message}（已保留已填写内容，未写入数据）`
-        : rule.hint || e.message,
+    hint,
     actionKind: rule.action || 'none',
     issues,
     requestId: e.requestId,
     fieldKey: rule.fieldKey || e.field,
     isLocal: e.isLocal,
+    currentRowVersion: Number.isSafeInteger(currentRvRaw) && currentRvRaw > 0 ? currentRvRaw : undefined,
+    retryAfterSecs,
+    retryAt: typeof e.details?.retry_at === 'string' ? (e.details.retry_at as string) : undefined,
   }
 }
 

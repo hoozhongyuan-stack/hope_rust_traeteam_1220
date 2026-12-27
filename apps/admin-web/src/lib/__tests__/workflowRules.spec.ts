@@ -12,6 +12,7 @@ import {
   ccReadStateOf,
   charLength,
   consumeRelaunchDraft,
+  declaredFormFieldCodes,
   criticalFieldsForResource,
   cursorNavCanPrev,
   cursorNavInit,
@@ -202,24 +203,102 @@ describe('REQ-10 流程图编排预检与 002 载荷（UI-10-01）', () => {
     return g
   }
 
-  it('合法线性图通过预检并生成 deny_unknown_fields 兼容 002 Body（无 name/field_modes）', () => {
+  it('合法线性图通过预检并生成 002 Body（fa77e36 含 name 与已声明 field_modes）', () => {
     const g = validDraft()
     const v = validateWfGraph(g)
     expect(v.ok).toBe(true)
     expect(v.topoOrder).toEqual(['start', 'ap1', 'end'])
-    expect(v.warnings.some((w) => w.kind === 'name_field_modes_contract')).toBe(true)
+    expect(v.warnings.some((w) => w.kind === 'no_approve_node')).toBe(false)
+    expect(v.warnings.some((w) => w.kind === 'name_field_modes_contract')).toBe(false)
 
     g.criteriaJson = '{"dept":"d1"}'
-    g.formSpecJson = '{"fields":[]}'
+    g.formSpecJson = '{"fields":["amount","tax"]}'
+    g.nodes[1].name = '财务审批'
+    g.nodes[1].fieldModes = { amount: 'masked', tax: 'hidden' }
     g.endsAt = '2027-12-01T00:00:00Z'
+    expect(validateWfGraph(g).ok).toBe(true)
     const body = buildCreateVersionBody(g)
     expect(body.priority).toBe(10)
     expect(body.criteria).toEqual({ dept: 'd1' })
-    expect(body.form_spec).toEqual({ fields: [] })
+    expect(body.form_spec).toEqual({ fields: ['amount', 'tax'] })
     const nodes = body.nodes as Array<Record<string, unknown>>
-    expect(nodes[1]).toEqual({ code: 'ap1', kind: 'approve', mode: 'all', assignees: { employee_ids: [U1] }, timeout_minutes: 1440 })
-    expect(nodes[0]).toEqual({ code: 'start', kind: 'start' })
+    expect(nodes[1]).toEqual({
+      code: 'ap1',
+      kind: 'approve',
+      name: '财务审批',
+      field_modes: { amount: 'masked', tax: 'hidden' },
+      mode: 'all',
+      assignees: { employee_ids: [U1] },
+      timeout_minutes: 1440,
+    })
+    expect(nodes[0]).toEqual({ code: 'start', kind: 'start', name: '发起' })
+    expect(nodes[2]).not.toHaveProperty('field_modes')
     expect(body.ends_at).toBe('2027-12-01T00:00:00.000Z')
+  })
+
+  it('fa77e36：name 1～100 字与 field_modes 白名单校验（未声明字段码/非法值/全空白 name 拦截），0 个 approve 节点仅告警允许存草稿', () => {
+    expect(declaredFormFieldCodes({
+      fields: ['amount', { code: 'tax' }],
+      controls: [{ key: 'entity_id' }, { field: 'owner_id' }, { name: 'note' }],
+      items: [{ name: 'amount' }],
+      editable: ['remark'],
+      required: ['tax'],
+    })).toEqual(['amount', 'entity_id', 'note', 'owner_id', 'remark', 'tax'])
+    expect(declaredFormFieldCodes(null)).toEqual([])
+
+    const undeclared = validDraft()
+    undeclared.formSpecJson = '{"fields":["amount"]}'
+    undeclared.nodes[1].fieldModes = { unknown_col: 'masked', amount: 'weird' }
+    const uv = validateWfGraph(undeclared)
+    expect(uv.ok).toBe(false)
+    expect(uv.errors.filter((e) => e.kind === 'field_mode_undeclared')).toHaveLength(1)
+    expect(uv.errors.some((e) => e.kind === 'field_mode_value')).toBe(true)
+
+    const blankName = validDraft()
+    blankName.nodes[1].name = '   '
+    expect(validateWfGraph(blankName).errors.some((e) => e.kind === 'node_name_blank')).toBe(true)
+
+    const longName = validDraft()
+    longName.nodes[1].name = '审'.repeat(101)
+    expect(validateWfGraph(longName).errors.some((e) => e.kind === 'node_name_too_long')).toBe(true)
+    expect(() => buildCreateVersionBody(blankName)).toThrow(/name/)
+
+    const noApprove = defaultGraphDraft()
+    const nav = validateWfGraph(noApprove)
+    expect(nav.ok).toBe(true)
+    expect(nav.warnings.some((w) => w.kind === 'no_approve_node' && w.message.includes('10_004_GRAPH_INVALID'))).toBe(true)
+    expect((buildCreateVersionBody(noApprove).nodes as Array<Record<string, unknown>>).every((n) => n.name !== undefined)).toBe(true)
+  })
+
+  it('fa77e36 新错误码与动态字段：412 current_row_version、429 Retry-After、10_050_NO_PENDING、10_004_GRAPH_INVALID 与去旧缺口文案', () => {
+    const stale = describeWfError({ status: 412, code: 'STALE_VERSION', message: '版本已过期', details: { current_row_version: 12 } })
+    expect(stale.currentRowVersion).toBe(12)
+    expect(stale.actionKind).toBe('refresh-version')
+    expect(stale.hint).toContain('12')
+    expect(stale.hint).toContain('绝不自动合并重提')
+
+    const limit = describeWfError({
+      status: 429,
+      code: '10_050_REMIND_LIMIT',
+      message: '催办冷却中',
+      retryAfter: '1500',
+      details: { retry_after_secs: 1500, retry_at: '2026-12-27T15:00:00+08:00' },
+    })
+    expect(limit.retryAfterSecs).toBe(1500)
+    expect(limit.actionKind).toBe('none')
+    expect(limit.hint).toContain('1500')
+
+    expect(describeWfError({ status: 409, code: '10_050_NO_PENDING', message: 'm' }).actionKind).toBe('refresh-version')
+    expect(describeWfError({ status: 422, code: '10_004_GRAPH_INVALID', message: '至少需要一个 approve 审批节点' }).hint).toContain('至少需要一个 approve 审批节点')
+    expect(describeWfError({ status: 422, code: '10_004_GRAPH_INVALID', message: '缺少审批节点' }).actionKind).toBe('refresh-version')
+    expect(describeWfError({ status: 422, code: '10_002_GRAPH_INVALID', message: 'field_modes 字段 x 未在 form_spec 声明' }).hint).toContain('field_modes 字段 x 未在 form_spec 声明')
+
+    expect(describeWfError({ status: 422, code: '10_018_STATE', message: 's' }).hint).not.toContain('缺陷')
+    expect(describeWfError({ status: 422, code: '10_018_STATE', message: 's' }).hint).toContain('sm1002-1-a04')
+    expect(describeWfError({ status: 422, code: '10_012_STATE', message: 's' }).hint).toContain('approved')
+    expect(describeWfError({ status: 422, code: '10_012_STATE', message: 's' }).hint).not.toContain('或 running')
+    expect(describeWfError({ status: 409, code: '10_012_PROOF_CONFLICT', message: 's' }).hint).toContain('ct_version')
+    expect(describeWfError({ status: 500, code: 'INTERNAL', message: 's' }).hint).not.toContain('包装为 500')
   })
 
   it('节点编码空/超长/重复、非法类型、审批人缺失或非 UUID、非法表决模式与超时拦截', () => {
@@ -504,6 +583,7 @@ describe('REQ-10 错误码文案与恢复策略（428/412/KEY_CONFLICT/403/404/5
     const cases: Array<[string, number, string]> = [
       ['10_001_ACTION_NOT_REGISTERED', 422, 'none'],
       ['10_002_GRAPH_INVALID', 422, 'none'],
+      ['10_004_GRAPH_INVALID', 422, 'refresh-version'],
       ['10_002_PATH_AMBIGUOUS', 422, 'none'],
       ['10_003_SAMPLE_INCOMPLETE', 422, 'none'],
       ['10_004_STATE', 422, 'none'],
@@ -540,6 +620,8 @@ describe('REQ-10 错误码文案与恢复策略（428/412/KEY_CONFLICT/403/404/5
       ['10_020_GUARD', 409, 'refresh-version'],
       ['10_021_STATE', 422, 'refresh-version'],
       ['10_050_STATE', 422, 'refresh-version'],
+      ['10_050_NO_PENDING', 409, 'refresh-version'],
+      ['10_050_INSTANCE_RV_REQUIRED', 422, 'none'],
       ['10_050_REMIND_LIMIT', 429, 'none'],
       ['10_051_INCOMPLETE', 409, 'none'],
       ['10_051_VERSION_HIDDEN', 404, 'none'],
@@ -608,7 +690,7 @@ describe('REQ-10 错误码文案与恢复策略（428/412/KEY_CONFLICT/403/404/5
     expect(describeWfError({ status: 404, code: '10_041_HIDDEN' }).actionKind).toBe('clear-hidden')
     expect(describeWfError({ status: 404, code: 'NOT_FOUND' }).actionKind).toBe('clear-hidden')
     expect(describeWfError({ status: 429, code: 'RATE_LIMIT' }).title).toContain('429')
-    expect(describeWfError({ status: 500, code: 'INTERNAL' }).hint).toContain('包装为 500')
+    expect(describeWfError({ status: 500, code: 'INTERNAL' }).hint).toContain('403')
     expect(describeWfError({ status: 503, code: 'UNAVAILABLE' }).actionKind).toBe('refresh-version')
     expect(describeWfError({ status: 409, code: 'OTHER_CONFLICT', message: 'dup' }).hint).toBe('dup')
     expect(describeWfError({ status: 422, code: 'OTHER_422', message: 'bad' }).title).toContain('422')
