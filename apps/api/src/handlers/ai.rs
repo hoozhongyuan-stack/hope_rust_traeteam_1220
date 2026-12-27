@@ -46,6 +46,37 @@ fn parse_params(raw: Option<String>) -> HashMap<String, String> {
     serde_urlencoded::from_str(raw.as_deref().unwrap_or("")).unwrap_or_default()
 }
 
+fn parse_after_param(
+    req_id: &str,
+    params: &HashMap<String, String>,
+    code: &str,
+    stream: bool,
+) -> Result<i64, ApiErr> {
+    let Some(raw) = params.get("after") else {
+        return Ok(0);
+    };
+    let suffix = if stream { "STREAM" } else { "CURSOR" };
+    let n: i64 = raw.parse().map_err(|_| {
+        ApiErr::new(
+            req_id,
+            ApiError::new(400, format!("12_{code}_{suffix}"), "after 必须为整数"),
+        )
+    })?;
+    if n < 0 {
+        return Err(ApiErr::new(
+            req_id,
+            ApiError::new(400, format!("12_{code}_{suffix}"), "after 不得为负数"),
+        ));
+    }
+    Ok(n)
+}
+
+fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 fn parse_query_uuid(
     params: &HashMap<String, String>,
     key: &str,
@@ -703,7 +734,7 @@ async fn handle_action(
     let Some(perm) = defs::action_permission(resource, &act) else {
         return Err(api_err(&req_id, ApiError::not_found()));
     };
-    if resource == "ai-egress" && act != "sm1206-1-a03" {
+    if resource == "ai-egress" && !matches!(act.as_str(), "sm1206-1-a03" | "sm1206-1-a04") {
         return Err(api_err(&req_id, ApiError::not_found()));
     }
     access::authorize_ai(&state.pool, &req_id, &principal, perm, state.now())
@@ -767,7 +798,7 @@ async fn handle_action(
             &action,
             resource,
             Some(id),
-            service::revoke_egress(&mut tx, &wctx, id, expected, &body.reason).await
+            service::revoke_egress(&mut tx, &wctx, id, expected, &act, &body.reason).await
         ),
         "ai-tool" => crate::svc_try!(
             state,
@@ -840,7 +871,15 @@ pub async fn confirm_operation(
         WriteStart::Tx(tx) => tx,
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
-    let data = match chat::confirm_operation(&mut tx, &wctx, op_id, expected, body.confirmed).await
+    let data = match chat::confirm_operation(
+        &state.pool,
+        &mut tx,
+        &wctx,
+        op_id,
+        expected,
+        body.confirmed,
+    )
+    .await
     {
         Ok(d) => d,
         Err(e) => {
@@ -848,6 +887,13 @@ pub async fn confirm_operation(
             if e.code == "12_008_PREVIEW_CHANGED" {
                 let _ = sqlx::query(
                     "UPDATE ai_operation SET state = 'invalid', row_version = row_version + 1, updated_at = $2 WHERE id = $1 AND state = 'confirming'",
+                )
+                .bind(op_id)
+                .bind(state.now())
+                .execute(&state.pool)
+                .await;
+                let _ = sqlx::query(
+                    "UPDATE ai_operation_item SET state = 'failed', reason = '预览失效未执行', row_version = row_version + 1, updated_at = $2 WHERE operation_id = $1 AND state IN ('pending','unknown')",
                 )
                 .bind(op_id)
                 .bind(state.now())
@@ -901,7 +947,15 @@ pub async fn retry_preview(
         action,
         "ai_operation",
         Some(op_id),
-        chat::retry_preview(&mut tx, &wctx, op_id, expected, body.item_ids.as_deref()).await
+        chat::retry_preview(
+            &state.pool,
+            &mut tx,
+            &wctx,
+            op_id,
+            expected,
+            body.item_ids.as_deref()
+        )
+        .await
     );
     finish_write_snapshot(
         &state,
@@ -948,7 +1002,7 @@ pub async fn preview_operation(
         action,
         "ai_operation",
         None,
-        chat::preview_operation(&mut tx, &wctx, &body).await
+        chat::preview_operation(&state.pool, &mut tx, &wctx, &body).await
     );
     let id = data
         .get("operation_id")
@@ -1166,6 +1220,7 @@ async fn send_message_common(state: &AppState, msg: SendHttp<'_>, body: MessageS
     wctx.site_id = actor.site_id;
     let file_ids = body.file_ids.clone().unwrap_or_default();
     let data = match chat::send_message(
+        &state.pool,
         &mut tx,
         &wctx,
         chat::SendInput {
@@ -1251,10 +1306,7 @@ pub async fn read_staff_messages(
         .await
         .map_err(|e| api_err(&req_id, e))?;
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "025", false)?;
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
@@ -1307,7 +1359,7 @@ pub async fn feedback_staff(
     let Some(conv) = conv else {
         return Err(api_err(
             &req_id,
-            ApiError::new(404, "12_026_CHAT_SCOPE", "回答不存在"),
+            ApiError::new(422, "12_026_ANSWER_INVALID", "回答不存在"),
         ));
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "api");
@@ -1345,7 +1397,7 @@ pub async fn detail_staff_conversation(
     ctx: RequestCtx,
     Auth(principal): Auth,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let req_id = ctx.request_id;
     access::authorize_ai(&state.pool, &req_id, &principal, "api.12.032", state.now())
         .await
@@ -1361,7 +1413,7 @@ pub async fn detail_staff_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
+    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
 }
 
 pub async fn stream_staff_conversation(
@@ -1376,10 +1428,7 @@ pub async fn stream_staff_conversation(
         .await
         .map_err(|e| api_err(&req_id, e))?;
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "029", true)?;
     let actor = access::actor_from_principal(&principal);
     let payload = query::stream_payload(
         &state.pool,
@@ -1565,10 +1614,7 @@ pub async fn read_public_messages(
     let principal = public_principal(site_id);
     let actor = access::public_actor(site_id, visitor_key);
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "015", false)?;
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
@@ -1619,7 +1665,7 @@ pub async fn feedback_public(
     let Some(conv) = conv else {
         return Err(api_err(
             &req_id,
-            ApiError::new(404, "12_016_CHAT_SCOPE", "回答不存在"),
+            ApiError::new(422, "12_016_ANSWER_INVALID", "回答不存在"),
         ));
     };
     let wctx = hope_iam::WriteCtx::new(&req_id, &principal, state.now(), "public");
@@ -1757,7 +1803,7 @@ pub async fn detail_public_conversation(
     ctx: RequestCtx,
     headers: HeaderMap,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let req_id = ctx.request_id;
     let site_id = verify_public(&state, &req_id, &headers, false).await?;
     let visitor_key = visitor_key_for(&state, &headers, site_id).await;
@@ -1773,7 +1819,7 @@ pub async fn detail_public_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
+    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
 }
 
 pub async fn stream_public_conversation(
@@ -1789,10 +1835,7 @@ pub async fn stream_public_conversation(
     let principal = public_principal(site_id);
     let actor = access::public_actor(site_id, visitor_key);
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "027", true)?;
     let payload = query::stream_payload(
         &state.pool,
         &principal,
@@ -1906,10 +1949,7 @@ pub async fn read_portal_messages(
     let req_id = ctx.request_id;
     require_portal(&state, &req_id, &principal).await?;
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "020", false)?;
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
@@ -1959,7 +1999,7 @@ pub async fn feedback_portal(
     let Some(conv) = conv else {
         return Err(api_err(
             &req_id,
-            ApiError::new(404, "12_021_CHAT_SCOPE", "回答不存在"),
+            ApiError::new(422, "12_021_ANSWER_INVALID", "回答不存在"),
         ));
     };
     let actor = access::actor_from_principal(&principal);
@@ -2095,7 +2135,7 @@ pub async fn detail_portal_conversation(
     ctx: RequestCtx,
     Auth(principal): Auth,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let req_id = ctx.request_id;
     require_portal(&state, &req_id, &principal).await?;
     let actor = access::actor_from_principal(&principal);
@@ -2109,7 +2149,7 @@ pub async fn detail_portal_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(ApiOk::new(&req_id, data))
+    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
 }
 
 pub async fn stream_portal_conversation(
@@ -2122,10 +2162,7 @@ pub async fn stream_portal_conversation(
     let req_id = ctx.request_id;
     require_portal(&state, &req_id, &principal).await?;
     let params = parse_params(raw);
-    let after = params
-        .get("after")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    let after = parse_after_param(&req_id, &params, "028", true)?;
     let actor = access::actor_from_principal(&principal);
     let payload = query::stream_payload(
         &state.pool,

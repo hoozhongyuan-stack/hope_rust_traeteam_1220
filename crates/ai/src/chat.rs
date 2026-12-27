@@ -20,6 +20,15 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// 统一错误码 12_ 前缀，避免不同入口传入 "024" / "12_024" 产生不一致。
+fn c12(code: &str) -> String {
+    if code.starts_with("12_") {
+        code.to_string()
+    } else {
+        format!("12_{code}")
+    }
+}
+
 struct AuditRec<'a> {
     action: &'a str,
     object_type: &'a str,
@@ -76,6 +85,7 @@ async fn resolve_channel(
     now: DateTime<Utc>,
     code: &str,
 ) -> AppResult<(Uuid, String, Uuid, Uuid, Option<Uuid>, i64)> {
+    let code = c12(code);
     let row = sqlx::query(
         "SELECT c.channel, c.site_id, c.enabled, c.starts_at, c.ends_at, c.retain_days, c.audience,
                 c.version_id, v.agent_id, v.state AS vstate, a.active AS agent_active
@@ -151,8 +161,9 @@ pub async fn create_conversation(
     subject: Option<String>,
     code: &str,
 ) -> AppResult<Value> {
+    let code = c12(code);
     let (version_id, _channel, _agent_id, _v2, site_id, retain_days) =
-        resolve_channel(tx, channel_id, actor, ctx.now, code).await?;
+        resolve_channel(tx, channel_id, actor, ctx.now, &code).await?;
     if let Some(s) = &subject
         && s.chars().count() > 240
     {
@@ -325,13 +336,7 @@ pub async fn create_context_conversation(
     if !has_resource_read(tx, ctx.principal, table, ctx.now).await? {
         return Err(err(403, "12_087_FIELD_DENIED", "缺少原单读取权限"));
     }
-    let cols = req
-        .field_keys
-        .iter()
-        .map(|f| format!("{f}::text AS \"{f}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("SELECT row_version, {cols} FROM {table} WHERE id = $1");
+    let sql = format!("SELECT row_version FROM {table} WHERE id = $1");
     let row = sqlx::query(&sql)
         .bind(req.object_id)
         .fetch_optional(&mut **tx)
@@ -369,23 +374,18 @@ pub async fn create_context_conversation(
             ));
         }
     }
-    let mut snapshot = serde_json::Map::new();
-    for f in &req.field_keys {
-        let mode = hope_core::field_mode(&decision.fields, f);
-        let v: Option<String> = row.try_get(f.as_str()).ok().flatten();
-        let val = if mode == Some("masked") {
-            v.map(|_| "***".to_string())
-        } else {
-            v
-        };
-        snapshot.insert(f.clone(), json!(val));
-    }
+    let ref_snapshot = json!({
+        "resource": req.resource,
+        "object_id": req.object_id,
+        "source_version": req.source_version,
+        "field_keys": req.field_keys,
+    });
     let subject = json!({
         "resource": req.resource,
         "object_id": req.object_id.to_string(),
         "source_version": req.source_version,
         "field_keys": req.field_keys,
-        "snapshot": snapshot,
+        "snapshot": ref_snapshot,
         "data_class": "internal",
         "channel": "staff",
         "version_id": version_id,
@@ -401,6 +401,27 @@ pub async fn create_context_conversation(
     .bind(ctx.now)
     .bind(purge_at)
     .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    // 每会话 U1 仅一条上下文创建事件，只存引用与字段清单，不落字段明文
+    let event_snapshot = json!({
+        "resource": req.resource,
+        "object_id": req.object_id,
+        "source_version": req.source_version,
+        "field_keys": req.field_keys,
+    });
+    sqlx::query(
+        "INSERT INTO sys_event (event_key, event_code, object_type, object_id, source_revision, occurred_at, recorded_at, request_id, snapshot)
+         VALUES ($1,'ai.context.created','ai_conversation',$2,$3,$4,$4,$5,$6)
+         ON CONFLICT (event_key) DO NOTHING",
+    )
+    .bind(format!("ai-context:{id}"))
+    .bind(id)
+    .bind(req.source_version)
+    .bind(ctx.now)
+    .bind(ctx.trace_key)
+    .bind(&event_snapshot)
+    .execute(&mut **tx)
     .await
     .map_err(db)?;
     audit(
@@ -676,6 +697,7 @@ pub struct SendInput<'a> {
 }
 
 pub async fn send_message(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     input: SendInput<'_>,
@@ -688,6 +710,7 @@ pub async fn send_message(
         file_ids,
         code,
     } = input;
+    let code = c12(code);
     let now = ctx.now;
     let row = sqlx::query(
         "SELECT c.channel_id, c.account_id, c.visitor_key, c.member_id, c.state, c.subject, c.row_version,
@@ -756,7 +779,7 @@ pub async fn send_message(
     }
     check_version(expected, conv_ver)?;
     if state == "closed" {
-        return Err(err(422, format!("{code}_CHAT_ENDED"), "会话已结束"));
+        return Err(err(409, format!("{code}_CHAT_ENDED"), "会话已结束"));
     }
     let b = body.trim();
     if b.is_empty() || b.chars().count() > 8000 {
@@ -781,7 +804,8 @@ pub async fn send_message(
             return Err(err(422, format!("{code}_CHAT_SCOPE"), "附件不可用"));
         }
     }
-    // G14 上下文：每轮重验来源版本与字段权限
+    // G14 上下文：每轮重验来源版本、逐对象与字段权限，并实时读取受控字段（不落旧明文）
+    let mut live_snapshot: Option<Value> = None;
     let resolved = subject.as_ref().and_then(|s| {
         let res = s.get("resource")?.as_str()?.to_string();
         let oid = Uuid::parse_str(s.get("object_id")?.as_str()?).ok()?;
@@ -808,8 +832,15 @@ pub async fn send_message(
         let Some((table, allowed)) = resource_columns(res) else {
             return Err(err(422, format!("{code}_CHAT_SCOPE"), "上下文来源不受支持"));
         };
-        if fk.iter().any(|f| !allowed.contains(&f.as_str())) {
-            return Err(err(403, format!("{code}_CHAT_SCOPE"), "字段权限已失效"));
+        if fk.is_empty() || fk.iter().any(|f| !allowed.contains(&f.as_str())) {
+            return Err(err(403, format!("{code}_FIELD_DENIED"), "字段权限已失效"));
+        }
+        if !has_resource_read(tx, ctx.principal, table, now).await? {
+            return Err(err(
+                403,
+                format!("{code}_FIELD_DENIED"),
+                "原单读取权限已收回",
+            ));
         }
         let cur_ver: Option<i64> =
             sqlx::query_scalar(&format!("SELECT row_version FROM {table} WHERE id = $1"))
@@ -831,6 +862,68 @@ pub async fn send_message(
                 "原单版本变化，上下文已失效",
             ));
         }
+        let target = match hope_iam::load_target(pool, table, *oid, now).await {
+            Ok(t) => t,
+            Err(e) if e.status == 404 => {
+                return Err(err(
+                    422,
+                    format!("{code}_SOURCE_CHANGED"),
+                    "原单已不存在或版本变化，上下文已失效",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let decision =
+            hope_iam::authorize(pool, ctx.principal, &target, table, "read", now).await?;
+        if !decision.allowed {
+            return Err(err(
+                403,
+                format!("{code}_FIELD_DENIED"),
+                "原单读取权限已收回",
+            ));
+        }
+        let mut snap = serde_json::Map::new();
+        for f in fk {
+            let mode = hope_core::field_mode(&decision.fields, f);
+            if matches!(mode, Some("hidden" | "deny")) {
+                return Err(err(
+                    403,
+                    format!("{code}_FIELD_DENIED"),
+                    "字段读取权限已收回",
+                ));
+            }
+            if mode == Some("masked") {
+                snap.insert(f.clone(), json!("***"));
+            } else {
+                let v: Option<String> =
+                    sqlx::query_scalar(&format!("SELECT {f}::text FROM {table} WHERE id = $1"))
+                        .bind(oid)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(db)?;
+                snap.insert(f.clone(), json!(v));
+            }
+        }
+        live_snapshot = Some(Value::Object(snap));
+    }
+    // 全局 fail-closed：真实供应方模式阻断所有需要模型调用的发送，且不新增 ai_call
+    let handoff_waiting: bool = if state == "bot" {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ai_handoff WHERE conversation_id = $1 AND ended_at IS NULL AND accepted_at IS NULL)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?
+    } else {
+        false
+    };
+    if state != "human" && !handoff_waiting && provider::real_provider_blocked() {
+        return Err(err(
+            503,
+            "12_024_PROVIDER_BLOCKED",
+            "真实模型供应方配置与密钥注入规范未提供，真实外发路径已阻断",
+        ));
     }
     let next_seq: i64 = sqlx::query_scalar(
         "SELECT (COALESCE(MAX(seq), 0) + 1)::bigint FROM ai_message WHERE conversation_id = $1",
@@ -850,8 +943,8 @@ pub async fn send_message(
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
-    // 接管中：仅留消息，不调用模型、不预占额度
-    if state == "human" {
+    // 人工接管中或待坐席受理（无坐席留言回退）：仅留存消息，不调用模型、不预占额度
+    if state == "human" || handoff_waiting {
         let new_ver: i64 = sqlx::query_scalar(
             "UPDATE ai_conversation SET row_version = row_version + 1, updated_at = $2 WHERE id = $1 RETURNING row_version",
         )
@@ -932,13 +1025,13 @@ pub async fn send_message(
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
-    let holds = reserve_quota(tx, &scopes, call_id, code, now).await?;
+    let holds = reserve_quota(tx, &scopes, call_id, &code, now).await?;
     let required_fields = resolved
         .as_ref()
         .map(|(_, _, _, fk)| fk.clone())
         .unwrap_or_else(|| vec!["public".to_string()]);
     let egress_ok = egress_permitted(tx, version_id, conn_id, &required_fields, now).await?;
-    let prompt = build_prompt(&instructions, &subject, b);
+    let prompt = build_prompt(&instructions, live_snapshot.as_ref(), b);
     let result = provider::generate(&prompt, primary_local, fallback_local, egress_ok);
     let (reply, route) = match result {
         Ok(r) => r,
@@ -1108,13 +1201,11 @@ pub async fn send_message(
     }))
 }
 
-fn build_prompt(instructions: &str, subject: &Option<Value>, body: &str) -> String {
+fn build_prompt(instructions: &str, snapshot: Option<&Value>, body: &str) -> String {
     let mut p = String::new();
     p.push_str(instructions);
     p.push('\n');
-    if let Some(s) = subject
-        && let Some(snapshot) = s.get("snapshot")
-    {
+    if let Some(snapshot) = snapshot {
         p.push_str("上下文快照：");
         p.push_str(&serde_json::to_string(snapshot).unwrap_or_default());
         p.push('\n');
@@ -1134,6 +1225,7 @@ async fn own_conv_for_update(
     now: DateTime<Utc>,
     code: &str,
 ) -> AppResult<ConversationInfo> {
+    let code = c12(code);
     let row = sqlx::query(
         "SELECT channel_id, account_id, visitor_key, member_id, state, row_version,
                 (SELECT site_id FROM ai_channel WHERE id = ai_conversation.channel_id) AS site_id
@@ -1190,16 +1282,17 @@ pub async fn request_handoff(
     reason: &str,
     code: &str,
 ) -> AppResult<Value> {
-    if reason.trim().is_empty() || reason.chars().count() > 500 {
+    let code = c12(code);
+    if reason.trim().is_empty() || reason.chars().count() > 300 {
         return Err(err(
             422,
             format!("{code}_CHAT_SCOPE"),
-            "接管原因必填且不超过 500 字符",
+            "接管原因必填且不超过 300 字符",
         ));
     }
-    let conv = own_conv_for_update(tx, actor, conversation_id, ctx.now, code).await?;
+    let conv = own_conv_for_update(tx, actor, conversation_id, ctx.now, &code).await?;
     if conv.state == "closed" {
-        return Err(err(422, format!("{code}_CHAT_ENDED"), "会话已结束"));
+        return Err(err(409, format!("{code}_CHAT_ENDED"), "会话已结束"));
     }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM ai_handoff WHERE conversation_id = $1 AND ended_at IS NULL)",
@@ -1223,14 +1316,7 @@ pub async fn request_handoff(
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
-    sqlx::query(
-        "UPDATE ai_conversation SET state = 'human', row_version = row_version + 1, updated_at = $2 WHERE id = $1",
-    )
-    .bind(conversation_id)
-    .bind(ctx.now)
-    .execute(&mut **tx)
-    .await
-    .map_err(db)?;
+    // 仅创建待受理接管记录；会话保持原状态，待 010 坐席受理后才进入 human
     audit(
         tx,
         ctx,
@@ -1239,12 +1325,17 @@ pub async fn request_handoff(
             object_type: "ai_handoff",
             object_id: Some(hid),
             before: Some(json!({"state": conv.state})),
-            after: Some(json!({"state": "human"})),
+            after: Some(json!({"state": "waiting", "fallback": "leave_message"})),
             reason: Some(reason),
         },
     )
     .await?;
-    Ok(json!({"handoff_id": hid, "state": "human"}))
+    Ok(json!({
+        "handoff_id": hid,
+        "conversation_id": conversation_id,
+        "state": "waiting",
+        "fallback": "leave_message"
+    }))
 }
 
 pub async fn accept_handoff(
@@ -1323,9 +1414,13 @@ pub async fn accept_handoff(
         },
     )
     .await?;
-    Ok(
-        json!({"handoff_id": handoff_id, "employee_id": emp, "accepted_at": accepted, "row_version": new_ver}),
-    )
+    Ok(json!({
+        "handoff_id": handoff_id,
+        "conversation_id": conversation_id,
+        "employee_id": emp,
+        "accepted_at": accepted,
+        "row_version": new_ver
+    }))
 }
 
 pub async fn action_conversation(
@@ -1394,6 +1489,23 @@ pub async fn action_conversation(
         "sm1209-1-a02" => {
             if state != "human" {
                 return Err(err(422, "12_048_STATE", "会话不在人工接管状态"));
+            }
+            let live_ok: Option<bool> = sqlx::query_scalar(
+                "SELECT (c.enabled AND c.starts_at <= $2 AND c.ends_at > $2 AND v.state = 'published' AND a.active)
+                 FROM ai_channel c JOIN ai_version v ON v.id = c.version_id JOIN ai_agent a ON a.id = v.agent_id
+                 WHERE c.id = $1",
+            )
+            .bind(channel_id)
+            .bind(ctx.now)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?;
+            if live_ok != Some(true) {
+                return Err(err(
+                    409,
+                    "12_048_GUARD",
+                    "渠道或智能体已关闭，不能交回机器人",
+                ));
             }
             let active: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM ai_handoff WHERE conversation_id = $1 AND employee_id = $2 AND accepted_at IS NOT NULL AND ended_at IS NULL FOR UPDATE",
@@ -1623,11 +1735,15 @@ pub async fn create_ticket_from_chat(
         return Err(err(409, "12_012_TICKET_CONFIRM", "须由客户确认后创建工单"));
     }
     if req.title.trim().is_empty()
-        || req.title.chars().count() > 200
+        || req.title.chars().count() > 160
         || req.summary.trim().is_empty()
-        || req.summary.chars().count() > 4000
+        || req.summary.chars().count() > 2000
     {
-        return Err(err(422, "12_012_TICKET_CONFIRM", "标题或摘要非法"));
+        return Err(err(
+            422,
+            "12_012_TICKET_CONFIRM",
+            "标题不超过 160 字符、摘要不超过 2000 字符",
+        ));
     }
     let row = sqlx::query(
         "SELECT c.account_id, c.member_id, c.subject FROM ai_conversation c WHERE c.id = $1 FOR UPDATE",
@@ -1676,11 +1792,12 @@ pub async fn create_ticket_from_chat(
             "工单分类未配置，暂不可创建",
         ));
     };
+    let ticket_no = format!("AI-T{}", Uuid::now_v7().simple());
     let ticket_id: Uuid = sqlx::query_scalar(
         "INSERT INTO svc_ticket (ticket_no, request_key, customer_id, submitter_id, site_id, channel, category_id, title, details, urgency, priority, submitted_at, status)
          VALUES ($1,$2,$3,$4,NULL,'ai',$5,$6,$7,'normal','P3',$8,'new') RETURNING id",
     )
-    .bind(format!("AI-T{}", Uuid::now_v7().simple()))
+    .bind(&ticket_no)
     .bind(format!("ai-ticket:{conversation_id}"))
     .bind(customer_id)
     .bind(account_id)
@@ -1714,7 +1831,7 @@ pub async fn create_ticket_from_chat(
         },
     )
     .await?;
-    Ok(json!({"ticket_id": ticket_id}))
+    Ok(json!({"ticket_id": ticket_id, "ticket_no": ticket_no}))
 }
 
 // ---------------------------------------------------------------------------
@@ -1748,13 +1865,56 @@ fn parse_rating(v: &Value, code: &str) -> AppResult<(i32, String)> {
 
 pub async fn create_feedback(
     tx: &mut Transaction<'_, Postgres>,
-    ctx: &WriteCtx<'_>,
+    _ctx: &WriteCtx<'_>,
     actor: &ConversationActor,
     conversation_id: Uuid,
     req: &FeedbackCreate,
     code: &str,
 ) -> AppResult<Value> {
-    let conv = own_conv_for_update(tx, actor, conversation_id, ctx.now, code).await?;
+    let code = c12(code);
+    // 评价场景：消息不存在、非本人/跨站/跨会话一律按 ANSWER_INVALID 拒绝，不泄露他方消息存在性
+    let conv_row = sqlx::query(
+        "SELECT c.account_id, c.visitor_key, c.member_id, ch.site_id
+         FROM ai_conversation c JOIN ai_channel ch ON ch.id = c.channel_id
+         WHERE c.id = $1 FOR UPDATE OF c",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    let Some(conv_row) = conv_row else {
+        return Err(err(
+            422,
+            format!("{code}_ANSWER_INVALID"),
+            "回答不存在或不可评价",
+        ));
+    };
+    let conv_account: Option<Uuid> = conv_row.try_get("account_id").ok().flatten();
+    let conv_visitor: Option<String> = conv_row.try_get("visitor_key").ok().flatten();
+    let conv_member: Option<Uuid> = conv_row.try_get("member_id").ok().flatten();
+    let conv_site: Option<Uuid> = conv_row.try_get("site_id").ok().flatten();
+    let owned = match actor.realm {
+        "public" => {
+            conv_visitor.as_deref() == actor.visitor_key.as_deref()
+                && actor.site_id.is_some()
+                && conv_site == actor.site_id
+        }
+        "portal" => {
+            actor.account_id.is_some()
+                && conv_account == actor.account_id
+                && actor.member_id.is_some()
+                && (conv_member.is_none() || conv_member == actor.member_id)
+                && actor.site_id.is_none_or(|s| conv_site == Some(s))
+        }
+        _ => actor.account_id.is_some() && conv_account == actor.account_id,
+    };
+    if !owned {
+        return Err(err(
+            422,
+            format!("{code}_ANSWER_INVALID"),
+            "回答不存在或不可评价",
+        ));
+    }
     // message 必须属于该会话且为回答
     let msg: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT role, body FROM ai_message WHERE id = $1 AND conversation_id = $2")
@@ -1765,26 +1925,26 @@ pub async fn create_feedback(
             .map_err(db)?;
     let Some((role, body)) = msg else {
         return Err(err(
-            404,
-            format!("{code}_CHAT_SCOPE"),
-            "回答不存在或无权访问",
+            422,
+            format!("{code}_ANSWER_INVALID"),
+            "回答不存在或不属于该会话",
         ));
     };
     if role != "assistant" && role != "staff" {
         return Err(err(
             422,
-            format!("{code}_CHAT_SCOPE"),
+            format!("{code}_ANSWER_INVALID"),
             "仅可评价智能体或坐席回答",
         ));
     }
     if body.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return Err(err(
             422,
-            format!("{code}_CHAT_SCOPE"),
+            format!("{code}_ANSWER_INVALID"),
             "回答已清理，不可评价",
         ));
     }
-    let (rating, rating_text) = parse_rating(&req.rating, code)?;
+    let (rating, rating_text) = parse_rating(&req.rating, &code)?;
     if let Some(d) = &req.detail
         && d.chars().count() > 1000
     {
@@ -1822,7 +1982,6 @@ pub async fn create_feedback(
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
-    let _ = conv.id;
     Ok(json!({"feedback_id": id}))
 }
 
@@ -1928,16 +2087,55 @@ fn parse_uuid_value(v: &Value) -> Option<Uuid> {
     v.as_str().and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// 逐对象鉴权（模块 02/03 正式规则种子）：校验 update/read 数据范围与字段模式；
+/// 返回目标字段是否为 masked（写回时只落掩码值）。hidden/deny 直接拒绝。
+async fn check_target_perm(
+    pool: &PgPool,
+    principal: &Principal,
+    table: &str,
+    column: &str,
+    oid: Uuid,
+    now: DateTime<Utc>,
+    fail_code: &str,
+) -> AppResult<bool> {
+    let target = match hope_iam::load_target(pool, table, oid, now).await {
+        Ok(t) => t,
+        Err(e) if e.status == 404 => {
+            return Err(err(422, fail_code, "目标原单不存在或不在授权范围"));
+        }
+        Err(e) => return Err(e),
+    };
+    let upd = hope_iam::authorize(pool, principal, &target, table, "update", now).await?;
+    let read = hope_iam::authorize(pool, principal, &target, table, "read", now).await?;
+    if !upd.allowed || !read.allowed {
+        return Err(err(422, fail_code, "目标原单不在当前账号授权范围"));
+    }
+    let mu = hope_core::field_mode(&upd.fields, column);
+    let mr = hope_core::field_mode(&read.fields, column);
+    if matches!(mu, Some("hidden" | "deny")) || matches!(mr, Some("hidden" | "deny")) {
+        return Err(err(422, fail_code, "目标字段禁止读取或写入"));
+    }
+    Ok(mu == Some("masked") || mr == Some("masked"))
+}
+
 pub async fn preview_operation(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     req: &PreviewReq,
 ) -> AppResult<Value> {
-    let call: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM ai_call WHERE id = $1")
-        .bind(req.call_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
+    let call: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT k.id FROM ai_call k
+         JOIN ai_message m ON m.id = k.input_id
+         JOIN ai_conversation c ON c.id = m.conversation_id
+         JOIN ai_channel ch ON ch.id = c.channel_id
+         WHERE k.id = $1 AND c.account_id = $2 AND ch.channel = 'staff'",
+    )
+    .bind(req.call_id)
+    .bind(ctx.principal.account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
     if call.is_none() {
         return Err(err(404, "12_007_CALL_SCOPE", "调用不存在或无权访问"));
     }
@@ -1966,6 +2164,13 @@ pub async fn preview_operation(
     }
     if !enabled {
         return Err(err(422, "12_007_TOOL_FORBIDDEN", "工具未启用"));
+    }
+    if !access::has_permission(tx, ctx.principal, &permission, ctx.now).await? {
+        return Err(err(
+            422,
+            "12_007_TOOL_FORBIDDEN",
+            "当前账号缺少该工具的办理权限",
+        ));
     }
     let input = req
         .input
@@ -2021,7 +2226,19 @@ pub async fn preview_operation(
     let versions = input.get("versions").and_then(|v| v.as_object());
     let single_exp = input.get("expected_version").and_then(|v| v.as_i64());
     let mut items_preview = Vec::new();
+    let mut any_masked = false;
     for oid in &object_ids {
+        let masked = check_target_perm(
+            pool,
+            ctx.principal,
+            spec.table,
+            spec.column,
+            *oid,
+            ctx.now,
+            "12_007_TOOL_FORBIDDEN",
+        )
+        .await?;
+        any_masked = any_masked || masked;
         let cur_row = sqlx::query(&format!(
             "SELECT row_version, {} AS cur FROM {} WHERE id = $1",
             spec.column, spec.table
@@ -2035,6 +2252,13 @@ pub async fn preview_operation(
         };
         let cur_ver: i64 = cur_row.try_get("row_version").map_err(db)?;
         let before: Option<String> = cur_row.try_get("cur").ok().flatten();
+        let masked_val = "***".to_string();
+        let before_v: Option<&str> = if masked {
+            Some(masked_val.as_str())
+        } else {
+            before.as_deref()
+        };
+        let after_v: &str = if masked { &masked_val } else { change_val };
         let expected = versions
             .and_then(|m| m.get(&oid.to_string()).and_then(|v| v.as_i64()))
             .or(single_exp)
@@ -2046,10 +2270,19 @@ pub async fn preview_operation(
             "resource": spec.resource,
             "object_id": oid,
             "expected_version": cur_ver,
-            "before": {spec.column: before},
-            "after": {spec.column: change_val},
+            "before": {spec.column: before_v},
+            "after": {spec.column: after_v},
         }));
     }
+    let changes_for_preview = if any_masked {
+        let mut c = input.get("changes").cloned().unwrap_or(json!({}));
+        if let Some(o) = c.as_object_mut() {
+            o.insert(spec.column.into(), json!("***"));
+        }
+        c
+    } else {
+        input.get("changes").cloned().unwrap_or(json!({}))
+    };
     let recipients = input.get("recipients").cloned().unwrap_or(json!([]));
     let file_ids = input.get("file_ids").cloned().unwrap_or(json!([]));
     for fv in file_ids.as_array().into_iter().flatten() {
@@ -2073,7 +2306,7 @@ pub async fn preview_operation(
         "tool_id": req.tool_id,
         "method": method,
         "mode": mode,
-        "changes": input.get("changes").cloned().unwrap_or(json!({})),
+        "changes": changes_for_preview,
         "count": object_ids.len(),
         "recipients": recipients,
         "file_ids": file_ids,
@@ -2188,7 +2421,7 @@ async fn apply_items(
             Some(nv) => {
                 let result_ref = format!("{}:{}#{}", table, oid, nv);
                 sqlx::query(
-                    "UPDATE ai_operation_item SET state = 'done', result_ref = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
+                    "UPDATE ai_operation_item SET state = 'success', result_ref = $2, row_version = row_version + 1, updated_at = $3 WHERE id = $1",
                 )
                 .bind(item_id)
                 .bind(&result_ref)
@@ -2215,6 +2448,7 @@ async fn apply_items(
 }
 
 pub async fn confirm_operation(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     op_id: Uuid,
@@ -2290,6 +2524,7 @@ pub async fn confirm_operation(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let mut exec_preview = preview.clone();
     for it in &items {
         let Some(res) = it.get("resource").and_then(|v| v.as_str()) else {
             return Err(err(422, "12_008_PREVIEW_CHANGED", "预览快照缺少业务类型"));
@@ -2319,6 +2554,40 @@ pub async fn confirm_operation(
                 "12_008_PREVIEW_CHANGED",
                 "原单版本已变化，预览失效",
             ));
+        }
+        let masked = check_target_perm(
+            pool,
+            ctx.principal,
+            spec.table,
+            spec.column,
+            oid,
+            ctx.now,
+            "12_008_PREVIEW_CHANGED",
+        )
+        .await?;
+        if masked {
+            // 预览生成后字段权限收紧为 masked：不得写入明文，须重新预览生成掩码快照
+            let stored_masked = it
+                .get("after")
+                .and_then(|a| a.get(spec.column))
+                .and_then(|v| v.as_str())
+                == Some("***");
+            if !stored_masked {
+                return Err(err(
+                    422,
+                    "12_008_PREVIEW_CHANGED",
+                    "字段权限已收紧为掩码，请重新预览确认",
+                ));
+            }
+            if let Some(arr) = exec_preview.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for ei in arr {
+                    if ei.get("object_id").and_then(parse_uuid_value) == Some(oid)
+                        && let Some(a) = ei.get_mut("after").and_then(|v| v.as_object_mut())
+                    {
+                        a.insert(spec.column.into(), json!("***"));
+                    }
+                }
+            }
         }
     }
     if mode == "approve" {
@@ -2446,7 +2715,7 @@ pub async fn confirm_operation(
     .execute(&mut **tx)
     .await
     .map_err(db)?;
-    let outs = apply_items(tx, ctx, op_id, &preview, spec.table, spec.column).await?;
+    let outs = apply_items(tx, ctx, op_id, &exec_preview, spec.table, spec.column).await?;
     let failed = outs.iter().filter(|(_, ok)| !ok).count();
     let final_state = if failed == 0 {
         "success"
@@ -2509,20 +2778,24 @@ pub async fn confirm_operation(
 }
 
 pub async fn retry_preview(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     ctx: &WriteCtx<'_>,
     op_id: Uuid,
     expected: i64,
     item_ids: Option<&[Uuid]>,
 ) -> AppResult<Value> {
-    let row = sqlx::query("SELECT tool_id, preview, initiated_by, state, row_version FROM ai_operation WHERE id = $1 FOR UPDATE")
-        .bind(op_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
+    let row = sqlx::query(
+        "SELECT call_id, tool_id, preview, initiated_by, state, row_version FROM ai_operation WHERE id = $1 FOR UPDATE",
+    )
+    .bind(op_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
     let Some(row) = row else {
         return Err(err(404, "12_009_STATE", "操作单不存在或不可见"));
     };
+    let call_id: Uuid = row.try_get("call_id").map_err(db)?;
     let tool_id: Uuid = row.try_get("tool_id").map_err(db)?;
     let preview: Value = row.try_get("preview").map_err(db)?;
     let initiated_by: Option<Uuid> = row.try_get("initiated_by").ok().flatten();
@@ -2532,118 +2805,242 @@ pub async fn retry_preview(
     if initiated_by != Some(ctx.principal.account_id) {
         return Err(err(409, "12_009_STATE", "仅原发起人可重试"));
     }
-    if state != "partial" {
-        return Err(err(422, "12_009_STATE", "仅部分成功状态可重试失败项"));
+    let selected_raw = item_ids.unwrap_or(&[]);
+    if selected_raw.is_empty() || selected_raw.len() > 100 {
+        return Err(err(
+            422,
+            "12_009_ITEM_UNCERTAIN",
+            "必须明确指定待重试的失败项",
+        ));
     }
-    let tool: Option<(String, bool)> =
-        sqlx::query_as("SELECT method, enabled FROM ai_tool WHERE id = $1")
-            .bind(tool_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-    let Some((method, enabled)) = tool else {
-        return Err(err(422, "12_009_STATE", "工具不存在"));
-    };
-    if !enabled {
-        return Err(err(422, "12_009_STATE", "工具已停用"));
+    let mut selected_ids: Vec<Uuid> = Vec::new();
+    for id in selected_raw {
+        if !selected_ids.contains(id) {
+            selected_ids.push(*id);
+        }
     }
-    let failed_rows = sqlx::query(
-        "SELECT id, object_id, expected_version FROM ai_operation_item WHERE operation_id = $1 AND state = 'failed' ORDER BY seq FOR UPDATE",
+    let item_rows = sqlx::query(
+        "SELECT id, seq, resource, object_id, expected_version, state FROM ai_operation_item WHERE operation_id = $1 ORDER BY seq FOR UPDATE",
     )
     .bind(op_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(db)?;
-    let mut targets: Vec<(Uuid, Uuid, i64)> = Vec::new();
-    for r in failed_rows {
+    let mut chosen: Vec<(Uuid, String)> = Vec::new();
+    let mut seen = 0usize;
+    for r in item_rows {
         let iid: Uuid = r.try_get("id").map_err(db)?;
-        if let Some(filter) = item_ids
-            && !filter.contains(&iid)
-        {
+        if !selected_ids.contains(&iid) {
             continue;
         }
-        targets.push((
-            iid,
+        seen += 1;
+        let st: String = r.try_get("state").map_err(db)?;
+        if st != "failed" {
+            return Err(err(
+                422,
+                "12_009_ITEM_UNCERTAIN",
+                "成功或结果未知的明细不得重试，须人工核实",
+            ));
+        }
+        chosen.push((
             r.try_get("object_id").map_err(db)?,
-            r.try_get("expected_version").map_err(db)?,
+            r.try_get("resource").map_err(db)?,
         ));
     }
-    if targets.is_empty() {
-        return Err(err(422, "12_009_STATE", "没有可重试的失败项"));
+    if seen != selected_ids.len() {
+        return Err(err(422, "12_009_ITEM_UNCERTAIN", "包含非本操作单明细项"));
     }
-    // 重新校验原单版本；变更则拒绝
-    for (_, oid, exp) in &targets {
-        let res = preview
-            .get("items")
-            .and_then(|v| v.as_array())
-            .and_then(|a| {
-                a.iter()
-                    .find(|it| it.get("object_id").and_then(parse_uuid_value) == Some(*oid))
-            })
-            .and_then(|it| it.get("resource"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    if !matches!(state.as_str(), "partial" | "failed") {
+        return Err(err(422, "12_009_STATE", "仅部分成功或失败状态可重试失败项"));
+    }
+    if chosen.is_empty() {
+        return Err(err(422, "12_009_ITEM_UNCERTAIN", "没有可重试的失败项"));
+    }
+    let tool = sqlx::query(
+        "SELECT method, mode, permission, enabled FROM ai_tool WHERE id = $1 FOR SHARE",
+    )
+    .bind(tool_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    let Some(tool) = tool else {
+        return Err(err(422, "12_009_STATE", "工具不存在"));
+    };
+    let method: String = tool.try_get("method").map_err(db)?;
+    let mode: String = tool.try_get("mode").map_err(db)?;
+    let permission: String = tool.try_get("permission").map_err(db)?;
+    let enabled: bool = tool.try_get("enabled").map_err(db)?;
+    if !enabled || defs::is_hard_forbidden(&method) || defs::is_hard_forbidden(&permission) {
+        return Err(err(422, "12_009_STATE", "工具已停用或不可用"));
+    }
+    if !access::has_permission(tx, ctx.principal, &permission, ctx.now).await? {
+        return Err(err(422, "12_009_STATE", "工具办理权限已失效"));
+    }
+    let old_items = preview
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut new_items = Vec::new();
+    let mut new_versions: Vec<(Uuid, String, i64)> = Vec::new();
+    let mut masked_any = false;
+    for (oid, res) in &chosen {
         let Some(spec) = target_spec(res, &method) else {
             return Err(err(422, "12_009_STATE", "目标类型不受支持"));
         };
-        let cur: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT row_version FROM {} WHERE id = $1",
-            spec.table
+        let Some(old_it) = old_items
+            .iter()
+            .find(|it| it.get("object_id").and_then(parse_uuid_value) == Some(*oid))
+        else {
+            return Err(err(
+                422,
+                "12_009_PREVIEW_CHANGED",
+                "原预览缺少对应明细，请重新预览",
+            ));
+        };
+        let change_val = old_it
+            .get("after")
+            .and_then(|a| a.get(spec.column))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let cur_row = sqlx::query(&format!(
+            "SELECT row_version, {} AS cur FROM {} WHERE id = $1",
+            spec.column, spec.table
         ))
         .bind(oid)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
-        if cur != Some(*exp) {
-            return Err(err(422, "12_009_PREVIEW_CHANGED", "原单已变更，请重新预览"));
+        let Some(cur_row) = cur_row else {
+            return Err(err(
+                422,
+                "12_009_PREVIEW_CHANGED",
+                "原单已不存在，请重新预览",
+            ));
+        };
+        // 失败项重试按原单当前版本与当前值重建预览（新单 expected_version 使用当前版本）
+        let cur_ver: i64 = cur_row.try_get("row_version").map_err(db)?;
+        let cur_val: Option<String> = cur_row.try_get("cur").ok().flatten();
+        let masked = check_target_perm(
+            pool,
+            ctx.principal,
+            spec.table,
+            spec.column,
+            *oid,
+            ctx.now,
+            "12_009_PREVIEW_CHANGED",
+        )
+        .await?;
+        masked_any = masked_any || masked;
+        if !masked && change_val == "***" {
+            return Err(err(
+                422,
+                "12_009_PREVIEW_CHANGED",
+                "原预览为掩码值，请重新发起预览",
+            ));
         }
+        let masked_val = "***".to_string();
+        let before_v: Option<&str> = if masked {
+            Some(masked_val.as_str())
+        } else {
+            cur_val.as_deref()
+        };
+        let after_v: &str = if masked {
+            masked_val.as_str()
+        } else {
+            change_val.as_str()
+        };
+        new_items.push(json!({
+            "resource": spec.resource,
+            "object_id": oid,
+            "expected_version": cur_ver,
+            "before": {spec.column: before_v},
+            "after": {spec.column: after_v},
+        }));
+        new_versions.push((*oid, spec.resource.to_string(), cur_ver));
     }
     let new_preview = {
         let mut p = preview.clone();
         if let Some(o) = p.as_object_mut() {
+            o.insert("items".into(), json!(new_items));
+            o.insert("count".into(), json!(chosen.len()));
+            if masked_any && let Some(ch) = o.get_mut("changes").and_then(|v| v.as_object_mut()) {
+                for k in ["note", "remark"] {
+                    if ch.contains_key(k) {
+                        ch.insert(k.into(), json!("***"));
+                    }
+                }
+            }
             o.insert(
                 "expires_at".into(),
                 json!((ctx.now + Duration::minutes(15)).to_rfc3339()),
+            );
+            o.insert("prior_operation_id".into(), json!(op_id.to_string()));
+            o.insert(
+                "prior_item_ids".into(),
+                json!(
+                    selected_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                ),
             );
         }
         p
     };
     let new_hash = sha256_hex(&serde_json::to_string(&new_preview).unwrap_or_default());
-    for (iid, _, _) in &targets {
+    let request_key = format!("{}:{}:{}", call_id, tool_id, Uuid::now_v7());
+    let new_op: Uuid = sqlx::query_scalar(
+        "INSERT INTO ai_operation (call_id, tool_id, request_key, preview, preview_hash, initiated_by, state)
+         VALUES ($1,$2,$3,$4,$5,$6,'confirming') RETURNING id",
+    )
+    .bind(call_id)
+    .bind(tool_id)
+    .bind(&request_key)
+    .bind(&new_preview)
+    .bind(&new_hash)
+    .bind(ctx.principal.account_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    for (idx, (oid, res, exp)) in new_versions.iter().enumerate() {
         sqlx::query(
-            "UPDATE ai_operation_item SET state = 'pending', reason = NULL, row_version = row_version + 1, updated_at = $2 WHERE id = $1",
+            "INSERT INTO ai_operation_item (operation_id, seq, resource, object_id, expected_version, state)
+             VALUES ($1,$2,$3,$4,$5,'pending')",
         )
-        .bind(iid)
-        .bind(ctx.now)
+        .bind(new_op)
+        .bind((idx + 1) as i32)
+        .bind(res)
+        .bind(oid)
+        .bind(exp)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
     }
-    let new_ver: i64 = sqlx::query_scalar(
-        "UPDATE ai_operation SET state = 'confirming', preview = $2, preview_hash = $3, row_version = row_version + 1, updated_at = $4 WHERE id = $1 RETURNING row_version",
-    )
-    .bind(op_id)
-    .bind(&new_preview)
-    .bind(&new_hash)
-    .bind(ctx.now)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
     audit(
         tx,
         ctx,
         AuditRec {
             action: "ai.operation.retry_preview",
             object_type: "ai_operation",
-            object_id: Some(op_id),
-            before: Some(json!({"state": state})),
-            after: Some(json!({"state": "confirming", "items": targets.len()})),
+            object_id: Some(new_op),
+            before: None,
+            after: Some(json!({
+                "state": "confirming",
+                "prior_operation_id": op_id,
+                "items": chosen.len()
+            })),
             reason: None,
         },
     )
     .await?;
     let _ = parse_decimal;
-    Ok(
-        json!({"operation_id": op_id, "state": "confirming", "preview": new_preview, "approval_required": preview.get("mode").and_then(|v| v.as_str()) == Some("approve"), "row_version": new_ver}),
-    )
+    Ok(json!({
+        "operation_id": new_op,
+        "state": "confirming",
+        "preview": new_preview,
+        "approval_required": mode == "approve",
+        "row_version": 1
+    }))
 }
