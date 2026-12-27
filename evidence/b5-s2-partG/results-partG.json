@@ -1,0 +1,2105 @@
+{
+  "part": "partG",
+  "startedAt": "2026-12-27T15:18:52.962Z",
+  "updatedAt": "2026-12-27T15:19:16.886Z",
+  "scopeNote": "merge 709a1e83（后端 157295cd 合入 b5/frontend-s2，当前 HEAD=709a1e83e54b11a6867a029456bbb6a61cdb60bd）+ 前端本轮 011/051/065/行范围适配后的真实后端 Chrome 复测。历史 A~E（77 项，merge 前基线）与 partF（6 项，上一轮 055 修复）保留原样不回改；本轮行为变化以 partG 为准。",
+  "fixtures": {
+    "database": "隔离 PG18（端口 55463），正式迁移×2 + check-separation（runtime_ddl=false）+ bootstrap-admin 通过",
+    "apiBase": "http://127.0.0.1:18101（hope-api 由 merge 709a1e83 源码 cargo build 产出）",
+    "viteProxy": "http://127.0.0.1:15173",
+    "suffix": "722144",
+    "base": "http://127.0.0.1:15173",
+    "ids": {
+      "adminAccountId": "01a2b815-1036-74db-af00-02cdfea08cbc",
+      "adminEmployeeId": "01a2b815-1032-7d65-ab1c-3d9c2ee4827b",
+      "kbadmin": {
+        "accountId": "b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8",
+        "employeeId": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+        "roleId": "01900000-0000-7000-8000-000000001108"
+      },
+      "kbeditor": {
+        "accountId": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+        "employeeId": "e41812a1-1324-4d35-be36-1399d6b88875",
+        "roleId": "01900000-0000-7000-8000-000000001110"
+      },
+      "kbreviewer": {
+        "accountId": "9fd31761-e2df-4bcd-93bf-899718cf5dcd",
+        "employeeId": "5edb2557-485a-43ac-a523-c4bf8a413d60",
+        "roleId": "01900000-0000-7000-8000-000000001111"
+      },
+      "kbscope": {
+        "accountId": "11f01adf-c757-4aac-8a18-4d98c2d48b1d",
+        "employeeId": "a84297af-7d30-4cdd-a030-3b6afc4027d3",
+        "roleId": "2756db33-e61a-47f0-b0d1-81b0f5564331"
+      },
+      "kbno058": {
+        "accountId": "77ccd87d-cd2d-48b1-a825-906a191178c1",
+        "employeeId": "b0d78973-70aa-4d4d-b889-b54243506ea5",
+        "roleId": "d0d54150-3c6e-41a0-a155-cf0751243366"
+      },
+      "kbreader": {
+        "accountId": "c762feae-3fc4-46cd-a6f9-d39517eeeef3",
+        "employeeId": "496e4159-f627-4ebc-a3bd-f2fe17f70854",
+        "roleId": "ad6819d7-502f-4c44-b2f9-3c5e4a4acb3c"
+      }
+    },
+    "spaces": {
+      "srcSpace": "01a2b815-3466-7c94-93c6-14db59180683",
+      "privSpaceB": "01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "srcBSpace": "01a2b815-3aa1-7288-8e05-71a199a9f438"
+    },
+    "entries": {
+      "privTargetEntry": "01a2b815-353a-7548-9db8-de182c34a502",
+      "visTargetEntry": "01a2b815-36f2-706a-9b9f-4024118bc7c1",
+      "srcEntry": "01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "draftEntry": "01a2b815-3a96-72f2-8011-a9025e6b01b9",
+      "srcBEntry": "01a2b815-3afa-75a0-96f7-41a871fa9b6e"
+    },
+    "revisions": {
+      "privRev": "01a2b815-353c-770e-89d6-77419f9aa64c",
+      "visRev": "01a2b815-36f3-74d1-b8df-f91bb862d93e",
+      "srcRev": "01a2b815-38b9-7352-bc58-78563efe8c22",
+      "draftRev": "01a2b815-3a97-76ed-b518-ff4e6927b52c",
+      "reviewingRev": "01a2b815-3cbf-758f-a26a-29de182606e8",
+      "srcRevB": "01a2b815-3afa-75a0-96f7-41a930a3d1ca"
+    },
+    "links": {
+      "secLinkId": "01a2b815-397d-74cb-b205-736249815d23",
+      "visLinkId": "01a2b815-397e-7162-aa0a-80b448987377",
+      "srcBLinkId": "01a2b815-3ba4-7e53-afbc-4613b232f20d"
+    },
+    "feedback": {
+      "fbResolveId": "01a2b815-3de4-73f1-a77d-06f44aa3d785",
+      "fbOtherId": "01a2b815-3e98-76a8-9c1a-faad596bf6b9",
+      "fbResolveRvBefore": 2,
+      "edUsage3": "01a2b815-3dc8-7b78-be31-5542d5f5203b",
+      "edUsage2": "01a2b815-3dd3-7313-a4f0-26ce36bed109"
+    },
+    "reviews": {
+      "ownReviewId": "4ce982a8-3435-44ca-98e0-48861dd42aa6",
+      "adminReviewId": "014b0232-ee5b-4b4c-8eef-406779dcf046"
+    },
+    "usages": {
+      "adminUsage": "01a2b815-3ddb-790a-8466-55ee102503b2",
+      "edUsage1": "01a2b815-3dc8-7b78-be31-5542d5f5203b"
+    },
+    "strings": {
+      "PRIV_TITLE": "G7私有目标敏感标题722144",
+      "VIS_TITLE": "G7可见互链目标标题722144",
+      "KW": "G7KWB7TOKEN722144"
+    },
+    "sqlFixturesUsed": "仅 6 个合成员工/账号/角色/绑定（复制 admin 密码哈希；合成角色 kb_scope_ro 仅 11 个读权限点、kbreader=kb_editor+018、kbno058=初始 kb_editor 全量但复测中途收回 api.11.058 以模拟会话内权限已缓存而服务端已撤权）与 2 条 kb_review 周期复核行（ownReviewId/adminReviewId，因周期复核由 Worker 到期生成无手工创建 API，复测中收回 058 用 SQL DELETE iam_rule 并披露）；其余空间/条目/修订/互链(正文[[kb:uuid]] 于 029 核准生成)/阅读 usage(019)/反馈(020)/认领(040)/复测中 003 策略变更 全部由真实 HTTP API 产生。"
+  },
+  "summary": {
+    "total": 16,
+    "passed": 16,
+    "failed": 0,
+    "byCategory": {
+      "real-ui-011": 5,
+      "real-ui-051": 2,
+      "real-api-065-in-browser": 1,
+      "real-ui-scope": 7,
+      "audit": 1
+    },
+    "routeRegistrations": 0,
+    "routeFulfillCalls": 0,
+    "pageErrors": 0
+  },
+  "checks": [
+    {
+      "id": "G-011-OPEN-PROCESSING-DRAWER",
+      "name": "打开本人认领的处理中反馈（011 门槛通过，submit 可点击）",
+      "category": "real-ui-011",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:02.041Z",
+      "detail": "054 筛选 state=processing 返回 1 条（01a2b815-3de4-73f1-a77d-06f44aa3d785），068 抽屉打开、011 tab 就绪，submit 可用、无禁用原因；DB state=processing、row_version=2。",
+      "durationMs": 1983
+    },
+    {
+      "id": "G-011-DRAFT-422-NOT-APPROVED",
+      "name": "API-11-011 关联 draft 草稿修订：真实 422 11_011_REVISION_NOT_APPROVED，可读文案、保持 processing、抽屉与输入保留",
+      "category": "real-ui-011",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:04.037Z",
+      "detail": "draft=01a2b815-3a97-76ed-b518-ff4e6927b52c：真实 011 返回 422 code=11_011_REVISION_NOT_APPROVED（message=「仅可关联已核准版本办结（当前状态：draft）」），仅 1 次请求无重试；UI warning/none 告警「关联修订尚未核准，不能办结（422 11_011_REVISION_NOT_APPROVED）」，hint 含 approved/draft/处理中（processing）/保留；抽屉、回复草稿与修订 ID 全保留，submit 可重试；DB state=processing、reply=NULL、row_version=2（未变）。",
+      "durationMs": 577
+    },
+    {
+      "id": "G-011-REVIEWING-422-NOT-APPROVED",
+      "name": "API-11-011 关联 reviewing 审核中修订：真实 422 11_011_REVISION_NOT_APPROVED，文案区分当前状态且保持 processing",
+      "category": "real-ui-011",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:04.624Z",
+      "detail": "reviewing=01a2b815-3cbf-758f-a26a-29de182606e8：真实 422 code=11_011_REVISION_NOT_APPROVED（服务端说明「仅可关联已核准版本办结（当前状态：reviewing）」），UI 标题与 hint 明确审核中不可办结、保持处理中（processing）与输入保留；DB state=processing、reply=NULL、row_version=2（仍未变）。",
+      "durationMs": 258
+    },
+    {
+      "id": "G-011-INVALID-422-REVISION-INVALID",
+      "name": "API-11-011 关联不存在 UUID：真实 422 11_011_REVISION_INVALID，可读文案、保持 processing 与草稿",
+      "category": "real-ui-011",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:04.892Z",
+      "detail": "随机 UUID=4f639ad7-2fb9-45f4-a645-3b5950be2858：真实 422 code=11_011_REVISION_INVALID（服务端「解决版本不存在」）；UI「解决修订不存在（422 11_011_REVISION_INVALID）」，warning/none，hint 说明修订不存在与处理中保留；抽屉/reply/revisionId 均保留；DB state=processing、reply=NULL、row_version=2（三次 422 均未递增版本或落回复）。",
+      "durationMs": 456
+    },
+    {
+      "id": "G-011-APPROVED-200-CLOSED",
+      "name": "更换为已核准（approved）修订后 011 正常 200 办结、反馈转 closed 且关抽屉（正常路径未破坏）",
+      "category": "real-ui-011",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:05.358Z",
+      "detail": "approved=01a2b815-38b9-7352-bc58-78563efe8c22：真实 011 返回 200 data.state=closed，抽屉自动关闭、错误提示清空；DB state=closed、reply 与提交文本一致、resolved_revision_id=01a2b815-38b9-7352-bc58-78563efe8c22、row_version 从 2 仅递增 1 到 3（证明前三次 422 完全未落库）。",
+      "durationMs": 246
+    },
+    {
+      "id": "G-051-TARGET-UNAVAILABLE-PLACEHOLDER-UI",
+      "name": "UI-11-08 051 目标无权/下架：target_title=null、target_available=false 按不可见占位展示，不泄露标题、不当故障",
+      "category": "real-ui-051",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:05.613Z",
+      "detail": "018 关键词「G7KWB7TOKEN722144」命中源修订并 019 打开正文（kbreader 合成角色=kb_editor+018，因 kb_editor 内置角色不含 018）→ 051 200 返回 2 行：secLink target_available=false/target_title=null、visLink target_available=true/真实标题；网络响应与整个 DOM 均 0 次出现私有目标标题「G7私有目标敏感标题722144」；不可用行显示非空固定占位「目标知识不可见或已下架」+「不可见/已下架占位（不展示标题）」+ 禁用按钮「不可见/已下架」，互链区块内 KbErrorAlert 为 0。",
+      "durationMs": 827
+    },
+    {
+      "id": "G-051-OPEN-AVAILABLE-LINK-WORKS",
+      "name": "051 可用互链仍可正常打开（044 approved 修订 → 019 阅读复核 → 正文切换）",
+      "category": "real-ui-051",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:06.452Z",
+      "detail": "点击「打开关联知识」后真实经 044 定位 approved 修订再经 019 阅读复核通过，阅读器标题切换为「G7可见互链目标标题722144」，互链区块无故障告警。",
+      "durationMs": 458
+    },
+    {
+      "id": "G-065-MASKED-200-AND-SOURCE-404-HIDDEN",
+      "name": "API-11-065 源可读目标无权返回 200 脱敏；源不可读返回真实 404 JSON 11_065_HIDDEN（非故障非 500）",
+      "category": "real-api-065-in-browser",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:06.920Z",
+      "detail": "065 实测四分支（浏览器同源真实 fetch 带会话 Cookie，无拦截）：①源可读目标不可见（secLink）→ 200 JSON target_title=null、target_available=false、响应 0 泄露标题；②源 B 未撤权时 kbreader 065 → 200 target_available=true，经真实 003 空间策略 deny kbreader read/search 后 → 065 同源真实 fetch 返回 404 JSON code=11_065_HIDDEN，且同一链接 owner kbadmin 仍 200（逐主体隔离非全局删除）；③不存在随机 link UUID → 同为 404 11_065_HIDDEN（反枚举一致）；④源不可读时 051 ?revision_id=srcRevB 返回 200 且 items=[]（过滤源不可读互链行）。11_065_HIDDEN 前端文案单测已断言为 info/clear-hidden 非系统故障（生产页面无直接调 065 的独立视图，API/文案层分别实测）。",
+      "durationMs": 299
+    },
+    {
+      "id": "G-041-ROW-SCOPE-SHORTER-LIST-NO-SCAN",
+      "name": "API-11-041 对象级行范围：kbscope 列表排除他人私有空间（owner 可见），页面按常规 limit=20 渲染、无翻页扫描",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:07.230Z",
+      "detail": "kbscope 041 返回 2 个可见空间且不含 privSpaceB（owner kbadmin 的 041 含 privSpaceB，证明列表确实因对象级行范围变短），页面渲染 2 张空间卡、无错误告警；全程 0 次 limit=100 翻页扫描（仅用 limit=20 常规分页）。",
+      "durationMs": 1102
+    },
+    {
+      "id": "G-055-HIDDEN-ROW-SCOPE-DEEP-LINK",
+      "name": "API-11-055 他人私有空间详情：055 真实 404 11_055_HIDDEN，UI info/clear-hidden 非故障提示、不展示详情、不回退 041",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:08.346Z",
+      "detail": "深链 ?space_id=01a2b815-34e2-7453-8604-3463ed3fcdbb → 055 仅 1 次请求、真实 404 JSON code=11_055_HIDDEN；页面仅渲染 info/clear-hidden 提示「非系统故障」，详情标题/visibility/字段全部 0 个，无 limit=100 扫描；点击「关闭详情并刷新列表第一页」后回到 kb-space-no-selection 空选择态并正常刷新 041。",
+      "durationMs": 599
+    },
+    {
+      "id": "G-058-HIDDEN-DEEP-LINK-NO-FALLBACK",
+      "name": "API-11-058 他人私有空间已核准修订：深链返回 404 11_058_HIDDEN，UI info 不可见提示、不伪造修订、不调 072/044 兜底",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:08.954Z",
+      "detail": "深链 /knowledge/entries?revision_id=01a2b815-353c-770e-89d6-77419f9aa64c（他人私有空间 approved 修订）→ 058 恰好 1 次请求，返回真实 404 JSON code=11_058_HIDDEN；页面渲染 info/clear-hidden 不可见提示，kb-entry-title 与编辑器 0 个；0 次 072 /editor 请求、0 次 044 kb-revision 列表兜底、0 次游标翻页扫描（挂载时空间下拉字典 loadSpaceDict 固定 1 次 kb-space?limit=100 选项预取、无 cursor，属字典非详情兜底，单独披露）；随机不存在 UUID 经 058 同样返回 404 11_058_HIDDEN（反枚举一致）。",
+      "durationMs": 634
+    },
+    {
+      "id": "G-058-FORBIDDEN-403-UI",
+      "name": "API-11-058 会话中途权限收回（前端缓存 can058=true）：058 返回真实 403 JSON FORBIDDEN，UI 如实渲染 403 权限提示（revMetaError 不再静默）",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:09.598Z",
+      "detail": "会话中途撤权实测：kbno058 初始含 api.11.058 完整加载 /knowledge/entries（058 200 正常、Pinia 缓存 can058=true）；随后服务端收回该角色 api.11.058（SQL DELETE iam_rule，已披露），同源 fetch 预核 058 实时返回 403 JSON code=FORBIDDEN；再经纯 SPA 路由跳离并跳回（window.__partGSessionMarker 保持不变证明未刷新页面），组件按缓存权限点发起真实 058（UI 自发 2 次，全部 403 code=FORBIDDEN），页面用新补的 revMetaError 告警如实展示 [data-error-code=\"FORBIDDEN\"][data-severity=\"error\"]（与 404 隐藏的 info 非故障提示区分），不伪造元数据。另注：若角色初始即无 058，前端按权限点禁用 058 请求不发起调用（界面静默不显示元数据卡），不产生伪请求。",
+      "durationMs": 3450
+    },
+    {
+      "id": "G-054-053-ROW-SCOPE-EMPTY-AND-NARROWED",
+      "name": "API-11-054/053 行范围：无关人员 054/053 列表 200 空态无故障、他人 068 404 11_068_HIDDEN；kbeditor 053 非空但仅见本人 usage",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:13.061Z",
+      "detail": "kbscope（无相关归属）054 与 053 均返回真实 200 items=[]（DB 中确有反馈与他人在用 usage），UI 分别显示 kb-fb-empty 与 kb-usage-empty 空态、0 个 KbErrorAlert，请求参数 limit=20；kbscope 直接读他人反馈 068 返回真实 404 11_068_HIDDEN。非空行范围对照：kbeditor 053 返回 2 条本人 usage（全部 account_id=kbeditor 本人、不含 kbadmin 的 usage），读 kbadmin 的 usage 067 返回 404 11_067_HIDDEN。",
+      "durationMs": 925
+    },
+    {
+      "id": "G-049-ROW-SCOPE-ONLY-OWN-REVIEW-UI",
+      "name": "API-11-049 复核列表：kbscope 仅见 owner_id=本人记录，页面正常渲染非空行、无故障告警；063 他人记录 404",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:13.997Z",
+      "detail": "kbscope（默认进入「周期复核」tab）049 GET /records/kb-review 200 返回 1 条（含本人 ownReviewId、全部 owner_id=kbscope 本人、不含 kbadmin 的 adminReviewId），页面渲染 1 个 kb-review-row、0 空态、0 错误告警；直接 063 读取 kbadmin 的复核返回真实 404 code=11_063_HIDDEN。",
+      "durationMs": 653
+    },
+    {
+      "id": "G-068-HIDDEN-LIVE-REVOKE-UI",
+      "name": "API-11-068 行范围动态收紧（003 策略先 allow 可见再 deny 撤权）：点击已加载行触发真实 404 11_068_HIDDEN，UI info 非故障、关抽屉清缓存、刷新列表",
+      "category": "real-ui-scope",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:14.663Z",
+      "detail": "fbScopeUi=01a2b815-9ff0-728f-a501-d6da3ca56fb2：先经真实 003 allow 使 kbscope 054 可见并载入列表 → 点击前经真实 003 deny kbscope read/search（API 预核 068 已转 404 11_068_HIDDEN）→ 浏览器点击该行恰好触发 1 次 068 请求，真实返回 404 JSON code=11_068_HIDDEN；UI 关闭抽屉、kb-feedback-content 归零、顶部 info 告警说明「非系统故障」、自动刷新 054 后显示 kb-fb-empty，页面无 severity=error 故障告警。",
+      "durationMs": 1992
+    },
+    {
+      "id": "G-GLOBAL-NO-MOCK-NO-SCAN-AUDIT",
+      "name": "全局审计：0 路由拦截/fulfill、0 未捕获页面异常、0 次游标翻页兜底扫描",
+      "category": "audit",
+      "pass": true,
+      "startedAt": "2026-12-27T15:19:16.670Z",
+      "detail": "partG 全程共记录 85 次真实 API 请求：page.route/context.route 注册 0 次、route.fulfill 0 次、pageerror 0 次；所有 /api/v1/staff/records/* GET 中 cursor= 游标翻页请求 0 次；limit=100 除 KnowledgeEntriesView 挂载时空间下拉字典 loadSpaceDict 固定单页预取 3 次（无 cursor，非详情/行范围兜底扫描，已如实披露）外为 0 次。",
+      "durationMs": 1
+    }
+  ],
+  "routeRegistrations": [],
+  "routeFulfillCalls": 0,
+  "pageErrors": [],
+  "networkLog": [
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "POST",
+      "path": "/api/v1/auth/sessions",
+      "status": 200,
+      "at": "2026-12-27T15:18:54.233Z",
+      "body": {
+        "realm": "staff",
+        "login": "kbadmin",
+        "password": "AdminB5s2!Pass"
+      },
+      "ifMatch": "\"1\""
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:18:54.687Z"
+    },
+    {
+      "label": "staff:kbeditor",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "POST",
+      "path": "/api/v1/auth/sessions",
+      "status": 200,
+      "at": "2026-12-27T15:18:55.578Z",
+      "body": {
+        "realm": "staff",
+        "login": "kbeditor",
+        "password": "AdminB5s2!Pass"
+      },
+      "ifMatch": "\"1\""
+    },
+    {
+      "label": "staff:kbeditor",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:18:56.014Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "POST",
+      "path": "/api/v1/auth/sessions",
+      "status": 200,
+      "at": "2026-12-27T15:18:56.948Z",
+      "body": {
+        "realm": "staff",
+        "login": "kbreader",
+        "password": "AdminB5s2!Pass"
+      },
+      "ifMatch": "\"1\""
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:18:57.396Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "POST",
+      "path": "/api/v1/auth/sessions",
+      "status": 200,
+      "at": "2026-12-27T15:18:58.311Z",
+      "body": {
+        "realm": "staff",
+        "login": "kbscope",
+        "password": "AdminB5s2!Pass"
+      },
+      "ifMatch": "\"1\""
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:18:58.766Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "POST",
+      "path": "/api/v1/auth/sessions",
+      "status": 200,
+      "at": "2026-12-27T15:18:59.695Z",
+      "body": {
+        "realm": "staff",
+        "login": "kbno058",
+        "password": "AdminB5s2!Pass"
+      },
+      "ifMatch": "\"1\""
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/login",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:00.136Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:02.118Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:02.240Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:02.240Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?state=processing&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:02.667Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785",
+      "status": 200,
+      "at": "2026-12-27T15:19:03.013Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage/01a2b815-3dc8-7b78-be31-5542d5f5203b",
+      "status": 200,
+      "at": "2026-12-27T15:19:03.035Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "POST",
+      "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+      "status": 422,
+      "at": "2026-12-27T15:19:04.110Z",
+      "body": {
+        "reply": "G7已核实问题原因与处理步骤，附核准修订说明。",
+        "revision_id": "01a2b815-3a97-76ed-b518-ff4e6927b52c"
+      },
+      "ifMatch": "\"2\""
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "POST",
+      "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+      "status": 422,
+      "at": "2026-12-27T15:19:04.676Z",
+      "body": {
+        "reply": "G7已核实问题原因与处理步骤，附核准修订说明。",
+        "revision_id": "01a2b815-3cbf-758f-a26a-29de182606e8"
+      },
+      "ifMatch": "\"2\""
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "POST",
+      "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+      "status": 422,
+      "at": "2026-12-27T15:19:04.941Z",
+      "body": {
+        "reply": "G7已核实问题原因与处理步骤，附核准修订说明。",
+        "revision_id": "4f639ad7-2fb9-45f4-a645-3b5950be2858"
+      },
+      "ifMatch": "\"2\""
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "POST",
+      "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.407Z",
+      "body": {
+        "reply": "G7已核实问题原因与处理步骤，附核准修订说明。",
+        "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22"
+      },
+      "ifMatch": "\"2\""
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?state=processing&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.427Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.686Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/knowledge/search?query=G7KWB7TOKEN722144&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.842Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/knowledge/revisions/01a2b815-38b9-7352-bc58-78563efe8c22",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.906Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry/01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.929Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link?revision_id=01a2b815-38b9-7352-bc58-78563efe8c22&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:05.954Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision?entry_id=01a2b815-36f2-706a-9b9f-4024118bc7c1&state=approved&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.471Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/knowledge/revisions/01a2b815-36f3-74d1-b8df-f91bb862d93e",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.488Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry/01a2b815-36f2-706a-9b9f-4024118bc7c1",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.505Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link?revision_id=01a2b815-36f3-74d1-b8df-f91bb862d93e&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.523Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link/01a2b815-397d-74cb-b205-736249815d23",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.922Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+      "status": 200,
+      "at": "2026-12-27T15:19:06.936Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+      "status": 404,
+      "at": "2026-12-27T15:19:07.070Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link/e305cc29-76c7-44c8-8b4d-251a022b1b2a",
+      "status": 404,
+      "at": "2026-12-27T15:19:07.079Z"
+    },
+    {
+      "label": "staff:kbreader",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/search",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link?revision_id=01a2b815-3afa-75a0-96f7-41a930a3d1ca",
+      "status": 200,
+      "at": "2026-12-27T15:19:07.094Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+      "status": 200,
+      "at": "2026-12-27T15:19:07.105Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:07.304Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:07.415Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space/01a2b815-3aa1-7288-8e05-71a199a9f438",
+      "status": 200,
+      "at": "2026-12-27T15:19:07.428Z"
+    },
+    {
+      "label": "staff:kbadmin",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:08.231Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces?space_id=01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:08.412Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces?space_id=01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:08.480Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces?space_id=01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space/01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "status": 404,
+      "at": "2026-12-27T15:19:08.493Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/spaces?space_id=01a2b815-34e2-7453-8604-3463ed3fcdbb",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:08.941Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?revision_id=01a2b815-353c-770e-89d6-77419f9aa64c",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.021Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?revision_id=01a2b815-353c-770e-89d6-77419f9aa64c",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=100",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.078Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?revision_id=01a2b815-353c-770e-89d6-77419f9aa64c",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision/01a2b815-353c-770e-89d6-77419f9aa64c",
+      "status": 404,
+      "at": "2026-12-27T15:19:09.091Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?revision_id=01a2b815-353c-770e-89d6-77419f9aa64c",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision/f1603107-cc32-4a20-9bbc-06d61ad701d9",
+      "status": 404,
+      "at": "2026-12-27T15:19:09.512Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.675Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=100",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.796Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.812Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry/01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.884Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space/01a2b815-3466-7c94-93c6-14db59180683",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.899Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-publication?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90&state=active&limit=10",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.917Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.930Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.962Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/knowledge/revisions/01a2b815-38b9-7352-bc58-78563efe8c22/editor",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.962Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-attachment?revision_id=01a2b815-38b9-7352-bc58-78563efe8c22&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:09.962Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90&space_id=01a2b815-3466-7c94-93c6-14db59180683&revision_id=01a2b815-38b9-7352-bc58-78563efe8c22",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+      "status": 403,
+      "at": "2026-12-27T15:19:10.614Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/publications",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-publication?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:10.687Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/publications",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-review?state=pending&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:10.687Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space?limit=100",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.466Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.501Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-entry/01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.553Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-space/01a2b815-3466-7c94-93c6-14db59180683",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.567Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-publication?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90&state=active&limit=10",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.582Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.594Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+      "status": 403,
+      "at": "2026-12-27T15:19:11.625Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/knowledge/revisions/01a2b815-38b9-7352-bc58-78563efe8c22/editor",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.625Z"
+    },
+    {
+      "label": "staff:kbno058",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/entries?entry_id=01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-attachment?revision_id=01a2b815-38b9-7352-bc58-78563efe8c22&limit=50",
+      "status": 200,
+      "at": "2026-12-27T15:19:11.625Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:13.163Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:13.246Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:13.246Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback/01a2b815-3e98-76a8-9c1a-faad596bf6b9",
+      "status": 404,
+      "at": "2026-12-27T15:19:13.837Z"
+    },
+    {
+      "label": "staff:kbeditor",
+      "pageUrl": "http://127.0.0.1:15173/403?from=/org/departments",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:13.955Z"
+    },
+    {
+      "label": "staff:kbeditor",
+      "pageUrl": "http://127.0.0.1:15173/403?from=/org/departments",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage/01a2b815-3ddb-790a-8466-55ee102503b2",
+      "status": 404,
+      "at": "2026-12-27T15:19:13.970Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/publications",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:14.064Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/publications",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-review?state=pending&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:14.146Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/publications",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-review/014b0232-ee5b-4b4c-8eef-406779dcf046",
+      "status": 404,
+      "at": "2026-12-27T15:19:14.577Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "at": "2026-12-27T15:19:14.869Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:14.954Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-usage?limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:14.954Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?state=open&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:15.479Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback/01a2b815-9ff0-728f-a501-d6da3ca56fb2",
+      "status": 404,
+      "at": "2026-12-27T15:19:15.944Z"
+    },
+    {
+      "label": "staff:kbscope",
+      "pageUrl": "http://127.0.0.1:15173/knowledge/feedback",
+      "method": "GET",
+      "path": "/api/v1/staff/records/kb-feedback?state=open&limit=20",
+      "status": 200,
+      "at": "2026-12-27T15:19:15.956Z"
+    }
+  ],
+  "audit": {
+    "resolve011": [
+      {
+        "label": "staff:kbadmin",
+        "method": "POST",
+        "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+        "query": {},
+        "status": 422,
+        "code": "11_011_REVISION_NOT_APPROVED",
+        "data": null,
+        "message": "仅可关联已核准版本办结（当前状态：draft）",
+        "rawText": "{\"request_id\":\"ef878255-9dd7-4b47-8b95-7d279978cc26\",\"code\":\"11_011_REVISION_NOT_APPROVED\",\"message\":\"仅可关联已核准版本办结（当前状态：draft）\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:04.142Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "POST",
+        "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+        "query": {},
+        "status": 422,
+        "code": "11_011_REVISION_NOT_APPROVED",
+        "data": null,
+        "message": "仅可关联已核准版本办结（当前状态：reviewing）",
+        "rawText": "{\"request_id\":\"ac6f5abb-8164-4cc3-b2e7-3e02ef4b8bfa\",\"code\":\"11_011_REVISION_NOT_APPROVED\",\"message\":\"仅可关联已核准版本办结（当前状态：reviewing）\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:04.689Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "POST",
+        "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+        "query": {},
+        "status": 422,
+        "code": "11_011_REVISION_INVALID",
+        "data": null,
+        "message": "解决版本不存在",
+        "rawText": "{\"request_id\":\"e645cd63-1431-4843-b477-9d3800557159\",\"code\":\"11_011_REVISION_INVALID\",\"message\":\"解决版本不存在\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:04.957Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "POST",
+        "path": "/api/v1/staff/knowledge/feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785/resolve",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "row_version": 3,
+          "state": "closed"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"96a2c95c-2c1b-45ed-b151-645fadc23ced\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"row_version\":3,\"state\":\"closed\"}}",
+        "at": "2026-12-27T15:19:05.428Z"
+      }
+    ],
+    "links051": [
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link",
+        "query": {
+          "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+          "limit": "50"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "anchor": null,
+              "id": "01a2b815-397e-7162-aa0a-80b448987377",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 1,
+              "target_available": true,
+              "target_id": "01a2b815-36f2-706a-9b9f-4024118bc7c1",
+              "target_title": "G7可见互链目标标题722144",
+              "updated_at": "2026-12-27T15:18:48.442692+00:00"
+            },
+            {
+              "anchor": null,
+              "id": "01a2b815-397d-74cb-b205-736249815d23",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 1,
+              "target_available": false,
+              "target_id": "01a2b815-353a-7548-9db8-de182c34a502",
+              "target_title": null,
+              "updated_at": "2026-12-27T15:18:48.442692+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"604e9b53-7027-4d9d-b4ff-6789023f3b16\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"anchor\":null,\"id\":\"01a2b815-397e-7162-aa0a-80b448987377\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"target_available\":true,\"target_id\":\"01a2b815-36f2-706a-9b9f-4024118bc7c1\",\"target_title\":\"G7可见互链目标标题722144\",\"updated_at\":\"2026-12-27T15:18:48.442692+00:00\"},{\"anchor\":null,\"id\":\"01a2b815-397d-74cb-b205-736249815d23\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"target_available\":false,\"target_id\":\"01a2b815-353a-7548-9db8-de182c34a502\",\"target_title\":null,\"updated_at\":\"2026-12-27T15:18:48.442692+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:05.975Z"
+      },
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link",
+        "query": {
+          "revision_id": "01a2b815-36f3-74d1-b8df-f91bb862d93e",
+          "limit": "50"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"b27b8236-f1ac-4429-b9b4-e02f2b16bf74\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:06.530Z"
+      },
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link",
+        "query": {
+          "revision_id": "01a2b815-3afa-75a0-96f7-41a930a3d1ca"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-8257-707e-8414-e771e7ce65fc\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:07.103Z"
+      }
+    ],
+    "links065": [
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link/01a2b815-397d-74cb-b205-736249815d23",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "anchor": null,
+          "created_at": "2026-12-27T15:18:48.442692+00:00",
+          "id": "01a2b815-397d-74cb-b205-736249815d23",
+          "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+          "row_version": 1,
+          "target_available": false,
+          "target_id": "01a2b815-353a-7548-9db8-de182c34a502",
+          "target_title": null,
+          "updated_at": "2026-12-27T15:18:48.442692+00:00"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-81ac-774e-a4c4-f2f68a5cd8d9\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"anchor\":null,\"created_at\":\"2026-12-27T15:18:48.442692+00:00\",\"id\":\"01a2b815-397d-74cb-b205-736249815d23\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"target_available\":false,\"target_id\":\"01a2b815-353a-7548-9db8-de182c34a502\",\"target_title\":null,\"updated_at\":\"2026-12-27T15:18:48.442692+00:00\"}}",
+        "at": "2026-12-27T15:19:06.935Z"
+      },
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "anchor": null,
+          "created_at": "2026-12-27T15:18:48.995659+00:00",
+          "id": "01a2b815-3ba4-7e53-afbc-4613b232f20d",
+          "revision_id": "01a2b815-3afa-75a0-96f7-41a930a3d1ca",
+          "row_version": 1,
+          "target_available": true,
+          "target_id": "01a2b815-36f2-706a-9b9f-4024118bc7c1",
+          "target_title": "G7可见互链目标标题722144",
+          "updated_at": "2026-12-27T15:18:48.995659+00:00"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-81b9-7724-845d-31d5d5a27723\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"anchor\":null,\"created_at\":\"2026-12-27T15:18:48.995659+00:00\",\"id\":\"01a2b815-3ba4-7e53-afbc-4613b232f20d\",\"revision_id\":\"01a2b815-3afa-75a0-96f7-41a930a3d1ca\",\"row_version\":1,\"target_available\":true,\"target_id\":\"01a2b815-36f2-706a-9b9f-4024118bc7c1\",\"target_title\":\"G7可见互链目标标题722144\",\"updated_at\":\"2026-12-27T15:18:48.995659+00:00\"}}",
+        "at": "2026-12-27T15:19:07.056Z"
+      },
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+        "query": {},
+        "status": 404,
+        "code": "11_065_HIDDEN",
+        "data": null,
+        "message": "目标不存在或不可见",
+        "rawText": "{\"request_id\":\"01a2b815-823f-7272-ab6d-bb28400cd24f\",\"code\":\"11_065_HIDDEN\",\"message\":\"目标不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:07.079Z"
+      },
+      {
+        "label": "staff:kbreader",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link/e305cc29-76c7-44c8-8b4d-251a022b1b2a",
+        "query": {},
+        "status": 404,
+        "code": "11_065_HIDDEN",
+        "data": null,
+        "message": "目标不存在或不可见",
+        "rawText": "{\"request_id\":\"01a2b815-824a-74fc-81a7-e1e3fbfebdba\",\"code\":\"11_065_HIDDEN\",\"message\":\"目标不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:07.093Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-link/01a2b815-3ba4-7e53-afbc-4613b232f20d",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "anchor": null,
+          "created_at": "2026-12-27T15:18:48.995659+00:00",
+          "id": "01a2b815-3ba4-7e53-afbc-4613b232f20d",
+          "revision_id": "01a2b815-3afa-75a0-96f7-41a930a3d1ca",
+          "row_version": 1,
+          "target_available": true,
+          "target_id": "01a2b815-36f2-706a-9b9f-4024118bc7c1",
+          "target_title": "G7可见互链目标标题722144",
+          "updated_at": "2026-12-27T15:18:48.995659+00:00"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-8262-704e-a1db-d83239252b04\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"anchor\":null,\"created_at\":\"2026-12-27T15:18:48.995659+00:00\",\"id\":\"01a2b815-3ba4-7e53-afbc-4613b232f20d\",\"revision_id\":\"01a2b815-3afa-75a0-96f7-41a930a3d1ca\",\"row_version\":1,\"target_available\":true,\"target_id\":\"01a2b815-36f2-706a-9b9f-4024118bc7c1\",\"target_title\":\"G7可见互链目标标题722144\",\"updated_at\":\"2026-12-27T15:18:48.995659+00:00\"}}",
+        "at": "2026-12-27T15:19:07.115Z"
+      }
+    ],
+    "detail055": [
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space/01a2b815-3aa1-7288-8e05-71a199a9f438",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "active": true,
+          "code": "SPG7SRB722144",
+          "created_at": "2026-12-27T15:18:48.736618+00:00",
+          "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+          "kind": "internal",
+          "name": "G7互链源B空间-722144",
+          "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+          "remind_days": 7,
+          "review_days": 180,
+          "review_template_id": null,
+          "row_version": 2,
+          "updated_at": "2026-12-27T15:19:07.063191+00:00",
+          "visibility": "internal"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"d0fd9c08-1199-438d-b00b-4b12bdc8df40\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"active\":true,\"code\":\"SPG7SRB722144\",\"created_at\":\"2026-12-27T15:18:48.736618+00:00\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"remind_days\":7,\"review_days\":180,\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\",\"visibility\":\"internal\"}}",
+        "at": "2026-12-27T15:19:07.454Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space/01a2b815-34e2-7453-8604-3463ed3fcdbb",
+        "query": {},
+        "status": 404,
+        "code": "11_055_HIDDEN",
+        "data": null,
+        "message": "目标不存在或不可见",
+        "rawText": "{\"request_id\":\"14dc0755-1bfd-4695-bde9-7dbae7873b29\",\"code\":\"11_055_HIDDEN\",\"message\":\"目标不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:08.512Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space/01a2b815-3466-7c94-93c6-14db59180683",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "active": true,
+          "code": "SPG7SRC722144",
+          "created_at": "2026-12-27T15:18:47.140527+00:00",
+          "id": "01a2b815-3466-7c94-93c6-14db59180683",
+          "kind": "internal",
+          "name": "G7源空间-722144",
+          "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+          "remind_days": 7,
+          "review_days": 180,
+          "review_template_id": null,
+          "row_version": 1,
+          "updated_at": "2026-12-27T15:18:49.279348+00:00",
+          "visibility": "internal"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"1ed9e805-fef4-4e34-b579-b6c7dd145fec\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"active\":true,\"code\":\"SPG7SRC722144\",\"created_at\":\"2026-12-27T15:18:47.140527+00:00\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"remind_days\":7,\"review_days\":180,\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\",\"visibility\":\"internal\"}}",
+        "at": "2026-12-27T15:19:09.918Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space/01a2b815-3466-7c94-93c6-14db59180683",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "active": true,
+          "code": "SPG7SRC722144",
+          "created_at": "2026-12-27T15:18:47.140527+00:00",
+          "id": "01a2b815-3466-7c94-93c6-14db59180683",
+          "kind": "internal",
+          "name": "G7源空间-722144",
+          "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+          "remind_days": 7,
+          "review_days": 180,
+          "review_template_id": null,
+          "row_version": 1,
+          "updated_at": "2026-12-27T15:18:49.279348+00:00",
+          "visibility": "internal"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"2b736ec2-0293-4092-80d6-275b365ee1e2\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"active\":true,\"code\":\"SPG7SRC722144\",\"created_at\":\"2026-12-27T15:18:47.140527+00:00\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"remind_days\":7,\"review_days\":180,\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\",\"visibility\":\"internal\"}}",
+        "at": "2026-12-27T15:19:11.583Z"
+      }
+    ],
+    "detail058": [
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-revision/01a2b815-353c-770e-89d6-77419f9aa64c",
+        "query": {},
+        "status": 404,
+        "code": "11_058_HIDDEN",
+        "data": null,
+        "message": "目标不存在或不可见",
+        "rawText": "{\"request_id\":\"29d6f316-78aa-4575-ac1f-cb90c56a2217\",\"code\":\"11_058_HIDDEN\",\"message\":\"目标不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:09.103Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-revision/f1603107-cc32-4a20-9bbc-06d61ad701d9",
+        "query": {},
+        "status": 404,
+        "code": "11_058_HIDDEN",
+        "data": null,
+        "message": "目标不存在或不可见",
+        "rawText": "{\"request_id\":\"01a2b815-8bc9-76f2-8626-599227c6d5ea\",\"code\":\"11_058_HIDDEN\",\"message\":\"目标不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:09.520Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "ai_generated": false,
+          "approval_id": null,
+          "author_id": "b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8",
+          "created_at": "2026-12-27T15:18:48.248545+00:00",
+          "editor_id": "9fd31761-e2df-4bcd-93bf-899718cf5dcd",
+          "entry_id": "01a2b815-38b8-73de-a10b-8d1fd46c7f90",
+          "external": false,
+          "human_checked": true,
+          "id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+          "revision": 1,
+          "row_version": 3,
+          "state": "approved",
+          "title": "G7互链源文档722144",
+          "updated_at": "2026-12-27T15:18:48.442692+00:00"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"bd0fe271-b6a2-4646-ac10-2aa249f63d75\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"ai_generated\":false,\"approval_id\":null,\"author_id\":\"b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8\",\"created_at\":\"2026-12-27T15:18:48.248545+00:00\",\"editor_id\":\"9fd31761-e2df-4bcd-93bf-899718cf5dcd\",\"entry_id\":\"01a2b815-38b8-73de-a10b-8d1fd46c7f90\",\"external\":false,\"human_checked\":true,\"id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"revision\":1,\"row_version\":3,\"state\":\"approved\",\"title\":\"G7互链源文档722144\",\"updated_at\":\"2026-12-27T15:18:48.442692+00:00\"}}",
+        "at": "2026-12-27T15:19:09.972Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+        "query": {},
+        "status": 403,
+        "code": "FORBIDDEN",
+        "data": null,
+        "message": "无权限访问该对象",
+        "rawText": "{\"request_id\":\"01a2b815-9018-723b-a569-d2a92742f914\",\"code\":\"FORBIDDEN\",\"message\":\"无权限访问该对象\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:10.629Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-revision/01a2b815-38b9-7352-bc58-78563efe8c22",
+        "query": {},
+        "status": 403,
+        "code": "FORBIDDEN",
+        "data": null,
+        "message": "无权限访问该对象",
+        "rawText": "{\"request_id\":\"78672b05-ca97-4939-9234-7c97e278c922\",\"code\":\"FORBIDDEN\",\"message\":\"无权限访问该对象\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:11.638Z"
+      }
+    ],
+    "detail068": [
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback/01a2b815-3de4-73f1-a77d-06f44aa3d785",
+        "query": {},
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "closed_at": null,
+          "content": "G7-011 待办结测试反馈 722144",
+          "created_at": "2026-12-27T15:18:49.571368+00:00",
+          "due_at": "2026-12-30T15:18:49.571368+00:00",
+          "helpful": false,
+          "id": "01a2b815-3de4-73f1-a77d-06f44aa3d785",
+          "kind": "correction",
+          "merged_id": null,
+          "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+          "reply": null,
+          "resolved_revision_id": null,
+          "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+          "row_version": 2,
+          "state": "processing",
+          "updated_at": "2026-12-27T15:18:49.658275+00:00",
+          "usage_id": "01a2b815-3dc8-7b78-be31-5542d5f5203b"
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"a432ee97-5b85-485c-9838-e9c4a36100d8\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"closed_at\":null,\"content\":\"G7-011 待办结测试反馈 722144\",\"created_at\":\"2026-12-27T15:18:49.571368+00:00\",\"due_at\":\"2026-12-30T15:18:49.571368+00:00\",\"helpful\":false,\"id\":\"01a2b815-3de4-73f1-a77d-06f44aa3d785\",\"kind\":\"correction\",\"merged_id\":null,\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"reply\":null,\"resolved_revision_id\":null,\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":2,\"state\":\"processing\",\"updated_at\":\"2026-12-27T15:18:49.658275+00:00\",\"usage_id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\"}}",
+        "at": "2026-12-27T15:19:03.041Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback/01a2b815-3e98-76a8-9c1a-faad596bf6b9",
+        "query": {},
+        "status": 404,
+        "code": "11_068_HIDDEN",
+        "data": null,
+        "message": "反馈不存在或不可见",
+        "rawText": "{\"request_id\":\"01a2b815-9cad-751b-be43-a404ef6fe5e1\",\"code\":\"11_068_HIDDEN\",\"message\":\"反馈不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:13.848Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback/01a2b815-9ff0-728f-a501-d6da3ca56fb2",
+        "query": {},
+        "status": 404,
+        "code": "11_068_HIDDEN",
+        "data": null,
+        "message": "反馈不存在或不可见",
+        "rawText": "{\"request_id\":\"e37d17ee-6048-410c-a8c0-031303e9a478\",\"code\":\"11_068_HIDDEN\",\"message\":\"反馈不存在或不可见\",\"status\":\"failed\",\"data\":null}",
+        "at": "2026-12-27T15:19:15.957Z"
+      }
+    ],
+    "list041": [
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"fc64fea9-3d0d-4a68-81fe-0a75546a86fd\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:07.428Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7PRV722144",
+              "id": "01a2b815-34e2-7453-8604-3463ed3fcdbb",
+              "kind": "internal",
+              "name": "G7私有空间B-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:47.353281+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-86c9-74bd-8a34-d5bf7171c8ec\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"},{\"active\":true,\"code\":\"SPG7PRV722144\",\"id\":\"01a2b815-34e2-7453-8604-3463ed3fcdbb\",\"kind\":\"internal\",\"name\":\"G7私有空间B-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:47.353281+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:08.246Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"0da37e76-1047-408e-bb97-6e825c975036\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:08.494Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"8b43ecfe-ed2d-4359-b0e8-70d313132f6d\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:08.961Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "100"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"d9973836-ee5a-46d3-a262-48570f07c757\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:09.091Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "100"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"b4d39673-7a68-4205-8e24-af57d94b64ee\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:09.812Z"
+      },
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-space",
+        "query": {
+          "limit": "100"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "active": true,
+              "code": "SPG7SRB722144",
+              "id": "01a2b815-3aa1-7288-8e05-71a199a9f438",
+              "kind": "internal",
+              "name": "G7互链源B空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 2,
+              "updated_at": "2026-12-27T15:19:07.063191+00:00"
+            },
+            {
+              "active": true,
+              "code": "SPG7SRC722144",
+              "id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "kind": "internal",
+              "name": "G7源空间-722144",
+              "owner_id": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "review_template_id": null,
+              "row_version": 1,
+              "updated_at": "2026-12-27T15:18:49.279348+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"b90db3f5-0bd9-439a-8f62-66ab48bfe6de\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"active\":true,\"code\":\"SPG7SRB722144\",\"id\":\"01a2b815-3aa1-7288-8e05-71a199a9f438\",\"kind\":\"internal\",\"name\":\"G7互链源B空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":2,\"updated_at\":\"2026-12-27T15:19:07.063191+00:00\"},{\"active\":true,\"code\":\"SPG7SRC722144\",\"id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"kind\":\"internal\",\"name\":\"G7源空间-722144\",\"owner_id\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"review_template_id\":null,\"row_version\":1,\"updated_at\":\"2026-12-27T15:18:49.279348+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:11.501Z"
+      }
+    ],
+    "list049": [
+      {
+        "label": "staff:kbno058",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-review",
+        "query": {
+          "state": "pending",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"f692a1ae-64d8-4785-bad9-6b5a24b0b161\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:10.702Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-review",
+        "query": {
+          "state": "pending",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "due_on": "2026-06-02",
+              "id": "4ce982a8-3435-44ca-98e0-48861dd42aa6",
+              "owner_id": "a84297af-7d30-4cdd-a030-3b6afc4027d3",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 1,
+              "state": "pending",
+              "updated_at": "2026-12-27T15:18:49.825505+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"bb0d68dd-544c-4c94-8c1d-4804bbd9ac03\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"due_on\":\"2026-06-02\",\"id\":\"4ce982a8-3435-44ca-98e0-48861dd42aa6\",\"owner_id\":\"a84297af-7d30-4cdd-a030-3b6afc4027d3\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"state\":\"pending\",\"updated_at\":\"2026-12-27T15:18:49.825505+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:14.160Z"
+      }
+    ],
+    "list053": [
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-usage",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "account_id": "b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8",
+              "id": "01a2b815-3e8f-717a-b747-e4abf809d4bf",
+              "row_version": 1,
+              "space_id": "01a2b815-34e2-7453-8604-3463ed3fcdbb",
+              "updated_at": "2026-12-27T15:18:49.740039+00:00"
+            },
+            {
+              "account_id": "b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8",
+              "id": "01a2b815-3ddb-790a-8466-55ee102503b2",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.56183+00:00"
+            },
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dd3-7313-a4f0-26ce36bed109",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.55341+00:00"
+            },
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dc8-7b78-be31-5542d5f5203b",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.542013+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"de5f65ea-b4e5-40eb-8647-cb07bf0fea88\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"account_id\":\"b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8\",\"id\":\"01a2b815-3e8f-717a-b747-e4abf809d4bf\",\"row_version\":1,\"space_id\":\"01a2b815-34e2-7453-8604-3463ed3fcdbb\",\"updated_at\":\"2026-12-27T15:18:49.740039+00:00\"},{\"account_id\":\"b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8\",\"id\":\"01a2b815-3ddb-790a-8466-55ee102503b2\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.56183+00:00\"},{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dd3-7313-a4f0-26ce36bed109\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.55341+00:00\"},{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.542013+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:02.272Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-usage",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"8b96e9b2-229c-42fa-bf53-59c8353f6282\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:13.257Z"
+      },
+      {
+        "label": "staff:kbeditor",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-usage",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dd3-7313-a4f0-26ce36bed109",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.55341+00:00"
+            },
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dc8-7b78-be31-5542d5f5203b",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.542013+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"01a2b815-9d24-74cb-a429-32595f4221d3\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dd3-7313-a4f0-26ce36bed109\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.55341+00:00\"},{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.542013+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:13.969Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-usage",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "account_id": "c762feae-3fc4-46cd-a6f9-d39517eeeef3",
+              "id": "01a2b815-7fff-7771-a821-9f3cbbb0e5e9",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:19:06.493733+00:00"
+            },
+            {
+              "account_id": "c762feae-3fc4-46cd-a6f9-d39517eeeef3",
+              "id": "01a2b815-7db8-7b80-ad47-b4b079e5cac1",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:19:05.910572+00:00"
+            },
+            {
+              "account_id": "b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8",
+              "id": "01a2b815-3ddb-790a-8466-55ee102503b2",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.56183+00:00"
+            },
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dd3-7313-a4f0-26ce36bed109",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.55341+00:00"
+            },
+            {
+              "account_id": "5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e",
+              "id": "01a2b815-3dc8-7b78-be31-5542d5f5203b",
+              "row_version": 1,
+              "space_id": "01a2b815-3466-7c94-93c6-14db59180683",
+              "updated_at": "2026-12-27T15:18:49.542013+00:00"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"dfd3e5af-863a-4d88-b8e4-82ca4e3bfb0d\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"account_id\":\"c762feae-3fc4-46cd-a6f9-d39517eeeef3\",\"id\":\"01a2b815-7fff-7771-a821-9f3cbbb0e5e9\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:19:06.493733+00:00\"},{\"account_id\":\"c762feae-3fc4-46cd-a6f9-d39517eeeef3\",\"id\":\"01a2b815-7db8-7b80-ad47-b4b079e5cac1\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:19:05.910572+00:00\"},{\"account_id\":\"b83ebbb0-9ba7-45f5-9839-0bb4fe9e3bb8\",\"id\":\"01a2b815-3ddb-790a-8466-55ee102503b2\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.56183+00:00\"},{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dd3-7313-a4f0-26ce36bed109\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.55341+00:00\"},{\"account_id\":\"5c3fde8d-0e8a-4466-a1b3-4bc253d2b56e\",\"id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\",\"row_version\":1,\"space_id\":\"01a2b815-3466-7c94-93c6-14db59180683\",\"updated_at\":\"2026-12-27T15:18:49.542013+00:00\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:14.990Z"
+      }
+    ],
+    "list054": [
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "due_at": "2026-12-30T15:18:49.751957+00:00",
+              "feedback_owner": null,
+              "helpful": false,
+              "id": "01a2b815-3e98-76a8-9c1a-faad596bf6b9",
+              "kind": "correction",
+              "revision_id": "01a2b815-353c-770e-89d6-77419f9aa64c",
+              "row_version": 1,
+              "state": "open",
+              "updated_at": "2026-12-27T15:18:49.751957+00:00",
+              "usage_id": "01a2b815-3e8f-717a-b747-e4abf809d4bf"
+            },
+            {
+              "due_at": "2026-12-30T15:18:49.571368+00:00",
+              "feedback_owner": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "helpful": false,
+              "id": "01a2b815-3de4-73f1-a77d-06f44aa3d785",
+              "kind": "correction",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 2,
+              "state": "processing",
+              "updated_at": "2026-12-27T15:18:49.658275+00:00",
+              "usage_id": "01a2b815-3dc8-7b78-be31-5542d5f5203b"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"bfc65fa0-5263-42be-8876-caf1ff92a381\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"due_at\":\"2026-12-30T15:18:49.751957+00:00\",\"feedback_owner\":null,\"helpful\":false,\"id\":\"01a2b815-3e98-76a8-9c1a-faad596bf6b9\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-353c-770e-89d6-77419f9aa64c\",\"row_version\":1,\"state\":\"open\",\"updated_at\":\"2026-12-27T15:18:49.751957+00:00\",\"usage_id\":\"01a2b815-3e8f-717a-b747-e4abf809d4bf\"},{\"due_at\":\"2026-12-30T15:18:49.571368+00:00\",\"feedback_owner\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"helpful\":false,\"id\":\"01a2b815-3de4-73f1-a77d-06f44aa3d785\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":2,\"state\":\"processing\",\"updated_at\":\"2026-12-27T15:18:49.658275+00:00\",\"usage_id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:02.272Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "state": "processing",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "due_at": "2026-12-30T15:18:49.571368+00:00",
+              "feedback_owner": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "helpful": false,
+              "id": "01a2b815-3de4-73f1-a77d-06f44aa3d785",
+              "kind": "correction",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 2,
+              "state": "processing",
+              "updated_at": "2026-12-27T15:18:49.658275+00:00",
+              "usage_id": "01a2b815-3dc8-7b78-be31-5542d5f5203b"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"12fa8b29-a31f-40c5-a2d7-7e4b2d850855\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"due_at\":\"2026-12-30T15:18:49.571368+00:00\",\"feedback_owner\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"helpful\":false,\"id\":\"01a2b815-3de4-73f1-a77d-06f44aa3d785\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":2,\"state\":\"processing\",\"updated_at\":\"2026-12-27T15:18:49.658275+00:00\",\"usage_id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:02.682Z"
+      },
+      {
+        "label": "staff:kbadmin",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "state": "processing",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"6b8f33f2-ed22-4ceb-bc48-b5c7ac3cd95f\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:05.535Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"9f1e6510-b0ca-4c8f-9d57-56333f3bc950\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:13.257Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "due_at": "2026-12-30T15:19:14.67209+00:00",
+              "feedback_owner": null,
+              "helpful": false,
+              "id": "01a2b815-9ff0-728f-a501-d6da3ca56fb2",
+              "kind": "correction",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 1,
+              "state": "open",
+              "updated_at": "2026-12-27T15:19:14.67209+00:00",
+              "usage_id": "01a2b815-3dd3-7313-a4f0-26ce36bed109"
+            },
+            {
+              "due_at": "2026-12-30T15:18:49.571368+00:00",
+              "feedback_owner": "89256421-6b5f-431e-afca-1ffe2b25ae8b",
+              "helpful": false,
+              "id": "01a2b815-3de4-73f1-a77d-06f44aa3d785",
+              "kind": "correction",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 3,
+              "state": "closed",
+              "updated_at": "2026-12-27T15:19:05.414064+00:00",
+              "usage_id": "01a2b815-3dc8-7b78-be31-5542d5f5203b"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"930c5b83-f03f-40cb-a9be-e4195595f991\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"due_at\":\"2026-12-30T15:19:14.67209+00:00\",\"feedback_owner\":null,\"helpful\":false,\"id\":\"01a2b815-9ff0-728f-a501-d6da3ca56fb2\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"state\":\"open\",\"updated_at\":\"2026-12-27T15:19:14.67209+00:00\",\"usage_id\":\"01a2b815-3dd3-7313-a4f0-26ce36bed109\"},{\"due_at\":\"2026-12-30T15:18:49.571368+00:00\",\"feedback_owner\":\"89256421-6b5f-431e-afca-1ffe2b25ae8b\",\"helpful\":false,\"id\":\"01a2b815-3de4-73f1-a77d-06f44aa3d785\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":3,\"state\":\"closed\",\"updated_at\":\"2026-12-27T15:19:05.414064+00:00\",\"usage_id\":\"01a2b815-3dc8-7b78-be31-5542d5f5203b\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:14.990Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "state": "open",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": [
+            {
+              "due_at": "2026-12-30T15:19:14.67209+00:00",
+              "feedback_owner": null,
+              "helpful": false,
+              "id": "01a2b815-9ff0-728f-a501-d6da3ca56fb2",
+              "kind": "correction",
+              "revision_id": "01a2b815-38b9-7352-bc58-78563efe8c22",
+              "row_version": 1,
+              "state": "open",
+              "updated_at": "2026-12-27T15:19:14.67209+00:00",
+              "usage_id": "01a2b815-3dd3-7313-a4f0-26ce36bed109"
+            }
+          ]
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"1cc83425-fc42-4376-9315-6749f08021e3\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[{\"due_at\":\"2026-12-30T15:19:14.67209+00:00\",\"feedback_owner\":null,\"helpful\":false,\"id\":\"01a2b815-9ff0-728f-a501-d6da3ca56fb2\",\"kind\":\"correction\",\"revision_id\":\"01a2b815-38b9-7352-bc58-78563efe8c22\",\"row_version\":1,\"state\":\"open\",\"updated_at\":\"2026-12-27T15:19:14.67209+00:00\",\"usage_id\":\"01a2b815-3dd3-7313-a4f0-26ce36bed109\"}]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:15.494Z"
+      },
+      {
+        "label": "staff:kbscope",
+        "method": "GET",
+        "path": "/api/v1/staff/records/kb-feedback",
+        "query": {
+          "state": "open",
+          "limit": "20"
+        },
+        "status": 200,
+        "code": "OK",
+        "data": {
+          "items": []
+        },
+        "message": "成功",
+        "rawText": "{\"request_id\":\"41b0118a-8393-4f34-8a12-c7e460fc6e12\",\"code\":\"OK\",\"message\":\"成功\",\"status\":\"success\",\"data\":{\"items\":[]},\"page\":{\"has_more\":false}}",
+        "at": "2026-12-27T15:19:15.969Z"
+      }
+    ]
+  }
+}
