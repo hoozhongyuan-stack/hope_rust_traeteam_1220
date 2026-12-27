@@ -1305,6 +1305,22 @@ async fn ai_quota_concurrency_no_over_issue() {
                 "{}",
                 r.body
             );
+            let msg = r.body["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("used=")
+                    && msg.contains("cap=")
+                    && msg.contains("reserved=")
+                    && msg.contains("unit=count"),
+                "409 message 应附带额度数值: {msg}"
+            );
+            let q = &r.body["details"]["quota"];
+            assert_eq!(q["cap"], "10", "details.quota.cap: {}", r.body);
+            assert_eq!(q["unit"], "count", "details.quota.unit: {}", r.body);
+            assert!(
+                q["used"].as_str().is_some() && q["reserved"].as_str().is_some(),
+                "details.quota 应含 used/reserved 十进制字符串: {}",
+                r.body
+            );
             exhausted += 1;
         } else {
             panic!("unexpected status {} body {}", r.status, r.body);
@@ -1329,6 +1345,84 @@ async fn ai_quota_concurrency_no_over_issue() {
     .unwrap();
     assert_eq!(holds, 10);
     hope_ai::provider::reset_stub();
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn ai_context_conversation_crm_read_permission() {
+    let _g = PROVIDER_LOCK.lock().await;
+    hope_ai::provider::reset_stub();
+    let env = Env::setup().await;
+    let admin = create_staff(&env, "aiadm", "ai_admin").await;
+    let stack = base_stack(&env, &admin, true, None).await;
+    // 有 CRM 读权：ai_admin（具备 api.12.087）+ sales（规则资源 crm_customer 动作 *）
+    let crm_ok = create_staff(&env, "crmok", "ai_admin").await;
+    let sales_role: Uuid =
+        sqlx::query_scalar("SELECT id FROM iam_role WHERE code='sales' AND realm='staff'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO iam_binding (account_id, role_id, starts_at, granted_by) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(crm_ok.account_id)
+    .bind(sales_role)
+    .bind(env.now)
+    .bind(env.admin_account_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    // 无 CRM 读权：仅 ai_admin，没有任何 crm_* 规则
+    let no_read = create_staff(&env, "crmno", "ai_admin").await;
+    let dept_id: Uuid =
+        sqlx::query_scalar("SELECT dept_id FROM org_assignment WHERE employee_id=$1 LIMIT 1")
+            .bind(crm_ok.employee_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let customer_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO crm_customer (code, name, kind, first_source, lifecycle, ownership, owner_id, dept_id, created_at, updated_at)
+         VALUES ($1, '上下文客户', 'enterprise', '测试', 'prospect', 'private', $2, $3, $4, $4) RETURNING id",
+    )
+    .bind(format!("C-{}", env.suffix))
+    .bind(crm_ok.employee_id)
+    .bind(dept_id)
+    .bind(env.now)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/context-conversations")
+        .bearer(&crm_ok.token)
+        .idem()
+        .body(json!({
+            "channel_id": stack.channel_id,
+            "resource": "crm_customer",
+            "object_id": customer_id,
+            "source_version": 1,
+            "field_keys": ["name"]
+        }))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "有 CRM 读权应创建成功: {}", r.body);
+    assert!(r.data()["id"].as_str().is_some(), "{}", r.body);
+    assert_eq!(r.data()["field_keys"], json!(["name"]));
+    assert_eq!(r.data()["row_version"], 1);
+
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/context-conversations")
+        .bearer(&no_read.token)
+        .idem()
+        .body(json!({
+            "channel_id": stack.channel_id,
+            "resource": "crm_customer",
+            "object_id": customer_id,
+            "source_version": 1,
+            "field_keys": ["name"]
+        }))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 403, "无读权应拒绝: {}", r.body);
+    assert_eq!(r.body["code"], "12_087_FIELD_DENIED", "{}", r.body);
     env.cleanup().await;
 }
 
