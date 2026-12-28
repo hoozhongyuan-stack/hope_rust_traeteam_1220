@@ -66,6 +66,16 @@ impl Resp {
     }
 }
 
+fn assert_no_store(r: &Resp, path: &str) {
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "{path} 缺失 Cache-Control: no-store（status={}, body={}）",
+        r.status,
+        r.body
+    );
+}
+
 #[derive(Clone)]
 struct Req {
     method: Method,
@@ -2582,21 +2592,42 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     let origin = format!("https://{host}");
     let visitor = format!("vis-{}", env.suffix);
 
-    // 员工会话：详情 no-store；after 非数值 4xx；关闭后发送/SSE 409
-    let (staff_conv, _) =
-        staff_conv_with_call(&env, &admin, stack.channel_id, "员工会话首轮").await;
+    // 员工会话：023/024/025/029/032/026 全路径 no-store；after 非数值 4xx；关闭后发送/SSE 409
+    let r = Req::new(Method::POST, "/api/v1/staff/ai/conversations")
+        .bearer(&admin.token)
+        .idem()
+        .body(json!({"channel_id": stack.channel_id, "subject": "员工会话"}))
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "API-12-023: {}", r.body);
+    assert_no_store(&r, "API-12-023 POST /api/v1/staff/ai/conversations");
+    let staff_conv = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let r = Req::new(
+        Method::POST,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/messages"),
+    )
+    .bearer(&admin.token)
+    .idem()
+    .if_match(1)
+    .body(json!({"body": "员工会话首轮"}))
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-024: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-024 POST /api/v1/staff/ai/conversations/{id}/messages",
+    );
     let r = Req::new(
         Method::GET,
-        format!("/api/v1/staff/ai/conversations/{staff_conv}"),
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/messages?after=0"),
     )
     .bearer(&admin.token)
     .send(&env.app)
     .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        Some("no-store"),
-        "P1-8 员工 AI 会话详情 Cache-Control"
+    assert_eq!(r.status, 200, "API-12-025: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-025 GET /api/v1/staff/ai/conversations/{id}/messages (200)",
     );
     let r = Req::new(
         Method::GET,
@@ -2606,6 +2637,22 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-025 GET /api/v1/staff/ai/conversations/{id}/messages (400)",
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}/stream?after=0"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-029: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-029 GET /api/v1/staff/ai/conversations/{id}/stream (200)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/staff/ai/conversations/{staff_conv}/stream?after=abc"),
@@ -2614,6 +2661,22 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "SSE after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-029 GET /api/v1/staff/ai/conversations/{id}/stream (400)",
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/staff/ai/conversations/{staff_conv}"),
+    )
+    .bearer(&admin.token)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-032 GET /api/v1/staff/ai/conversations/{id} (200)",
+    );
     sqlx::query(
         "UPDATE ai_conversation SET state='closed', ended_at=$2, row_version=row_version+1 WHERE id=$1",
     )
@@ -2634,6 +2697,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "关闭会话发送须 409: {}", r.body);
     assert_eq!(r.body["code"], "12_024_CHAT_ENDED", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-024 POST /api/v1/staff/ai/conversations/{id}/messages (409)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/staff/ai/conversations/{staff_conv}/stream?after=0"),
@@ -2643,6 +2710,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "关闭会话 SSE 须 409: {}", r.body);
     assert_eq!(r.body["code"], "12_029_STREAM", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-029 GET /api/v1/staff/ai/conversations/{id}/stream (409)",
+    );
     // P0-6：026 无效 message_id → 422 12_026_ANSWER_INVALID
     let r = Req::new(Method::POST, "/api/v1/staff/ai/feedback")
         .bearer(&admin.token)
@@ -2652,6 +2723,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_026_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(&r, "API-12-026 POST /api/v1/staff/ai/feedback (422)");
 
     // 官网会话：030 无 Cookie/他人 Cookie 401；正确访客 200 + no-store；after 非数值 4xx
     let r = Req::new(Method::POST, "/api/v1/public/ai/conversations")
@@ -2662,6 +2734,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .send(&env.app)
         .await;
     assert_eq!(r.status, 200, "public create: {}", r.body);
+    assert_no_store(&r, "API-12-013 POST /api/v1/public/ai/conversations");
     let conv_pub = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     let r = Req::new(
         Method::GET,
@@ -2672,6 +2745,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 401, "公开 030 无 Cookie 应 401: {}", r.body);
     assert_eq!(r.body["code"], "12_030_SESSION", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-030 GET /api/v1/public/ai/conversations/{id} (401 无 Cookie)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/public/ai/conversations/{conv_pub}"),
@@ -2682,6 +2759,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 401, "公开 030 他人 Cookie 应 401: {}", r.body);
     assert_eq!(r.body["code"], "12_030_SESSION", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-030 GET /api/v1/public/ai/conversations/{id} (401 他人 Cookie)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/public/ai/conversations/{conv_pub}"),
@@ -2691,10 +2772,22 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        Some("no-store"),
-        "P1-8 公开 030 Cache-Control"
+    assert_no_store(
+        &r,
+        "API-12-030 GET /api/v1/public/ai/conversations/{id} (200)",
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/messages?after=0"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-015: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-015 GET /api/v1/public/ai/conversations/{id}/messages (200)",
     );
     let r = Req::new(
         Method::GET,
@@ -2705,6 +2798,23 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "公开 after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-015 GET /api/v1/public/ai/conversations/{id}/messages (400)",
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/public/ai/conversations/{conv_pub}/stream?after=0"),
+    )
+    .header("host", &host)
+    .header("x-visitor-key", &visitor)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-027: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-027 GET /api/v1/public/ai/conversations/{id}/stream (200)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/public/ai/conversations/{conv_pub}/stream?after=xyz"),
@@ -2714,6 +2824,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "公开 SSE after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-027 GET /api/v1/public/ai/conversations/{id}/stream (400)",
+    );
     // 014 发送 + 016 无效 message_id
     let r = Req::new(
         Method::POST,
@@ -2728,6 +2842,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "public send: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-014 POST /api/v1/public/ai/conversations/{id}/messages",
+    );
     let pub_msg = r.data()["message_id"]
         .as_str()
         .unwrap()
@@ -2743,6 +2861,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_016_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(&r, "API-12-016 POST /api/v1/public/ai/feedback (422)");
     // 他人访客对存在的他方回答评价同样 422 ANSWER_INVALID，不泄露存在性
     let r = Req::new(Method::POST, "/api/v1/public/ai/feedback")
         .header("host", &host)
@@ -2754,6 +2873,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_016_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-016 POST /api/v1/public/ai/feedback (422 跨访客)",
+    );
     // 员工对非本人可见回答评价同样 422 12_026_ANSWER_INVALID
     let r = Req::new(Method::POST, "/api/v1/staff/ai/feedback")
         .bearer(&admin.token)
@@ -2763,6 +2886,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_026_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-026 POST /api/v1/staff/ai/feedback (422 非本人可见)",
+    );
     // P0-4：017 reason 超 300 → 422
     let long_reason = "长".repeat(301);
     let r = Req::new(
@@ -2778,6 +2905,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 422, "reason 超 300 应 422: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-017 POST /api/v1/public/ai/conversations/{id}/handoff (422)",
+    );
     // P0-4：017 请求人工不立即置 human，等待 010 受理
     let r = Req::new(
         Method::POST,
@@ -2792,6 +2923,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "handoff request: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-017 POST /api/v1/public/ai/conversations/{id}/handoff (200)",
+    );
     assert_eq!(r.data()["state"], "waiting", "{}", r.body);
     assert_eq!(r.data()["fallback"], "leave_message", "{}", r.body);
     assert_eq!(r.data()["conversation_id"], conv_pub.to_string());
@@ -2837,6 +2972,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "leave message fallback: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-014 POST /api/v1/public/ai/conversations/{id}/messages (留言回退)",
+    );
     assert_eq!(r.data()["state"], "done", "{}", r.body);
     assert_eq!(hope_ai::provider::local_calls(), calls_before);
     let acalls_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_call")
@@ -2864,6 +3003,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "accept handoff: {}", r.body);
+    assert_no_store(&r, "API-12-010 POST /api/v1/staff/ai/handoffs/{id}/accept");
     assert_eq!(
         r.data()["conversation_id"],
         conv_pub.to_string(),
@@ -2902,6 +3042,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "渠道关闭时 048 应 409: {}", r.body);
     assert_eq!(r.body["code"], "12_048_GUARD", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-048 POST /api/v1/staff/actions/ai-conversation/{id}/{action} (409)",
+    );
     let (cstate, crv, h_ended): (String, i64, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT c.state, c.row_version, h.ended_at FROM ai_conversation c JOIN ai_handoff h ON h.id=$2 WHERE c.id=$1",
     )
@@ -2935,6 +3079,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.body["code"], "12_014_CHAT_ENDED", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-014 POST /api/v1/public/ai/conversations/{id}/messages (409)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/public/ai/conversations/{conv_pub}/stream?after=0"),
@@ -2946,6 +3094,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.body["code"], "12_027_STREAM", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-027 GET /api/v1/public/ai/conversations/{id}/stream (409)",
+    );
 
     // 门户：018 创建、031 本客户 200 + no-store / 跨客户 401、019 发送、020/028 after、021、012
     let (_acc_a, _mem_a, _cust_a, cookie_a) = create_portal_customer(&env, "pa", site_id).await;
@@ -2960,6 +3112,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .send(&env.app)
         .await;
     assert_eq!(r.status, 200, "portal create: {}", r.body);
+    assert_no_store(&r, "API-12-018 POST /api/v1/portal/ai/conversations");
     let conv_portal = r.data()["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     let r = Req::new(
         Method::GET,
@@ -2969,10 +3122,9 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        Some("no-store"),
-        "031 Cache-Control"
+    assert_no_store(
+        &r,
+        "API-12-031 GET /api/v1/portal/ai/conversations/{id} (200)",
     );
     let r = Req::new(
         Method::GET,
@@ -2984,6 +3136,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 401, "门户 031 跨客户应 401: {}", r.body);
     assert_eq!(r.body["code"], "12_031_SESSION", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-031 GET /api/v1/portal/ai/conversations/{id} (401)",
+    );
     let r = Req::new(
         Method::POST,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/messages"),
@@ -2996,11 +3152,27 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "portal send: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-019 POST /api/v1/portal/ai/conversations/{id}/messages (200)",
+    );
     let portal_msg = r.data()["message_id"]
         .as_str()
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/messages?after=0"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-020: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-020 GET /api/v1/portal/ai/conversations/{id}/messages (200)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/messages?after=nan"),
@@ -3009,6 +3181,22 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "门户 after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-020 GET /api/v1/portal/ai/conversations/{id}/messages (400)",
+    );
+    let r = Req::new(
+        Method::GET,
+        format!("/api/v1/portal/ai/conversations/{conv_portal}/stream?after=0"),
+    )
+    .cookie(&cookie_a)
+    .send(&env.app)
+    .await;
+    assert_eq!(r.status, 200, "API-12-028: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-028 GET /api/v1/portal/ai/conversations/{id}/stream (200)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/stream?after=nan"),
@@ -3017,6 +3205,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 400, "门户 SSE after 非数值必须 4xx: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-028 GET /api/v1/portal/ai/conversations/{id}/stream (400)",
+    );
     let r = Req::new(Method::POST, "/api/v1/portal/ai/feedback")
         .cookie(&cookie_a)
         .csrf(&csrf_a)
@@ -3026,6 +3218,7 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_021_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(&r, "API-12-021 POST /api/v1/portal/ai/feedback (422)");
     // 跨客户评价他方回答同样 422 12_021_ANSWER_INVALID
     let r = Req::new(Method::POST, "/api/v1/portal/ai/feedback")
         .cookie(&cookie_b)
@@ -3036,6 +3229,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
         .await;
     assert_eq!(r.status, 422, "{}", r.body);
     assert_eq!(r.body["code"], "12_021_ANSWER_INVALID", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-021 POST /api/v1/portal/ai/feedback (422 跨客户)",
+    );
     // P0-6：012 工单 title 161 / summary 2001 必须 422，成功响应补 ticket_no
     sqlx::query("INSERT INTO svc_category (code, name) VALUES ($1, 'AI 咨询')")
         .bind(format!("AC-{}", env.suffix))
@@ -3054,6 +3251,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 422, "title 161 字应 422: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-012 POST /api/v1/portal/ai/conversations/{id}/ticket (422 title)",
+    );
     let r = Req::new(
         Method::POST,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/ticket"),
@@ -3066,6 +3267,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 422, "summary 2001 字应 422: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-012 POST /api/v1/portal/ai/conversations/{id}/ticket (422 summary)",
+    );
     let r = Req::new(
         Method::POST,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/ticket"),
@@ -3078,6 +3283,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .send(&env.app)
     .await;
     assert_eq!(r.status, 200, "create ticket: {}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-012 POST /api/v1/portal/ai/conversations/{id}/ticket (200)",
+    );
     let ticket_no_resp = r.data()["ticket_no"]
         .as_str()
         .expect("012 响应补 ticket_no")
@@ -3116,6 +3325,10 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.body["code"], "12_019_CHAT_ENDED", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-019 POST /api/v1/portal/ai/conversations/{id}/messages (409)",
+    );
     let r = Req::new(
         Method::GET,
         format!("/api/v1/portal/ai/conversations/{conv_portal}/stream?after=0"),
@@ -3125,6 +3338,50 @@ async fn ai_handoff_session_stream_portal_ticket_and_cache_control() {
     .await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.body["code"], "12_028_STREAM", "{}", r.body);
+    assert_no_store(
+        &r,
+        "API-12-028 GET /api/v1/portal/ai/conversations/{id}/stream (409)",
+    );
+    // AI 记录接口统一 no-store（列表 + 详情代表），以及 AI 管理/动作路径代表与 4xx（未认证）
+    for res in [
+        "ai-message",
+        "ai-citation",
+        "ai-feedback",
+        "ai-operation",
+        "ai-agent",
+    ] {
+        let path = format!("/api/v1/staff/records/{res}");
+        let r = Req::new(Method::GET, path.as_str())
+            .bearer(&admin.token)
+            .send(&env.app)
+            .await;
+        assert_eq!(r.status, 200, "GET {path}: {}", r.body);
+        assert_no_store(&r, &format!("GET {path} (200)"));
+    }
+    let path = format!("/api/v1/staff/records/ai-agent/{}", stack.agent_id);
+    let r = Req::new(Method::GET, path.as_str())
+        .bearer(&admin.token)
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 200, "GET {path}: {}", r.body);
+    assert_no_store(&r, &format!("GET {path} (200)"));
+    for path in [
+        "/api/v1/staff/ai/connections",
+        "/api/v1/staff/ai/handoff-queue",
+        "/api/v1/staff/me/ai/operations",
+    ] {
+        let r = Req::new(Method::GET, path)
+            .bearer(&admin.token)
+            .send(&env.app)
+            .await;
+        assert_no_store(&r, &format!("GET {path} (status={})", r.status));
+    }
+    // 错误响应（未认证 401）同样带 no-store
+    let r = Req::new(Method::GET, "/api/v1/staff/ai/connections")
+        .send(&env.app)
+        .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_no_store(&r, "GET /api/v1/staff/ai/connections (401)");
     hope_ai::provider::reset_stub();
     env.cleanup().await;
 }

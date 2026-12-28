@@ -71,12 +71,6 @@ fn parse_after_param(
     Ok(n)
 }
 
-fn with_no_store(mut resp: Response) -> Response {
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
 fn parse_query_uuid(
     params: &HashMap<String, String>,
     key: &str,
@@ -1397,7 +1391,7 @@ pub async fn detail_staff_conversation(
     ctx: RequestCtx,
     Auth(principal): Auth,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult<Response> {
+) -> ApiResult {
     let req_id = ctx.request_id;
     access::authorize_ai(&state.pool, &req_id, &principal, "api.12.032", state.now())
         .await
@@ -1413,7 +1407,7 @@ pub async fn detail_staff_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn stream_staff_conversation(
@@ -1803,7 +1797,7 @@ pub async fn detail_public_conversation(
     ctx: RequestCtx,
     headers: HeaderMap,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult<Response> {
+) -> ApiResult {
     let req_id = ctx.request_id;
     let site_id = verify_public(&state, &req_id, &headers, false).await?;
     let visitor_key = visitor_key_for(&state, &headers, site_id).await;
@@ -1819,7 +1813,7 @@ pub async fn detail_public_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn stream_public_conversation(
@@ -2135,7 +2129,7 @@ pub async fn detail_portal_conversation(
     ctx: RequestCtx,
     Auth(principal): Auth,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult<Response> {
+) -> ApiResult {
     let req_id = ctx.request_id;
     require_portal(&state, &req_id, &principal).await?;
     let actor = access::actor_from_principal(&principal);
@@ -2149,7 +2143,7 @@ pub async fn detail_portal_conversation(
     )
     .await
     .map_err(|e| api_err(&req_id, e))?;
-    Ok(with_no_store(ApiOk::new(&req_id, data).into_response()))
+    Ok(ApiOk::new(&req_id, data))
 }
 
 pub async fn stream_portal_conversation(
