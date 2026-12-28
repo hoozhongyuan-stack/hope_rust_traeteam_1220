@@ -1958,3 +1958,34 @@ FINAL SUMMARY: scenarios=13 passed=13 failed=0; backendDefects=0
   3. 未测项：未做性能压测（`B5-BLK-04` 未批）；`B5-BLK-02` 附件上传/绑定链路按批准口径继续禁用，公开/门户下载与 `binding_id:null` 已实测；未对 73 项 API × 全部角色/筛选穷举（重点行范围、互链、审核双轨、撤权清索引、幂等并发、导入/复核主链路已覆盖）。
 - **CI**：最新 run `52129741199`（`https://github.com/hoozhongyuan-stack/hope_rust_traeteam_1220/actions/runs/52129741199`）终态 **success / completed**，`headSha=826173c9731ff777b075414aeb249780a46af516`、`headBranch=b5/frontend-s2`，4 个 job 全部 success；`cd4ed4b` run `52129610724` 为 `cancelled`（被仅增证据的 `826173c` 取代），代码树无差异。
 - **状态**：按指令新增本节并只修改 `docs/PROGRESS.md` B5-S2 后端与前端两行状态为「已验收」（未动其他行）；本轮未修改被测实现、未合并 main、未打 tag、未部署。复验证据归档 `/home/trae/b5-s2-qa-evidence/`（首验与复验探针、结果 JSON、`logs/reverify-*.log`）。
+
+## 27 B5 S3 模块 12 AI Agent 前后端独立验收（首验/复验阻断已关闭；2026-12-28 最终复核通过）
+
+- **验收对象**：`b5/frontend-s3` 提交 `70b23e884a24a07f245f900b265a25dcc9f90a79`（含普通合并的 `b5/backend-s3` 提交 `32843166b0a50188d6f6f0d12f0b59d5519c71b9`；相对合并前 `ae46de3`，`apps/admin-web`、`apps/web` 与锁文件/workspace 配置零改动，`migrations/`、`scripts/db/` 零改动）。范围 `docs/PRODUCT.md` §12 模块 12（AI Agent，`REQ-12`、`CT-13`、`CT-14`、`B5-GATE-08`）与 `docs/TECH.md` §21.11；13 份 V1.0 正式需求 `SHA256SUMS.txt` 13/13 通过。
+- **验收人/日期**：05 独立质量与安全，2026-12-28（北京时间）。
+- **轮次背景**：首验 `7b70bcf`（后端 `8b764c1`）判不通过并列出 12 项阻断；复验 `ae46de3`（后端 `86fdeae`）逐项确认 12 项阻断关闭、无新阻断，仅残留 **B-R2-01**（私密 AI 接口 `no-store` 覆盖不全：公开 `014/015/016/017/029`、员工 `023/024/025/026` 与 `/staff/records/ai-*` 部分响应缺失）；本轮针对 `70b23e8` 只复核 B-R2-01 与范围外副作用/核心回归，不修改被测实现。
+
+### 27.1 结论
+
+**通过，B-R2-01 已关闭，0 残留阻断；B5-S3 后端与前端两行可转「已验收」。** 同一独立环境独立黑盒探针 **57 项断言全部通过（57 PASS / 0 FAIL）**：
+
+1. **整改定位与范围**：`ae46de3..70b23e8` 仅 5 个文件变更（`apps/api/src/middleware.rs`、`apps/api/src/handlers/ai.rs`、`apps/api/tests/b5_s3_ai_integration.rs`、`docs/TECH.md`、`docs/PROGRESS.md`），无迁移、无脚本、无前端变更。`middleware.rs` 新增 `is_private_no_store_path` / `apply_private_no_store`，对 `/api/v1/portal/`、`/api/v1/public/knowledge/`、`/api/v1/public/ai/`、`/api/v1/staff/ai/`、`/api/v1/staff/me/ai/`、`/api/v1/staff/records/ai-`、`/api/v1/staff/actions/ai-`、`/api/v1/staff/definitions/ai-` 统一追加 `Cache-Control: no-store`（并保留 `Pragma: no-cache`），在 `request_context` 对 2xx/4xx/5xx 及 CSRF 403 响应后置生效；`handlers/ai.rs` 删除零散 `with_no_store`。
+2. **公开接口 7 项 × 成功/4xx = 14/14**：`013`（200 + 422 `12_013_AGENT_OFFLINE`）、`014`（200 + 409 `12_014_CHAT_ENDED`）、`015`（200 + 400 `12_015_CURSOR`）、`016`（200 + 422 `12_016_ANSWER_INVALID`）、`017`（200 含 `handoff_id` + 422 `12_017_CHAT_SCOPE`）、`027`（200 SSE + 400 `12_027_STREAM`）、`030`（200 + 401 `12_030_SESSION`）全部带 `Cache-Control: no-store`。
+3. **门户接口 7 项 × 成功/4xx = 14/14**：`012`（200 且 `ticket_no` 存在 + 409 `12_012_TICKET_CONFIRM`）、`018`（200 + 422 `12_018_AGENT_OFFLINE`）、`019`（200 + 409 `12_019_CHAT_ENDED`）、`020`（200 + 400 `12_020_CURSOR`）、`021`（200 + 422 `12_021_ANSWER_INVALID`）、`028`（200 + 400 `12_028_STREAM`）、`031`（200 + 跨客户 401 `12_031_SESSION`）全部带 `Cache-Control: no-store`。
+4. **员工接口 8 项 × 成功/4xx = 16/16**：`023`（200 + 422 `12_023_AGENT_OFFLINE`）、`024`（200 + 409 `12_024_CHAT_ENDED`）、`025`（200 + 400 `12_025_CURSOR`）、`026`（200 + 422 `12_026_ANSWER_INVALID`）、`029`（200 + 400 `12_029_STREAM`）、`032`（200 + 401 `12_032_SESSION`）、`010`（200 + 412 `STALE_VERSION`）、`048`（200 + 422 `12_048_STATE`）全部带 `Cache-Control: no-store`。
+5. **记录接口 5 类 = 12/12**：`/staff/records/ai-message|ai-citation|ai-feedback|ai-operation|ai-agent` 列表成功均 200 且带 `no-store`；`ai-message`、`ai-agent` 详情成功 200 且带 `no-store`；五类不存在/无权详情均 404 `12_059/061/067/062/050_HIDDEN` 且带 `no-store`。
+6. **核心回归 1/1**：`089` egress 撤销 `POST /api/v1/staff/actions/ai-egress/{id}/sm1206-1-a04` 返回 200、`data.action_code="sm1206-1-a04"` 且 `Cache-Control: no-store`；`030` 无/错访客仍为 401 `12_030_SESSION`、`031` 跨客户 401、`017` 人工交接返回 `handoff_id`、`012` 建单返回 `ticket_no`，未见范围外副作用。
+
+### 27.2 独立环境、门禁与证据
+
+- **环境**：Rust stable `rustc 1.100.1 (20ddd0171 2026-11-25)` / cargo 1.100.1（`RUSTUP_TOOLCHAIN=stable`，链接器 `/home/trae/cc`）；Node `v24.24.0`、pnpm `10.12.4`；PostgreSQL 18（`/home/trae/pg/usr/lib/postgresql/18/bin`，本轮新建隔离集群 `/tmp/qa-b5s3-r3` `127.0.0.1:55497`，库 `qa_r3`，角色 `hope_migrator` / `hope_runtime` 分离）。
+- **服务与夹具**：当前树编译的 `target/debug/hope-api` 以运行账号 `hope_runtime` 启动于 `127.0.0.1:18099`；独立 Python 黑盒探针 `probe_nostore.py`（HTTP/JSON + psql 断言，不依赖 04 自测）逐条验证上述成功、4xx 状态码、错误码与 `Cache-Control`，结果 `57 PASS / 0 FAIL`。
+- **本地门禁（本轮重跑）**：`python3 scripts/ci/check_docs.py` 通过；`docs/requirements` `sha256sum -c SHA256SUMS.txt` 13/13 通过；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo build --workspace --all-targets` 均 `rc=0`；`cargo test --workspace` **40 个测试结果汇总 148 项通过、0 失败、0 忽略**（含 `b5_s3_ai_integration` 8 项、`clippy`/`build` 日志见归档）；隔离 PG18 空库连续两次 `hope-migrate migrate` 幂等（`_sqlx_migrations=28`、19 张 `ai_*` 表），`hope-migrate check-separation` 输出 `account separation ok`。
+- **远端 CI**：GitHub Actions run `52193615179` 终态 **success**，`headSha=70b23e884a24a07f245f900b265a25dcc9f90a79`、`headBranch=b5/frontend-s3`（委托方提供并结合本地门禁复核）。
+- **证据归档**：`/home/trae/b5-s3-final-evidence/`（`probe_nostore.py`、`results.json`、`probe-run.log`、`setup_probe.sh`、`docs-gate.log`、`sha-gate.log`、`fmt.log`、`qa-r3-clippy.log`、`qa-r3-build.log`、`qa-r3-test.log`）。
+
+### 27.3 遗留观察项与非阻断边界
+
+- **OBS-27-01（非阻断，平台拒绝审计外键）**：拒绝路径偶发服务端日志 `ERROR failed to write denied audit event ... sys_audit_account_id_fkey`（首验、复验与本轮均观察到同源记录）；不影响拒绝响应状态码、错误码、`no-store` 头或数据隔离，建议平台审计后续处理匿名/无权主体落审计的账户外键问题。
+- **已知边界（非本轮新出，不阻断）**：真实商业模型外发/计费与评测集量化质量判定按 `B5-BLK-03/05`（TECH §21.11）仍阻断未测；附件上传按 `TBD-100` 保持禁用；`TBD-108` 双轨映射未批。本轮仅按指令复核 B-R2-01 与核心回归，未重跑全量 93 API/14 组状态机 58 边深探针（前两轮已覆盖并关闭 12 项阻断）。
+- **状态**：按指令新增本节并把 `docs/PROGRESS.md` B5-S3 后端与前端两行转为「已验收」（未动其他行）；本轮未修改被测实现、未合并 main、未打 tag、未部署。
