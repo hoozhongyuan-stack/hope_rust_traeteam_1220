@@ -32,18 +32,30 @@ fn has_bearer(headers: &HeaderMap) -> bool {
         .is_some_and(|t| t.starts_with("Bearer ") && !t.trim()[7..].trim().is_empty())
 }
 
-/// 客户中心与后台禁止共享缓存：所有客户门户响应强制 `private, no-store`。
-fn apply_portal_no_store(path: &str, response: &mut Response) {
-    if path.starts_with("/api/v1/portal/") || path.starts_with("/api/v1/public/knowledge/") {
-        response.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        response.headers_mut().insert(
-            axum::http::header::PRAGMA,
-            HeaderValue::from_static("no-cache"),
-        );
+/// 私密响应禁止共享缓存：客户门户、公开知识原文与全部 AI 会话/记录/动作接口统一 `Cache-Control: no-store`。
+fn is_private_no_store_path(path: &str) -> bool {
+    path.starts_with("/api/v1/portal/")
+        || path.starts_with("/api/v1/public/knowledge/")
+        || path.starts_with("/api/v1/public/ai/")
+        || path.starts_with("/api/v1/staff/ai/")
+        || path.starts_with("/api/v1/staff/me/ai/")
+        || path.starts_with("/api/v1/staff/records/ai-")
+        || path.starts_with("/api/v1/staff/actions/ai-")
+        || path.starts_with("/api/v1/staff/definitions/ai-")
+}
+
+fn apply_private_no_store(path: &str, response: &mut Response) {
+    if !is_private_no_store_path(path) {
+        return;
     }
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        HeaderValue::from_static("no-cache"),
+    );
 }
 
 pub async fn request_context(
@@ -87,7 +99,7 @@ pub async fn request_context(
                 ApiError::new(403, "CSRF_FAILED", "缺少或无效的 CSRF 令牌"),
             )
             .into_response();
-            apply_portal_no_store(&path, &mut resp);
+            apply_private_no_store(&path, &mut resp);
             return resp;
         }
     }
@@ -96,7 +108,7 @@ pub async fn request_context(
     let mut response = next.run(req).await;
     let status = response.status().as_u16();
     let elapsed = started.elapsed().as_millis();
-    apply_portal_no_store(&path, &mut response);
+    apply_private_no_store(&path, &mut response);
     if let Ok(value) = HeaderValue::from_str(&incoming) {
         response.headers_mut().insert("X-Request-ID", value);
     }
