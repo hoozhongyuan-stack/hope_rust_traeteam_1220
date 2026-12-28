@@ -206,6 +206,67 @@ pub async fn list_records(
 ) -> Result<axum::response::Response, ApiErr> {
     let req_id = ctx.request_id;
     let now = state.now();
+    // 模块 11 企业知识库（B5 S2）：服务端筛选、游标分页与 11_0xx_FILTER/CURSOR 错误码
+    if hope_ai::query::is_ai_resource(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let v =
+            hope_ai::query::list_records(&state.pool, &req_id, &principal, &resource, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let items = v.get("items").cloned().unwrap_or(json!([]));
+        let page_v = v.get("page").cloned().unwrap_or(json!({}));
+        let page = hope_core::response::Page {
+            has_more: page_v
+                .get("has_more")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            next_cursor: page_v
+                .get("next_cursor")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            total: None,
+        };
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
+    if let Some(internal) = hope_knowledge::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, has_more, next_cursor, total) = hope_knowledge::query::list_records(
+            &state.pool,
+            &req_id,
+            &principal,
+            internal,
+            &params,
+            now,
+        )
+        .await
+        .map_err(|e| map_err(&req_id, e))?;
+        let page = hope_core::response::Page {
+            has_more,
+            next_cursor,
+            total,
+        };
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
+    // 模块 10 审批中心（B5 S1）：服务端筛选、游标分页与 10_0xx_FILTER/CURSOR 错误码
+    if let Some(internal) = hope_workflow::query::internal_of(&resource) {
+        let params: HashMap<String, String> =
+            serde_urlencoded::from_str(raw_query.as_deref().unwrap_or("")).unwrap_or_default();
+        let (items, has_more, next_cursor) =
+            hope_workflow::query::list_records(&state.pool, &principal, internal, &params, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        let page = hope_core::response::Page {
+            has_more,
+            next_cursor,
+            total: None,
+        };
+        let envelope = ok_page(&req_id, json!({"items": items}), page);
+        return Ok(axum::Json(envelope).into_response());
+    }
     // 模块 03 合同管理：服务端筛选、游标分页与 03_0xx_FILTER/CURSOR 错误码
     if let Some(internal) = hope_contract::query::internal_of(&resource) {
         let params: HashMap<String, String> =
@@ -282,6 +343,16 @@ pub async fn list_records(
     Ok(ApiOk::new(&req_id, json!({"items": items})).into_response())
 }
 
+pub async fn get_ai_agent(
+    State(state): State<AppState>,
+    ctx: RequestCtx,
+    _headers: HeaderMap,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    get_record_impl(&state, ctx, &principal, "ai-agent", id).await
+}
+
 pub async fn get_record(
     State(state): State<AppState>,
     ctx: RequestCtx,
@@ -301,6 +372,25 @@ async fn get_record_impl(
 ) -> ApiResult {
     let req_id = ctx.request_id;
     let now = state.now();
+    if hope_ai::query::is_ai_resource(resource) {
+        let data = hope_ai::query::get_record(&state.pool, &req_id, principal, resource, id, now)
+            .await
+            .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
+    if let Some(internal) = hope_knowledge::query::internal_of(resource) {
+        let data =
+            hope_knowledge::query::get_record(&state.pool, &req_id, principal, internal, id, now)
+                .await
+                .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
+    if let Some(internal) = hope_workflow::query::internal_of(resource) {
+        let data = hope_workflow::query::get_record(&state.pool, principal, internal, id, now)
+            .await
+            .map_err(|e| map_err(&req_id, e))?;
+        return Ok(ApiOk::new(&req_id, data));
+    }
     if let Some(internal) = hope_contract::query::internal_of(resource) {
         let data =
             hope_contract::query::get_record(&state.pool, &req_id, principal, internal, id, now)

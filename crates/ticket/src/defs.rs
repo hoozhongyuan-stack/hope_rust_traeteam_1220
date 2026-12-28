@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use hope_core::{ApiError, AppResult, TargetObject};
+use hope_core::{ApiError, AppResult};
 use hope_iam::WriteCtx;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
@@ -1244,12 +1244,19 @@ pub async fn transition_charge(
     ) {
         return Err(ApiError::new(422, state_code, "当前状态不允许该动作"));
     }
-    let mut approval_id = None;
-    let mut has_approved = false;
-    if act == "sm0517-1-a01" && b.approval_id.is_some() {
-        let target = TargetObject {
+    // B5 S0（TBD-94 A）：05-038 送审只执行 A01 进入 pending，禁止凭 approval_id 直达 offered 或消费审批；
+    // approval_id 仅做只读四元组+快照校验；审批通过后的 a02 由模块 10 批后执行器消费并推进。
+    if let Some(aid) = b.approval_id
+        && act == "sm0517-1-a01"
+    {
+        let target = hope_core::TargetObject {
             resource: "svc_charge",
             id,
+            owner_account_id: Some(ctx.principal.account_id),
+            owner_employee_id: ctx.principal.employee_id,
+            entity_id: ctx.principal.entity_id,
+            site_id: ctx.principal.site_id,
+            customer_id: None,
             ..Default::default()
         };
         let binding = hope_iam::service::ApprovalBinding {
@@ -1259,19 +1266,18 @@ pub async fn transition_charge(
             source_version: rv,
             target: Some(target),
         };
-        approval_id = Some(
-            hope_iam::validate_approval(
-                tx,
-                ctx.principal,
-                b.approval_id,
-                &binding,
-                &guard_code,
-                ctx.now,
-            )
-            .await?,
-        );
-        has_approved = true;
+        hope_iam::validate_approval_readonly(
+            tx,
+            ctx.principal,
+            Some(aid),
+            &binding,
+            "05_038_EVIDENCE",
+            ctx.now,
+        )
+        .await?;
     }
+    let approval_id: Option<Uuid> = None;
+    let has_approved = false;
     let next = state::charge_next(&status, &act, has_approved)
         .ok_or_else(|| ApiError::new(422, state_code.clone(), "当前状态不允许该动作"))?;
     if act == "sm0517-1-a01" {

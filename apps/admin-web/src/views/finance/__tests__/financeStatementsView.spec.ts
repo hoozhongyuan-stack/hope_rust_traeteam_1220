@@ -352,8 +352,24 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
       },
     })
     wrappers.push(wrapper)
-    await flushPromises()
-    await flushPromises()
+
+    // 按深链/默认首屏路径等待确定性的终态 DOM（而非固定次数 setTimeout(0)）
+    const qidRaw = url.includes('id=') ? url.split('id=')[1].split('&')[0] : ''
+    if (qidRaw === 'not-a-uuid') {
+      await waitForUi('非法 UUID 深链提示出现且加载遮罩全部收尾', () => wrapper.text().includes('深链参数 id 不是合法 UUID') && noVisibleMask(wrapper))
+    } else if (qidRaw && statements.has(qidRaw)) {
+      await waitForUi(`深链详情 ${qidRaw} 与子数据全部就绪`, () => isDetailSettled(wrapper, qidRaw))
+    } else if (qidRaw) {
+      await waitForUi(`深链 ${qidRaw} 不存在/越权提示出现且无加载残留`, () => wrapper.find('[data-testid="fin-error-alert"]').exists() && noVisibleMask(wrapper))
+    } else {
+      await waitForUi('首屏列表及首条详情/403/空态加载完成', () => {
+        if (!noVisibleMask(wrapper)) return false
+        if (wrapper.find('[data-testid="list-forbidden-card"]').exists()) return true
+        const chain = wrapper.find('.version-chain')
+        if (chain.exists() && chain.text().includes('当前已加载数据无匹配对账单')) return true
+        return isDetailSettled(wrapper, S_V1)
+      })
+    }
     return { wrapper, router }
   }
 
@@ -361,10 +377,57 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     return w.find(`[data-testid="${testId}"]`)
   }
 
+  // 仅作用于本文件异步等待的条件超时（不修改全局 testTimeout 或覆盖率阈值）
+  const UI_WAIT_TIMEOUT_MS = 8_000
+  const TEST_TIMEOUT_MS = 20_000
+
+  /** 以真实 DOM 就绪条件为准轮询等待（每轮先刷新 Vue 微任务队列），替代固定次数 flushPromises */
+  async function waitForUi(desc: string, predicate: () => boolean, timeout = UI_WAIT_TIMEOUT_MS): Promise<void> {
+    await vi.waitFor(async () => {
+      await flushPromises()
+      let ok = false
+      try {
+        ok = predicate()
+      } catch {
+        ok = false
+      }
+      if (!ok) throw new Error(`等待 UI 条件未满足（${desc}），已超过 ${timeout}ms`)
+    }, { timeout, interval: 15 })
+  }
+
+  function noVisibleMask(w: VueWrapper): boolean {
+    return w.findAll('.el-loading-mask').every((m) => !m.isVisible())
+  }
+
+  /** detail 与明细/异议/操作/087 全部加载收尾：中间卡片头 revision+row_version 唯一对应目标 id，且无可见遮罩、087 非 loading */
+  function isDetailSettled(w: VueWrapper, id: string): boolean {
+    const stmt = statements.get(id)
+    if (!stmt) return false
+    const node = w.find(`[data-testid="version-node-${id}"]`)
+    if (!node.exists() || !node.classes().includes('active')) return false
+    const head = w.find('.col-middle .card-head')
+    if (!head.exists() || !head.text().includes(`V${stmt.revision} · row_version=${stmt.row_version}`)) return false
+    if (!btn(w, 'metric-closing').exists()) return false
+    const expectedLines = lines.get(id) || []
+    const lineTabs = btn(w, 'line-kind-tabs')
+    if (!lineTabs.exists() || !lineTabs.text().includes(`全部（${expectedLines.length}）`)) return false
+    if (!noVisibleMask(w)) return false
+    const lineIds = new Set(expectedLines.map((l) => l.id))
+    const ownDisputes = disputes.filter((d) => lineIds.has(d.line_id))
+    const disputePane = btn(w, 'tab-disputes')
+    if (!disputePane.exists()) return false
+    if (ownDisputes.length === 0 && !disputePane.text().includes('本版当前无匹配异议记录')) return false
+    for (const d of ownDisputes) {
+      const reason = w.find(`[data-testid="dispute-reason-${d.id}"]`)
+      if (!reason.exists() || reason.attributes('data-field-mode') === 'loading') return false
+    }
+    return true
+  }
+
   async function openDetailById(w: VueWrapper, id: string) {
-    await w.get(`[data-testid="version-node-${id}"]`).trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi(`左栏版本节点 ${id} 已渲染`, () => btn(w, `version-node-${id}`).exists())
+    await btn(w, `version-node-${id}`).trigger('click')
+    await waitForUi(`详情 ${id} 与明细/异议/087 子数据全部加载收尾`, () => isDetailSettled(w, id))
   }
 
   it('S3-01 范围外入口零渲染：无导出、附件、线下回签、代客确认、019 凭据或取消/删除草稿按钮，也不请求 documents/attachments', async () => {
@@ -376,7 +439,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(wrapper.find('a[href*="/documents"]').exists()).toBe(false)
     expect(vi.mocked(apiRequest).mock.calls.every((c) => !String(c[1]).includes('/documents') && !String(c[1]).includes('/attachments'))).toBe(true)
     expect(vi.mocked(createStatement).mock.calls.every((c) => !('proof_id' in (c[0] as object)))).toBe(true)
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-02 权限与状态驱动按钮：draft 显示定版，disputed 显示解决；finance_lead 仅确认态显示替代尾码', async () => {
     const { wrapper } = await mountView()
@@ -402,7 +465,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(btn(lead.wrapper, 'btn-publish-statement').exists()).toBe(false)
     await openDetailById(lead.wrapper, S_V1)
     expect(btn(lead.wrapper, 'btn-replace-statement').exists()).toBe(false)
-  })
+  }, 30_000)
 
   it('S3-03 左栏版本链、旧版/更高已发布版本冲突提示与 URL 深链同步', async () => {
     const { wrapper, router } = await mountView(FULL_PERMS, `/finance/statements?id=${S_V1}`)
@@ -411,7 +474,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(wrapper.get('[data-testid="higher-version-banner"]').text()).toContain('更高已发布版本冲突提示')
 
     await wrapper.get('[data-testid="jump-higher-version"]').trigger('click')
-    await flushPromises()
+    await waitForUi('切换更高版本 V2 后路由与详情均已就绪', () => router.currentRoute.value.query.id === S_V2 && isDetailSettled(wrapper, S_V2))
     expect(router.currentRoute.value.query.id).toBe(S_V2)
     expect(wrapper.find('[data-testid="higher-version-banner"]').exists()).toBe(false)
 
@@ -419,7 +482,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     statements.get(S_V1)!.status = 'replaced'
     await openDetailById(wrapper, S_V1)
     expect(wrapper.get('[data-testid="replaced-history-banner"]').text()).toContain('replaced')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-04 深链 id 不存在/越权（085 404）显示明确提示且不伪造详情金额，URL 参数非法也安全降级', async () => {
     const unknownId = 'de000000-0000-4000-8000-0000000000ff'
@@ -429,7 +492,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
 
     const bad = await mountView(FULL_PERMS, '/finance/statements?id=not-a-uuid')
     expect(bad.wrapper.get('[data-testid="finance-statements-page"]').text()).toContain('深链参数 id 不是合法 UUID')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-05 列表 403 显示权限拒绝而非空态；空列表则显示正常空态', async () => {
     vi.mocked(listS3Page).mockRejectedValueOnce(new ApiClientError(403, 'FORBIDDEN', '无 fin_statement:list 权限'))
@@ -442,21 +505,22 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     const empty = await mountView()
     expect(empty.wrapper.find('[data-testid="list-forbidden-card"]').exists()).toBe(false)
     expect(empty.wrapper.text()).toContain('当前已加载数据无匹配对账单')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-06 服务端筛选仅发送 060 白名单参数；非法 entity_id 本地拦截；客户筛选显式仅作用于已加载数据', async () => {
     const { wrapper } = await mountView()
     await wrapper.get('[data-testid="filter-entity"]input').setValue('not-uuid')
     await wrapper.get('[data-testid="btn-apply-server-filter"]').trigger('click')
-    await flushPromises()
+    await waitForUi('非法 entity_id 本地校验提示已展示', () => wrapper.text().includes('主体 entity_id 服务端筛选须为合法 UUID'))
     expect(wrapper.text()).toContain('主体 entity_id 服务端筛选须为合法 UUID')
 
     await wrapper.get('[data-testid="filter-entity"]input').setValue(E_ID)
+    const listCallsBefore = vi.mocked(listS3Page).mock.calls.length
     await wrapper.get('[data-testid="btn-apply-server-filter"]').trigger('click')
-    await flushPromises()
+    await waitForUi('合法 entity_id 触发新一轮 060 筛选且列表加载收尾', () => vi.mocked(listS3Page).mock.calls.length > listCallsBefore && noVisibleMask(wrapper))
     expect(vi.mocked(listS3Page).mock.calls.at(-1)?.[1]?.filters).toEqual({ entity_id: E_ID })
     expect(wrapper.text()).toContain('仅筛选当前已加载数据')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-07 并行指标与等式：预收不混入未收、逾期是子集、争议金额按未结异议精确累加、不平草稿禁止定版', async () => {
     const { wrapper } = await mountView()
@@ -472,10 +536,10 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     await openDetailById(wrapper, S_DRAFT)
     expect(wrapper.get('[data-testid="statement-equation-box"]').text()).toContain('等式不平')
     await wrapper.get('[data-testid="btn-publish-statement"]').trigger('click')
-    await flushPromises()
+    await waitForUi('等式不平定版拦截提示与提交按钮禁用态已渲染', () => btn(wrapper, 'publish-equation-block').exists() && btn(wrapper, 'action-submit').exists())
     expect(wrapper.find('[data-testid="publish-equation-block"]').exists()).toBe(true)
     expect((wrapper.get('[data-testid="action-submit"]').element as HTMLButtonElement).disabled).toBe(true)
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-08 If-Match 412 对照卡：展示本地与服务端差异，绝不自动重提；保留本地需重新勾选再手动提交且带新基线', async () => {
     const { wrapper } = await mountView()
@@ -498,12 +562,11 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     })
 
     await wrapper.get('[data-testid="btn-publish-statement"]').trigger('click')
-    await flushPromises()
+    await waitForUi('定版弹窗表单已渲染', () => btn(wrapper, 'action-reason').exists() && btn(wrapper, 'action-submit').exists())
     await wrapper.get('[data-testid="action-reason"]textarea').setValue('定版草稿用于12月对账')
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('412 冲突对照卡渲染且未自动重提', () => vi.mocked(actionStatement).mock.calls.length === 1 && btn(wrapper, 'if-match-conflict-card').exists() && btn(wrapper, 'conflict-keep-local').exists())
 
     // 发生了 412：弹窗未关闭，对照卡出现，actionStatement 只调用了 1 次（无自动重提！）
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(1)
@@ -515,25 +578,25 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
 
     // 点击“保留当前填写并以最新版本为基线”：只更新基线，不发送请求
     await wrapper.get('[data-testid="conflict-keep-local"]').trigger('click')
-    await flushPromises()
+    await waitForUi('保留本地基线后确认勾选已重置', () => !(wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').element as HTMLInputElement).checked)
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(1)
     // ack 被重置为 false -> 直接点提交不会发请求
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
+    await waitForUi('未勾选确认时表单错误提示出现', () => btn(wrapper, 'action-form-error').exists())
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-testid="action-form-error"]').text()).toContain('请先勾选确认')
 
     // 重新勾选并显式提交：使用服务端新 row_version=9，且幂等键已轮换（412 属 4xx）
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
+    await waitForUi('重新勾选后第二次提交成功并展示回执、后台刷新收尾', () => vi.mocked(actionStatement).mock.calls.length === 2 && btn(wrapper, 'last-action-receipt').exists() && noVisibleMask(wrapper))
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(2)
     const secondArgs = vi.mocked(actionStatement).mock.calls[1]
     expect(secondArgs[3]).toBe(9)
     expect(secondArgs[2]).toEqual({ reason: '定版草稿用于12月对账' })
     expect(secondArgs[4]).not.toBe(vi.mocked(actionStatement).mock.calls[0][4])
     expect(wrapper.get('[data-testid="last-action-receipt"]').text()).toContain('定版发布成功')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-09 网络异常/超时重试沿用原幂等键与原表单，成功后关闭弹窗并展示凭据回执', async () => {
     const { wrapper } = await mountView()
@@ -549,28 +612,26 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     })
 
     await wrapper.get('[data-testid="btn-publish-statement"]').trigger('click')
-    await flushPromises()
+    await waitForUi('定版弹窗表单已渲染', () => btn(wrapper, 'action-reason').exists() && btn(wrapper, 'action-submit').exists())
     await wrapper.get('[data-testid="action-reason"]textarea').setValue('网络重试测试原因')
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
+    await waitForUi('网络异常提示与重试按钮已出现', () => vi.mocked(actionStatement).mock.calls.length === 1 && btn(wrapper, 'error-retry').exists())
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-testid="fin-error-alert"]').text()).toContain('沿用原幂等键')
 
     await wrapper.get('[data-testid="error-retry"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('原幂等键重试成功并展示回执、后台刷新收尾', () => vi.mocked(actionStatement).mock.calls.length === 2 && btn(wrapper, 'last-action-receipt').exists() && noVisibleMask(wrapper))
     expect(vi.mocked(actionStatement)).toHaveBeenCalledTimes(2)
     expect(vi.mocked(actionStatement).mock.calls[1][4]).toBe(vi.mocked(actionStatement).mock.calls[0][4])
     expect(wrapper.get('[data-testid="last-action-receipt"]').text()).toContain('hist-0001')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-10 三步替代向导严格执行「先发布新版再替代旧版」：新版未发布时步骤③锁定，顺序为先 035 后 037 a05', async () => {
     const { wrapper } = await mountView()
     await openDetailById(wrapper, S_V2) // V2 published 没有更高版本，避免切换干扰
     await wrapper.get('[data-testid="btn-replace-statement"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('替代向导步骤①与锁定步骤③已渲染', () => btn(wrapper, 'replace-step1-btn').exists() && btn(wrapper, 'replace-step3-locked').exists())
 
     // 初始步骤③锁定，不渲染步骤③提交按钮
     expect(wrapper.get('[data-testid="replace-step3-locked"]').text()).toContain('先发布新版再替代旧版')
@@ -578,8 +639,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
 
     // 步骤①生成草稿
     await wrapper.get('[data-testid="replace-step1-btn"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('替代向导草稿创建完成并开放步骤②输入', () => vi.mocked(createStatement).mock.calls.length === 1 && statements.has(S_NEW) && btn(wrapper, 'replace-publish-reason').exists())
     expect(createStatement).toHaveBeenCalledTimes(1)
     const createArgs = vi.mocked(createStatement).mock.calls[0]
     expect(createArgs[0]).toMatchObject({
@@ -600,8 +660,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     await wrapper.get('[data-testid="replace-publish-reason"]textarea').setValue('12月新增验收单，生成替代新版')
     await wrapper.get('[data-testid="replace-publish-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="replace-step2-btn"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('新版定版完成并开放旧版替代原因输入', () => vi.mocked(actionStatement).mock.calls.length === 1 && statements.get(S_NEW)?.status === 'published' && btn(wrapper, 'replace-old-reason').exists())
     expect(actionStatement).toHaveBeenCalledTimes(1)
     expect(vi.mocked(actionStatement).mock.calls[0][0]).toBe(S_NEW)
     expect(vi.mocked(actionStatement).mock.calls[0][1]).toBe('sm0621-1-a01')
@@ -612,8 +671,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     await wrapper.get('[data-testid="replace-old-reason"]textarea').setValue('替代旧版 DZ V2，以新版 V3 为准')
     await wrapper.get('[data-testid="replace-old-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="replace-step3-btn"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('旧版替代完成并展示全部完成横幅', () => vi.mocked(actionStatement).mock.calls.length === 2 && btn(wrapper, 'replace-all-done').exists() && statements.get(S_V2)?.status === 'replaced')
 
     expect(actionStatement).toHaveBeenCalledTimes(2)
     expect(vi.mocked(actionStatement).mock.calls[1][0]).toBe(S_V2)
@@ -623,23 +681,20 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(statements.get(S_V2)?.status).toBe('replaced')
     expect(statements.get(S_V2)?.closing).toBe('900.00') // 原金额快照未被覆盖
     expect(wrapper.get('[data-testid="replace-all-done"]').text()).toContain('旧版已转 replaced 终态')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-11 服务端拒绝未满足前置的替代（409 06_037_GUARD）显示明确提示且不改变旧版状态', async () => {
     const { wrapper } = await mountView()
     await openDetailById(wrapper, S_DISPUTED) // disputed 旧版用 a06
     await wrapper.get('[data-testid="btn-replace-statement"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('替代向导步骤①已渲染', () => btn(wrapper, 'replace-step1-btn').exists())
 
     await wrapper.get('[data-testid="replace-step1-btn"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('disputed 替代草稿已创建并开放步骤②输入', () => vi.mocked(createStatement).mock.calls.length === 1 && btn(wrapper, 'replace-publish-reason').exists())
     await wrapper.get('[data-testid="replace-publish-reason"]textarea').setValue('定版替代新版')
     await wrapper.get('[data-testid="replace-publish-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="replace-step2-btn"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('disputed 替代新版已发布并开放步骤③提交按钮', () => vi.mocked(actionStatement).mock.calls.length === 1 && statements.get(S_NEW)?.status === 'published' && btn(wrapper, 'replace-old-reason').exists() && btn(wrapper, 'replace-step3-btn').exists())
 
     await wrapper.get('[data-testid="replace-old-reason"]textarea').setValue('替代 disputed 旧版')
     await wrapper.get('[data-testid="replace-old-ack"] input[type="checkbox"]').setValue(true)
@@ -648,13 +703,13 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
       throw new ApiClientError(409, '06_037_GUARD', '缺少 publish 凭据')
     })
     await wrapper.get('[data-testid="replace-step3-btn"]').trigger('click')
-    await flushPromises()
+    await waitForUi('409 06_037_GUARD 错误提示已展示', () => wrapper.findAll('[data-testid="fin-error-alert"]').some((el) => el.attributes('data-code') === '06_037_GUARD'))
 
     const errAlert = wrapper.findAll('[data-testid="fin-error-alert"]').filter((el) => el.attributes('data-code') === '06_037_GUARD')
     expect(errAlert.length).toBeGreaterThan(0)
     expect(errAlert[0].text()).toContain('须先发布替代新版')
     expect(statements.get(S_DISPUTED)?.status).toBe('disputed')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-12 异议接办（038）与答复（039）：If-Match 传异议 row_version 而非父账单版本；仅 039 显示 conclusion 且必填', async () => {
     const { wrapper } = await mountView()
@@ -699,13 +754,12 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
 
     // 打开接办弹窗：无 conclusion 输入
     await wrapper.get(`[data-testid="btn-accept-dispute-${D_OPEN}"]`).trigger('click')
-    await flushPromises()
+    await waitForUi('接办弹窗已打开（无 conclusion）', () => btn(wrapper, 'action-submit').exists() && btn(wrapper, 'action-conclusion').exists() === false)
     expect(wrapper.find('[data-testid="action-conclusion"]').exists()).toBe(false)
     await wrapper.get('[data-testid="action-reason"]textarea').setValue('财务开始核对原单与回款')
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('接办 038 成功、回执展示且列表/087 刷新收尾', () => vi.mocked(actionDispute).mock.calls.length === 1 && btn(wrapper, 'last-action-receipt').exists() && btn(wrapper, `btn-resolve-dispute-${D_OPEN}`).exists() && noVisibleMask(wrapper))
 
     expect(actionDispute).toHaveBeenCalledTimes(1)
     const acceptArgs = vi.mocked(actionDispute).mock.calls[0]
@@ -718,21 +772,20 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     // 接办后刷新，D_OPEN 变为 processing 并显示答复按钮
     expect(wrapper.find(`[data-testid="btn-resolve-dispute-${D_OPEN}"]`).exists()).toBe(true)
     await wrapper.get(`[data-testid="btn-resolve-dispute-${D_OPEN}"]`).trigger('click')
-    await flushPromises()
+    await waitForUi('答复弹窗 conclusion 输入框已渲染', () => btn(wrapper, 'action-conclusion').exists())
     expect(wrapper.find('[data-testid="action-conclusion"]').exists()).toBe(true)
 
     // conclusion 为空时前端拦截
     await wrapper.get('[data-testid="action-reason"]textarea').setValue('答复异议')
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
+    await waitForUi('conclusion 为空本地必填校验提示出现', () => wrapper.text().includes('处理结论 conclusion 必填'))
     expect(vi.mocked(actionDispute).mock.calls.length).toBe(1)
     expect(wrapper.text()).toContain('处理结论 conclusion 必填')
 
     await wrapper.get('[data-testid="action-conclusion"]textarea').setValue('核实原单无误，维持原对账金额并说明计算口径')
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('答复 039 成功并刷新 087 decision 全文与父账单 disputed 状态', () => vi.mocked(actionDispute).mock.calls.length === 2 && btn(wrapper, `dispute-decision-${D_OPEN}`).exists() && btn(wrapper, `dispute-decision-${D_OPEN}`).text().includes('核实原单无误，维持原对账金额并说明计算口径') && noVisibleMask(wrapper))
     expect(vi.mocked(actionDispute).mock.calls.length).toBe(2)
     const resArgs = vi.mocked(actionDispute).mock.calls[1]
     expect(resArgs[1]).toBe('sm0623-1-a02')
@@ -745,7 +798,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     const dOpenAfter = wrapper.get(`[data-testid="dispute-decision-${D_OPEN}"]`)
     expect(dOpenAfter.attributes('data-field-mode')).toBe('full')
     expect(dOpenAfter.text()).toContain('核实原单无误，维持原对账金额并说明计算口径')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('D-025 S3-15 087 按 field_modes 返回掩码与省略时如实展示：绝不把掩码当原文、不读 062 残留字段或 sys_audit', async () => {
     // masked：087 返回掩码文本；hidden：087 响应省略 reason 键（即使 062 行或审计里塞了 reason 也不使用）
@@ -786,7 +839,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     const dProc = wrapper.get(`[data-testid="dispute-decision-${D_PROC}"]`)
     expect(dProc.attributes('data-field-mode')).toBe('full')
     expect(dProc.text()).toContain('087未掩码的结论全文')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('D-025 S3-16 单条 087 详情读取失败时该卡显示 087 错误态而不借用其他来源，其余卡片不受影响', async () => {
     dispute087ErrorIds.add(D_OPEN)
@@ -802,7 +855,7 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     const rProc = wrapper.get(`[data-testid="dispute-reason-${D_PROC}"]`)
     expect(rProc.attributes('data-field-mode')).toBe('full')
     expect(rProc.text()).toContain('回款未体现在明细')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-13 无 038/039 权限的员工看不到接办/答复按钮；页签切换可查看 063 凭据与 sys_audit 留痕（内嵌 issued_at/confirm_by/row_version）', async () => {
     const { wrapper } = await mountView(FULL_PERMS.filter((p) => p.api_id !== 'API-06-038' && p.api_id !== 'API-06-039'))
@@ -811,21 +864,20 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     expect(wrapper.find(`[data-testid="btn-resolve-dispute-${D_PROC}"]`).exists()).toBe(false)
 
     wrapper.findComponent(ElTabs).vm.$emit('update:modelValue', 'actions')
-    await flushPromises()
-    await flushPromises()
+    await waitForUi('切换到操作凭据与审计页签并渲染凭据列表', () => wrapper.find('.el-tabs__item.is-active').exists() && wrapper.find('.el-tabs__item.is-active').text().includes('操作凭据与审计') && wrapper.text().includes('API-06-063 fin_statement_action'))
     expect(wrapper.find('.el-tabs__item.is-active').text()).toContain('操作凭据与审计')
     expect(wrapper.get('[data-testid="tab-actions"]').attributes('style') || '').not.toContain('display: none')
     expect(wrapper.text()).toContain('API-06-063 fin_statement_action')
     expect(wrapper.text()).toContain('定版发布')
     expect(wrapper.text()).toContain('confirm_by')
     expect(wrapper.text()).toContain('当前 row_version')
-  })
+  }, TEST_TIMEOUT_MS)
 
   it('S3-14 036 解决对账异议弹窗要求 conclusion；服务端 06_036_GUARD（未结异议）时保留 reason/conclusion 显示错误', async () => {
     const { wrapper } = await mountView()
     await openDetailById(wrapper, S_DISPUTED)
     await wrapper.get('[data-testid="btn-resolve-statement"]').trigger('click')
-    await flushPromises()
+    await waitForUi('036 解决弹窗 conclusion 输入框已渲染', () => btn(wrapper, 'action-conclusion').exists())
     expect(wrapper.find('[data-testid="action-conclusion"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="action-reason"]textarea').setValue('申请恢复确认')
@@ -833,12 +885,12 @@ describe('UI-06-09 对账版本与异议办理页面（B4-S3 / TECH §20）', ()
     await wrapper.get('[data-testid="action-ack"] input[type="checkbox"]').setValue(true)
     vi.mocked(actionStatement).mockRejectedValueOnce(new ApiClientError(409, '06_036_GUARD', '仍有未解决异议'))
     await wrapper.get('[data-testid="action-submit"]').trigger('click')
-    await flushPromises()
+    await waitForUi('06_036_GUARD 服务端拒绝提示已展示', () => wrapper.find('[data-testid="fin-error-alert"][data-code="06_036_GUARD"]').exists())
 
     expect(wrapper.find('[data-testid="fin-error-alert"][data-code="06_036_GUARD"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="fin-error-alert"]').text()).toContain('全部异议')
     expect((wrapper.get('[data-testid="action-reason"]textarea').element as HTMLTextAreaElement).value).toBe('申请恢复确认')
     expect((wrapper.get('[data-testid="action-conclusion"]textarea').element as HTMLTextAreaElement).value).toBe('试填结论')
     expect(statements.get(S_DISPUTED)?.status).toBe('disputed')
-  })
+  }, TEST_TIMEOUT_MS)
 })

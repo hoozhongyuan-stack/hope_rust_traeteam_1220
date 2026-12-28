@@ -29,6 +29,25 @@ export default defineNuxtConfig({
   },
   css: ['~/assets/css/main.css'],
   routeRules: {
+    '/help': {
+      headers: {
+        'Cache-Control': 'no-store, private, max-age=0',
+        Pragma: 'no-cache',
+      },
+    },
+    '/help/**': {
+      headers: {
+        'Cache-Control': 'no-store, private, max-age=0',
+        Pragma: 'no-cache',
+      },
+    },
+    '/ai-assistant': {
+      headers: {
+        'Cache-Control': 'no-store, private, max-age=0',
+        Pragma: 'no-cache',
+        'X-Robots-Tag': 'noindex, nofollow, noarchive',
+      },
+    },
     '/portal/**': {
       headers: {
         'Cache-Control': 'no-store, private, max-age=0',

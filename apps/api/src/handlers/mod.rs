@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod auth;
 pub mod b2;
 pub mod b2_ops;
@@ -6,12 +7,14 @@ pub mod finance;
 pub mod finance_s2;
 pub mod finance_s3;
 pub mod iam;
+pub mod knowledge;
 pub mod project;
 pub mod public;
 pub mod records;
 pub mod settings;
 pub mod sites;
 pub mod ticket;
+pub mod workflow;
 
 use axum::http::HeaderMap;
 use hope_core::{ApiError, AppResult, Principal, TargetObject};
@@ -199,6 +202,20 @@ pub fn if_match(headers: &HeaderMap) -> Option<&str> {
 
 fn row_version_sql(table: &str) -> Option<&'static str> {
     Some(match table {
+        "wf_template" => "SELECT row_version FROM wf_template WHERE id = $1",
+        "wf_version" => "SELECT row_version FROM wf_version WHERE id = $1",
+        "wf_node" => "SELECT row_version FROM wf_node WHERE id = $1",
+        "wf_edge" => "SELECT row_version FROM wf_edge WHERE id = $1",
+        "wf_simulation" => "SELECT row_version FROM wf_simulation WHERE id = $1",
+        "wf_instance" => "SELECT row_version FROM wf_instance WHERE id = $1",
+        "wf_step" => "SELECT row_version FROM wf_step WHERE id = $1",
+        "wf_delegation" => "SELECT row_version FROM wf_delegation WHERE id = $1",
+        "wf_task" => "SELECT row_version FROM wf_task WHERE id = $1",
+        "wf_action" => "SELECT row_version FROM wf_action WHERE id = $1",
+        "wf_attachment" => "SELECT row_version FROM wf_attachment WHERE id = $1",
+        "wf_cc" => "SELECT row_version FROM wf_cc WHERE id = $1",
+        "wf_pause" => "SELECT row_version FROM wf_pause WHERE id = $1",
+        "wf_execution" => "SELECT row_version FROM wf_execution WHERE id = $1",
         "org_dept" => "SELECT row_version FROM org_dept WHERE id = $1",
         "org_position" => "SELECT row_version FROM org_position WHERE id = $1",
         "org_head" => "SELECT row_version FROM org_head WHERE id = $1",

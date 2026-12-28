@@ -11,6 +11,9 @@ import { TICKET_STAFF_PAGES } from '@/lib/ticketCatalog'
 import { MODULE6_PAGES } from '@/lib/financeCatalog'
 import { MODULE6_S2_PAGES } from '@/lib/financeS2Catalog'
 import { MODULE6_S3_PAGES } from '@/lib/financeS3Catalog'
+import { MODULE10_PAGES } from '@/lib/workflowCatalog'
+import { MODULE11_PAGES } from '@/lib/knowledgeCatalog'
+import { AI_ADMIN_PAGES } from '@/lib/aiCatalog'
 import { formatDateTime } from '@/lib/time'
 import ReauthDialog from '@/components/ReauthDialog.vue'
 import MySessionsDrawer from '@/components/MySessionsDrawer.vue'
@@ -132,12 +135,36 @@ const MENU_GROUPS: MenuGroup[] = [
     })),
   },
   {
+    title: '企业知识库',
+    items: MODULE11_PAGES.map((p) => ({ title: p.title, uiCode: p.uiCode, path: p.path, anyPerms: p.anyPermissions, staffOnly: p.staffOnly })),
+  },
+  {
+    title: '审批中心',
+    items: MODULE10_PAGES.map((p) => ({
+      title: p.title,
+      uiCode: p.uiCode,
+      path: p.path,
+      anyPerms: p.anyPermissions,
+      staffOnly: true,
+    })),
+  },
+  {
     title: '客户中心',
     items: MODULE1_PAGES.filter((p) => p.domain === '模块 01 官网管理' && p.realmKind === 'customer').map((p) => ({
       title: p.name,
       uiCode: p.uiCode,
       path: p.path,
       anyPerms: ['API-09-087', 'API-01-083'],
+    })),
+  },
+  {
+    title: 'AI 智能体',
+    items: AI_ADMIN_PAGES.map((p) => ({
+      title: p.shortTitle,
+      uiCode: p.uiCode,
+      path: p.path,
+      anyPerms: [...p.anyPermissions],
+      staffOnly: true,
     })),
   },
 ]

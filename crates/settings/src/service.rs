@@ -596,19 +596,15 @@ async fn validate_setting_approval(
     if !hope_iam::reviewer_can_review(tx, decided_by, "sys_setting", &target, ctx.now).await? {
         return Err(approval_error(invalid_code, "复核人无权复核该事项"));
     }
-    let consumed = sqlx::query(
-        "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
+    hope_iam::binding::mark_consumed(
+        tx,
+        approval_id,
+        ctx.principal.account_id,
+        ctx.now,
+        invalid_code,
     )
-    .bind(approval_id)
-    .bind(ctx.now)
-    .bind(ctx.principal.account_id)
-    .execute(&mut **tx)
     .await
-    .map_err(ApiError::internal)?
-    .rows_affected();
-    if consumed != 1 {
-        return Err(approval_error(invalid_code, "审批单已使用，不可重复使用"));
-    }
+    .map_err(|e| approval_error(invalid_code, &e.message))?;
     Ok(approval_id)
 }
 

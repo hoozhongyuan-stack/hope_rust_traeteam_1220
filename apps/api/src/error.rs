@@ -58,8 +58,23 @@ impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
         let status = axum::http::StatusCode::from_u16(self.error.status)
             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let retry_after = if self.error.code == "10_050_REMIND_LIMIT" {
+            self.error
+                .details
+                .as_deref()
+                .and_then(|d| d.get("retry_after_secs"))
+                .and_then(Value::as_u64)
+        } else {
+            None
+        };
         let body = error_envelope(self.request_id, &self.error);
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        resp
     }
 }
 

@@ -16,6 +16,8 @@ export class ApiClientError extends Error {
     public readonly requestId?: string,
     public readonly issues: FieldIssue[] = [],
     public readonly etag?: string,
+    public readonly details?: Record<string, unknown>,
+    public readonly retryAfter?: string,
   ) {
     super(message)
     this.name = 'ApiClientError'
@@ -149,7 +151,7 @@ export async function apiRequest<T = unknown>(
   method: string,
   path: string,
   options: ApiRequestOptions = {},
-): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string; page?: { has_more?: boolean; next_cursor?: string | null } }> {
+): Promise<{ data: T; etagVersion?: number; csrfHeader?: string; requestId?: string; page?: { has_more?: boolean; next_cursor?: string | null; total?: number | null } }> {
   const upperMethod = method.toUpperCase()
   const write = isWriteMethod(upperMethod)
   const csrfExempt = CSRF_EXEMPT_PATHS.includes(path)
@@ -247,6 +249,8 @@ export async function apiRequest<T = unknown>(
       requestId,
       parseIssues(body?.errors),
       etagVersion !== undefined ? `"${etagVersion}"` : response.headers.get('etag') || undefined,
+      body && body.details && typeof body.details === 'object' && !Array.isArray(body.details) ? (body.details as Record<string, unknown>) : undefined,
+      response.headers.get('retry-after') || undefined,
     )
     if (response.status === 403 && err.code === 'CSRF_FAILED' && write && !csrfExempt && !options._csrfRetried && bridge?.recoverCsrf) {
       // 中间件在进入业务前拦截 CSRF_FAILED，可安全地重新获取新会话 CSRF 并用同一幂等键重试一次。
@@ -260,7 +264,10 @@ export async function apiRequest<T = unknown>(
         return apiRequest<T>(upperMethod, path, { ...options, _csrfRetried: true })
       }
     }
-    if (response.status === 401 && !NO_REDIRECT_401_PATHS.includes(path)) {
+    // 12_0xx_SESSION（如 12_032_SESSION）表示 AI 会话对象归属/权限/上下文快照失效，并非员工登录凭证失效；
+    // 此类 401 交由页面按 describeAiError 清空会话视图并提示，不触发全局登出跳转 /login。
+    const isAiSessionObject401 = /^12_\d{3}_SESSION$/.test(err.code)
+    if (response.status === 401 && !NO_REDIRECT_401_PATHS.includes(path) && !isAiSessionObject401) {
       bridge?.onUnauthorized(err)
     }
     if (response.status === 403 && err.code === 'CSRF_FAILED') {
@@ -279,6 +286,10 @@ export async function apiRequest<T = unknown>(
       ? {
           has_more: Boolean((pageRaw as Record<string, unknown>).has_more),
           next_cursor: typeof (pageRaw as Record<string, unknown>).next_cursor === 'string' ? ((pageRaw as Record<string, unknown>).next_cursor as string) : null,
+          // API-11-073 我的收藏返回过滤后可见总数 page.total；仅在服务端下发数字时条件附带，保持无 total 接口返回形状不变
+          ...(typeof (pageRaw as Record<string, unknown>).total === 'number'
+            ? { total: (pageRaw as Record<string, unknown>).total as number }
+            : {}),
         }
       : undefined
 

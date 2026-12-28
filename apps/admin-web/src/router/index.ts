@@ -8,6 +8,9 @@ import { ticketChildRoutes } from './ticketRoutes'
 import { financeChildRoutes } from './financeRoutes'
 import { financeS2ChildRoutes } from './financeS2Routes'
 import { financeS3ChildRoutes } from './financeS3Routes'
+import { workflowChildRoutes } from './workflowRoutes'
+import { knowledgeChildRoutes } from './knowledgeRoutes'
+import { aiChildRoutes } from './aiRoutes'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -123,6 +126,9 @@ const routes: RouteRecordRaw[] = [
       ...financeChildRoutes,
       ...financeS2ChildRoutes,
       ...financeS3ChildRoutes,
+      ...workflowChildRoutes,
+      ...knowledgeChildRoutes,
+      ...aiChildRoutes,
       {
         path: '403',
         name: 'forbidden',

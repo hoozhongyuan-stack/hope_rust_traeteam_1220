@@ -3227,6 +3227,7 @@ pub async fn portal_members(
         hope_core::Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

@@ -1,0 +1,318 @@
+{
+  "generatedAt": "2026-12-27T15:22:30.899958+00:00",
+  "beijingTime": "2026/12/27 23:22",
+  "e2e": {
+    "checksTotal": 77,
+    "checksPassed": 77,
+    "checksFailed": 0,
+    "byCategory": {
+      "real": {
+        "total": 53,
+        "passed": 53
+      },
+      "sql-fixture": {
+        "total": 21,
+        "passed": 21
+      },
+      "header-strip-passthrough": {
+        "total": 2,
+        "passed": 2
+      },
+      "delayed-passthrough": {
+        "total": 1,
+        "passed": 1
+      }
+    },
+    "routeRegistrations": 2,
+    "routeFulfillCalls": 0,
+    "pageErrors": 0,
+    "perPart": [
+      {
+        "part": "partA",
+        "total": 17,
+        "passed": 17,
+        "summary": {
+          "total": 17,
+          "passed": 17,
+          "failed": 0,
+          "byCategory": {
+            "real": {
+              "total": 14,
+              "passed": 14
+            },
+            "sql-fixture": {
+              "total": 1,
+              "passed": 1
+            },
+            "header-strip-passthrough": {
+              "total": 2,
+              "passed": 2
+            }
+          },
+          "routeRegistrations": 1,
+          "routeFulfillCalls": 0,
+          "pageErrors": 0
+        }
+      },
+      {
+        "part": "partB",
+        "total": 22,
+        "passed": 22,
+        "summary": {
+          "total": 22,
+          "passed": 22,
+          "failed": 0,
+          "byCategory": {
+            "real": {
+              "total": 15,
+              "passed": 15
+            },
+            "sql-fixture": {
+              "total": 7,
+              "passed": 7
+            }
+          },
+          "routeRegistrations": 0,
+          "routeFulfillCalls": 0,
+          "pageErrors": 0
+        }
+      },
+      {
+        "part": "partC",
+        "total": 19,
+        "passed": 19,
+        "summary": {
+          "total": 19,
+          "passed": 19,
+          "failed": 0,
+          "byCategory": {
+            "real": {
+              "total": 10,
+              "passed": 10
+            },
+            "sql-fixture": {
+              "total": 8,
+              "passed": 8
+            },
+            "delayed-passthrough": {
+              "total": 1,
+              "passed": 1
+            }
+          },
+          "routeRegistrations": 1,
+          "routeFulfillCalls": 0,
+          "pageErrors": 0
+        }
+      },
+      {
+        "part": "partD",
+        "total": 16,
+        "passed": 16,
+        "summary": {
+          "total": 16,
+          "passed": 16,
+          "failed": 0,
+          "byCategory": {
+            "real": {
+              "total": 13,
+              "passed": 13
+            },
+            "sql-fixture": {
+              "total": 3,
+              "passed": 3
+            }
+          },
+          "routeRegistrations": 0,
+          "routeFulfillCalls": 0,
+          "pageErrors": 0
+        }
+      },
+      {
+        "part": "partE",
+        "total": 3,
+        "passed": 3,
+        "summary": {
+          "total": 3,
+          "passed": 3,
+          "failed": 0,
+          "byCategory": {
+            "sql-fixture": {
+              "total": 2,
+              "passed": 2
+            },
+            "real": {
+              "total": 1,
+              "passed": 1
+            }
+          },
+          "routeRegistrations": 0,
+          "routeFulfillCalls": 0,
+          "pageErrors": 0
+        }
+      }
+    ]
+  },
+  "sqlFixtures": {
+    "preseedGroups": 7,
+    "preseedRows": 42,
+    "preseedDetail": [
+      {
+        "purpose": "多角色员工账号主数据（5 个 org_employee + 5 个 iam_account，密码同 kbadmin）",
+        "rows": 10
+      },
+      {
+        "purpose": "角色权限绑定（iam_binding）",
+        "rows": 11
+      },
+      {
+        "purpose": "账户级权限规则（iam_rule）",
+        "rows": 1
+      },
+      {
+        "purpose": "双企业客户主数据（crm_customer 2 + iam_account 1 + iam_member 2 + iam_member_site 2）",
+        "rows": 7
+      },
+      {
+        "purpose": "工单与分类前置夹具（svc_category 1 + svc_ticket 2：closed/working 各 1）",
+        "rows": 3
+      },
+      {
+        "purpose": "公开附件下载前置夹具（sys_file 3 + sys_file_blob 3 + kb_attachment 3：verified 2 / pending 1）",
+        "rows": 9
+      },
+      {
+        "purpose": "反馈归属前置夹具（kb_feedback UPDATE）",
+        "rows": 1
+      }
+    ],
+    "e2eSqlLedgerEntries": 49,
+    "e2eLedgerByCategory": {
+      "E2E SQL 状态夹具": 34,
+      "E2E SQL 行锁并发夹具（非数据改写）": 2,
+      "E2E SQL 状态恢复": 13
+    },
+    "markedRestoredOrReleased": 13
+  },
+  "postRebuildSmoke": {
+    "home": 200,
+    "qs200WithLinks": true,
+    "detail200": true,
+    "removed404": 404,
+    "portalStatus": 302
+  },
+  "postMerge055Retest": {
+    "generatedAt": "2026-12-27T13:05:51.369746+00:00",
+    "beijingTime": "2026-12-27 21:05:51",
+    "branch": "b5/frontend-s2",
+    "mergedBackendCommit": "413cbd18e75478c0974d4512d1b32aef270d3fb9",
+    "mergeCommit": "4487fcff622fe7282c321d565ce6f8073a76fe31",
+    "frontendCodeCommit": "1e0855ab39af6400c0ed1683fdb0b33af79bbbc4",
+    "scopeAndHistoryDistinction": {
+      "preMergeHistorical": "上方 e2e（partA~E 共 77/77）为 merge 前基线 b574414 在旧沙箱的历史自测（该临时沙箱/PG 已随沙箱重建销毁），本轮未重跑 A~E 全量，保留原始 JSON 不改写。其中 A-PERM-06 旧断言「055 500 降级展示 041 字段」因移除临时降级而被取代（superseded），其「kbeditor 无 001 按钮 + 055 正常读取」新口径已由 partF 的 F-PERM-06-RETEST-KBEDITOR-055 真实后端重测覆盖通过。",
+      "currentMergedVerified": "partF 6/6 全为 category=real（真实后端 + 真实 Chrome + 真实 UI 登录），page.route 注册 0、route.fulfill 调用 0、pageErrors 0。apps/web 源码本轮零改动，其 SSR/公开与门户历史走查未在重建沙箱重跑。"
+    },
+    "gates": {
+      "typecheck": "pnpm -r typecheck exit 0（admin-web vue-tsc、web nuxi typecheck 均通过）",
+      "unitAndCoverage": {
+        "command": "pnpm -r test（vitest run --coverage）exit 0",
+        "filesTotal": 87,
+        "testsTotal": 877,
+        "testsPassed": 877,
+        "testsFailed": 0,
+        "adminWeb": {
+          "files": 55,
+          "tests": 532,
+          "lines": 99.54,
+          "statements": 99.54,
+          "branches": 91.66,
+          "functions": 99.66,
+          "apiKnowledgeLines": 100,
+          "knowledgeRulesLines": 98.89
+        },
+        "web": {
+          "files": 32,
+          "tests": 345,
+          "lines": 92.7,
+          "statements": 92.7,
+          "branches": 84.96,
+          "functions": 92.76
+        }
+      },
+      "build": "pnpm -r build exit 0（admin-web vite build 与 web nuxi build client/server 均成功）",
+      "docs": "check_docs.py 与 SHA256SUMS 13 份 OK"
+    },
+    "partF": {
+      "total": 6,
+      "passed": 6,
+      "failed": 0,
+      "byCategory": {
+        "real": {
+          "total": 6,
+          "passed": 6
+        }
+      },
+      "routeRegistrations": 0,
+      "routeFulfillCalls": 0,
+      "pageErrors": 0,
+      "detail055Total": 10,
+      "detail055ByStatus": {
+        "200": 7,
+        "403": 2,
+        "404": 1,
+        "5xx": 0
+      }
+    },
+    "screenshots": [
+      "shots/partF-01-admin-055-direct-200.png",
+      "shots/partF-02-021-rename-200.png",
+      "shots/partF-03-055-hidden-404.png",
+      "shots/partF-04-055-hidden-closed.png",
+      "shots/partF-05-kbeditor-no001-055ok.png",
+      "shots/partF-06-kbno055-403.png"
+    ]
+  },
+  "postMerge157295Retest": {
+    "generatedAt": "2026-12-27T15:22:30.899958+00:00",
+    "beijingTime": "2026-12-27 23:22",
+    "branch": "b5/frontend-s2",
+    "mergedBackendCommit": "157295cd234f4bbb6b4a35ffedde07b23e676456",
+    "mergeCommit": "709a1e83e54b11a6867a029456bbb6a61cdb60bd",
+    "codeCommit": "1d72c8d9187f9234dddb496e3542cf08de4d0c68",
+    "scope": "本轮新增适配的真实后端复测（API-11-011 新 422 两码与 processing 保持、051/065 互链目标脱敏与源不可读 11_065_HIDDEN、041/049/053/054 行范围变短或空态与 055/058/063/067/068 404、058 会话中途撤权 403）",
+    "backendRuntime": "hope-api 二进制由 merge 709a1e83（后端即 157295cd）cargo build 编译；隔离 PostgreSQL 18 实例（127.0.0.1:55463，临时目录 /tmp/b5s2_pg_g），hope-migrate migrate×2 + check-separation（runtime_ddl=false，violations=0）+ bootstrap-admin 后运行；API 连接 hope_runtime 非 DDL 运行账号（127.0.0.1:18101）；前端为 b5/frontend-s2 合并适配代码经 Vite 127.0.0.1:15173 代理。",
+    "partG": {
+      "total": 16,
+      "passed": 16,
+      "failed": 0,
+      "byCategory": {
+        "real-ui-011": 5,
+        "real-ui-051": 2,
+        "real-api-065-in-browser": 1,
+        "real-ui-scope": 7,
+        "audit": 1
+      },
+      "routeRegistrations": 0,
+      "routeFulfillCalls": 0,
+      "pageErrors": 0,
+      "singleCleanPassFromFreshMigratedDb": true
+    },
+    "gates": {
+      "typecheck": "pnpm -r typecheck 通过（admin-web、web）",
+      "unitTests": {
+        "admin-web": "55 文件 / 541 用例通过（上轮 532 + 本轮新增 9）",
+        "web": "32 文件 / 345 用例通过",
+        "adminWebCoverage": "All files：语句 99.54% / 分支 91.64% / 函数 99.66% / 行 99.54%；knowledgeRules.ts 98.92/89.45/100/98.92；stores/knowledge.ts 100/92.59/100/100"
+      },
+      "build": "pnpm -r build 通过（web nuxi generate、admin-web vite build）",
+      "docs": "check_docs.py 通过；docs/requirements 13/13 sha256 OK"
+    },
+    "sqlFixturesDisclosure": "仅 6 个合成员工/账号/角色/绑定（复制 admin 密码哈希；合成角色 kb_scope_ro 仅 11 个读权限点、kbreader=kb_editor+018、kbno058=初始 kb_editor 全量但复测中途收回 api.11.058 以模拟会话内权限已缓存而服务端已撤权）与 2 条 kb_review 周期复核行（ownReviewId/adminReviewId，因周期复核由 Worker 到期生成无手工创建 API，复测中收回 058 用 SQL DELETE iam_rule 并披露）；其余空间/条目/修订/互链(正文[[kb:uuid]] 于 029 核准生成)/阅读 usage(019)/反馈(020)/认领(040)/复测中 003 策略变更 全部由真实 HTTP API 产生。 复测中另经 SQL DELETE iam_rule 收回 kbno058 角色 api.11.058 以验证「会话缓存权限点未刷新、服务端已撤权」的 058 403 FORBIDDEN 路径（已在 checks 明细披露）；业务状态与版本断言仅用只读 SELECT 复核。",
+    "historyBoundary": "e2e.checksTotal=77（partA~E）为 merge 前首轮基线证据，postMerge055Retest（partF 6/6）为上一轮 055 去降级合并 413cbd18 的证据，二者均原样保留不回改；它们均未在 merge 157295cd 后重跑。merge 157295cd 后的本轮行为以 partG 16/16（单次从全新迁移库连续跑通）与上述门禁数字为准。",
+    "independentAcceptance": "04 自测证据，05 独立验收尚未执行，PROGRESS 状态保持「待验收」",
+    "files": {
+      "resultsPartG": "/home/trae/b5-s2-kb-evidence/results-partG.json",
+      "shotsDir": "/home/trae/b5-s2-kb-evidence/shots",
+      "logsDir": "/home/trae/b5-s2-kb-evidence/gates"
+    }
+  }
+}

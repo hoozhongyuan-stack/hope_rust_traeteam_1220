@@ -3770,9 +3770,9 @@ pub struct ApprovalBinding<'a> {
     pub target: Option<TargetObject>,
 }
 
-/// 校验并一次性消费复核审批单：真实存在、已通过、绑定目标对象/动作/原版本、
-/// 提交人为本人、复核人非提交人且为有权在职员工；消费标记与业务变更同事务提交。
-pub async fn validate_approval(
+/// 只读校验复核审批单（不写 consumed_at）：真实存在、已通过、绑定目标对象/动作/原版本、
+/// 提交人为本人、复核人非提交人且为有权在职员工，并按 `ApprovalBindingSpec` 白名单逐字段比对快照。
+pub async fn validate_approval_readonly(
     tx: &mut Transaction<'_, Postgres>,
     principal: &Principal,
     approval_id: Option<Uuid>,
@@ -3783,6 +3783,9 @@ pub async fn validate_approval(
     let Some(approval_id) = approval_id else {
         return Err(ApiError::state_conflict(invalid_code, "缺少复核审批单"));
     };
+    // B5 S0：白名单校验（禁止只比四元组，不在白名单的 resource/action 一律拒绝）
+    let spec = crate::binding::spec_for(binding.resource, binding.action)
+        .ok_or_else(|| ApiError::state_conflict(invalid_code, "审批绑定不在服务端白名单内"))?;
     let row = sqlx::query_as::<
         _,
         (
@@ -3794,23 +3797,36 @@ pub async fn validate_approval(
             Uuid,
             Option<Uuid>,
             Option<DateTime<Utc>>,
+            serde_json::Value,
         ),
     >(
-        "SELECT resource, object_id, action, source_version, state, applicant_id, decided_by, consumed_at FROM wf_instance WHERE id = $1 FOR UPDATE",
+        "SELECT resource, object_id, action, source_version, state, applicant_id, decided_by, consumed_at, form_snapshot FROM wf_instance WHERE id = $1 FOR UPDATE",
     )
     .bind(approval_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApiError::internal)?
     .ok_or_else(|| ApiError::state_conflict(invalid_code, "复核审批单不存在"))?;
-    let (res, object_id, action, source_version, state, applicant, decided_by, consumed_at) = row;
+    let (
+        res,
+        object_id,
+        action,
+        source_version,
+        state,
+        applicant,
+        decided_by,
+        consumed_at,
+        snapshot,
+    ) = row;
     if res != binding.resource || state != "approved" {
         return Err(ApiError::state_conflict(
             invalid_code,
             "复核审批单未通过或类型不符",
         ));
     }
-    if object_id != binding.object_id || action != binding.action {
+    if object_id != binding.object_id
+        || !(action == binding.action || action == spec.binding_action)
+    {
         return Err(ApiError::state_conflict(
             invalid_code,
             "审批单与目标对象或动作不符",
@@ -3854,24 +3870,61 @@ pub async fn validate_approval(
             "复核人无权复核该事项",
         ));
     }
-    // 一次性消费：已通过审批仅对指定对象、动作与原版本生效一次。
-    let consumed = sqlx::query(
-        "UPDATE wf_instance SET consumed_at = $2, consumed_by = $3, updated_at = $2, row_version = row_version + 1 WHERE id = $1 AND consumed_at IS NULL",
-    )
-    .bind(approval_id)
-    .bind(now)
-    .bind(principal.account_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(ApiError::internal)?
-    .rows_affected();
-    if consumed != 1 {
-        return Err(ApiError::state_conflict(
-            invalid_code,
-            "审批单已使用，不可重复使用",
-        ));
+    // B5 S0：逐字段快照比对（金额按 BigDecimal 规范化），防止批 100 执行 99999
+    if !spec.required_snapshot_fields.is_empty() {
+        let Some(current) =
+            crate::binding::snapshot_for(tx, spec.binding_resource, binding.object_id).await?
+        else {
+            return Err(ApiError::state_conflict(
+                invalid_code,
+                "审批绑定业务对象不存在或无法核对快照",
+            ));
+        };
+        crate::binding::compare_snapshot_fields(&snapshot, &current, spec.required_snapshot_fields)
+            .map_err(|msg| ApiError::state_conflict(invalid_code, msg))?;
     }
     Ok(approval_id)
+}
+
+/// 只读校验 + 统一一次性消费（消费写入仅由 `hope_iam::binding::mark_consumed` 执行）。
+pub async fn consume_approval(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    approval_id: Option<Uuid>,
+    binding: &ApprovalBinding<'_>,
+    invalid_code: &str,
+    now: DateTime<Utc>,
+) -> AppResult<Uuid> {
+    let id =
+        validate_approval_readonly(tx, principal, approval_id, binding, invalid_code, now).await?;
+    crate::binding::mark_consumed(tx, id, principal.account_id, now, invalid_code).await?;
+    Ok(id)
+}
+
+/// 兼容既有调用点：先只读校验（含白名单+快照比对）再一次性消费；消费写入集中在 binding 模块。
+pub async fn validate_approval(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    approval_id: Option<Uuid>,
+    binding: &ApprovalBinding<'_>,
+    invalid_code: &str,
+    now: DateTime<Utc>,
+) -> AppResult<Uuid> {
+    consume_approval(tx, principal, approval_id, binding, invalid_code, now).await
+}
+
+/// 模块 10 审核执行器复用：只校验不消费（由执行器同事务调用 consume_approval 完成消费）。
+pub async fn validate_approval_for_review(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    approval_id: Uuid,
+    binding: &ApprovalBinding<'_>,
+    invalid_code: &str,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    validate_approval_readonly(tx, principal, Some(approval_id), binding, invalid_code, now)
+        .await
+        .map(|_| ())
 }
 
 fn spec_covers(caller: &hope_core::ScopeSpec, target: &hope_core::ScopeSpec) -> bool {

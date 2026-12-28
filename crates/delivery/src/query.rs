@@ -488,6 +488,7 @@ pub async fn list_records(
         Page {
             has_more,
             next_cursor,
+            total: None,
         },
     ))
 }

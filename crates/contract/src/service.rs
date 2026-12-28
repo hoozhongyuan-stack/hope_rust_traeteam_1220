@@ -3286,79 +3286,26 @@ pub async fn transition_version(
                 ));
             }
             let rv = version.row_version + 1;
-            if let Some(approval_id) = input.approval_id {
+            // B5 S0（TBD-94 A）：approval_id 仅做只读四元组+快照校验（不消费、不跳状态），
+            // 送审只执行送审边进入 review；批准后由模块 10 批后执行器统一消费并推进到 locked。
+            if let Some(aid) = input.approval_id {
                 let target = version_target(&contract, id, "ct_version");
-                let approval_id = consume_approval(
+                let binding = hope_iam::service::ApprovalBinding {
+                    resource: "ct_version",
+                    object_id: id,
+                    action: "sm0303-1-a03",
+                    source_version: version.row_version,
+                    target: Some(target),
+                };
+                hope_iam::validate_approval_readonly(
                     tx,
-                    ctx,
-                    Some(approval_id),
-                    "ct_version",
-                    id,
-                    "sm0303-1-a03",
-                    version.row_version,
-                    &target,
+                    ctx.principal,
+                    Some(aid),
+                    &binding,
                     "03_027_EVIDENCE",
-                )
-                .await?;
-                sqlx::query(
-                    "UPDATE ct_version SET state = 'locked', approval_id = $2, updated_at = $3, row_version = $4 WHERE id = $1",
-                )
-                .bind(id)
-                .bind(approval_id)
-                .bind(ctx.now)
-                .bind(rv)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
-                let audit_id = audit(
-                    tx,
-                    ctx,
-                    "ct_version.sm0303-1-a01",
-                    "ct_version",
-                    Some(id),
-                    Some(json!({"state": version.state})),
-                    Some(json!({"state": "locked", "approval_id": approval_id, "reason": input.reason.trim()})),
-                    contract.entity_id,
-                    contract.customer_id,
-                )
-                .await?;
-                write_event(
-                    tx,
-                    id,
-                    &format!("ct_version:{id}:submit:{rv}"),
-                    "version_submit",
-                    Some(&version.state),
-                    edge.to,
-                    Some(ctx.principal.account_id),
-                    evidence_ids.first().copied(),
-                    json!({"reason": input.reason.trim(), "approval_id": approval_id}),
                     ctx.now,
-                    Some(audit_id),
-                    "version",
                 )
                 .await?;
-                write_event(
-                    tx,
-                    id,
-                    &format!("ct_version:{id}:approve:{rv}"),
-                    "version_approve",
-                    Some(edge.to),
-                    "locked",
-                    Some(ctx.principal.account_id),
-                    evidence_ids.first().copied(),
-                    json!({"reason": input.reason.trim(), "approval_id": approval_id}),
-                    ctx.now,
-                    None,
-                    "version",
-                )
-                .await?;
-                return Ok(json!({
-                    "id": id,
-                    "state": "locked",
-                    "row_version": rv,
-                    "action_code": act,
-                    "history_id": audit_id
-                }));
             }
             sqlx::query(
                 "UPDATE ct_version SET state = $2, updated_at = $3, row_version = $4 WHERE id = $1",
@@ -3529,79 +3476,26 @@ pub async fn transition_change(
                 return Err(ApiError::guard("03_029_GUARD", "差额及影响未齐备"));
             }
             let rv = change.7 + 1;
-            if let Some(approval_id) = input.approval_id {
+            // B5 S0（TBD-94 A）：approval_id 仅做只读四元组+快照校验（不消费、不跳状态），
+            // 送审只执行送审边进入 review；批准后由模块 10 批后执行器统一消费并推进到 signing。
+            if let Some(aid) = input.approval_id {
                 let target = version_target(&contract, id, "ct_change");
-                let approval_id = consume_approval(
+                let binding = hope_iam::service::ApprovalBinding {
+                    resource: "ct_change",
+                    object_id: id,
+                    action: "sm0308-1-a03",
+                    source_version: change.7,
+                    target: Some(target),
+                };
+                hope_iam::validate_approval_readonly(
                     tx,
-                    ctx,
-                    Some(approval_id),
-                    "ct_change",
-                    id,
-                    "sm0308-1-a03",
-                    change.7,
-                    &target,
+                    ctx.principal,
+                    Some(aid),
+                    &binding,
                     "03_029_EVIDENCE",
-                )
-                .await?;
-                sqlx::query(
-                    "UPDATE ct_change SET status = 'signing', approval_id = $2, updated_at = $3, row_version = $4 WHERE id = $1",
-                )
-                .bind(id)
-                .bind(approval_id)
-                .bind(ctx.now)
-                .bind(rv)
-                .execute(&mut **tx)
-                .await
-                .map_err(ApiError::internal)?;
-                let audit_id = audit(
-                    tx,
-                    ctx,
-                    "ct_change.sm0308-1-a01",
-                    "ct_change",
-                    Some(id),
-                    Some(json!({"status": change.3})),
-                    Some(json!({"status": "signing", "approval_id": approval_id, "reason": input.reason.trim()})),
-                    contract.entity_id,
-                    contract.customer_id,
-                )
-                .await?;
-                write_event(
-                    tx,
-                    old_version.0,
-                    &format!("ct_change:{id}:submit:{rv}"),
-                    "change_submit",
-                    Some(&change.3),
-                    edge.to,
-                    Some(ctx.principal.account_id),
-                    evidence_ids.first().copied(),
-                    json!({"change_id": id, "reason": input.reason.trim(), "approval_id": approval_id}),
                     ctx.now,
-                    Some(audit_id),
-                    "version",
                 )
                 .await?;
-                write_event(
-                    tx,
-                    old_version.0,
-                    &format!("ct_change:{id}:approve:{rv}"),
-                    "change_approve",
-                    Some(edge.to),
-                    "signing",
-                    Some(ctx.principal.account_id),
-                    evidence_ids.first().copied(),
-                    json!({"change_id": id, "reason": input.reason.trim(), "approval_id": approval_id}),
-                    ctx.now,
-                    None,
-                    "version",
-                )
-                .await?;
-                return Ok(json!({
-                    "id": id,
-                    "status": "signing",
-                    "row_version": rv,
-                    "action_code": act,
-                    "history_id": audit_id
-                }));
             }
             sqlx::query(
                 "UPDATE ct_change SET status = $2, updated_at = $3, row_version = $4 WHERE id = $1",
