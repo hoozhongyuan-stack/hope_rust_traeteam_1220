@@ -972,6 +972,7 @@ async fn approve_ai_operation(
 
 #[tokio::test]
 async fn ai_tool_hard_forbidden_and_confirm_false_zero_change() {
+    let _lock = PROVIDER_LOCK.lock().await;
     let env = Env::setup().await;
     let admin = create_staff(&env, "aia", "ai_admin").await;
     // 007/008 逐对象鉴权需要 CRM 规则：管理员叠加 sales 角色并拥有目标客户
